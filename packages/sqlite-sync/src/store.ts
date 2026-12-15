@@ -849,7 +849,7 @@ export interface LocalSpaceStore {
       readonly expectedRevision?: number | undefined;
       readonly onlyIfEvicted?: boolean | undefined;
       readonly allowReplaceLiveRevision?: number | undefined;
-      readonly onApplied?: () => void;
+      readonly onApplied?: (appliedRevision: number) => void;
     },
   ) => SnapshotEvictionReport;
   readonly listDocumentMedia: (
@@ -3195,12 +3195,12 @@ export function createLocalSpaceStore(
       readonly expectedRevision?: number | undefined;
       readonly onlyIfEvicted?: boolean | undefined;
       readonly allowReplaceLiveRevision?: number | undefined;
-      readonly onApplied?: () => void;
+      readonly onApplied?: (appliedRevision: number) => void;
     },
   ): SnapshotEvictionReport {
     const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
     const accessedAt = options?.nowIso ?? new Date().toISOString();
-    let applied = false;
+    let appliedRevision: number | null = null;
     const report = driver.transaction(() => {
       const existing = readMediaStorageState(media.documentId, media.mediaId);
       const previousPath =
@@ -3293,7 +3293,7 @@ export function createLocalSpaceStore(
           media.storageRoot ?? null,
         ],
       );
-      applied = true;
+      appliedRevision = existing !== null ? existing.revision + 1 : 1;
       bumpSiblingMediaPathRevisionsInTx(
         media.localPath,
         media.documentId,
@@ -3324,8 +3324,8 @@ export function createLocalSpaceStore(
         nowIso: accessedAt,
       });
     });
-    if (applied) {
-      options?.onApplied?.();
+    if (appliedRevision !== null) {
+      options?.onApplied?.(appliedRevision);
     }
     return report;
   }

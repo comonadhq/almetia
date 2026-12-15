@@ -14343,4 +14343,147 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] evicted recovery cleanup uses the restored revision so a same-path repair during post-restore read survives", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r24-f5-samepath-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([137, 80, 78, 71, 91, 92, 93, 94]);
+      const validHash = sha256BytesHex(validBytes);
+      const durablePath = `file:///document/${SPACE_A}/${validHash}.png`;
+      const DOC_EV5 = "11111111-1111-4111-8111-111111119707";
+      const MEDIA_EV5 = "22222222-2222-4222-8222-222222229705";
+      const nowIso = "2026-12-15T06:40:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_EV5,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Ev5",
+            author: null,
+            canonicalUrl: "https://example.com/r24-f5",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339707",
+            documentId: DOC_EV5,
+            spaceId: SPACE_A,
+            markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_EV5})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r24-f5",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_EV5,
+          mediaId: MEDIA_EV5,
+          spaceId: SPACE_A,
+          localPath: durablePath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T06:40:01.000Z" },
+      );
+      storeA.markDocumentMediaMissingOnDisk(
+        DOC_EV5,
+        [MEDIA_EV5],
+        "2026-12-15T06:40:02.000Z",
+      );
+
+      const files = new Map<string, Uint8Array>([
+        [durablePath, new Uint8Array(validBytes)],
+      ]);
+      let readCount = 0;
+      let repairedDuringPostRead = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (path === durablePath) {
+            readCount += 1;
+            if (readCount === 2 && !repairedDuringPostRead) {
+              repairedDuringPostRead = true;
+              storeB.upsertDocumentMediaCache(
+                {
+                  documentId: DOC_EV5,
+                  mediaId: MEDIA_EV5,
+                  spaceId: SPACE_A,
+                  localPath: durablePath,
+                  storageRoot: "document",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 10,
+                  height: 10,
+                },
+                { nowIso: "2026-12-15T06:40:03.000Z", pinDocument: true },
+              );
+            }
+          }
+          return snapshot;
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await migratePinnedDocumentMedia({
+        documentId: DOC_EV5,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(repairedDuringPostRead).toBe(true);
+      expect(result.kind).toBe("ok");
+      const finalRow = storeA.listDocumentMedia(DOC_EV5)[0];
+      expect(finalRow?.local_path).toBe(durablePath);
+      expect(finalRow?.storage_root).toBe("document");
+      expect(finalRow?.evicted_at).toBeNull();
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

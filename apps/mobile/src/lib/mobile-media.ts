@@ -3089,7 +3089,7 @@ export async function migratePinnedDocumentMedia(
         if (sourceStatus !== "verified") {
           continue;
         }
-        let restoredOurSource = false;
+        let restoredRevision: number | null = null;
         options.getStore().upsertDocumentMediaCache(
           {
             documentId: options.documentId,
@@ -3107,8 +3107,8 @@ export async function migratePinnedDocumentMedia(
             pinDocument: true,
             expectedRevision: currentEvictedRevision,
             onlyIfEvicted: true,
-            onApplied: () => {
-              restoredOurSource = true;
+            onApplied: (revision) => {
+              restoredRevision = revision;
             },
           },
         );
@@ -3117,7 +3117,7 @@ export async function migratePinnedDocumentMedia(
             return { kind: "cancelled" };
           }
           recoveredEvicted = true;
-          if (restoredOurSource) {
+          if (restoredRevision !== null) {
             migratedCount += 1;
           }
           break;
@@ -3134,10 +3134,11 @@ export async function migratePinnedDocumentMedia(
               evictedRow.media_id.toLowerCase(),
           );
         if (
-          restoredOurSource &&
+          restoredRevision !== null &&
           postRow !== undefined &&
           postRow.evicted_at === null &&
-          postRow.local_path === source.localPath
+          postRow.local_path === source.localPath &&
+          postRow.revision === restoredRevision
         ) {
           options.getStore().markDocumentMediaMissingOnDisk(
             options.documentId,
@@ -3145,7 +3146,7 @@ export async function migratePinnedDocumentMedia(
               {
                 mediaId: evictedRow.media_id,
                 expectedLocalPath: source.localPath,
-                expectedRevision: postRow.revision,
+                expectedRevision: restoredRevision,
               },
             ],
             nowIso,
@@ -3160,8 +3161,28 @@ export async function migratePinnedDocumentMedia(
             );
           if (
             clearedRow !== undefined &&
-            (clearedRow.evicted_at !== null || clearedRow.local_path === null)
+            clearedRow.evicted_at === null &&
+            clearedRow.local_path !== null
           ) {
+            if (await isAlreadyDurableOnDisk(evictedRow.media_id)) {
+              if (!isStillValid()) {
+                return { kind: "cancelled" };
+              }
+              recoveredEvicted = true;
+              break;
+            }
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            if (clearedRow.storage_root !== "document") {
+              candidates.push(clearedRow);
+            } else {
+              durableRows.push(clearedRow);
+            }
+            recoveredEvicted = true;
+            break;
+          }
+          if (clearedRow !== undefined) {
             currentEvictedRevision = clearedRow.revision;
           }
         } else if (
@@ -3169,6 +3190,16 @@ export async function migratePinnedDocumentMedia(
           postRow.evicted_at === null &&
           postRow.local_path !== null
         ) {
+          if (await isAlreadyDurableOnDisk(evictedRow.media_id)) {
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            recoveredEvicted = true;
+            break;
+          }
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
           if (postRow.storage_root !== "document") {
             candidates.push(postRow);
           } else {
