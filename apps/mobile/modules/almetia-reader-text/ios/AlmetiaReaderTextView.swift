@@ -251,7 +251,14 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     }
     isRenderingText = true
     textView.layoutIfNeeded()
-    if let targetY = scrollRestore.computePendingTargetY(
+    let plainLength = (plainText as NSString).length
+    if let targetOffset = scrollRestore.computePendingTargetPlainOffset(
+      boundsHeight: Double(textView.bounds.height),
+      attributedLength: textView.attributedText.length,
+      plainTextLength: plainLength
+    ) {
+      scrollToPlainOffsetTop(targetOffset)
+    } else if let targetY = scrollRestore.computePendingTargetY(
       boundsHeight: Double(textView.bounds.height),
       attributedLength: textView.attributedText.length,
       contentHeight: Double(textView.contentSize.height)
@@ -370,19 +377,33 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     }
     isRenderingText = true
     textView.layoutIfNeeded()
+    let plainLength = (plainText as NSString).length
     if let progress = request.progress {
       let clamped = max(0.0, min(1.0, progress))
       let scrollableHeight = max(0.0, textView.contentSize.height - textView.bounds.height)
-      let targetY = scrollableHeight * CGFloat(clamped)
-      textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
-      lastObservedScrollOffsetY = targetY
+      if clamped <= 0.0001 {
+        textView.setContentOffset(CGPoint(x: 0.0, y: 0.0), animated: false)
+        lastObservedScrollOffsetY = 0.0
+      } else if clamped >= 0.9999 {
+        textView.setContentOffset(CGPoint(x: 0.0, y: scrollableHeight), animated: false)
+        lastObservedScrollOffsetY = scrollableHeight
+      } else if plainLength > 0 {
+        let targetOffset = max(0, min(plainLength, Int((clamped * Double(plainLength)).rounded())))
+        scrollToPlainOffsetTop(targetOffset)
+      } else {
+        let targetY = scrollableHeight * CGFloat(clamped)
+        textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+        lastObservedScrollOffsetY = targetY
+      }
     } else if let offset = request.offset {
       scrollToPlainOffsetTop(offset)
     }
     let settled = scrollRestore.recordProgrammaticJumpSettled(
       contentOffsetY: Double(textView.contentOffset.y),
       contentHeight: Double(textView.contentSize.height),
-      boundsHeight: Double(textView.bounds.height)
+      boundsHeight: Double(textView.bounds.height),
+      topVisiblePlainOffset: captureTopVisiblePlainOffset(),
+      plainTextLength: plainLength
     )
     isRenderingText = false
     onScrollJumpSettled([
@@ -805,11 +826,14 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let direction = currentY < lastObservedScrollOffsetY ? "backward" : "forward"
     lastObservedScrollOffsetY = currentY
     let scrollable = (scrollView.contentSize.height - scrollView.bounds.height) > 1.0
+    let plainLength = (plainText as NSString).length
     if let rounded = scrollRestore.recordUserScroll(
       contentOffsetY: Double(currentY),
       contentHeight: Double(scrollView.contentSize.height),
       boundsHeight: Double(scrollView.bounds.height),
-      attributedLength: textView.attributedText.length
+      attributedLength: textView.attributedText.length,
+      topVisiblePlainOffset: captureTopVisiblePlainOffset(),
+      plainTextLength: plainLength
     ) {
       onScrollProgress([
         "progress": rounded,

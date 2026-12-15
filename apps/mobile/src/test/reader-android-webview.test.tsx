@@ -1023,15 +1023,22 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
         }),
       )
       .filter((msg) => msg !== null);
+    const expectedHeadingProgress =
+      Math.round((headingStart / projection.plainText.length) * 10000) / 10000;
     expect(decoded.some((msg) => msg.type === "scroll_progress")).toBe(false);
     expect(decoded).toContainEqual({
       type: "jump_settled",
       nonce: built.nonce,
       documentKey: "doc-jump-settled",
       requestId: 4,
-      progress: 0.77,
+      progress: expectedHeadingProgress,
       scrollable: true,
     });
+    currentScrollY = 0;
+    if (typeof jumpToFn === "function") {
+      jumpToFn({ progress: expectedHeadingProgress, offset: 0, requestId: 5 });
+    }
+    expect(currentScrollY).toBe(770);
     dom.window.close();
 
     const settledPayloads: {
@@ -1231,5 +1238,188 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(visibleNeedleTop).toBeGreaterThanOrEqual(0);
     expect(visibleNeedleTop).toBeLessThanOrEqual(60);
     dom.window.close();
+  });
+
+  test("[criterion:READ-7] preserves passage within 2 paragraphs when restoring progress from phone (375x667) to tablet (1024x1366) on heterogeneous paragraph lengths (D12)", () => {
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      () => "A short field note.",
+    );
+    const longBody =
+      "Reading at a different screen width changes how many lines a paragraph occupies. "
+        .repeat(8)
+        .trim();
+    const longParagraphs = Array.from({ length: 28 }, () => longBody);
+    const markdown = [...shortParagraphs, ...longParagraphs].join("\n\n");
+    const projection = projectMarkdownToReaderText(markdown);
+
+    function mountSimulatedViewport(spec: {
+      readonly width: number;
+      readonly height: number;
+      readonly initialProgress: number;
+    }) {
+      const usableWidth = Math.min(680, spec.width) - 40;
+      const charsPerLine = Math.max(12, Math.floor(usableWidth / (17 * 0.54)));
+      const lineHeight = 17 * 1.65;
+      const paragraphGap = 15.3;
+      const blockRects: {
+        readonly top: number;
+        readonly height: number;
+        readonly index: number;
+      }[] = [];
+      let y = 16;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        const lines = Math.max(
+          1,
+          Math.ceil((block?.text.length ?? 0) / charsPerLine),
+        );
+        const height = lines * lineHeight;
+        blockRects.push({ top: y, height, index: i });
+        y += height + paragraphGap;
+      }
+      const totalHeight = y + 32;
+      const maxScroll = Math.max(0, totalHeight - spec.height);
+
+      const built = buildReaderWebViewHtml({
+        documentKey: "doc-d12",
+        plainText: projection.plainText,
+        blocks: projection.blocks,
+        mediaSlots: projection.media,
+        media: [],
+        mediaDataUris: new Map(),
+        highlights: [],
+        matches: [],
+        initialProgress: spec.initialProgress,
+        preferences: DEFAULT_READER_PREFERENCES,
+        palette: GEIST_MOBILE_PALETTES.light,
+        containerWidth: usableWidth,
+        maxContentWidth: 680,
+      });
+
+      const dom = new JSDOM(built.html, {
+        runScripts: "outside-only",
+        url: "about:blank",
+      });
+      const posted: string[] = [];
+      Object.defineProperty(dom.window, "ReactNativeWebView", {
+        value: {
+          postMessage(payload: string) {
+            posted.push(payload);
+          },
+        },
+        configurable: true,
+      });
+      let currentScrollY = 0;
+      Object.defineProperty(dom.window, "scrollY", {
+        get: () => currentScrollY,
+        configurable: true,
+      });
+      Object.defineProperty(dom.window, "innerHeight", {
+        value: spec.height,
+        configurable: true,
+      });
+      Object.defineProperty(
+        dom.window.document.documentElement,
+        "scrollHeight",
+        {
+          value: totalHeight,
+          configurable: true,
+        },
+      );
+      Object.defineProperty(dom.window, "scrollTo", {
+        value(options?: ScrollToOptions | number, top?: number) {
+          if (typeof options === "object" && options !== null) {
+            currentScrollY = Math.max(0, Math.min(maxScroll, options.top ?? 0));
+          } else if (typeof top === "number") {
+            currentScrollY = Math.max(0, Math.min(maxScroll, top));
+          }
+        },
+        configurable: true,
+      });
+
+      const blockEls = Array.from(
+        dom.window.document.querySelectorAll("[data-reader-block-id]"),
+      );
+      for (let i = 0; i < blockEls.length; i += 1) {
+        const el = blockEls[i];
+        const box = blockRects[i];
+        if (el !== undefined && box !== undefined) {
+          Object.defineProperty(el, "getBoundingClientRect", {
+            value: () => ({
+              top: box.top - currentScrollY,
+              bottom: box.top + box.height - currentScrollY,
+              left: 0,
+              right: usableWidth,
+              width: usableWidth,
+              height: box.height,
+              x: 0,
+              y: box.top - currentScrollY,
+              toJSON: () => ({}),
+            }),
+            configurable: true,
+          });
+        }
+      }
+
+      const scriptEl = dom.window.document.querySelector("script[nonce]");
+      if (scriptEl?.textContent) {
+        dom.window.eval(scriptEl.textContent);
+      }
+
+      return {
+        dom,
+        built,
+        blockRects,
+        posted,
+        getScrollY: () => currentScrollY,
+        setScrollY: (nextY: number) => {
+          currentScrollY = Math.max(0, Math.min(maxScroll, nextY));
+        },
+      };
+    }
+
+    const phone = mountSimulatedViewport({
+      width: 375,
+      height: 667,
+      initialProgress: 0,
+    });
+    const block150Phone = phone.blockRects[150];
+    expect(block150Phone).toBeDefined();
+    phone.posted.length = 0;
+    phone.setScrollY((block150Phone?.top ?? 0) - 12);
+    phone.dom.window.dispatchEvent(new phone.dom.window.Event("scroll"));
+    const progressMsg = phone.posted
+      .map((raw) =>
+        parseReaderWebViewMessage(raw, {
+          expectedDocumentKey: "doc-d12",
+          expectedNonce: phone.built.nonce,
+          plainText: projection.plainText,
+        }),
+      )
+      .find((msg) => msg !== null && msg.type === "scroll_progress");
+    expect(progressMsg?.type).toBe("scroll_progress");
+    const savedProgress =
+      progressMsg?.type === "scroll_progress" ? progressMsg.progress : 0;
+    phone.dom.window.close();
+
+    const tablet = mountSimulatedViewport({
+      width: 1024,
+      height: 1366,
+      initialProgress: savedProgress,
+    });
+    const restoredScrollY = tablet.getScrollY();
+    const restoredIndex = tablet.blockRects.findIndex(
+      (box) => box.top + box.height > restoredScrollY + 12,
+    );
+    const block150Tablet = tablet.blockRects[150];
+    expect(Math.abs(restoredIndex - 150)).toBeLessThanOrEqual(2);
+    expect(block150Tablet?.top ?? 0).toBeGreaterThanOrEqual(
+      restoredScrollY - 40,
+    );
+    expect(block150Tablet?.top ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(
+      restoredScrollY + 1366,
+    );
+    tablet.dom.window.close();
   });
 });

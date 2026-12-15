@@ -795,4 +795,50 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(unauthRes).toEqual({ ok: false, error: "Unauthorized" });
     expect(unauthTrace).toEqual([]);
   });
+
+  test("[criterion:READ-7] keeps cross-device passage drift within 2 paragraphs on heterogeneous 150 short plus 28 long paragraphs (D12)", () => {
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      () => "A short field note.",
+    );
+    const longParagraph =
+      "Reading at a different screen width changes how many lines a paragraph occupies. ".repeat(
+        8,
+      );
+    const longParagraphs = Array.from({ length: 28 }, () =>
+      longParagraph.trim(),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+
+    const report = measureCrossDevicePassageDrift({
+      projection,
+      sourceDevice: {
+        widthPx: 375,
+        viewportHeightPx: 667,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      targetDevice: {
+        widthPx: 1024,
+        viewportHeightPx: 1366,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      sampleBlockIndices: [0, 75, 149, 150, 160, 170],
+    });
+
+    expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
+    expect(report.allPassagesVisibleInViewport).toBe(true);
+    const sample150 = report.samples.find(
+      (sample) => sample.sourceBlockIndex === 150,
+    );
+    expect(sample150?.paragraphDrift).toBeLessThanOrEqual(2);
+    expect(sample150?.passageVisibleInViewport).toBe(true);
+  });
 });

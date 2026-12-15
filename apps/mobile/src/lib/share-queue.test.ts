@@ -1485,6 +1485,31 @@ let settledJump = deferredJump.recordProgrammaticJumpSettled(
 )
 assertEq(settledJump, SettledScrollProgress(progress: 0.77, scrollable: true), "reports settled rendered scroll fraction")
 
+var proseCrossDevice = ReaderScrollRestoreState()
+_ = proseCrossDevice.setDocumentKey("doc-d12-swift")
+_ = proseCrossDevice.setInitialProgress(0.1479)
+assertEq(
+  proseCrossDevice.computePendingTargetPlainOffset(
+    boundsHeight: 1366,
+    attributedLength: 21300,
+    plainTextLength: 21300
+  ),
+  3150,
+  "restores exact UTF-16 passage offset across devices"
+)
+assertEq(
+  proseCrossDevice.recordUserScroll(
+    contentOffsetY: 3200,
+    contentHeight: 9000,
+    boundsHeight: 667,
+    attributedLength: 21300,
+    topVisiblePlainOffset: 4260,
+    plainTextLength: 21300
+  ),
+  0.2,
+  "reports canonical UTF-16 passage progress on scrollable prose"
+)
+
 print("reader-s2-swift: passed")
 `,
         "utf8",

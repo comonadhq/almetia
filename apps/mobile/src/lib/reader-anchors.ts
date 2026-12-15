@@ -1599,43 +1599,113 @@ export function measureCrossDevicePassageDrift(params: {
     params.projection.blocks,
     params.targetDevice,
   );
+  const sourceMaxScroll = Math.max(
+    1,
+    sourceLayout.contentHeight - params.sourceDevice.viewportHeightPx,
+  );
   const targetMaxScroll = Math.max(
     1,
     targetLayout.contentHeight - params.targetDevice.viewportHeightPx,
   );
+  const plainLength = params.projection.plainText.length;
+
+  const resolveBlockTopByOffset = (
+    offset: number,
+    layout: {
+      readonly tops: readonly number[];
+      readonly contentHeight: number;
+    },
+    maxScroll: number,
+  ): number => {
+    const blocks = params.projection.blocks;
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
+      const top = layout.tops[i];
+      if (block === undefined || top === undefined) continue;
+      if (offset <= block.endOffset) {
+        const nextTop = layout.tops[i + 1] ?? layout.contentHeight;
+        const span = Math.max(1, block.endOffset - block.startOffset);
+        const ratio = Math.max(
+          0,
+          Math.min(1, (offset - block.startOffset) / span),
+        );
+        const blockHeight = Math.max(1, nextTop - top);
+        return Math.max(0, Math.min(maxScroll, top + ratio * blockHeight - 12));
+      }
+    }
+    return maxScroll;
+  };
 
   const samples: CrossDeviceDriftSample[] = [];
   let maxParagraphDrift = 0;
   let allPassagesVisibleInViewport = true;
 
   for (const sourceBlockIndex of params.sampleBlockIndices) {
+    const sourceBlock = params.projection.blocks[sourceBlockIndex];
     const sourceTop = sourceLayout.tops[sourceBlockIndex];
-    if (sourceTop === undefined) continue;
-    const progress = clampReadingProgress(
-      sourceTop / Math.max(1, sourceLayout.contentHeight),
+    if (sourceBlock === undefined || sourceTop === undefined) continue;
+
+    const sourceScrollY = Math.max(
+      0,
+      Math.min(sourceMaxScroll, sourceTop - 12),
     );
-    const targetScrollY = progress * targetMaxScroll;
-    const targetFocusY =
-      targetScrollY + progress * params.targetDevice.viewportHeightPx;
-    let targetBlockIndex = 0;
-    let bestDist = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < targetLayout.tops.length; i += 1) {
-      const top = targetLayout.tops[i];
-      if (top === undefined) continue;
-      const dist = Math.abs(top - targetFocusY);
-      if (dist < bestDist) {
-        bestDist = dist;
-        targetBlockIndex = i;
-      }
+    let progress: number;
+    if (sourceScrollY <= 1) {
+      progress = 0;
+    } else if (sourceScrollY >= sourceMaxScroll - 2) {
+      progress = 1;
+    } else if (plainLength > 0) {
+      progress =
+        Math.round(
+          clampReadingProgress(sourceBlock.startOffset / plainLength) * 10000,
+        ) / 10000;
+    } else {
+      progress = clampReadingProgress(sourceScrollY / sourceMaxScroll);
     }
+
+    let targetScrollY: number;
+    if (progress <= 0.0001) {
+      targetScrollY = 0;
+    } else if (progress >= 0.9999) {
+      targetScrollY = targetMaxScroll;
+    } else if (plainLength > 0) {
+      const restoredOffset = Math.round(progress * plainLength);
+      targetScrollY = resolveBlockTopByOffset(
+        restoredOffset,
+        targetLayout,
+        targetMaxScroll,
+      );
+    } else {
+      targetScrollY = progress * targetMaxScroll;
+    }
+
     const sourceBlockTargetTop = targetLayout.tops[sourceBlockIndex] ?? 0;
     const passageVisibleInViewport =
-      sourceBlockTargetTop >= targetScrollY &&
+      sourceBlockTargetTop >= targetScrollY - 24 &&
       sourceBlockTargetTop <=
         targetScrollY + params.targetDevice.viewportHeightPx;
     if (!passageVisibleInViewport) {
       allPassagesVisibleInViewport = false;
     }
+
+    let targetBlockIndex = sourceBlockIndex;
+    if (
+      progress < 0.9999 &&
+      (targetScrollY < targetMaxScroll - 2 || !passageVisibleInViewport)
+    ) {
+      const targetAnchorY = targetScrollY + 12;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < targetLayout.tops.length; i += 1) {
+        const top = targetLayout.tops[i];
+        if (top === undefined) continue;
+        const dist = Math.abs(top - targetAnchorY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          targetBlockIndex = i;
+        }
+      }
+    }
+
     const paragraphDrift = Math.abs(targetBlockIndex - sourceBlockIndex);
     if (paragraphDrift > maxParagraphDrift) {
       maxParagraphDrift = paragraphDrift;

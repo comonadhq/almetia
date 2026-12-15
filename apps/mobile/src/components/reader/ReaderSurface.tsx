@@ -267,7 +267,25 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       if (scrollRequest.progress !== undefined) {
         const maxScroll = Math.max(0, contentHeight - viewportHeight);
         const clamped = Math.max(0, Math.min(1, scrollRequest.progress));
-        const targetY = maxScroll * clamped;
+        let targetY = maxScroll * clamped;
+        if (clamped <= 0.0001) {
+          targetY = 0;
+        } else if (clamped >= 0.9999) {
+          targetY = maxScroll;
+        } else if (plainText.length > 0) {
+          const offsetTarget = resolveFallbackScrollTargetY({
+            offset: Math.round(clamped * plainText.length),
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: fallbackBlockLayoutsRef.current,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          });
+          if (offsetTarget !== null) {
+            targetY = offsetTarget.targetY;
+          }
+        }
         fallbackScrollRef.current?.scrollTo({
           y: targetY,
           animated: false,
@@ -278,9 +296,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         onScrollJumpSettled?.({
           requestId: scrollRequest.requestId,
           progress: scrollable
-            ? Math.round(
-                Math.max(0, Math.min(1, targetY / maxScroll)) * 10000,
-              ) / 10000
+            ? Math.round(Math.max(0, Math.min(1, clamped)) * 10000) / 10000
             : 0,
           scrollable,
         });
@@ -327,13 +343,30 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       }
       const maxScroll = Math.max(0, contentHeight - viewportHeight);
       const scrollable = maxScroll > 1;
+      let settledProgress = 0;
+      if (scrollable) {
+        if (resolved.targetY <= 1) {
+          settledProgress = 0;
+        } else if (resolved.targetY >= maxScroll - 2) {
+          settledProgress = 1;
+        } else if (plainText.length > 0) {
+          settledProgress =
+            Math.round(
+              Math.max(
+                0,
+                Math.min(1, scrollRequest.offset / plainText.length),
+              ) * 10000,
+            ) / 10000;
+        } else {
+          settledProgress =
+            Math.round(
+              Math.max(0, Math.min(1, resolved.targetY / maxScroll)) * 10000,
+            ) / 10000;
+        }
+      }
       onScrollJumpSettled?.({
         requestId: scrollRequest.requestId,
-        progress: scrollable
-          ? Math.round(
-              Math.max(0, Math.min(1, resolved.targetY / maxScroll)) * 10000,
-            ) / 10000
-          : 0,
+        progress: settledProgress,
         scrollable,
       });
       return;
@@ -343,8 +376,26 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     }
     const maxScroll = Math.max(0, contentHeight - viewportHeight);
     if (initialProgress > 0 && maxScroll > 0) {
+      const clamped = Math.max(0, Math.min(1, initialProgress));
+      let targetY = maxScroll * clamped;
+      if (clamped >= 0.9999) {
+        targetY = maxScroll;
+      } else if (clamped > 0.0001 && plainText.length > 0) {
+        const offsetTarget = resolveFallbackScrollTargetY({
+          offset: Math.round(clamped * plainText.length),
+          plainTextLength: plainText.length,
+          blocks,
+          blockLayouts: fallbackBlockLayoutsRef.current,
+          contentHeight,
+          viewportHeight,
+          lineHeight,
+        });
+        if (offsetTarget !== null) {
+          targetY = offsetTarget.targetY;
+        }
+      }
       fallbackScrollRef.current?.scrollTo({
-        y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
+        y: targetY,
         animated: false,
       });
     }

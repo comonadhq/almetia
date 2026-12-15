@@ -99,6 +99,27 @@ public struct ReaderScrollRestoreState: Equatable {
     return false
   }
 
+  public mutating func computePendingTargetPlainOffset(
+    boundsHeight: Double,
+    attributedLength: Int,
+    plainTextLength: Int
+  ) -> Int? {
+    guard
+      pendingInitialProgressRestore,
+      boundsHeight > 1.0,
+      attributedLength > 0,
+      plainTextLength > 0,
+      initialProgress > 0.0001,
+      initialProgress < 0.9999
+    else {
+      return nil
+    }
+    let targetOffset = max(0, min(plainTextLength, Int((initialProgress * Double(plainTextLength)).rounded())))
+    lastReportedProgress = initialProgress
+    pendingInitialProgressRestore = false
+    return targetOffset
+  }
+
   public mutating func computePendingTargetY(
     boundsHeight: Double,
     attributedLength: Int,
@@ -153,13 +174,24 @@ public struct ReaderScrollRestoreState: Equatable {
   public mutating func recordProgrammaticJumpSettled(
     contentOffsetY: Double,
     contentHeight: Double,
-    boundsHeight: Double
+    boundsHeight: Double,
+    topVisiblePlainOffset: Int? = nil,
+    plainTextLength: Int = 0
   ) -> SettledScrollProgress {
     let scrollableHeight = max(0.0, contentHeight - boundsHeight)
     let scrollable = scrollableHeight > 1.0
-    let rawProgress: Double = scrollable
-      ? max(0.0, min(1.0, contentOffsetY / scrollableHeight))
-      : 0.0
+    let rawProgress: Double
+    if !scrollable {
+      rawProgress = 0.0
+    } else if contentOffsetY <= 1.0 {
+      rawProgress = 0.0
+    } else if contentOffsetY >= scrollableHeight - 2.0 {
+      rawProgress = 1.0
+    } else if plainTextLength > 0, let topOffset = topVisiblePlainOffset {
+      rawProgress = max(0.0, min(1.0, Double(topOffset) / Double(plainTextLength)))
+    } else {
+      rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
+    }
     let rounded = (rawProgress * 10000.0).rounded() / 10000.0
     lastReportedProgress = rounded
     return SettledScrollProgress(progress: rounded, scrollable: scrollable)
@@ -179,7 +211,9 @@ public struct ReaderScrollRestoreState: Equatable {
     contentOffsetY: Double,
     contentHeight: Double,
     boundsHeight: Double,
-    attributedLength: Int
+    attributedLength: Int,
+    topVisiblePlainOffset: Int? = nil,
+    plainTextLength: Int = 0
   ) -> Double? {
     if pendingInitialProgressRestore || isReflowInProgress { return nil }
     hasUserScrolled = true
@@ -187,11 +221,17 @@ public struct ReaderScrollRestoreState: Equatable {
     let rawProgress: Double
     if scrollableHeight <= 1.0 {
       rawProgress = attributedLength > 0 ? 1.0 : 0.0
+    } else if contentOffsetY <= 1.0 {
+      rawProgress = 0.0
+    } else if contentOffsetY >= scrollableHeight - 2.0 {
+      rawProgress = 1.0
+    } else if plainTextLength > 0, let topOffset = topVisiblePlainOffset {
+      rawProgress = max(0.0, min(1.0, Double(topOffset) / Double(plainTextLength)))
     } else {
       rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
     }
-    let rounded = (rawProgress * 1000.0).rounded() / 1000.0
-    if lastReportedProgress < 0 || abs(rounded - lastReportedProgress) >= 0.01 || rounded == 0.0 || rounded == 1.0 {
+    let rounded = (rawProgress * 10000.0).rounded() / 10000.0
+    if lastReportedProgress < 0 || abs(rounded - lastReportedProgress) >= 0.002 || rounded == 0.0 || rounded == 1.0 {
       lastReportedProgress = rounded
       return rounded
     }
