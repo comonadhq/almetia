@@ -1292,7 +1292,7 @@ export function queueMobileStandaloneHighlightUpdate(
     kind: "highlight.standalone.update",
     id: target.id,
     note: params.note,
-    baseSyncSeq: target.sync_seq,
+    ...(target.sync_seq > 0 ? { baseSyncSeq: target.sync_seq } : {}),
   });
   if (!parsed.success) {
     return { kind: "invalid", message: "Invalid Highlight note." };

@@ -17,6 +17,7 @@ import {
 import { z } from "zod";
 import {
   isTrustedOfflineCache,
+  notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
 import {
@@ -67,6 +68,24 @@ const SaveUrlResponseSchema = z.object({
       id: z.string().min(1).optional(),
     })
     .optional(),
+});
+
+const AppliedStandaloneHighlightServerRecordSchema = z.object({
+  id: z.string().min(1).optional(),
+  text: z.string().optional(),
+  note: z.string().nullable().optional(),
+  color: z.string().nullable().optional(),
+  provenance: z.string().nullable().optional(),
+  attributedTo: z.string().nullable().optional(),
+  attributedWork: z.string().nullable().optional(),
+  attributedUrl: z.string().nullable().optional(),
+  attributedLocator: z.string().nullable().optional(),
+  convertedFromDocumentId: z.string().nullable().optional(),
+  contentHash: z.string().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
 });
 
 export interface IncomingShareIntentPayload {
@@ -698,7 +717,78 @@ export async function saveSharedContent(
         return queueOffline("Missing sync operation result");
       }
       switch (opResult.status) {
-        case "applied":
+        case "applied": {
+          if (syncOp.kind === "highlight.standalone.create") {
+            const parsedRecord =
+              opResult.serverRecord !== undefined
+                ? AppliedStandaloneHighlightServerRecordSchema.safeParse(
+                    opResult.serverRecord,
+                  )
+                : null;
+            const record = parsedRecord?.success
+              ? parsedRecord.data
+              : undefined;
+            const highlightId =
+              opResult.entityId !== null &&
+              opResult.entityId !== undefined &&
+              opResult.entityId.length > 0
+                ? opResult.entityId
+                : record?.id;
+            if (
+              highlightId !== undefined &&
+              verifyAuthorizedSpace() === spaceId
+            ) {
+              try {
+                const hydrated = options.store.upsertStandaloneHighlight({
+                  id: highlightId,
+                  spaceId,
+                  text: record?.text ?? syncOp.text,
+                  note:
+                    record !== undefined && record.note !== undefined
+                      ? record.note
+                      : (syncOp.note ?? null),
+                  color:
+                    record !== undefined && record.color !== undefined
+                      ? record.color
+                      : (syncOp.color ?? null),
+                  provenance:
+                    record !== undefined && record.provenance !== undefined
+                      ? record.provenance
+                      : (syncOp.provenance ?? "unverified"),
+                  attributedTo:
+                    record !== undefined && record.attributedTo !== undefined
+                      ? record.attributedTo
+                      : (syncOp.attributedTo ?? null),
+                  attributedWork:
+                    record !== undefined && record.attributedWork !== undefined
+                      ? record.attributedWork
+                      : (syncOp.attributedWork ?? null),
+                  attributedUrl:
+                    record !== undefined && record.attributedUrl !== undefined
+                      ? record.attributedUrl
+                      : (syncOp.attributedUrl ?? null),
+                  attributedLocator:
+                    record !== undefined &&
+                    record.attributedLocator !== undefined
+                      ? record.attributedLocator
+                      : (syncOp.attributedLocator ?? null),
+                  convertedFromDocumentId:
+                    record !== undefined &&
+                    record.convertedFromDocumentId !== undefined
+                      ? record.convertedFromDocumentId
+                      : null,
+                  contentHash: record?.contentHash ?? `ack:${highlightId}`,
+                  syncSeq: record?.syncSeq ?? 0,
+                  syncXid: record?.syncXid ?? 0,
+                  updatedAt: record?.updatedAt ?? record?.createdAt ?? nowIso,
+                  requireActiveSpaceMatch: true,
+                });
+                if (hydrated) {
+                  notifyMobileSpaceViewChange();
+                }
+              } catch {}
+            }
+          }
           return {
             mode: "uploaded",
             contentKind,
@@ -713,6 +803,7 @@ export async function saveSharedContent(
               ? { entityId: opResult.entityId }
               : {}),
           };
+        }
         case "conflict":
         case "rejected":
           return {

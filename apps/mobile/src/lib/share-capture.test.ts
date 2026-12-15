@@ -1,11 +1,20 @@
 import { expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  queueMobileStandaloneHighlightUpdate,
+  readVerifiedMobileHighlightsView,
+} from "./mobile-parity";
+import {
+  markMobileSpaceVerified,
+  subscribeMobileSpaceView,
+} from "./mobile-space-view";
 import * as capture from "./share-capture";
 import {
   countPendingAppGroupCaptures,
   createInMemoryAppGroupBackend,
   drainPendingImageShares,
 } from "./share-queue";
+import { getMobileSyncEpoch } from "./sync-lifecycle";
 
 const spaceId = "11111111-1111-4111-8111-111111111111";
 const idempotencyKey = "22222222-2222-4222-8222-222222222222";
@@ -559,4 +568,353 @@ test("[criterion:CAP-4] returns space_switch_required instead of throwing when S
 
   const result = await savePromise;
   expect(result.mode).toBe("space_switch_required");
+});
+
+test("[criterion:CAP-5] hydrates applied online passage saves into local Highlights and FTS5 without advancing the sync cursor", async () => {
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(spaceId, "owner-online-passage");
+  markMobileSpaceVerified({
+    userId: "owner-online-passage",
+    spaceId,
+    syncEpoch: getMobileSyncEpoch(),
+    store,
+  });
+
+  const savedHighlightId = "88888888-8888-4888-8888-888888888881";
+  const minimalHighlightId = "88888888-8888-4888-8888-888888888882";
+  const deletedHighlightId = "88888888-8888-4888-8888-888888888883";
+  let viewNotifications = 0;
+  const unsubscribe = subscribeMobileSpaceView(() => {
+    viewNotifications += 1;
+  });
+
+  try {
+    const withRecord = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Kestrel ridge field note about seasonal navigation.",
+        title: "Navigation Ledger",
+        note: "Check tide table",
+        sourceUrl: "https://example.org/ledger",
+        projectId: null,
+      },
+      idempotencyKey: "op-online-passage-1",
+      store,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-online-passage",
+      spaceId,
+      nowIso: "2026-12-15T10:00:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-online-passage-1",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: savedHighlightId,
+                deduplicated: false,
+                serverRecord: {
+                  id: savedHighlightId,
+                  documentId: null,
+                  text: "Kestrel ridge field note about seasonal navigation.",
+                  note: "Check tide table",
+                  color: "amber",
+                  locationStart: null,
+                  provenance: "unverified",
+                  attributedTo: null,
+                  attributedWork: "Navigation Ledger",
+                  attributedUrl: "https://example.org/ledger",
+                  attributedLocator: null,
+                  convertedFromDocumentId: null,
+                  anchor: null,
+                  createdAt: "2026-12-15T10:00:00.000Z",
+                },
+              },
+            ],
+            serverTime: "2026-12-15T10:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    expect(withRecord.mode).toBe("uploaded");
+    expect(viewNotifications).toBeGreaterThanOrEqual(1);
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+
+    const view = readVerifiedMobileHighlightsView({
+      sessionUserId: "owner-online-passage",
+      getStore: () => store,
+      filter: "standalone",
+    });
+    expect(view.authorized).toBe(true);
+    const hydrated = view.items.find((item) => item.id === savedHighlightId);
+    expect(hydrated).toMatchObject({
+      id: savedHighlightId,
+      documentId: null,
+      text: "Kestrel ridge field note about seasonal navigation.",
+      note: "Check tide table",
+      color: "amber",
+      provenance: "unverified",
+      attributedWork: "Navigation Ledger",
+      attributedUrl: "https://example.org/ledger",
+      sourceTitle: "Navigation Ledger",
+      isStandalone: true,
+      isLocalDraft: false,
+      pendingSync: false,
+    });
+
+    const ftsMatches = store.searchLocalLibrary({
+      spaceId,
+      query: "Kestrel",
+      types: ["highlight"],
+      limit: 10,
+    });
+    expect(ftsMatches.map((hit) => hit.id)).toContain(savedHighlightId);
+
+    const queuedEditBeforeSync = queueMobileStandaloneHighlightUpdate({
+      sessionUserId: "owner-online-passage",
+      getStore: () => store,
+      highlightId: savedHighlightId,
+      note: "Edited before pull",
+      clientOpId: "op-edit-before-pull",
+      nowIso: "2026-12-15T10:01:00.000Z",
+    });
+    expect(queuedEditBeforeSync).toEqual({
+      kind: "ok",
+      clientOpId: "op-edit-before-pull",
+    });
+    const outboxBeforePull = store.getOutboxItem("op-edit-before-pull");
+    expect(outboxBeforePull).not.toBeNull();
+    const parsedBeforePull: unknown = JSON.parse(
+      outboxBeforePull?.payload_json ?? "{}",
+    );
+    expect(parsedBeforePull).not.toHaveProperty("baseSyncSeq");
+    store.deleteOutboxItem("op-edit-before-pull");
+
+    const withoutRecord = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Harbor lantern bearings in winter fog.",
+        title: "Harbor Guide",
+        note: null,
+        sourceUrl: null,
+        projectId: null,
+      },
+      idempotencyKey: "op-online-passage-2",
+      store,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-online-passage",
+      spaceId,
+      nowIso: "2026-12-15T10:02:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-online-passage-2",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: minimalHighlightId,
+              },
+            ],
+            serverTime: "2026-12-15T10:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(withoutRecord.mode).toBe("uploaded");
+    expect(
+      readVerifiedMobileHighlightsView({
+        sessionUserId: "owner-online-passage",
+        getStore: () => store,
+        filter: "standalone",
+      }).items.map((item) => item.id),
+    ).toContain(minimalHighlightId);
+    expect(
+      store
+        .searchLocalLibrary({
+          spaceId,
+          query: "Harbor",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toContain(minimalHighlightId);
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 8,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: savedHighlightId,
+          spaceId,
+          documentId: null,
+          text: "Kestrel ridge field note about seasonal navigation.",
+          note: "Canonical server note",
+          color: "blue",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Navigation Ledger",
+          attributedUrl: "https://example.org/ledger",
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-canonical-1",
+          syncSeq: 7,
+          syncXid: 10,
+          updatedAt: "2026-12-15T10:03:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: deletedHighlightId,
+          spaceId,
+          documentId: null,
+          text: "Retired compass note.",
+          note: null,
+          color: null,
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-deleted-1",
+          syncSeq: 8,
+          syncXid: 10,
+          updatedAt: "2026-12-15T10:03:00.000Z",
+          deletedAt: "2026-12-15T10:03:00.000Z",
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+
+    const afterDelta = readVerifiedMobileHighlightsView({
+      sessionUserId: "owner-online-passage",
+      getStore: () => store,
+      filter: "standalone",
+    });
+    expect(
+      afterDelta.items.filter((item) => item.id === savedHighlightId),
+    ).toHaveLength(1);
+    expect(
+      afterDelta.items.find((item) => item.id === savedHighlightId)?.note,
+    ).toBe("Canonical server note");
+
+    const queuedEditAfterSync = queueMobileStandaloneHighlightUpdate({
+      sessionUserId: "owner-online-passage",
+      getStore: () => store,
+      highlightId: savedHighlightId,
+      note: "Edited after pull",
+      clientOpId: "op-edit-after-pull",
+      nowIso: "2026-12-15T10:04:00.000Z",
+    });
+    expect(queuedEditAfterSync).toEqual({
+      kind: "ok",
+      clientOpId: "op-edit-after-pull",
+    });
+    const parsedAfterPull: unknown = JSON.parse(
+      store.getOutboxItem("op-edit-after-pull")?.payload_json ?? "{}",
+    );
+    expect(parsedAfterPull).toMatchObject({ baseSyncSeq: 7 });
+
+    await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Retired compass note.",
+      },
+      idempotencyKey: "op-online-passage-stale-deleted",
+      store,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-online-passage",
+      spaceId,
+      nowIso: "2026-12-15T10:05:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-online-passage-stale-deleted",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: deletedHighlightId,
+              },
+            ],
+            serverTime: "2026-12-15T10:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(
+      store.listHighlights().find((row) => row.id === deletedHighlightId),
+    ).toBeUndefined();
+
+    const wrongSpaceRes = store.upsertStandaloneHighlight({
+      id: "88888888-8888-4888-8888-888888888884",
+      spaceId: "99999999-9999-4999-8999-999999999999",
+      text: "Must never write into another Space",
+      note: null,
+      color: null,
+      provenance: "unverified",
+      attributedTo: null,
+      attributedWork: null,
+      attributedUrl: null,
+      attributedLocator: null,
+      convertedFromDocumentId: null,
+      contentHash: "ack:wrong-space",
+      syncSeq: 0,
+      syncXid: 0,
+      updatedAt: "2026-12-15T10:06:00.000Z",
+      requireActiveSpaceMatch: true,
+    });
+    expect(wrongSpaceRes).toBe(false);
+    expect(
+      store
+        .listHighlights()
+        .find((row) => row.id === "88888888-8888-4888-8888-888888888884"),
+    ).toBeUndefined();
+
+    store.wipe();
+    const afterWipeRes = store.upsertStandaloneHighlight({
+      id: "88888888-8888-4888-8888-888888888885",
+      spaceId,
+      text: "Must never write into a wiped store",
+      note: null,
+      color: null,
+      provenance: "unverified",
+      attributedTo: null,
+      attributedWork: null,
+      attributedUrl: null,
+      attributedLocator: null,
+      convertedFromDocumentId: null,
+      contentHash: "ack:after-wipe",
+      syncSeq: 0,
+      syncXid: 0,
+      updatedAt: "2026-12-15T10:07:00.000Z",
+      requireActiveSpaceMatch: true,
+    });
+    expect(afterWipeRes).toBe(false);
+    expect(store.listHighlights()).toEqual([]);
+  } finally {
+    unsubscribe();
+    store.close();
+  }
 });

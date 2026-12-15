@@ -830,6 +830,12 @@ function useShareForm() {
           spaceId: space,
         });
       }
+      if (result.mode === "uploaded" && authorizedSpace(owner) === space) {
+        void syncActiveMobileSpace({
+          expectedUserId: owner,
+          confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+        }).catch(() => undefined);
+      }
     } catch (err) {
       guard.finishSubmit("failed_retryable", intentFingerprintRef.current);
       setStatus({
