@@ -815,6 +815,10 @@ export interface LocalSpaceStore {
     spaceId: string,
     mediaId: string,
   ) => readonly LocalDocumentMediaRow[];
+  readonly listMediaRowsWithLiveSnapshotInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
   readonly hasLiveMediaPathReference: (localPath: string) => boolean;
   readonly markDocumentMediaMissingOnDisk: (
     documentId: string,
@@ -4081,6 +4085,29 @@ export function createLocalSpaceStore(
              and evicted_at is null
            order by case when storage_root = 'document' then 0 else 1 end asc,
                     last_accessed_at desc`,
+          [spaceId, normalized],
+        )
+        .map((row) => LocalDocumentMediaRowSchema.parse(row));
+    },
+    listMediaRowsWithLiveSnapshotInSpace(spaceId, mediaId) {
+      const normalized = mediaId.trim().toLowerCase();
+      if (normalized.length === 0) return [];
+      return driver
+        .all(
+          `select m.document_id, m.media_id, m.space_id, m.local_path, m.storage_root,
+                  m.mime_type, m.byte_size, m.width, m.height, m.evicted_at,
+                  m.last_accessed_at, m.revision
+           from document_media_cache m
+           join documents d on d.id = m.document_id
+           where m.space_id = ?
+             and lower(m.media_id) = ?
+             and d.deleted_at is null
+             and exists (
+               select 1 from document_snapshots ds
+               where ds.document_id = m.document_id and ds.deleted_at is null
+             )
+           order by case when m.storage_root = 'document' then 0 else 1 end asc,
+                    m.last_accessed_at desc`,
           [spaceId, normalized],
         )
         .map((row) => LocalDocumentMediaRowSchema.parse(row));

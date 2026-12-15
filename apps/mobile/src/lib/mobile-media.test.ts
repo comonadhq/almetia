@@ -10305,4 +10305,238 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] Reader and pin recovery preserve the pending cache copy across ENOSPC and concurrent delete drainage", async () => {
+    const bytes1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 11, 12, 13, 14]);
+    const bytesAlt = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 21, 22, 23, 24]);
+    const hash1 = createHash("sha256").update(bytes1).digest("hex");
+    const hashAlt = createHash("sha256").update(bytesAlt).digest("hex");
+    const cachePath = `file:///cache/${SPACE_A}/${hash1}.png`;
+    const durablePath = `file:///document/${SPACE_A}/${hash1}.png`;
+    const otherDurablePath = `file:///document/${SPACE_A}/${hashAlt}.png`;
+    const markdown = `![Hero](almetia-media:${MEDIA_1})`;
+
+    for (const scenario of [
+      "pin_offline_enospc",
+      "pinned_offline_reader_enospc",
+      "unpinned_reader_concurrent_drain",
+    ] as const) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r17-f2-${scenario}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        storeA.applyDelta({
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_OLD,
+              spaceId: SPACE_A,
+              title: "Recoverable Article",
+              author: null,
+              canonicalUrl: `https://example.com/r17-f2-${scenario}`,
+              kind: "article",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              syncXid: 1,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "55555555-5555-4555-8555-555555555563",
+              spaceId: SPACE_A,
+              documentId: DOC_OLD,
+              markdownContent: markdown,
+              contentHash: `snap-r17-f2-${scenario}`,
+              extractedWith: "defuddle",
+              capturedAt: NOW_ISO,
+              syncSeq: 1,
+              syncXid: 1,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+          captureEvents: [],
+          learningEnrolments: [],
+          reviewEvents: [],
+        });
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_OLD,
+            mediaId: MEDIA_1,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: bytes1.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: NOW_ISO },
+        );
+
+        const files = new Map<string, Uint8Array>([
+          [cachePath, new Uint8Array(bytes1)],
+        ]);
+        const abort1 = new AbortController();
+        let injectedCancel = false;
+        let cacheReads = 0;
+        let failCopy = false;
+        let triggerConcurrentDrain = false;
+        let concurrentDrainRan = false;
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            if (!injectedCancel && path === durablePath) {
+              storeB.updateDocumentMediaPath({
+                documentId: DOC_OLD,
+                mediaId: MEDIA_1,
+                localPath: otherDurablePath,
+                storageRoot: "document",
+                byteSize: bytesAlt.byteLength,
+                nowIso: NOW_ISO,
+              });
+              files.delete(durablePath);
+              files.delete(otherDurablePath);
+              return null;
+            }
+            if (!injectedCancel && path === cachePath) {
+              cacheReads += 1;
+              if (cacheReads === 3) {
+                injectedCancel = true;
+                abort1.abort();
+              }
+            }
+            if (
+              triggerConcurrentDrain &&
+              !concurrentDrainRan &&
+              path === cachePath
+            ) {
+              concurrentDrainRan = true;
+              await drainPendingMediaDeletes(storeB, backend);
+            }
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {},
+          atomicCopyStaging: true,
+          copyFileVerified: async (sourcePath, destPath, opts) => {
+            if (failCopy) {
+              throw new Error("ENOSPC");
+            }
+            const bytes = files.get(sourcePath);
+            if (bytes === undefined) throw new Error("ENOENT");
+            if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+              throw new Error("Hash mismatch");
+            }
+            files.set(destPath, new Uint8Array(bytes));
+            return { byteSize: bytes.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const cancelled = await migratePinnedDocumentMedia({
+          documentId: DOC_OLD,
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          getStore: () => storeA,
+          fileBackend: backend,
+          signal: abort1.signal,
+          nowIso: NOW_ISO,
+        });
+        expect(cancelled.kind).toBe("cancelled");
+        expect(files.has(cachePath)).toBe(true);
+
+        if (scenario === "pin_offline_enospc") {
+          failCopy = true;
+          const pinRes = await applyReading({
+            kind: "pin_offline",
+            documentId: DOC_OLD,
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+            fileBackend: backend,
+            apiBaseUrl: "https://api.example.test",
+            authToken: "token",
+            nowIso: NOW_ISO,
+            fetchFn: async () =>
+              new Response(JSON.stringify({ items: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+          });
+          expect(pinRes.ok).toBe(true);
+          if (pinRes.ok) {
+            expect(pinRes.value.offlineReady).toBe(false);
+          }
+          expect(files.has(cachePath)).toBe(true);
+          expect(files.get(cachePath)).toEqual(bytes1);
+        } else if (scenario === "pinned_offline_reader_enospc") {
+          storeA.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+          failCopy = true;
+          const readerRes = await ensureDocumentMediaCached({
+            apiBaseUrl: "https://api.example.test",
+            authToken: "",
+            sessionUserId: USER_ID,
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            mediaSlots: projectMarkdownToReaderText(markdown).media,
+            getStore: () => storeA,
+            fileBackend: backend,
+            nowIso: NOW_ISO,
+          });
+          expect(readerRes.kind).toBe("auth_required");
+          expect(files.has(cachePath)).toBe(true);
+          expect(files.get(cachePath)).toEqual(bytes1);
+        } else {
+          triggerConcurrentDrain = true;
+          const readerRes = await ensureDocumentMediaCached({
+            apiBaseUrl: "https://api.example.test",
+            authToken: "",
+            sessionUserId: USER_ID,
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            mediaSlots: projectMarkdownToReaderText(markdown).media,
+            getStore: () => storeA,
+            fileBackend: backend,
+            nowIso: NOW_ISO,
+          });
+          expect(concurrentDrainRan).toBe(true);
+          expect(readerRes.kind).toBe("ok");
+          if (readerRes.kind === "ok") {
+            expect(readerRes.cachedCount).toBe(1);
+            expect(readerRes.failedCount).toBe(0);
+          }
+          expect(files.has(cachePath)).toBe(true);
+          expect(storeA.listDocumentMedia(DOC_OLD)[0]?.local_path).toBe(
+            cachePath,
+          );
+        }
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

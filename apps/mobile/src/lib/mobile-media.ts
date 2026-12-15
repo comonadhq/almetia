@@ -468,38 +468,55 @@ export async function drainPendingMediaDeletes(
       let skipDelete = false;
       let verifiedStableSnapshot = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        const snapshotRows = store.listMediaRowsWithLiveSnapshotInSpace(
+          entry.space_id,
+          entry.media_id,
+        );
         const liveCopies = store.listLiveMediaInSpace(
           entry.space_id,
           entry.media_id,
         );
+        const rowsToInspectByDoc = new Map<string, LocalDocumentMediaRow>();
+        for (const row of snapshotRows) {
+          rowsToInspectByDoc.set(row.document_id, row);
+        }
+        for (const row of liveCopies) {
+          rowsToInspectByDoc.set(row.document_id, row);
+        }
         const verifiedByDoc = new Map<
           string,
           { readonly localPath: string; readonly revision: number }
         >();
         let hasMissingLiveReplacement = false;
-        for (const liveRow of liveCopies) {
-          if (liveRow.local_path === null || liveRow.local_path === path) {
+        let hasVerifiedLiveCopy = false;
+        for (const row of rowsToInspectByDoc.values()) {
+          if (row.evicted_at !== null || row.local_path === null) {
+            hasMissingLiveReplacement = true;
+            continue;
+          }
+          if (row.local_path === path) {
             continue;
           }
           const liveVerified = await isVerifiedLocalMediaFile({
             fileBackend,
-            localPath: liveRow.local_path,
-            mimeType: liveRow.mime_type,
-            byteSize: liveRow.byte_size,
+            localPath: row.local_path,
+            mimeType: row.mime_type,
+            byteSize: row.byte_size,
           });
           if (isStillValid !== undefined && !isStillValid()) {
             return removed;
           }
           if (!liveVerified) {
             hasMissingLiveReplacement = true;
-            break;
+            continue;
           }
-          verifiedByDoc.set(liveRow.document_id, {
-            localPath: liveRow.local_path,
-            revision: liveRow.revision,
+          hasVerifiedLiveCopy = true;
+          verifiedByDoc.set(row.document_id, {
+            localPath: row.local_path,
+            revision: row.revision,
           });
         }
-        if (hasMissingLiveReplacement) {
+        if (hasMissingLiveReplacement && !hasVerifiedLiveCopy) {
           const pendingVerified = await isVerifiedLocalMediaFile({
             fileBackend,
             localPath: path,
@@ -525,22 +542,49 @@ export async function drainPendingMediaDeletes(
           skipDelete = true;
           break;
         }
-        const currentCopies = store.listLiveMediaInSpace(
+        const currentSnapshotRows = store.listMediaRowsWithLiveSnapshotInSpace(
           entry.space_id,
           entry.media_id,
         );
-        const allCurrentVerified = currentCopies.every((row) => {
-          if (row.local_path === null || row.local_path === path) {
-            return false;
+        const currentLiveCopies = store.listLiveMediaInSpace(
+          entry.space_id,
+          entry.media_id,
+        );
+        const currentRowsByDoc = new Map<string, LocalDocumentMediaRow>();
+        for (const row of currentSnapshotRows) {
+          currentRowsByDoc.set(row.document_id, row);
+        }
+        for (const row of currentLiveCopies) {
+          currentRowsByDoc.set(row.document_id, row);
+        }
+        let currentNeedsRecovery = false;
+        let currentHasVerifiedLiveCopy = false;
+        let currentHasUnverifiedLiveRow = false;
+        for (const row of currentRowsByDoc.values()) {
+          if (row.evicted_at !== null || row.local_path === null) {
+            currentNeedsRecovery = true;
+            continue;
+          }
+          if (row.local_path === path) {
+            currentHasUnverifiedLiveRow = true;
+            break;
           }
           const verified = verifiedByDoc.get(row.document_id);
-          return (
+          if (
             verified !== undefined &&
             verified.localPath === row.local_path &&
             verified.revision === row.revision
-          );
-        });
-        if (allCurrentVerified) {
+          ) {
+            currentHasVerifiedLiveCopy = true;
+          } else {
+            currentHasUnverifiedLiveRow = true;
+            break;
+          }
+        }
+        if (
+          !currentHasUnverifiedLiveRow &&
+          (!currentNeedsRecovery || currentHasVerifiedLiveCopy)
+        ) {
           verifiedStableSnapshot = true;
           break;
         }
