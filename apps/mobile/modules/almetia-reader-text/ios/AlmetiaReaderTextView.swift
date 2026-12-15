@@ -32,10 +32,11 @@ private struct ReaderMediaSlot: Equatable {
   let state: String
 }
 
-public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
+public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestureRecognizerDelegate {
   let onSelectionChange = EventDispatcher()
   let onHighlightAction = EventDispatcher()
   let onScrollProgress = EventDispatcher()
+  let onRetryMedia = EventDispatcher()
 
   private let textView: UITextView = {
     let view = UITextView(frame: .zero)
@@ -56,6 +57,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private var highlights: [ReaderHighlightSpan] = []
   private var matches: [ReaderMatchSpan] = []
   private var media: [ReaderMediaSlot] = []
+  private var retryableMediaByNativeOffset: [Int: String] = [:]
   private var attachmentMapper = ReaderAttachmentOffsetMapper(
     plainTextLength: 0,
     attachmentPlainOffsets: []
@@ -73,7 +75,38 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   public required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
     textView.delegate = self
+    let retryTap = UITapGestureRecognizer(target: self, action: #selector(handleTextViewTap(_:)))
+    retryTap.cancelsTouchesInView = false
+    retryTap.delegate = self
+    textView.addGestureRecognizer(retryTap)
     addSubview(textView)
+  }
+
+  public func gestureRecognizer(
+    _ gestureRecognizer: UIGestureRecognizer,
+    shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+  ) -> Bool {
+    return true
+  }
+
+  @objc private func handleTextViewTap(_ recognizer: UITapGestureRecognizer) {
+    guard recognizer.state == .ended, !retryableMediaByNativeOffset.isEmpty else {
+      return
+    }
+    var point = recognizer.location(in: textView)
+    point.x -= textView.textContainerInset.left
+    point.y -= textView.textContainerInset.top
+    let layoutManager = textView.layoutManager
+    let textContainer = textView.textContainer
+    var fraction: CGFloat = 0
+    let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceThroughGlyph: &fraction)
+    guard glyphIndex < layoutManager.numberOfGlyphs else { return }
+    let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
+    guard glyphRect.contains(point) else { return }
+    let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+    if let mediaId = retryableMediaByNativeOffset[charIndex] {
+      onRetryMedia(["mediaId": mediaId])
+    }
   }
 
   public override func layoutSubviews() {
@@ -386,6 +419,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     let layoutWidth = bounds.width > 40.0 ? bounds.width : UIScreen.main.bounds.width
     lastLayoutWidth = bounds.width
     let availableWidth = max(120.0, layoutWidth - 40.0)
+    retryableMediaByNativeOffset = [:]
     if !media.isEmpty {
       let ordered = media.enumerated().sorted { lhs, rhs in
         let leftOffset = max(0, min(lhs.element.anchorOffset, totalLength))
@@ -395,8 +429,12 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
         }
         return lhs.offset < rhs.offset
       }
-      for entry in ordered.reversed() {
+      for (orderedIndex, entry) in ordered.enumerated().reversed() {
         let clampedOffset = max(0, min(entry.element.anchorOffset, totalLength))
+        let nativeOffset = clampedOffset + orderedIndex
+        if entry.element.state == "missing" || entry.element.state == "evicted" {
+          retryableMediaByNativeOffset[nativeOffset] = entry.element.mediaId
+        }
         let attachment = makeTextAttachment(
           for: entry.element,
           availableWidth: availableWidth
@@ -468,7 +506,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
         : slot.alt
       let subtitle = slot.state == "loading"
         ? "Downloading image..."
-        : "Image unavailable offline"
+        : "Image unavailable offline · Tap to retry"
       let paragraph = NSMutableParagraphStyle()
       paragraph.alignment = .center
       paragraph.lineBreakMode = .byTruncatingTail

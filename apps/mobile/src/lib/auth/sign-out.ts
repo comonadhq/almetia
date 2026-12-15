@@ -1,4 +1,7 @@
-import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
+import type {
+  LocalMediaWriteLockTx,
+  LocalSpaceStore,
+} from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
 import {
   type AppGroupFileBackend,
@@ -52,19 +55,24 @@ export interface MobileLocalWipeParams {
   readonly storage: MobileAuthStorage;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly purgeLocalMedia?: () => Promise<void> | void;
+  readonly markPendingMediaPurge?: () => Promise<void> | void;
+  readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly clearShareKeys?: () => Promise<void> | void;
   readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
 }
 
 async function runAppGroupWipe(
   wipeAppGroup: (() => Promise<boolean | void> | boolean | void) | undefined,
 ): Promise<void> {
-  if (wipeAppGroup !== undefined) {
-    await wipeAppGroup();
-    return;
+  const wiped =
+    wipeAppGroup !== undefined
+      ? await wipeAppGroup()
+      : await wipeAppGroupQueue();
+  if (wiped === false) {
+    throw new Error("Failed to wipe pending shared capture queue.");
   }
-  await wipeAppGroupQueue();
 }
 
 function resolveWipeStore(
@@ -81,22 +89,76 @@ export async function performMobileLocalWipe(
 ): Promise<void> {
   await withMobileSyncSuspended(async () => {
     try {
+      let markerWritten = false;
+      let markerError: unknown = null;
+      const writeMarker = async (): Promise<void> => {
+        if (params.markPendingMediaPurge === undefined) {
+          return;
+        }
+        try {
+          await params.markPendingMediaPurge();
+          markerWritten = true;
+        } catch (error) {
+          markerError = error;
+        }
+      };
       const store = resolveWipeStore(params);
       if (store !== null) {
-        wipe(store);
+        await store.withMediaWriteLock(
+          async (tx) => {
+            await writeMarker();
+            tx.wipe();
+          },
+          { waitForLock: true },
+        );
+      } else {
+        await writeMarker();
       }
       await params.deleteLocalDatabaseFile?.();
-      await params.purgeLocalMedia?.();
+      let mediaPurgeError: unknown = null;
+      if (params.purgeLocalMedia !== undefined) {
+        try {
+          await params.purgeLocalMedia();
+        } catch (error) {
+          mediaPurgeError = error;
+        }
+      }
+      if (mediaPurgeError === null && markerWritten) {
+        await params.clearPendingMediaPurge?.();
+      }
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
+      if (mediaPurgeError !== null && !markerWritten) {
+        throw mediaPurgeError;
+      }
+      if (markerError !== null && params.purgeLocalMedia === undefined) {
+        throw markerError;
+      }
     } finally {
       try {
         await params.resetWidget?.();
       } finally {
-        await runAppGroupWipe(params.wipeAppGroup);
+        try {
+          await params.clearShareKeys?.();
+        } finally {
+          await runAppGroupWipe(params.wipeAppGroup);
+        }
       }
     }
   });
+}
+
+export async function recoverPendingMobileMediaPurge(params: {
+  readonly hasPendingMediaPurge: () => Promise<boolean> | boolean;
+  readonly purgeLocalMedia: () => Promise<void> | void;
+  readonly clearPendingMediaPurge: () => Promise<void> | void;
+}): Promise<boolean> {
+  if (!(await params.hasPendingMediaPurge())) {
+    return false;
+  }
+  await params.purgeLocalMedia();
+  await params.clearPendingMediaPurge();
+  return true;
 }
 
 export interface MobileSignOutParams extends MobileLocalWipeParams {
@@ -257,8 +319,11 @@ export interface MobileSpaceSwitchParams {
   readonly clearSessionKeys?: boolean;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly purgeLocalMedia?: () => Promise<void> | void;
+  readonly markPendingMediaPurge?: () => Promise<void> | void;
+  readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly clearShareKeys?: () => Promise<void> | void;
   readonly clearProjectsSnapshot?: () =>
     Promise<boolean | void> | boolean | void;
   readonly appGroupBackend?: AppGroupFileBackend | null;
@@ -293,19 +358,92 @@ export type MobileSpaceSwitchResult =
 export async function performMobileSpaceSwitch(
   params: MobileSpaceSwitchParams,
 ): Promise<MobileSpaceSwitchResult> {
-  const cachedSpace = params.store.resolveCachedSpace();
+  const runLockedWrite = async <T>(
+    operation: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+  ): Promise<T> => {
+    if (params.signal?.aborted) {
+      throw new MobileSyncAbortedError();
+    }
+    const locked = params.store.withMediaWriteLock(
+      async (tx) => {
+        if (params.signal?.aborted) {
+          throw new MobileSyncAbortedError();
+        }
+        return await operation(tx);
+      },
+      {
+        waitForLock: true,
+        ...(params.signal !== undefined ? { signal: params.signal } : {}),
+      },
+    );
+    if (params.signal !== undefined) {
+      void locked.catch(() => undefined);
+      try {
+        return await raceMobileSyncWithAbort(locked, params.signal);
+      } catch (error) {
+        if (params.signal.aborted) {
+          throw new MobileSyncAbortedError();
+        }
+        throw error;
+      }
+    }
+    return await locked;
+  };
+
+  const cachedSpace = await runLockedWrite((tx) => {
+    const resolved = tx.resolveCachedSpace();
+    switch (resolved.kind) {
+      case "assigned":
+        if (resolved.spaceId === params.nextSpaceId) {
+          tx.setActiveSpaceId(params.nextSpaceId);
+        } else {
+          tx.clearVerifiedUserId();
+        }
+        break;
+      case "ambiguous":
+      case "unowned_data":
+        tx.clearVerifiedUserId();
+        break;
+      case "empty":
+        break;
+      default: {
+        const unhandled: never = resolved;
+        return unhandled;
+      }
+    }
+    return resolved;
+  });
   switch (cachedSpace.kind) {
-    case "empty":
-      params.store.setActiveSpaceId(params.nextSpaceId);
-      return {
-        status: "unchanged",
-        wiped: false,
-        discardedPendingCount: 0,
-        warned: false,
-      };
+    case "empty": {
+      const emptyAppGroupPromise =
+        params.getPendingAppGroupCount !== undefined
+          ? Promise.resolve(params.getPendingAppGroupCount())
+          : countPendingAppGroupCaptures(params.appGroupBackend);
+      const emptyAppGroupPending =
+        params.signal !== undefined
+          ? await raceMobileSyncWithAbort(emptyAppGroupPromise, params.signal)
+          : await emptyAppGroupPromise;
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
+      if (emptyAppGroupPending === 0) {
+        await runLockedWrite((tx) => {
+          tx.setActiveSpaceId(params.nextSpaceId);
+        });
+        return {
+          status: "unchanged",
+          wiped: false,
+          discardedPendingCount: 0,
+          warned: false,
+        };
+      }
+      await runLockedWrite((tx) => {
+        tx.clearVerifiedUserId();
+      });
+      break;
+    }
     case "assigned":
       if (cachedSpace.spaceId === params.nextSpaceId) {
-        params.store.setActiveSpaceId(params.nextSpaceId);
         return {
           status: "unchanged",
           wiped: false,
@@ -323,7 +461,6 @@ export async function performMobileSpaceSwitch(
     }
   }
 
-  params.store.clearVerifiedUserId();
   notifyMobileSpaceMismatch(
     params.signal !== undefined ? { keepSignal: params.signal } : undefined,
   );
@@ -381,23 +518,80 @@ export async function performMobileSpaceSwitch(
     throw new MobileSyncAbortedError();
   }
 
+  let startedWipe = false;
   try {
-    wipe(params.store);
+    let markerWritten = false;
+    let markerError: unknown = null;
+    await runLockedWrite(async (tx) => {
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
+      if (params.markPendingMediaPurge !== undefined) {
+        try {
+          const markPromise = Promise.resolve().then(() =>
+            params.markPendingMediaPurge?.(),
+          );
+          if (params.signal !== undefined) {
+            await raceMobileSyncWithAbort(markPromise, params.signal);
+          } else {
+            await markPromise;
+          }
+          markerWritten = true;
+        } catch (error) {
+          if (error instanceof MobileSyncAbortedError) {
+            throw error;
+          }
+          markerError = error;
+        }
+      }
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
+      startedWipe = true;
+      tx.wipe();
+    });
     await params.deleteLocalDatabaseFile?.();
-    await params.purgeLocalMedia?.();
+    let mediaPurgeError: unknown = null;
+    if (params.purgeLocalMedia !== undefined) {
+      try {
+        await params.purgeLocalMedia();
+      } catch (error) {
+        mediaPurgeError = error;
+      }
+    }
+    if (mediaPurgeError === null && markerWritten) {
+      await params.clearPendingMediaPurge?.();
+    }
     if (params.clearSessionKeys !== false) {
       await params.storage?.clearAll();
     }
+    if (mediaPurgeError !== null && !markerWritten) {
+      throw mediaPurgeError;
+    }
+    if (markerError !== null && params.purgeLocalMedia === undefined) {
+      throw markerError;
+    }
   } finally {
-    try {
-      await runAppGroupWipe(params.wipeAppGroup);
-    } finally {
-      notifyMobileLocalDataCleared();
+    if (startedWipe) {
+      try {
+        await params.clearShareKeys?.();
+      } finally {
+        try {
+          await runAppGroupWipe(params.wipeAppGroup);
+        } finally {
+          notifyMobileLocalDataCleared();
+        }
+      }
     }
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;
-  nextStore.setActiveSpaceId(params.nextSpaceId);
+  await nextStore.withMediaWriteLock(
+    (tx) => {
+      tx.setActiveSpaceId(params.nextSpaceId);
+    },
+    { waitForLock: true },
+  );
 
   return {
     status: "switched",

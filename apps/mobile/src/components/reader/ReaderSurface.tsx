@@ -3,8 +3,22 @@ import {
   type ReaderMediaSlot,
   segmentReaderBlock,
 } from "@almetia/schemas";
-import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
-import { Image, ScrollView, StyleSheet, Text, View } from "react-native";
+import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  Image,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { computeAspectPlaceholderHeight } from "@/lib/mobile-media";
 import {
   getNativeReaderTextView,
@@ -15,6 +29,8 @@ import {
   type NativeSelectionPayload,
 } from "../../../modules/almetia-reader-text/src";
 import type { GeistMobilePalette, ReaderPreferences } from "./geist-theme";
+
+export const MAX_NATIVE_RETRY_BAR_HEIGHT = 112;
 
 export interface ReaderSurfaceProps {
   readonly documentKey?: string | undefined;
@@ -31,16 +47,92 @@ export interface ReaderSurfaceProps {
   readonly onSelectionChange: (selection: NativeSelectionPayload) => void;
   readonly onHighlightAction: (selection: NativeSelectionPayload) => void;
   readonly onScrollProgress: (progress: number) => void;
+  readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
+}
+
+export interface FallbackBlockLayout {
+  readonly y: number;
+  readonly height: number;
+}
+
+export function resolveFallbackScrollTargetY(params: {
+  readonly offset: number;
+  readonly plainTextLength: number;
+  readonly blocks: readonly ReaderBlock[];
+  readonly blockLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly lineHeight: number;
+}): { readonly targetY: number; readonly exact: boolean } | null {
+  if (params.viewportHeight <= 0 || params.contentHeight <= 0) {
+    return null;
+  }
+  const maxScroll = Math.max(0, params.contentHeight - params.viewportHeight);
+  const clampedOffset = Math.max(
+    0,
+    Math.min(params.plainTextLength, params.offset),
+  );
+  if (params.blocks.length === 0) {
+    const ratio =
+      params.plainTextLength > 0 ? clampedOffset / params.plainTextLength : 0;
+    return {
+      targetY: Math.max(0, Math.min(maxScroll, ratio * maxScroll)),
+      exact: true,
+    };
+  }
+  let targetBlock = params.blocks[params.blocks.length - 1];
+  for (const block of params.blocks) {
+    if (
+      clampedOffset >= block.startOffset &&
+      clampedOffset <= block.endOffset
+    ) {
+      targetBlock = block;
+      break;
+    }
+    if (block.endOffset >= clampedOffset) {
+      targetBlock = block;
+      break;
+    }
+  }
+  const layout =
+    targetBlock !== undefined
+      ? params.blockLayouts.get(targetBlock.id)
+      : undefined;
+  if (targetBlock !== undefined && layout !== undefined) {
+    const span = targetBlock.endOffset - targetBlock.startOffset;
+    const withinBlockRatio =
+      span > 0
+        ? Math.max(
+            0,
+            Math.min(1, (clampedOffset - targetBlock.startOffset) / span),
+          )
+        : 0;
+    const rawY =
+      layout.y +
+      withinBlockRatio * Math.max(0, layout.height - params.lineHeight);
+    return {
+      targetY: Math.max(0, Math.min(maxScroll, rawY)),
+      exact: true,
+    };
+  }
+  const ratio =
+    params.plainTextLength > 0 ? clampedOffset / params.plainTextLength : 0;
+  return {
+    targetY: Math.max(0, Math.min(maxScroll, ratio * maxScroll)),
+    exact: false,
+  };
 }
 
 function FallbackMediaCard({
   item,
   containerWidth,
   palette,
+  onRetryMedia,
 }: {
   readonly item: NativeReaderMediaSlotProp;
   readonly containerWidth: number;
   readonly palette: GeistMobilePalette;
+  readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
 }) {
   const [failedUri, setFailedUri] = useState<string | null>(null);
   const height = computeAspectPlaceholderHeight(
@@ -99,6 +191,26 @@ function FallbackMediaCard({
           ? "Downloading image..."
           : "Image unavailable offline"}
       </Text>
+      {item.state !== "loading" && onRetryMedia !== undefined ? (
+        <Pressable
+          accessibilityLabel={`Retry image download for ${item.alt.trim() || "image"}`}
+          onPress={() => {
+            setFailedUri(null);
+            onRetryMedia(item.mediaId);
+          }}
+          style={[
+            styles.retryButton,
+            {
+              borderColor: palette.border,
+              backgroundColor: palette.surfaceSubtle,
+            },
+          ]}
+        >
+          <Text style={[styles.retryButtonText, { color: palette.accent }]}>
+            Tap to retry
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -119,6 +231,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     onSelectionChange,
     onHighlightAction,
     onScrollProgress,
+    onRetryMedia,
   } = props;
 
   const fallbackScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(
@@ -126,13 +239,96 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
   );
   const fallbackRestoredRef = useRef(false);
   const fallbackViewportHeightRef = useRef(0);
+  const fallbackContentHeightRef = useRef(0);
   const fallbackUserScrollingRef = useRef(false);
+  const fallbackBlockLayoutsRef = useRef(
+    new Map<string, FallbackBlockLayout>(),
+  );
+  const fallbackHandledExactRequestIdRef = useRef<number | null>(null);
+  const fallbackHandledProportionalRequestIdRef = useRef<number | null>(null);
   const [fallbackWidth, setFallbackWidth] = useState(320);
+  const lineHeight = Math.round(
+    preferences.fontSize * preferences.lineHeightMultiple,
+  );
 
   useEffect(() => {
     fallbackRestoredRef.current = false;
     fallbackUserScrollingRef.current = false;
+    fallbackContentHeightRef.current = 0;
+    fallbackBlockLayoutsRef.current.clear();
+    fallbackHandledExactRequestIdRef.current = null;
+    fallbackHandledProportionalRequestIdRef.current = null;
   }, [documentKey, plainText]);
+
+  const applyFallbackScrollPosition = useCallback(() => {
+    const viewportHeight = fallbackViewportHeightRef.current;
+    const contentHeight = fallbackContentHeightRef.current;
+    if (viewportHeight <= 0 || contentHeight <= 0) {
+      return;
+    }
+    if (scrollRequest !== null) {
+      if (
+        fallbackHandledExactRequestIdRef.current === scrollRequest.requestId
+      ) {
+        return;
+      }
+      const resolved = resolveFallbackScrollTargetY({
+        offset: scrollRequest.offset,
+        plainTextLength: plainText.length,
+        blocks,
+        blockLayouts: fallbackBlockLayoutsRef.current,
+        contentHeight,
+        viewportHeight,
+        lineHeight,
+      });
+      if (resolved === null) {
+        return;
+      }
+      if (
+        !resolved.exact &&
+        (fallbackHandledProportionalRequestIdRef.current ===
+          scrollRequest.requestId ||
+          fallbackUserScrollingRef.current)
+      ) {
+        return;
+      }
+      if (
+        resolved.exact &&
+        fallbackHandledProportionalRequestIdRef.current ===
+          scrollRequest.requestId &&
+        fallbackUserScrollingRef.current
+      ) {
+        return;
+      }
+      fallbackScrollRef.current?.scrollTo({
+        y: resolved.targetY,
+        animated: false,
+      });
+      fallbackRestoredRef.current = true;
+      if (resolved.exact) {
+        fallbackHandledExactRequestIdRef.current = scrollRequest.requestId;
+      } else {
+        fallbackHandledProportionalRequestIdRef.current =
+          scrollRequest.requestId;
+      }
+      return;
+    }
+    if (fallbackRestoredRef.current) {
+      return;
+    }
+    const maxScroll = Math.max(0, contentHeight - viewportHeight);
+    if (initialProgress > 0 && maxScroll > 0) {
+      fallbackScrollRef.current?.scrollTo({
+        y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
+        animated: false,
+      });
+    }
+    fallbackRestoredRef.current = true;
+  }, [blocks, initialProgress, lineHeight, plainText.length, scrollRequest]);
+
+  useEffect(() => {
+    applyFallbackScrollPosition();
+  }, [applyFallbackScrollPosition]);
 
   const mediaById = useMemo(() => {
     const map = new Map<string, NativeReaderMediaSlotProp>();
@@ -166,31 +362,96 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     [blocks],
   );
 
+  const retryableNativeMedia = useMemo(() => {
+    const seen = new Set<string>();
+    const items: NativeReaderMediaSlotProp[] = [];
+    for (const item of media) {
+      if (item.state !== "missing" && item.state !== "evicted") continue;
+      if (seen.has(item.mediaId)) continue;
+      seen.add(item.mediaId);
+      items.push(item);
+    }
+    return items;
+  }, [media]);
+
   const NativeView = getNativeReaderTextView();
   if (NativeView !== null) {
     return (
-      <NativeView
-        style={[styles.native, { backgroundColor: palette.background }]}
-        documentKey={documentKey}
-        plainText={plainText}
-        blocks={nativeBlocks}
-        highlights={highlights}
-        matches={matches}
-        media={media}
-        scrollRequest={scrollRequest}
-        initialProgress={initialProgress}
-        fontSize={preferences.fontSize}
-        lineHeightMultiple={preferences.lineHeightMultiple}
-        fontFamily={preferences.fontFamily}
-        textColor={palette.text}
-        mutedColor={palette.textMuted}
-        backgroundColorHex={palette.background}
-        onSelectionChange={(event) => onSelectionChange(event.nativeEvent)}
-        onHighlightAction={(event) => onHighlightAction(event.nativeEvent)}
-        onScrollProgress={(event) =>
-          onScrollProgress(event.nativeEvent.progress)
-        }
-      />
+      <View style={[styles.native, { backgroundColor: palette.background }]}>
+        {onRetryMedia !== undefined && retryableNativeMedia.length > 0 ? (
+          <ScrollView
+            testID="native-reader-retry-bar"
+            nestedScrollEnabled
+            style={[
+              styles.nativeRetryBar,
+              {
+                borderBottomColor: palette.border,
+                backgroundColor: palette.surface,
+              },
+            ]}
+            contentContainerStyle={styles.nativeRetryBarContent}
+          >
+            {retryableNativeMedia.map((item) => (
+              <View key={item.mediaId} style={styles.nativeRetryRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.nativeRetryLabel,
+                    { color: palette.textMuted },
+                  ]}
+                >
+                  {item.alt.trim() || "Image"} unavailable offline
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Retry image download for ${item.alt.trim() || "image"}`}
+                  onPress={() => onRetryMedia(item.mediaId)}
+                  style={[
+                    styles.nativeRetryButton,
+                    {
+                      borderColor: palette.border,
+                      backgroundColor: palette.surfaceSubtle,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.retryButtonText, { color: palette.accent }]}
+                  >
+                    Tap to retry
+                  </Text>
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+        ) : null}
+        <NativeView
+          style={[styles.native, { backgroundColor: palette.background }]}
+          documentKey={documentKey}
+          plainText={plainText}
+          blocks={nativeBlocks}
+          highlights={highlights}
+          matches={matches}
+          media={media}
+          scrollRequest={scrollRequest}
+          initialProgress={initialProgress}
+          fontSize={preferences.fontSize}
+          lineHeightMultiple={preferences.lineHeightMultiple}
+          fontFamily={preferences.fontFamily}
+          textColor={palette.text}
+          mutedColor={palette.textMuted}
+          backgroundColorHex={palette.background}
+          onSelectionChange={(event) => onSelectionChange(event.nativeEvent)}
+          onHighlightAction={(event) => onHighlightAction(event.nativeEvent)}
+          onScrollProgress={(event) =>
+            onScrollProgress(event.nativeEvent.progress)
+          }
+          onRetryMedia={
+            onRetryMedia !== undefined
+              ? (event) => onRetryMedia(event.nativeEvent.mediaId)
+              : undefined
+          }
+        />
+      </View>
     );
   }
 
@@ -200,9 +461,6 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       : preferences.fontFamily === "serif"
         ? "Georgia"
         : undefined;
-  const lineHeight = Math.round(
-    preferences.fontSize * preferences.lineHeightMultiple,
-  );
   const contentWidth = Math.max(160, fallbackWidth - 40);
 
   return (
@@ -213,19 +471,11 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       onLayout={(event) => {
         fallbackViewportHeightRef.current = event.nativeEvent.layout.height;
         setFallbackWidth(event.nativeEvent.layout.width);
+        applyFallbackScrollPosition();
       }}
       onContentSizeChange={(_width, contentHeight) => {
-        if (fallbackRestoredRef.current) return;
-        const viewportHeight = fallbackViewportHeightRef.current;
-        if (viewportHeight <= 0) return;
-        const maxScroll = Math.max(0, contentHeight - viewportHeight);
-        if (initialProgress > 0 && maxScroll > 0) {
-          fallbackScrollRef.current?.scrollTo({
-            y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
-            animated: false,
-          });
-        }
-        fallbackRestoredRef.current = true;
+        fallbackContentHeightRef.current = contentHeight;
+        applyFallbackScrollPosition();
       }}
       onScrollBeginDrag={() => {
         fallbackUserScrollingRef.current = true;
@@ -251,6 +501,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
           item={item}
           containerWidth={contentWidth}
           palette={palette}
+          onRetryMedia={onRetryMedia}
         />
       ))}
 
@@ -260,7 +511,18 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
           const trailingDetached =
             detachedMediaByBlockIndex.get(blockIndex) ?? [];
           return (
-            <View key={block.id} style={styles.fallbackBlock}>
+            <View
+              key={block.id}
+              testID={`reader-block-${block.id}`}
+              style={styles.fallbackBlock}
+              onLayout={(event) => {
+                fallbackBlockLayoutsRef.current.set(block.id, {
+                  y: event.nativeEvent.layout.y,
+                  height: event.nativeEvent.layout.height,
+                });
+                applyFallbackScrollPosition();
+              }}
+            >
               {segments.map((segment, segIdx) => {
                 if (segment.kind === "media") {
                   const mediaItem = mediaById.get(segment.slot.id);
@@ -271,6 +533,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
                       item={mediaItem}
                       containerWidth={contentWidth}
                       palette={palette}
+                      onRetryMedia={onRetryMedia}
                     />
                   );
                 }
@@ -302,6 +565,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
                   item={item}
                   containerWidth={contentWidth}
                   palette={palette}
+                  onRetryMedia={onRetryMedia}
                 />
               ))}
             </View>
@@ -327,6 +591,33 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
 const styles = StyleSheet.create({
   native: {
     flex: 1,
+  },
+  nativeRetryBar: {
+    maxHeight: MAX_NATIVE_RETRY_BAR_HEIGHT,
+    flexGrow: 0,
+    flexShrink: 0,
+    borderBottomWidth: 1,
+  },
+  nativeRetryBarContent: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    gap: 6,
+  },
+  nativeRetryRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  nativeRetryLabel: {
+    flex: 1,
+    fontSize: 12,
+  },
+  nativeRetryButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
   },
   fallbackScroll: {
     flex: 1,
@@ -366,5 +657,16 @@ const styles = StyleSheet.create({
   mediaPlaceholderSub: {
     fontSize: 12,
     textAlign: "center",
+  },
+  retryButton: {
+    marginTop: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  retryButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

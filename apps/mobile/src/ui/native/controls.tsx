@@ -162,15 +162,23 @@ export function NativeStepper(props: NativeStepperProps) {
   );
 }
 
-export function NativeContextMenu(props: NativeContextMenuProps) {
+export function NativeContextMenu(
+  props: NativeContextMenuProps & {
+    readonly accessibilityLabel?: string;
+  },
+) {
   const tokens = useControlTokens(props.colorScheme);
   const [open, setOpen] = useState(false);
+
+  if (props.actions.length === 0) {
+    return null;
+  }
 
   return (
     <>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={props.label}
+        accessibilityLabel={props.accessibilityLabel ?? props.label}
         onPress={() => setOpen(true)}
         style={[
           styles.chip,
@@ -191,10 +199,13 @@ export function NativeContextMenu(props: NativeContextMenuProps) {
         animationType="fade"
         onRequestClose={() => setOpen(false)}
       >
-        <Pressable
-          style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}
-          onPress={() => setOpen(false)}
-        >
+        <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close actions menu"
+            style={styles.scrimBackdrop}
+            onPress={() => setOpen(false)}
+          />
           <View
             style={[
               styles.menuCard,
@@ -230,8 +241,29 @@ export function NativeContextMenu(props: NativeContextMenuProps) {
                 </Text>
               </Pressable>
             ))}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Cancel"
+              onPress={() => setOpen(false)}
+              style={[
+                styles.menuItem,
+                {
+                  borderTopWidth: 1,
+                  borderTopColor: tokens.colors.separator,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.menuItemText,
+                  { color: tokens.colors.textMuted },
+                ]}
+              >
+                Cancel
+              </Text>
+            </Pressable>
           </View>
-        </Pressable>
+        </View>
       </Modal>
     </>
   );
@@ -286,6 +318,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
+  },
+  scrimBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
   menuCard: {
     width: "100%",

@@ -49,29 +49,88 @@ export const localEvictedSnapshots = sqliteTable("evicted_snapshots", {
   evictedAt: text("evicted_at").notNull(),
 });
 
+export const localPinnedOfflineDocuments = sqliteTable(
+  "pinned_offline_documents",
+  {
+    documentId: text("document_id").primaryKey(),
+    spaceId: text("space_id").notNull(),
+    pinnedAt: text("pinned_at").notNull(),
+  },
+);
+
+const storageRoots = ["cache", "document"] as const;
+export const MediaStorageRootSchema = z.enum(storageRoots);
+export type MediaStorageRoot = z.infer<typeof MediaStorageRootSchema>;
+
 export const localDocumentMedia = sqliteTable("document_media_cache", {
   documentId: text("document_id").notNull(),
   mediaId: text("media_id").notNull(),
   spaceId: text("space_id").notNull().default(""),
   localPath: text("local_path"),
+  storageRoot: text("storage_root", { enum: storageRoots })
+    .notNull()
+    .default("cache"),
   mimeType: text("mime_type").notNull(),
   byteSize: integer("byte_size").notNull().default(0),
   width: integer("width"),
   height: integer("height"),
   evictedAt: text("evicted_at"),
   lastAccessedAt: text("last_accessed_at").notNull().default(""),
+  revision: integer("revision").notNull().default(0),
 });
 
 export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
   localPath: text("local_path").primaryKey(),
   queuedAt: text("queued_at").notNull(),
+  entrySeq: integer("entry_seq").notNull().default(0),
+  spaceId: text("space_id"),
+  documentId: text("document_id"),
+  mediaId: text("media_id"),
+  storageRoot: text("storage_root"),
+  mimeType: text("mime_type"),
+  byteSize: integer("byte_size"),
+  width: integer("width"),
+  height: integer("height"),
 });
+
+export const localMediaPathCommits = sqliteTable("media_path_commits", {
+  localPath: text("local_path").primaryKey(),
+  commitSeq: integer("commit_seq").notNull().default(0),
+});
+
+export const localMediaWriteLeases = sqliteTable("media_write_leases", {
+  leaseId: text("lease_id").primaryKey(),
+  localPath: text("local_path").notNull(),
+  ownerPid: integer("owner_pid"),
+  ownerInstanceId: text("owner_instance_id").notNull().default(""),
+  acquiredAt: text("acquired_at").notNull(),
+  livenessSocket: text("liveness_socket"),
+});
+
+export const LocalPendingMediaDeleteRowSchema = z.object({
+  local_path: z.string().min(1),
+  queued_at: z.string(),
+  entry_seq: z.number().int().nonnegative().default(0),
+  space_id: z.string().nullable().optional().default(null),
+  document_id: z.string().nullable().optional().default(null),
+  media_id: z.string().nullable().optional().default(null),
+  storage_root: MediaStorageRootSchema.nullable().optional().default(null),
+  mime_type: z.string().nullable().optional().default(null),
+  byte_size: z.number().int().nonnegative().nullable().optional().default(null),
+  width: z.number().int().positive().nullable().optional().default(null),
+  height: z.number().int().positive().nullable().optional().default(null),
+});
+
+export type LocalPendingMediaDeleteRow = z.infer<
+  typeof LocalPendingMediaDeleteRowSchema
+>;
 
 export const UpsertDocumentMediaCacheInputSchema = z.object({
   documentId: z.string().min(1),
   mediaId: z.string().min(1),
   spaceId: z.string().min(1),
   localPath: z.string().min(1),
+  storageRoot: MediaStorageRootSchema.optional(),
   mimeType: z.string().min(1),
   byteSize: z.number().int().nonnegative(),
   width: z.number().int().positive().nullable().optional(),
@@ -81,17 +140,37 @@ export type UpsertDocumentMediaCacheInput = z.infer<
   typeof UpsertDocumentMediaCacheInputSchema
 >;
 
+export const UpdateDocumentMediaPathInputSchema =
+  UpsertDocumentMediaCacheInputSchema.pick({
+    documentId: true,
+    mediaId: true,
+    localPath: true,
+  }).extend({
+    storageRoot: MediaStorageRootSchema,
+    byteSize: UpsertDocumentMediaCacheInputSchema.shape.byteSize.optional(),
+    expectedLocalPath: z.string().min(1).optional(),
+    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedStorageRoot: MediaStorageRootSchema.optional(),
+    allowDowngrade: z.boolean().optional(),
+    nowIso: z.string().optional(),
+  });
+export type UpdateDocumentMediaPathInput = z.infer<
+  typeof UpdateDocumentMediaPathInputSchema
+>;
+
 export const LocalDocumentMediaRowSchema = z.object({
   document_id: z.string(),
   media_id: z.string(),
   space_id: z.string(),
   local_path: z.string().nullable(),
+  storage_root: MediaStorageRootSchema,
   mime_type: z.string(),
   byte_size: z.number().int().nonnegative(),
   width: z.number().int().nullable(),
   height: z.number().int().nullable(),
   evicted_at: z.string().nullable(),
   last_accessed_at: z.string(),
+  revision: z.number().int().nonnegative().default(0),
 });
 export type LocalDocumentMediaRow = z.infer<typeof LocalDocumentMediaRowSchema>;
 
@@ -493,6 +572,11 @@ export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
 export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
 
 export const LOCAL_SQLITE_TABLES_DDL = `
+create virtual table if not exists library_search_fts using fts5(
+  kind unindexed, id unindexed, space_id unindexed, document_id unindexed,
+  search_text, tokenize = "unicode61 tokenchars '%_'"
+);
+
 create table if not exists documents (
   id text primary key,
   space_id text not null,
@@ -532,27 +616,64 @@ create table if not exists evicted_snapshots (
   evicted_at text not null
 );
 
+create table if not exists pinned_offline_documents (
+  document_id text primary key,
+  space_id text not null,
+  pinned_at text not null
+);
+
 create table if not exists document_media_cache (
   document_id text not null,
   media_id text not null,
   space_id text not null default '',
   local_path text,
+  storage_root text not null default 'cache' check(storage_root in ('cache','document')),
   mime_type text not null,
   byte_size integer not null default 0,
   width integer,
   height integer,
   evicted_at text,
   last_accessed_at text not null default '',
+  revision integer not null default 0,
   primary key (document_id, media_id)
 );
+
+create index if not exists idx_document_media_cache_path
+  on document_media_cache (local_path) where evicted_at is null;
 
 create index if not exists idx_document_media_cache_media_id
   on document_media_cache (media_id);
 
 create table if not exists pending_media_deletes (
   local_path text primary key,
-  queued_at text not null
+  queued_at text not null,
+  entry_seq integer not null default 0,
+  space_id text,
+  document_id text,
+  media_id text,
+  storage_root text,
+  mime_type text,
+  byte_size integer,
+  width integer,
+  height integer
 );
+
+create table if not exists media_path_commits (
+  local_path text primary key,
+  commit_seq integer not null default 0
+);
+
+create table if not exists media_write_leases (
+  lease_id text primary key,
+  local_path text not null,
+  owner_pid integer,
+  owner_instance_id text not null default '',
+  acquired_at text not null,
+  liveness_socket text
+);
+
+create index if not exists idx_media_write_leases_path
+  on media_write_leases (local_path);
 
 create table if not exists highlights (
   id text primary key,
@@ -753,6 +874,7 @@ create table if not exists acknowledged_entity_revisions (
 export const LOCAL_SQLITE_INDEXES_DDL = `
 create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
 create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
+create index if not exists document_snapshots_latest_idx on document_snapshots (document_id, captured_at desc, id desc) where deleted_at is null;
 create index if not exists document_snapshots_doc_accessed_idx on document_snapshots (document_id, last_accessed_at);
 create index if not exists highlights_doc_idx on highlights (document_id);
 create index if not exists highlights_space_xid_seq_idx on highlights (space_id, sync_xid, sync_seq);

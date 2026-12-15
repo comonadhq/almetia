@@ -1,29 +1,53 @@
 import {
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
+  projectMarkdownToReaderText,
+  type Result,
 } from "@almetia/schemas";
-import type {
-  DocumentDownloadState,
-  LocalDocumentMediaRow,
-  LocalDocumentRow,
-  LocalSnapshotRow,
-  LocalSpaceStore,
-  SyncFetch,
+import {
+  type CacheBreakdown,
+  DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
+  type DocumentDownloadState,
+  type LocalDocumentMediaRow,
+  type LocalDocumentRow,
+  type LocalSnapshotRow,
+  type LocalSpaceStore,
+  type SyncFetch,
 } from "@almetia/sqlite-sync";
+import {
+  type MobileLocalWipeParams,
+  performMobileLocalWipe,
+} from "./auth/sign-out";
 import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
 } from "./failed-outbox";
 import {
+  acquireDocumentPinIntent,
+  drainPendingMediaDeletes,
+  ensureDocumentMediaCached,
+  isVerifiedLocalMediaFile,
+  type MobileMediaFileBackend,
+  migratePinnedDocumentMedia,
+} from "./mobile-media";
+import type {
+  createMobileSearchController,
+  MobileSearchError,
+  MobileSearchPage,
+  MobileSearchRequest,
+} from "./mobile-search";
+import {
   type ActiveMobileSpaceSyncDependencies,
   type ActiveMobileSpaceSyncOptions,
   type ActiveMobileSpaceSyncOutcome,
+  ensureDocumentSnapshot,
   isTrustedOfflineCache,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
 import type { AppGroupFileBackend } from "./share-queue";
 
 export { isTrustedOfflineCache };
+
 import {
   getActiveMobileSessionUserId,
   getMobileSyncEpoch,
@@ -78,6 +102,7 @@ export interface VerifiedDocumentReaderView {
   readonly media: readonly LocalDocumentMediaRow[];
   readonly downloadState: DocumentDownloadState;
   readonly autoCachePaused: boolean;
+  readonly targetHighlightDeleted: boolean;
 }
 
 export interface LibraryRefreshOutcome extends LibraryViewSnapshot {
@@ -197,59 +222,97 @@ export function resetMobileSpaceVerificationState(): void {
   emitMobileSpaceViewChange();
 }
 
-export function resolveAuthorizedMobileSpaceId(params: {
+export interface AuthorizedMobileSpaceScopeParams {
   readonly sessionUserId: string | null;
   readonly previousUserId?: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
-}): string | null {
+}
+
+function resolveAuthorizedMobileSpacePrecheck(
+  params: Omit<AuthorizedMobileSpaceScopeParams, "getStore">,
+):
+  | { readonly kind: "denied" }
+  | { readonly kind: "idle" }
+  | { readonly kind: "verified"; readonly spaceId: string } {
   if (params.sessionUserId === null || params.sessionUserId.length === 0) {
-    return null;
+    return { kind: "denied" };
   }
   if (
     params.previousUserId !== undefined &&
     params.previousUserId !== null &&
     params.previousUserId !== params.sessionUserId
   ) {
-    return null;
+    return { kind: "denied" };
   }
   const verification = params.verification ?? verificationState;
   const epoch = params.currentSyncEpoch ?? getMobileSyncEpoch();
   if (isMobileSyncInvalidated(epoch)) {
-    return null;
+    return { kind: "denied" };
   }
   switch (verification.status) {
     case "blocked":
-      return null;
+      return { kind: "denied" };
     case "verified": {
       if (
         verification.userId !== params.sessionUserId ||
         verification.syncEpoch !== epoch
       ) {
-        return null;
+        return { kind: "denied" };
       }
-      const store = params.getStore();
-      if (
-        !isTrustedOfflineCache(store, params.sessionUserId) ||
-        store.getActiveSpaceId() !== verification.spaceId
-      ) {
-        return null;
-      }
-      return verification.spaceId;
+      return { kind: "verified", spaceId: verification.spaceId };
     }
-    case "idle": {
-      const store = params.getStore();
-      if (!isTrustedOfflineCache(store, params.sessionUserId)) {
-        return null;
-      }
-      return store.getActiveSpaceId();
-    }
+    case "idle":
+      return { kind: "idle" };
     default: {
       const unhandled: never = verification;
       return unhandled;
     }
   }
+}
+
+export function resolveAuthorizedMobileSpaceId(
+  params: AuthorizedMobileSpaceScopeParams,
+): string | null {
+  const precheck = resolveAuthorizedMobileSpacePrecheck(params);
+  if (precheck.kind === "denied" || params.sessionUserId === null) {
+    return null;
+  }
+  const sessionUserId = params.sessionUserId;
+  const store = params.getStore();
+  return store.readSnapshot(() => {
+    if (!isTrustedOfflineCache(store, sessionUserId)) {
+      return null;
+    }
+    const activeSpaceId = store.getActiveSpaceId();
+    if (precheck.kind === "verified") {
+      return activeSpaceId === precheck.spaceId ? precheck.spaceId : null;
+    }
+    return activeSpaceId;
+  });
+}
+
+export function withAuthorizedMobileSpaceSnapshot<TUnauthorized, TAuthorized>(
+  params: AuthorizedMobileSpaceScopeParams,
+  onUnauthorized: () => TUnauthorized,
+  onAuthorized: (store: LocalSpaceStore, spaceId: string) => TAuthorized,
+): TUnauthorized | TAuthorized {
+  const precheck = resolveAuthorizedMobileSpacePrecheck(params);
+  if (precheck.kind === "denied") {
+    return onUnauthorized();
+  }
+  const store = params.getStore();
+  return store.readSnapshot(() => {
+    const spaceId = resolveAuthorizedMobileSpaceId({
+      ...params,
+      getStore: () => store,
+    });
+    if (spaceId === null) {
+      return onUnauthorized();
+    }
+    return onAuthorized(store, spaceId);
+  });
 }
 
 function readPendingDocumentProgressMap(
@@ -266,9 +329,7 @@ function readPendingDocumentProgressMap(
       if (parsed.success) {
         byDocId.set(parsed.data.documentId, parsed.data.readingProgress);
       }
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return byDocId;
 }
@@ -279,34 +340,80 @@ export function readVerifiedLibraryView(params: {
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): LibraryViewSnapshot {
-  let cachedStore: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cachedStore ??= params.getStore();
-    return cachedStore;
-  };
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId: params.sessionUserId,
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
-  });
-  if (spaceId === null) {
-    return { docs: [], failedItems: [] };
-  }
-  const store = getStoreOnce();
-  const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
-  const docs = store.listDocuments().map((doc) => {
-    const pending = pendingProgress.get(doc.id);
-    return pending !== undefined ? { ...doc, reading_progress: pending } : doc;
-  });
-  return {
-    docs,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({ docs: [], failedItems: [] }),
+    (store, spaceId) => {
+      const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
+      const docs = store.listDocuments().map((doc) => {
+        const pending = pendingProgress.get(doc.id);
+        return pending !== undefined
+          ? { ...doc, reading_progress: pending }
+          : doc;
+      });
+      return {
+        docs,
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    },
+  );
+}
+
+export interface VerifiedOfflineCacheSnapshot {
+  readonly authorized: boolean;
+  readonly spaceId: string | null;
+  readonly breakdown: CacheBreakdown;
+  readonly snapshotCount: number;
+  readonly mediaBytes: number;
+  readonly evictedCount: number;
+  readonly pinnedDocs: readonly LocalDocumentRow[];
+}
+
+export function readVerifiedOfflineCacheSnapshot(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): VerifiedOfflineCacheSnapshot {
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({
+      authorized: false,
+      spaceId: null,
+      breakdown: {
+        totalBytes: 0,
+        pinnedBytes: 0,
+        unpinnedBytes: 0,
+        pinnedCount: 0,
+        autoCachePaused: false,
+        capBytes: DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
+      },
+      snapshotCount: 0,
+      mediaBytes: 0,
+      evictedCount: 0,
+      pinnedDocs: [],
+    }),
+    (store, spaceId) => {
+      const stats = store.getSnapshotCacheStats();
+      const breakdown = store.getCacheBreakdown(spaceId);
+      const pinnedDocs: LocalDocumentRow[] = [];
+      for (const id of store.listPinnedOfflineDocumentIds(spaceId)) {
+        const doc = store.getDocumentById(id);
+        if (doc !== null) {
+          pinnedDocs.push(doc);
+        }
+      }
+      return {
+        authorized: true,
+        spaceId,
+        breakdown,
+        snapshotCount: stats.snapshotCount,
+        mediaBytes: stats.mediaBytes,
+        evictedCount: stats.evictedCount,
+        pinnedDocs,
+      };
+    },
+  );
 }
 
 export function readVerifiedSnapshotCacheAutoPause(params: {
@@ -315,130 +422,112 @@ export function readVerifiedSnapshotCacheAutoPause(params: {
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): boolean {
-  let cachedStore: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cachedStore ??= params.getStore();
-    return cachedStore;
-  };
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId: params.sessionUserId,
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
-  });
-  if (spaceId === null) {
-    return false;
-  }
-  return getStoreOnce().getSnapshotCacheStats().autoCachePaused;
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => false,
+    (store) => store.getSnapshotCacheStats().autoCachePaused,
+  );
 }
 
 export function readVerifiedDocumentReaderView(params: {
   readonly documentId: string | null;
+  readonly targetHighlightId?: string | null;
   readonly sessionUserId: string | null;
   readonly previousUserId?: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): VerifiedDocumentReaderView {
-  if (params.documentId === null || params.documentId.length === 0) {
-    return {
-      authorized: false,
-      spaceId: null,
-      document: null,
-      snapshot: null,
-      highlights: [],
-      media: [],
-      downloadState: "not_downloaded",
-      autoCachePaused: false,
-    };
-  }
-  let cachedStore: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cachedStore ??= params.getStore();
-    return cachedStore;
-  };
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId: params.sessionUserId,
-    ...(params.previousUserId !== undefined
-      ? { previousUserId: params.previousUserId }
-      : {}),
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
+  const emptyView = (): VerifiedDocumentReaderView => ({
+    authorized: false,
+    spaceId: null,
+    document: null,
+    snapshot: null,
+    highlights: [],
+    media: [],
+    downloadState: "not_downloaded",
+    autoCachePaused: false,
+    targetHighlightDeleted: false,
   });
-  if (spaceId === null) {
-    return {
-      authorized: false,
-      spaceId: null,
-      document: null,
-      snapshot: null,
-      highlights: [],
-      media: [],
-      downloadState: "not_downloaded",
-      autoCachePaused: false,
-    };
+  if (params.documentId === null || params.documentId.length === 0) {
+    return emptyView();
   }
-  const store = getStoreOnce();
-  const rawDocument = store.getDocumentById(params.documentId);
-  const pendingProgress = readPendingDocumentProgressMap(store, spaceId).get(
-    params.documentId,
-  );
-  const document =
-    rawDocument !== null && pendingProgress !== undefined
-      ? { ...rawDocument, reading_progress: pendingProgress }
-      : rawDocument;
-  const snapshot = store.getLatestSnapshot(params.documentId);
-  const syncedHighlights: readonly DocumentReaderHighlightRow[] =
-    store.listHighlights(params.documentId);
-  const pendingHighlights: DocumentReaderHighlightRow[] = [];
-  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
-    if (outboxItem.kind !== "highlight.create") continue;
-    try {
-      const parsed = HighlightCreateSyncOpSchema.safeParse(
-        JSON.parse(outboxItem.payload_json),
-      );
-      if (!parsed.success || parsed.data.documentId !== params.documentId) {
-        continue;
+  const documentId = params.documentId;
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    emptyView,
+    (store, spaceId) => {
+      const rawDocument = store.getDocumentById(documentId);
+      const pendingProgress = readPendingDocumentProgressMap(
+        store,
+        spaceId,
+      ).get(documentId);
+      const document =
+        rawDocument !== null && pendingProgress !== undefined
+          ? { ...rawDocument, reading_progress: pendingProgress }
+          : rawDocument;
+      const snapshot = store.getLatestSnapshot(documentId);
+      const syncedHighlights: readonly DocumentReaderHighlightRow[] =
+        store.listHighlights(documentId);
+      const pendingHighlights: DocumentReaderHighlightRow[] = [];
+      for (const outboxItem of store.listOutbox({
+        spaceId,
+        status: "queued",
+      })) {
+        if (outboxItem.kind !== "highlight.create") continue;
+        try {
+          const parsed = HighlightCreateSyncOpSchema.safeParse(
+            JSON.parse(outboxItem.payload_json),
+          );
+          if (!parsed.success || parsed.data.documentId !== documentId) {
+            continue;
+          }
+          pendingHighlights.unshift({
+            id: outboxItem.id,
+            text: parsed.data.text,
+            note: parsed.data.note ?? null,
+            color: parsed.data.color ?? null,
+            anchor_json:
+              parsed.data.anchor !== undefined && parsed.data.anchor !== null
+                ? JSON.stringify(parsed.data.anchor)
+                : null,
+            sync_seq: 0,
+          });
+        } catch {}
       }
-      pendingHighlights.unshift({
-        id: outboxItem.id,
-        text: parsed.data.text,
-        note: parsed.data.note ?? null,
-        color: parsed.data.color ?? null,
-        anchor_json:
-          parsed.data.anchor !== undefined && parsed.data.anchor !== null
-            ? JSON.stringify(parsed.data.anchor)
-            : null,
-        sync_seq: 0,
-      });
-    } catch {
-      continue;
-    }
-  }
-  const highlights = [...pendingHighlights, ...syncedHighlights];
-  const media = store.listDocumentMedia(params.documentId);
-  const downloadState =
-    document?.download_state ??
-    store.getDocumentDownloadState(params.documentId);
-  const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
-  return {
-    authorized: true,
-    spaceId,
-    document,
-    snapshot,
-    highlights,
-    media,
-    downloadState,
-    autoCachePaused,
-  };
+      const highlights = [...pendingHighlights, ...syncedHighlights];
+      const media = store.listDocumentMedia(documentId);
+      const downloadState =
+        document?.download_state ?? store.getDocumentDownloadState(documentId);
+      const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
+      const targetHighlightId = params.targetHighlightId ?? null;
+      const targetHighlightPresence =
+        targetHighlightId !== null && targetHighlightId.length > 0
+          ? store.getHighlightDocumentPresence(
+              targetHighlightId,
+              documentId,
+              spaceId,
+            )
+          : "unknown";
+      const targetHighlightDeleted =
+        targetHighlightId !== null &&
+        targetHighlightId.length > 0 &&
+        !highlights.some((hl) => hl.id === targetHighlightId) &&
+        (targetHighlightPresence === "deleted" ||
+          targetHighlightPresence === "detached");
+      return {
+        authorized: true,
+        spaceId,
+        document,
+        snapshot,
+        highlights,
+        media,
+        downloadState,
+        autoCachePaused,
+        targetHighlightDeleted,
+      };
+    },
+  );
 }
 
 export async function refreshLibraryView(params: {
@@ -494,31 +583,25 @@ export async function refreshLibraryView(params: {
       return { docs: [], failedItems: [], syncError: null, verified: false };
     }
     const syncError = err instanceof Error ? err.message : "Sync failed";
-    let cachedStore: LocalSpaceStore | undefined;
-    const getStoreOnce = (): LocalSpaceStore => {
-      cachedStore ??= params.getStore();
-      return cachedStore;
-    };
-    const trustedSpaceId = resolveAuthorizedMobileSpaceId({
-      sessionUserId: params.sessionUserId,
-      getStore: getStoreOnce,
-      currentSyncEpoch: expectedEpoch,
-    });
-    if (trustedSpaceId !== null) {
-      const store = getStoreOnce();
-      return {
+    return withAuthorizedMobileSpaceSnapshot(
+      {
+        sessionUserId: params.sessionUserId,
+        getStore: params.getStore,
+        currentSyncEpoch: expectedEpoch,
+      },
+      () => ({
+        docs: [],
+        failedItems: [],
+        syncError,
+        verified: false,
+      }),
+      (store, trustedSpaceId) => ({
         docs: store.listDocuments(),
         failedItems: listFailedOutboxEntries(store, trustedSpaceId),
         syncError,
         verified: true,
-      };
-    }
-    return {
-      docs: [],
-      failedItems: [],
-      syncError,
-      verified: false,
-    };
+      }),
+    );
   }
   const outcomeEpoch =
     getMobileSyncResultEpoch(outcome) ??
@@ -644,6 +727,7 @@ export interface ExecuteActiveMobileSpaceSyncDependencies {
   readonly updateWidget: ActiveMobileSpaceSyncDependencies["updateWidget"];
   readonly resetWidget?: () => Promise<void> | void;
   readonly appGroupBackend?: AppGroupFileBackend | null;
+  readonly hydratePinnedDocumentMedia?: ActiveMobileSpaceSyncDependencies["hydratePinnedDocumentMedia"];
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
 }
@@ -690,6 +774,9 @@ export async function executeActiveMobileSpaceSync(
       : {}),
     ...(deps.appGroupBackend !== undefined
       ? { appGroupBackend: deps.appGroupBackend }
+      : {}),
+    ...(deps.hydratePinnedDocumentMedia !== undefined
+      ? { hydratePinnedDocumentMedia: deps.hydratePinnedDocumentMedia }
       : {}),
     switchSpace: deps.switchSpace,
     updateWidget: deps.updateWidget,
@@ -756,29 +843,681 @@ export function readAuthorizedRecallCards(params: {
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): readonly RecallDueCardRow[] {
-  let cachedStore: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cachedStore ??= params.getStore();
-    return cachedStore;
-  };
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId: params.sessionUserId,
-    ...(params.previousUserId !== undefined
-      ? { previousUserId: params.previousUserId }
-      : {}),
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
-  });
-  if (spaceId === null) {
-    return [];
-  }
-  return getStoreOnce().listDueRecallCards(
-    params.nowIso ?? new Date().toISOString(),
-    params.limit ?? 15,
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => [],
+    (store) =>
+      store.listDueRecallCards(
+        params.nowIso ?? new Date().toISOString(),
+        params.limit ?? 15,
+      ),
   );
+}
+
+export type ReadingIntent = {
+  readonly controller: ReturnType<typeof createMobileSearchController>;
+  readonly request: MobileSearchRequest;
+} & (
+  | { readonly kind: "search" }
+  | {
+      readonly kind: "searchMore";
+      readonly next: NonNullable<MobileSearchPage["next"]>;
+    }
+);
+
+export interface ReadingChange {
+  readonly kind: "search";
+  readonly page: MobileSearchPage;
+}
+
+export type ReadingError =
+  | {
+      readonly kind: "Unauthorized";
+      readonly reason: "unauthorized" | "forbidden";
+    }
+  | { readonly kind: "InvalidInput"; readonly reason: "invalid_input" }
+  | {
+      readonly kind: "Unavailable";
+      readonly reason: Exclude<
+        MobileSearchError,
+        "unauthorized" | "forbidden" | "invalid_input"
+      >;
+    };
+
+export async function resolveReading(
+  intent: ReadingIntent,
+): Promise<Result<ReadingChange, ReadingError>> {
+  const result = await intent.controller.search(
+    intent.request,
+    intent.kind === "searchMore" ? intent.next : undefined,
+  );
+  if (result.ok)
+    return { ok: true, value: { kind: "search", page: result.value } };
+  const reason = result.error;
+  if (reason === "unauthorized" || reason === "forbidden")
+    return { ok: false, error: { kind: "Unauthorized", reason } };
+  if (reason === "invalid_input")
+    return { ok: false, error: { kind: "InvalidInput", reason } };
+  return { ok: false, error: { kind: "Unavailable", reason } };
+}
+
+export interface MobileSpaceView {
+  readonly spaceId: string | null;
+  readonly searchPage: MobileSearchPage | null;
+  readonly pinnedDocumentIds: readonly string[];
+  readonly cacheBreakdown: CacheBreakdown | null;
+  readonly evictedCount?: number | undefined;
+  readonly offlineReady?: boolean | undefined;
+}
+
+export type ApplyReadingChange =
+  | ReadingChange
+  | {
+      readonly kind: "pin_offline";
+      readonly documentId: string;
+      readonly sessionUserId: string;
+      readonly getStore: () => LocalSpaceStore;
+      readonly fileBackend: MobileMediaFileBackend;
+      readonly apiBaseUrl?: string | undefined;
+      readonly authToken?: string | undefined;
+      readonly fetchFn?: SyncFetch | undefined;
+      readonly getCurrentSessionUserId?:
+        (() => Promise<string | null> | string | null) | undefined;
+      readonly signal?: AbortSignal | undefined;
+      readonly nowIso?: string | undefined;
+    }
+  | {
+      readonly kind: "unpin_offline";
+      readonly documentId: string;
+      readonly sessionUserId: string;
+      readonly getStore: () => LocalSpaceStore;
+      readonly fileBackend: MobileMediaFileBackend;
+      readonly nowIso?: string | undefined;
+    }
+  | {
+      readonly kind: "clear_unpinned_cache";
+      readonly sessionUserId: string;
+      readonly getStore: () => LocalSpaceStore;
+      readonly fileBackend: MobileMediaFileBackend;
+    }
+  | {
+      readonly kind: "wipe_local";
+      readonly wipeParams: MobileLocalWipeParams;
+    }
+  | {
+      readonly kind: "sync_push";
+      readonly run: () => Promise<ActiveMobileSpaceSyncOutcome>;
+      readonly getStore: () => LocalSpaceStore;
+      readonly sessionUserId: string | null;
+    };
+
+export type ApplyReadingError =
+  | { readonly kind: "Conflict"; readonly reason: string }
+  | { readonly kind: "StorageError"; readonly reason: string }
+  | { readonly kind: "TransportError"; readonly reason: string };
+
+export async function applyReading(
+  change: ApplyReadingChange,
+): Promise<Result<MobileSpaceView, ApplyReadingError>> {
+  switch (change.kind) {
+    case "search":
+      return {
+        ok: true,
+        value: {
+          spaceId: null,
+          searchPage: change.page,
+          pinnedDocumentIds: [],
+          cacheBreakdown: null,
+        },
+      };
+    case "pin_offline": {
+      const store = change.getStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: change.sessionUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        return {
+          ok: false,
+          error: { kind: "Conflict", reason: "Active Space is not verified." },
+        };
+      }
+      const canFetchOnline =
+        change.apiBaseUrl !== undefined &&
+        change.apiBaseUrl.trim().length > 0 &&
+        change.authToken !== undefined &&
+        change.authToken.trim().length > 0;
+      const initialSnapshot = store.getLatestSnapshot(change.documentId);
+      const releasePinIntent = acquireDocumentPinIntent(change.documentId);
+      try {
+        if (initialSnapshot === null && canFetchOnline) {
+          try {
+            const fetched = await ensureDocumentSnapshot({
+              getStore: () => store,
+              documentId: change.documentId,
+              apiBaseUrl: change.apiBaseUrl ?? "",
+              authToken: change.authToken ?? "",
+              sessionUserId: change.sessionUserId,
+              ...(change.getCurrentSessionUserId !== undefined
+                ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
+                : {}),
+              authorizeSpace: () =>
+                resolveAuthorizedMobileSpaceId({
+                  sessionUserId: change.sessionUserId,
+                  getStore: () => store,
+                }),
+              ...(change.fetchFn !== undefined
+                ? { fetchFn: change.fetchFn }
+                : {}),
+              ...(change.signal !== undefined ? { signal: change.signal } : {}),
+              ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+            });
+            if (fetched.kind === "cancelled") {
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin download was cancelled.",
+                },
+              };
+            }
+          } catch {
+            if (change.signal?.aborted) {
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin download was cancelled.",
+                },
+              };
+            }
+          }
+        }
+        const isSameSnapshot = (
+          a: ReturnType<LocalSpaceStore["getLatestSnapshot"]>,
+          b: ReturnType<LocalSpaceStore["getLatestSnapshot"]>,
+        ): boolean =>
+          a === null
+            ? b === null
+            : b !== null &&
+              a.id === b.id &&
+              a.markdown_content === b.markdown_content;
+
+        let fetchedSnapshot: ReturnType<LocalSpaceStore["getLatestSnapshot"]> =
+          null;
+        let committedPin = false;
+        for (let pass = 0; pass < 8; pass += 1) {
+          const currentSnapshot = store.getLatestSnapshot(change.documentId);
+          const currentMediaSlots =
+            currentSnapshot !== null
+              ? projectMarkdownToReaderText(currentSnapshot.markdown_content)
+                  .media
+              : [];
+          if (
+            canFetchOnline &&
+            currentSnapshot !== null &&
+            currentMediaSlots.length > 0 &&
+            !isSameSnapshot(currentSnapshot, fetchedSnapshot)
+          ) {
+            try {
+              const mediaResult = await ensureDocumentMediaCached({
+                apiBaseUrl: change.apiBaseUrl ?? "",
+                authToken: change.authToken ?? "",
+                sessionUserId: change.sessionUserId,
+                spaceId,
+                documentId: change.documentId,
+                mediaSlots: currentMediaSlots,
+                getStore: () => store,
+                fileBackend: change.fileBackend,
+                ...(change.fetchFn !== undefined
+                  ? { fetchFn: change.fetchFn }
+                  : {}),
+                ...(change.getCurrentSessionUserId !== undefined
+                  ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
+                  : {}),
+                ...(change.signal !== undefined
+                  ? { signal: change.signal }
+                  : {}),
+                ...(change.nowIso !== undefined
+                  ? { nowIso: change.nowIso }
+                  : {}),
+              });
+              if (mediaResult.kind === "cancelled") {
+                return {
+                  ok: false,
+                  error: {
+                    kind: "Conflict",
+                    reason: "Pin media download was cancelled.",
+                  },
+                };
+              }
+            } catch {
+              if (change.signal?.aborted) {
+                return {
+                  ok: false,
+                  error: {
+                    kind: "Conflict",
+                    reason: "Pin media download was cancelled.",
+                  },
+                };
+              }
+            }
+            fetchedSnapshot = currentSnapshot;
+          }
+          const migrated = await migratePinnedDocumentMedia({
+            documentId: change.documentId,
+            sessionUserId: change.sessionUserId,
+            spaceId,
+            getStore: () => store,
+            fileBackend: change.fileBackend,
+            ...(change.signal !== undefined ? { signal: change.signal } : {}),
+            ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+          });
+          switch (migrated.kind) {
+            case "ok":
+              break;
+            case "storage_error":
+              return {
+                ok: false,
+                error: { kind: "StorageError", reason: migrated.reason },
+              };
+            case "cancelled":
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin migration was cancelled.",
+                },
+              };
+            default: {
+              const unhandled: never = migrated;
+              return unhandled;
+            }
+          }
+          const postMigrateSnapshot = store.getLatestSnapshot(
+            change.documentId,
+          );
+          if (
+            canFetchOnline &&
+            pass < 7 &&
+            !isSameSnapshot(postMigrateSnapshot, currentSnapshot)
+          ) {
+            continue;
+          }
+          if (
+            store.pinDocumentOfflineIfMediaDurable(
+              change.documentId,
+              spaceId,
+              change.nowIso,
+            )
+          ) {
+            const postCommitSnapshot = store.getLatestSnapshot(
+              change.documentId,
+            );
+            if (
+              canFetchOnline &&
+              pass < 7 &&
+              !isSameSnapshot(postCommitSnapshot, currentSnapshot)
+            ) {
+              continue;
+            }
+            committedPin = true;
+            break;
+          }
+          if (store.getDocumentById(change.documentId) === null) {
+            return {
+              ok: false,
+              error: {
+                kind: "Conflict",
+                reason: "Document is no longer available in this Space.",
+              },
+            };
+          }
+        }
+        if (!committedPin) {
+          return {
+            ok: false,
+            error: {
+              kind: "Conflict",
+              reason: "Concurrent media updates prevented durable pin commit.",
+            },
+          };
+        }
+        const finalSnapshot = store.getLatestSnapshot(change.documentId);
+        const finalMediaSlots =
+          finalSnapshot !== null
+            ? projectMarkdownToReaderText(finalSnapshot.markdown_content).media
+            : [];
+        const uniqueSlotMediaIds: string[] = [];
+        const seenSlotMediaIds = new Set<string>();
+        for (const slot of finalMediaSlots) {
+          const id = slot.mediaId.toLowerCase();
+          if (seenSlotMediaIds.has(id)) continue;
+          seenSlotMediaIds.add(id);
+          uniqueSlotMediaIds.push(id);
+        }
+        const verifiedMediaRows = new Map<
+          string,
+          {
+            readonly localPath: string;
+            readonly revision: number;
+            readonly mimeType: string;
+            readonly byteSize: number;
+          }
+        >();
+        const maxVerifyPasses = Math.max(6, uniqueSlotMediaIds.length + 2);
+        for (
+          let verifyPass = 0;
+          finalSnapshot !== null && verifyPass < maxVerifyPasses;
+          verifyPass += 1
+        ) {
+          const liveSnapshot = store.getLatestSnapshot(change.documentId);
+          if (
+            !isSameSnapshot(liveSnapshot, finalSnapshot) ||
+            !store.isDocumentPinnedOffline(change.documentId)
+          ) {
+            break;
+          }
+          if (uniqueSlotMediaIds.length === 0) {
+            break;
+          }
+          const liveMediaById = new Map(
+            store
+              .listDocumentMedia(change.documentId)
+              .map((row) => [row.media_id.toLowerCase(), row] as const),
+          );
+          const toVerify: {
+            readonly id: string;
+            readonly localPath: string;
+            readonly mimeType: string;
+            readonly byteSize: number;
+            readonly revision: number;
+          }[] = [];
+          let missingOrInvalidRow = false;
+          for (const id of uniqueSlotMediaIds) {
+            const liveRow = liveMediaById.get(id);
+            if (
+              liveRow === undefined ||
+              liveRow.evicted_at !== null ||
+              liveRow.local_path === null ||
+              liveRow.storage_root !== "document"
+            ) {
+              verifiedMediaRows.delete(id);
+              missingOrInvalidRow = true;
+              break;
+            }
+            const prior = verifiedMediaRows.get(id);
+            if (
+              prior === undefined ||
+              prior.localPath !== liveRow.local_path ||
+              prior.revision !== liveRow.revision ||
+              prior.mimeType !== liveRow.mime_type ||
+              prior.byteSize !== liveRow.byte_size
+            ) {
+              toVerify.push({
+                id,
+                localPath: liveRow.local_path,
+                mimeType: liveRow.mime_type,
+                byteSize: liveRow.byte_size,
+                revision: liveRow.revision,
+              });
+            }
+          }
+          if (missingOrInvalidRow || toVerify.length === 0) {
+            break;
+          }
+          let allFilesValid = true;
+          let recheckNextPass = false;
+          for (const entry of toVerify) {
+            const ok = await isVerifiedLocalMediaFile({
+              fileBackend: change.fileBackend,
+              localPath: entry.localPath,
+              mimeType: entry.mimeType,
+              byteSize: entry.byteSize,
+            });
+            if (!ok) {
+              verifiedMediaRows.delete(entry.id);
+              const currentRow = store
+                .listDocumentMedia(change.documentId)
+                .find((row) => row.media_id.toLowerCase() === entry.id);
+              if (
+                currentRow !== undefined &&
+                currentRow.evicted_at === null &&
+                currentRow.local_path !== null &&
+                currentRow.storage_root === "document" &&
+                (currentRow.local_path !== entry.localPath ||
+                  currentRow.revision !== entry.revision ||
+                  currentRow.mime_type !== entry.mimeType ||
+                  currentRow.byte_size !== entry.byteSize)
+              ) {
+                recheckNextPass = true;
+                continue;
+              }
+              allFilesValid = false;
+              break;
+            }
+            verifiedMediaRows.set(entry.id, {
+              localPath: entry.localPath,
+              revision: entry.revision,
+              mimeType: entry.mimeType,
+              byteSize: entry.byteSize,
+            });
+          }
+          if (!allFilesValid) {
+            break;
+          }
+          if (recheckNextPass) {
+            continue;
+          }
+        }
+        notifyMobileSpaceViewChange();
+        const summary = store.readSnapshot(() => {
+          const pinnedDocumentIds = store.listPinnedOfflineDocumentIds(spaceId);
+          const cacheBreakdown = store.getCacheBreakdown(spaceId);
+          let snapshotOfflineReady = false;
+          if (
+            finalSnapshot !== null &&
+            store.getActiveSpaceId() === spaceId &&
+            pinnedDocumentIds.includes(change.documentId) &&
+            store.getDocumentById(change.documentId) !== null
+          ) {
+            const liveSnapshot = store.getLatestSnapshot(change.documentId);
+            if (isSameSnapshot(liveSnapshot, finalSnapshot)) {
+              if (uniqueSlotMediaIds.length === 0) {
+                snapshotOfflineReady = true;
+              } else {
+                const liveMediaById = new Map(
+                  store
+                    .listDocumentMedia(change.documentId)
+                    .map((row) => [row.media_id.toLowerCase(), row] as const),
+                );
+                snapshotOfflineReady = uniqueSlotMediaIds.every((id) => {
+                  const liveRow = liveMediaById.get(id);
+                  const verified = verifiedMediaRows.get(id);
+                  return (
+                    liveRow !== undefined &&
+                    verified !== undefined &&
+                    liveRow.evicted_at === null &&
+                    liveRow.local_path === verified.localPath &&
+                    liveRow.revision === verified.revision &&
+                    liveRow.mime_type === verified.mimeType &&
+                    liveRow.byte_size === verified.byteSize &&
+                    liveRow.storage_root === "document"
+                  );
+                });
+              }
+            }
+          }
+          return {
+            pinnedDocumentIds,
+            cacheBreakdown,
+            offlineReady: snapshotOfflineReady,
+          };
+        });
+        return {
+          ok: true,
+          value: {
+            spaceId,
+            searchPage: null,
+            pinnedDocumentIds: summary.pinnedDocumentIds,
+            cacheBreakdown: summary.cacheBreakdown,
+            offlineReady: summary.offlineReady,
+          },
+        };
+      } finally {
+        releasePinIntent();
+      }
+    }
+    case "unpin_offline": {
+      const store = change.getStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: change.sessionUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        return {
+          ok: false,
+          error: { kind: "Conflict", reason: "Active Space is not verified." },
+        };
+      }
+      store.unpinDocumentOffline(change.documentId, change.nowIso);
+      await drainPendingMediaDeletes(store, change.fileBackend);
+      notifyMobileSpaceViewChange();
+      const summary = store.readSnapshot(() => ({
+        pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+        cacheBreakdown: store.getCacheBreakdown(spaceId),
+      }));
+      return {
+        ok: true,
+        value: {
+          spaceId,
+          searchPage: null,
+          pinnedDocumentIds: summary.pinnedDocumentIds,
+          cacheBreakdown: summary.cacheBreakdown,
+        },
+      };
+    }
+    case "clear_unpinned_cache": {
+      const store = change.getStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: change.sessionUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        return {
+          ok: false,
+          error: { kind: "Conflict", reason: "Active Space is not verified." },
+        };
+      }
+      const report = store.evictSnapshotsToCap({ maxBytes: 1 });
+      store.evictSnapshotsToCap();
+      await drainPendingMediaDeletes(store, change.fileBackend);
+      notifyMobileSpaceViewChange();
+      const summary = store.readSnapshot(() => ({
+        pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+        cacheBreakdown: store.getCacheBreakdown(spaceId),
+      }));
+      return {
+        ok: true,
+        value: {
+          spaceId,
+          searchPage: null,
+          pinnedDocumentIds: summary.pinnedDocumentIds,
+          cacheBreakdown: summary.cacheBreakdown,
+          evictedCount: report.evictedDocumentIds.length,
+        },
+      };
+    }
+    case "wipe_local": {
+      try {
+        await performMobileLocalWipe(change.wipeParams);
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "StorageError",
+            reason:
+              error instanceof Error
+                ? error.message
+                : "Failed to wipe local storage.",
+          },
+        };
+      }
+      notifyMobileSpaceViewChange();
+      return {
+        ok: true,
+        value: {
+          spaceId: null,
+          searchPage: null,
+          pinnedDocumentIds: [],
+          cacheBreakdown: null,
+        },
+      };
+    }
+    case "sync_push": {
+      try {
+        const outcome = await change.run();
+        if (!outcome.ok) {
+          switch (outcome.reason) {
+            case "pending_space_switch_confirmation":
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Space switch requires confirmation.",
+                },
+              };
+            case "signed_out":
+            case "cancelled":
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: `Sync ended: ${outcome.reason}.`,
+                },
+              };
+            default: {
+              const unhandled: never = outcome;
+              return unhandled;
+            }
+          }
+        }
+        const view = withAuthorizedMobileSpaceSnapshot(
+          {
+            sessionUserId: change.sessionUserId,
+            getStore: change.getStore,
+          },
+          () => ({
+            spaceId: null,
+            searchPage: null,
+            pinnedDocumentIds: [],
+            cacheBreakdown: null,
+          }),
+          (store, spaceId) => ({
+            spaceId,
+            searchPage: null,
+            pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+            cacheBreakdown: store.getCacheBreakdown(spaceId),
+          }),
+        );
+        return {
+          ok: true,
+          value: view,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "TransportError",
+            reason:
+              error instanceof Error ? error.message : "Sync request failed.",
+          },
+        };
+      }
+    }
+    default: {
+      const unhandled: never = change;
+      return unhandled;
+    }
+  }
 }

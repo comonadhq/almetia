@@ -16,15 +16,29 @@ import {
   LOCAL_SQLITE_TABLES_DDL,
   type LocalDocumentMediaRow,
   LocalDocumentMediaRowSchema,
+  type LocalPendingMediaDeleteRow,
+  LocalPendingMediaDeleteRowSchema,
+  type MediaStorageRoot,
   type OutboxStatus,
   OutboxStatusSchema,
   type SyncCursor,
   type SyncDeltaPayload,
   SyncDeltaPayloadSchema,
   SyncSnapshotSchema,
+  type UpdateDocumentMediaPathInput,
+  UpdateDocumentMediaPathInputSchema,
   UpsertDocumentMediaCacheInputSchema,
 } from "./schema";
+import {
+  buildSafeLocalSearchSnippet,
+  type LocalLibrarySearchHit,
+  type LocalLibrarySearchParams,
+  matchLocalSearchTexts,
+  refreshSearchIndexInTx,
+  searchLocalLibrary,
+} from "./search-index";
 
+export * from "./search-index";
 export type { DocumentDownloadState, SyncCursor };
 
 export const DEFAULT_SNAPSHOT_CACHE_CAP_BYTES = 500 * 1024 * 1024;
@@ -47,6 +61,15 @@ export interface SnapshotCacheStats {
   readonly evictedCount: number;
   readonly autoCachePaused: boolean;
   readonly pinnedDocumentId: string | null;
+}
+
+export interface CacheBreakdown {
+  readonly totalBytes: number;
+  readonly pinnedBytes: number;
+  readonly unpinnedBytes: number;
+  readonly pinnedCount: number;
+  readonly autoCachePaused: boolean;
+  readonly capBytes: number;
 }
 
 export interface SnapshotEvictionReport {
@@ -337,6 +360,68 @@ const TableInfoRowSchema = z.object({
   notnull: z.number().optional(),
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
+const IdRowSchema = z.object({ id: z.string() });
+const HighlightRevisionStateRowSchema = z.object({
+  space_id: z.string(),
+  sync_xid: z.number(),
+  sync_seq: z.number(),
+  deleted_at: z.string().nullable(),
+  updated_at: z.string(),
+});
+const HighlightUpdatedAtRowSchema = LocalHighlightRowSchema.extend({
+  updated_at: z.string(),
+});
+const CanonicalProjectItemRowSchema = z.object({
+  deleted_at: z.string().nullable(),
+  updated_at: z.string(),
+});
+const UpdatedAtRowSchema = z.object({
+  updated_at: z.string(),
+});
+const ACTIVE_MEDIA_SWEEP_META_KEY = "active_media_sweep_lock";
+const MEDIA_SWEEP_LOCK_HEARTBEAT_MS = 5_000;
+const MEDIA_SWEEP_LOCK_TTL_MS = 30_000;
+const LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID = `sweep-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const activeMediaSweepIdsInProcess = new Set<string>();
+let mediaSweepLockSeq = 0;
+
+const ActiveMediaSweepMetaSchema = z.object({
+  sweepId: z.string().min(1),
+  ownerInstanceId: z.string().min(1),
+  ownerPid: z.number().int().positive().nullable(),
+  hasNativeSweepLock: z.boolean(),
+  updatedAt: z.string().min(1),
+});
+
+function isProcessPidAliveSync(pid: number): boolean | null {
+  if (typeof process === "undefined" || typeof process.kill !== "function") {
+    return null;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null) {
+      const code = Reflect.get(error, "code");
+      if (code === "ESRCH") {
+        return false;
+      }
+      if (code === "EPERM") {
+        return true;
+      }
+    }
+    return null;
+  }
+}
+
+function unrefSweepTimerIfSupported(handle: unknown): void {
+  if (typeof handle === "object" && handle !== null) {
+    const unref = Reflect.get(handle, "unref");
+    if (typeof unref === "function") {
+      unref.call(handle);
+    }
+  }
+}
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
 const ReviewOutboxPayloadSchema = z.union([
   z.object({ cardId: z.string().min(1) }),
@@ -662,6 +747,55 @@ function hasPulledReviewedRevision(params: {
   );
 }
 
+export interface UpsertStandaloneHighlightParams {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly provenance: string | null;
+  readonly attributedTo: string | null;
+  readonly attributedWork: string | null;
+  readonly attributedUrl: string | null;
+  readonly attributedLocator: string | null;
+  readonly convertedFromDocumentId: string | null;
+  readonly contentHash: string;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+  readonly projectId?: string | null | undefined;
+  readonly projectAttachedAt?: string | undefined;
+  readonly projectAllowAfterTombstone?: boolean | undefined;
+  readonly requireActiveSpaceMatch?: boolean | undefined;
+}
+
+interface ProvisionalProjectAttachment {
+  readonly projectId: string;
+  readonly attachedAt: string;
+  readonly allowAfterTombstone: boolean;
+}
+
+interface PendingStandaloneHighlightEntry extends UpsertStandaloneHighlightParams {
+  readonly provisionalProjects: ReadonlyMap<
+    string,
+    ProvisionalProjectAttachment
+  >;
+}
+
+const PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX = "provisional:highlight:";
+
+function normalizeComparableIso(iso: string): string {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : iso;
+}
+
+function provisionalHighlightProjectItemId(
+  projectId: string,
+  highlightId: string,
+): string {
+  return `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}${projectId}:${highlightId}`;
+}
+
 export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly outboxId: string;
   readonly spaceId: string;
@@ -712,6 +846,93 @@ export interface AcknowledgeBulkPauseEnrolmentsOutboxItemParams {
   readonly updatedAt: string;
 }
 
+export type LocalHighlightDocumentPresence =
+  "live" | "deleted" | "detached" | "unknown";
+
+const LocalHighlightPresenceRowSchema = z.object({
+  document_id: z.string().nullable(),
+  deleted_at: z.string().nullable(),
+});
+
+export type MediaPathDeleteGuardState =
+  | { readonly kind: "live" }
+  | { readonly kind: "pending"; readonly entrySeq: number }
+  | { readonly kind: "untracked" };
+
+export type MediaDeleteAcknowledgement =
+  | string
+  | {
+      readonly localPath: string;
+      readonly expectedEntrySeq?: number | undefined;
+      readonly onlyIfLive?: boolean | undefined;
+    };
+
+export interface AcquireMediaWriteLeaseInput {
+  readonly leaseId: string;
+  readonly localPath: string;
+  readonly ownerPid?: number | null | undefined;
+  readonly ownerInstanceId?: string | undefined;
+  readonly nowIso?: string | undefined;
+  readonly trackLiveness?: boolean | undefined;
+}
+
+export interface ActiveMediaWriteLeaseCheckOptions {
+  readonly currentOwnerInstanceId?: string | undefined;
+  readonly liveLocalLeaseIds?: ReadonlySet<string> | undefined;
+  readonly excludeLeaseIds?: ReadonlySet<string> | undefined;
+  readonly isPidAlive?: ((pid: number) => boolean) | undefined;
+  readonly nowIso?: string | undefined;
+  readonly unknownPidTtlMs?: number | undefined;
+}
+
+export interface LocalMediaSweepSnapshot {
+  readonly activeSpaceId: string | null;
+  readonly allLiveMediaPaths: readonly string[];
+  readonly pendingMediaDeletes: readonly string[];
+  readonly pendingMediaDeleteEntries: readonly LocalPendingMediaDeleteRow[];
+  readonly activeMediaWriteLeasePaths: readonly string[];
+}
+
+export interface MediaWriteLockOptions {
+  readonly waitForLock?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface LocalMediaWriteLockTx {
+  readonly getActiveSpaceId: () => string | null;
+  readonly getVerifiedUserId: () => string | null;
+  readonly getMediaPathDeleteGuardState: (
+    localPath: string,
+  ) => MediaPathDeleteGuardState;
+  readonly getMediaPathCommitSeq: (localPath: string) => number;
+  readonly hasActiveMediaWriteLease: (
+    localPath: string,
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => Promise<boolean>;
+  readonly listActiveMediaWriteLeasePaths: (
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => Promise<readonly string[]>;
+  readonly listAllLiveMediaPaths: () => readonly string[];
+  readonly listPendingMediaDeletes: () => readonly string[];
+  readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
+  readonly listLiveMediaInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
+  readonly listMediaRowsWithLiveSnapshotInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
+  readonly acknowledgeMediaDeletes: (
+    paths: readonly MediaDeleteAcknowledgement[],
+  ) => void;
+  readonly resolveCachedSpace: () => CachedSpaceState;
+  readonly setActiveSpaceId: (spaceId: string) => void;
+  readonly clearVerifiedUserId: () => void;
+  readonly wipe: () => void;
+  readonly closeAfterCommit: () => void;
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -733,6 +954,36 @@ export interface LocalSpaceStore {
     documentId: string,
   ) => DocumentDownloadState;
   readonly setPinnedDocumentId: (documentId: string | null) => void;
+  readonly pinDocumentOffline: (
+    documentId: string,
+    spaceId: string,
+    nowIso?: string,
+  ) => void;
+  readonly pinDocumentOfflineIfMediaDurable: (
+    documentId: string,
+    spaceId: string,
+    nowIso?: string,
+  ) => boolean;
+  readonly unpinDocumentOffline: (
+    documentId: string,
+    nowIso?: string,
+  ) => SnapshotEvictionReport;
+  readonly isDocumentPinnedOffline: (documentId: string) => boolean;
+  readonly listPinnedOfflineDocumentIds: (
+    spaceId?: string,
+  ) => readonly string[];
+  readonly getCacheBreakdown: (spaceId?: string) => CacheBreakdown;
+  readonly updateDocumentMediaPath: (
+    input: UpdateDocumentMediaPathInput,
+    options?: {
+      readonly releaseLeaseId?: string | null | undefined;
+      readonly onQueuedPendingDelete?: (entry: {
+        readonly localPath: string;
+        readonly entrySeq: number;
+      }) => void;
+    },
+  ) => boolean;
+  readonly listAllLiveMediaPaths: () => readonly string[];
   readonly getSnapshotCacheStats: () => SnapshotCacheStats;
   readonly touchDocumentSnapshot: (documentId: string, nowIso?: string) => void;
   readonly evictSnapshotsToCap: (options?: {
@@ -752,23 +1003,90 @@ export interface LocalSpaceStore {
     options?: {
       readonly nowIso?: string | undefined;
       readonly pinDocument?: boolean | undefined;
+      readonly expectedRevision?: number | undefined;
+      readonly onlyIfEvicted?: boolean | undefined;
+      readonly allowReplaceLiveRevision?: number | undefined;
+      readonly releaseLeaseId?: string | null | undefined;
+      readonly onApplied?: (appliedRevision: number) => void;
     },
   ) => SnapshotEvictionReport;
   readonly listDocumentMedia: (
     documentId: string,
   ) => readonly LocalDocumentMediaRow[];
   readonly getCachedMediaPathById: (mediaId: string) => string | null;
+  readonly listLiveMediaInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
+  readonly listMediaRowsWithLiveSnapshotInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
   readonly hasLiveMediaPathReference: (localPath: string) => boolean;
   readonly markDocumentMediaMissingOnDisk: (
     documentId: string,
-    mediaIds: readonly string[],
+    mediaIds: readonly (
+      | string
+      | {
+          readonly mediaId: string;
+          readonly expectedLocalPath?: string | undefined;
+          readonly expectedRevision?: number | undefined;
+        }
+    )[],
+    nowIso?: string | undefined,
+  ) => readonly {
+    readonly localPath: string;
+    readonly entrySeq: number;
+  }[];
+  readonly listPendingMediaDeletes: () => readonly string[];
+  readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
+  readonly getPendingMediaDeleteEntrySeq: (localPath: string) => number | null;
+  readonly getMediaPathDeleteGuardState: (
+    localPath: string,
+  ) => MediaPathDeleteGuardState;
+  readonly getMediaPathCommitSeq: (localPath: string) => number;
+  readonly acquireMediaWriteLease: (input: AcquireMediaWriteLeaseInput) => void;
+  readonly touchMediaWriteLease: (
+    leaseId: string,
     nowIso?: string | undefined,
   ) => void;
-  readonly listPendingMediaDeletes: () => readonly string[];
-  readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
+  readonly releaseMediaWriteLease: (leaseId: string) => void;
+  readonly hasActiveMediaWriteLease: (
+    localPath: string,
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => Promise<boolean>;
+  readonly listActiveMediaWriteLeasePaths: (
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => Promise<readonly string[]>;
+  readonly listPendingMediaDeletesForMedia: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalPendingMediaDeleteRow[];
+  readonly acknowledgeMediaDeletes: (
+    paths: readonly MediaDeleteAcknowledgement[],
+  ) => void;
+  readonly withMediaWriteLock: <T>(
+    fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+    options?: MediaWriteLockOptions,
+  ) => Promise<T>;
+  readonly withMediaSweepLock: <T>(
+    fn: (snapshot: LocalMediaSweepSnapshot) => Promise<T> | T,
+    options?: {
+      readonly leaseCheckOptions?:
+        ActiveMediaWriteLeaseCheckOptions | undefined;
+      readonly waitForLock?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ) => Promise<T>;
+  readonly readSnapshot: <T>(fn: () => T) => T;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
+  readonly getHighlightDocumentPresence: (
+    highlightId: string,
+    documentId: string,
+    spaceId?: string,
+  ) => LocalHighlightDocumentPresence;
   readonly listDueRecallCards: (
     nowIso?: string,
     limit?: number,
@@ -782,6 +1100,7 @@ export interface LocalSpaceStore {
     input: EnqueueNoteDraftInput,
   ) => EnqueuedNoteDraft;
   readonly listProjects: () => readonly LocalProjectRow[];
+  readonly listDeletedProjectIds: (spaceId?: string) => readonly string[];
   readonly resolveCreatedProjectId: (
     spaceId: string,
     draftId: string,
@@ -789,6 +1108,14 @@ export interface LocalSpaceStore {
   readonly listProjectItems: (
     projectId?: string,
   ) => readonly LocalProjectItemRow[];
+  readonly searchLocalLibrary: (
+    params: LocalLibrarySearchParams,
+  ) => readonly LocalLibrarySearchHit[];
+  readonly matchLocalSearchTexts: (
+    query: string,
+    candidates: readonly string[],
+  ) => ReadonlySet<number>;
+  readonly rebuildSearchIndex: () => void;
   readonly searchLocalSpace: (
     query: string,
     limit?: number,
@@ -850,6 +1177,9 @@ export interface LocalSpaceStore {
   readonly acknowledgeCreatedHighlightOutboxItem: (
     params: AcknowledgeCreatedHighlightOutboxItemParams,
   ) => void;
+  readonly upsertStandaloneHighlight: (
+    params: UpsertStandaloneHighlightParams,
+  ) => boolean;
   readonly acknowledgeCreatedProjectOutboxItem: (
     params: AcknowledgeCreatedProjectOutboxItemParams,
   ) => void;
@@ -872,6 +1202,8 @@ export interface LocalSpaceStore {
   readonly countPendingOutbox: (spaceId?: string) => number;
   readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
+  readonly isClosed?: () => boolean;
+  readonly onClose?: (listener: () => void) => () => void;
   readonly close: () => void;
 }
 
@@ -949,15 +1281,630 @@ const HIGHLIGHTS_B06_COLUMNS = [
 ] as const;
 
 export function createLocalSpaceStore(
-  driver: SqliteDriver,
+  rawDriver: SqliteDriver,
   options?: LocalSpaceStoreOptions,
 ): LocalSpaceStore {
+  let exclusiveAsyncWriteActive = false;
+  let mediaSweepLockActive = false;
+  let internalTxAccessDepth = 0;
+  let syncWriteTxDepth = 0;
+  let readSnapshotDepth = 0;
+  let nestedTxSeq = 0;
+  let mediaWriteLockTail: Promise<void> = Promise.resolve();
+
+  function assertNotLockedForExternalWrite(): void {
+    if (exclusiveAsyncWriteActive && internalTxAccessDepth === 0) {
+      throw new Error(
+        "SQLITE_BUSY: database is locked by an active media write lock",
+      );
+    }
+  }
+
+  function readActiveMediaSweepMetaInTx(): z.infer<
+    typeof ActiveMediaSweepMetaSchema
+  > | null {
+    const rows = rawDriver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [ACTIVE_MEDIA_SWEEP_META_KEY],
+    );
+    const first = rows[0];
+    if (first === undefined) {
+      return null;
+    }
+    try {
+      const rawValue = MetaRowSchema.parse(first).value;
+      const parsed = ActiveMediaSweepMetaSchema.safeParse(JSON.parse(rawValue));
+      if (parsed.success) {
+        return parsed.data;
+      }
+    } catch {}
+    rawDriver.run("delete from sync_meta where key = ?", [
+      ACTIVE_MEDIA_SWEEP_META_KEY,
+    ]);
+    return null;
+  }
+
+  function assertNoExternalMediaSweepMetaInTx(options?: {
+    readonly ignoreSweepId?: string | undefined;
+    readonly nativeLockHeldByCaller?: boolean | undefined;
+  }): void {
+    const meta = readActiveMediaSweepMetaInTx();
+    if (meta === null) {
+      return;
+    }
+    if (
+      options?.ignoreSweepId !== undefined &&
+      meta.sweepId === options.ignoreSweepId
+    ) {
+      return;
+    }
+    if (
+      meta.ownerInstanceId === LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID &&
+      !activeMediaSweepIdsInProcess.has(meta.sweepId)
+    ) {
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    if (meta.hasNativeSweepLock && rawDriver.mediaSweepLock !== undefined) {
+      if (options?.nativeLockHeldByCaller !== true) {
+        rawDriver.mediaSweepLock.assertNotHeld();
+      }
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    if (
+      meta.ownerPid !== null &&
+      isProcessPidAliveSync(meta.ownerPid) === false
+    ) {
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    const updatedAtMs = Date.parse(meta.updatedAt);
+    if (
+      !Number.isFinite(updatedAtMs) ||
+      Date.now() - updatedAtMs > MEDIA_SWEEP_LOCK_TTL_MS
+    ) {
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    throw new Error(
+      "SQLITE_BUSY: database is locked by an active media sweep lock",
+    );
+  }
+
+  function assertNotMediaSweepLocked(options?: {
+    readonly skipMetaRead?: boolean | undefined;
+  }): void {
+    if (internalTxAccessDepth > 0) {
+      return;
+    }
+    if (mediaSweepLockActive) {
+      throw new Error(
+        "SQLITE_BUSY: database is locked by an active media sweep lock",
+      );
+    }
+    rawDriver.mediaSweepLock?.assertNotHeld();
+    if (options?.skipMetaRead !== true) {
+      assertNoExternalMediaSweepMetaInTx();
+    }
+  }
+
+  function isTransientBusyError(error: unknown): boolean {
+    if (!(error instanceof Error)) {
+      return false;
+    }
+    const code = Reflect.get(error, "code");
+    if (typeof code === "string" && /SQLITE_BUSY/i.test(code)) {
+      return true;
+    }
+    return /SQLITE_BUSY|database is locked/i.test(error.message);
+  }
+
+  async function runShortMainDbTransactionWithRetry<T>(
+    fn: () => T,
+  ): Promise<T> {
+    const maxAttempts = 25;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        internalTxAccessDepth += 1;
+        try {
+          return driver.transaction(fn);
+        } finally {
+          internalTxAccessDepth -= 1;
+        }
+      } catch (error) {
+        if (attempt + 1 >= maxAttempts || !isTransientBusyError(error)) {
+          throw error;
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, 2);
+        });
+      }
+    }
+    throw new Error("SQLITE_BUSY: database remained busy");
+  }
+
+  const driver: SqliteDriver = {
+    exec(sqlText) {
+      assertNotLockedForExternalWrite();
+      rawDriver.exec(sqlText);
+    },
+    run(sqlText, params) {
+      assertNotLockedForExternalWrite();
+      rawDriver.run(sqlText, params);
+    },
+    all(sqlText, params) {
+      return rawDriver.all(sqlText, params);
+    },
+    transaction(fn) {
+      assertNotLockedForExternalWrite();
+      if (syncWriteTxDepth > 0 || readSnapshotDepth > 0) {
+        nestedTxSeq += 1;
+        const savepoint = `almetia_nested_tx_${nestedTxSeq}`;
+        rawDriver.exec(`SAVEPOINT ${savepoint}`);
+        syncWriteTxDepth += 1;
+        try {
+          const result = fn();
+          rawDriver.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          return result;
+        } catch (error) {
+          try {
+            rawDriver.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+            rawDriver.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          } catch {}
+          throw error;
+        } finally {
+          syncWriteTxDepth -= 1;
+        }
+      }
+      syncWriteTxDepth += 1;
+      try {
+        return rawDriver.transaction(fn);
+      } finally {
+        syncWriteTxDepth -= 1;
+      }
+    },
+    close() {
+      rawDriver.close();
+    },
+  };
+
+  function readSnapshot<T>(fn: () => T): T {
+    if (
+      readSnapshotDepth > 0 ||
+      syncWriteTxDepth > 0 ||
+      exclusiveAsyncWriteActive
+    ) {
+      return fn();
+    }
+    flushPendingStandaloneHighlights();
+    rawDriver.exec("BEGIN");
+    readSnapshotDepth += 1;
+    try {
+      const result = fn();
+      rawDriver.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        rawDriver.exec("ROLLBACK");
+      } catch {}
+      throw error;
+    } finally {
+      readSnapshotDepth -= 1;
+    }
+  }
+
   const inFlightOutboxCounts = new Map<string, number>();
+  const pendingStandaloneHighlights = new Map<
+    string,
+    PendingStandaloneHighlightEntry
+  >();
+  let pendingStandaloneFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let storeClosed = false;
+  const closeListeners = new Set<() => void>();
   const snapshotCacheCapBytes = Math.max(
     1,
     options?.snapshotCacheCapBytes ?? DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
   );
   let pinnedDocumentId: string | null = null;
+
+  function clearPendingStandaloneFlushTimer(): void {
+    if (pendingStandaloneFlushTimer !== null) {
+      clearTimeout(pendingStandaloneFlushTimer);
+      pendingStandaloneFlushTimer = null;
+    }
+  }
+
+  function prunePendingStandaloneHighlightsForSpace(spaceId: string): void {
+    for (const [id, entry] of pendingStandaloneHighlights) {
+      if (entry.spaceId !== spaceId) {
+        pendingStandaloneHighlights.delete(id);
+      }
+    }
+    if (pendingStandaloneHighlights.size === 0) {
+      clearPendingStandaloneFlushTimer();
+    }
+  }
+
+  function buildProvisionalProjectAttachment(
+    params: UpsertStandaloneHighlightParams,
+  ): ProvisionalProjectAttachment | null {
+    if (
+      params.projectId === undefined ||
+      params.projectId === null ||
+      params.projectId.trim().length === 0
+    ) {
+      return null;
+    }
+    return {
+      projectId: params.projectId.trim(),
+      attachedAt: normalizeComparableIso(
+        params.projectAttachedAt ?? params.updatedAt,
+      ),
+      allowAfterTombstone: params.projectAllowAfterTombstone !== false,
+    };
+  }
+
+  function mergeProvisionalProjects(
+    existing: ReadonlyMap<string, ProvisionalProjectAttachment> | undefined,
+    next: ProvisionalProjectAttachment | null,
+  ): Map<string, ProvisionalProjectAttachment> {
+    const merged = new Map<string, ProvisionalProjectAttachment>(existing);
+    if (next === null) {
+      return merged;
+    }
+    const prior = merged.get(next.projectId);
+    if (prior === undefined) {
+      merged.set(next.projectId, next);
+      return merged;
+    }
+    if (prior.allowAfterTombstone && !next.allowAfterTombstone) {
+      return merged;
+    }
+    if (!prior.allowAfterTombstone && next.allowAfterTombstone) {
+      merged.set(next.projectId, next);
+      return merged;
+    }
+    merged.set(
+      next.projectId,
+      next.attachedAt >= prior.attachedAt ? next : prior,
+    );
+    return merged;
+  }
+
+  function shouldIncomingHighlightReplacePrior(
+    prior: UpsertStandaloneHighlightParams,
+    next: UpsertStandaloneHighlightParams,
+  ): boolean {
+    if (next.syncXid !== prior.syncXid) {
+      return next.syncXid > prior.syncXid;
+    }
+    if (next.syncSeq !== prior.syncSeq) {
+      return next.syncSeq > prior.syncSeq;
+    }
+    return (
+      normalizeComparableIso(next.updatedAt) >=
+      normalizeComparableIso(prior.updatedAt)
+    );
+  }
+
+  function isProjectEligibleForProvisionalHighlight(
+    spaceId: string,
+    attachment: ProvisionalProjectAttachment,
+    highlightId: string,
+  ): boolean {
+    const [liveProject] = rawDriver.all(
+      "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",
+      [attachment.projectId, spaceId],
+    );
+    if (liveProject === undefined) {
+      return false;
+    }
+    const canonicalRows = rawDriver.all(
+      `select deleted_at, updated_at
+       from project_items
+       where space_id = ?
+         and project_id = ?
+         and highlight_id = ?
+         and id not like ?`,
+      [
+        spaceId,
+        attachment.projectId,
+        highlightId,
+        `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+      ],
+    );
+    const attachedAtIso = normalizeComparableIso(attachment.attachedAt);
+    for (const row of canonicalRows) {
+      const parsed = CanonicalProjectItemRowSchema.parse(row);
+      if (!attachment.allowAfterTombstone) {
+        return false;
+      }
+      if (normalizeComparableIso(parsed.updated_at) >= attachedAtIso) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function upsertStandaloneHighlightInTx(
+    params: PendingStandaloneHighlightEntry,
+  ): boolean {
+    const activeSpaceId = getActiveSpaceId();
+    if (params.requireActiveSpaceMatch === true) {
+      if (activeSpaceId !== params.spaceId) {
+        return false;
+      }
+    } else if (activeSpaceId !== null && activeSpaceId !== params.spaceId) {
+      return false;
+    }
+    let wrote = false;
+    if (isPendingStandaloneHighlightEligible(params)) {
+      driver.run(
+        `insert into highlights (
+           id, space_id, document_id, text, note, color,
+           location_start, provenance, attributed_to, attributed_work,
+           attributed_url, attributed_locator, converted_from_document_id,
+           anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+         ) values (?, ?, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, null, ?, ?, ?, ?, null)
+         on conflict(id) do update set
+           document_id = excluded.document_id,
+           text = excluded.text,
+           note = excluded.note,
+           color = excluded.color,
+           location_start = excluded.location_start,
+           provenance = excluded.provenance,
+           attributed_to = excluded.attributed_to,
+           attributed_work = excluded.attributed_work,
+           attributed_url = excluded.attributed_url,
+           attributed_locator = excluded.attributed_locator,
+           converted_from_document_id = excluded.converted_from_document_id,
+           anchor_json = excluded.anchor_json,
+           content_hash = excluded.content_hash,
+           sync_seq = excluded.sync_seq,
+           sync_xid = excluded.sync_xid,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
+         where highlights.space_id = excluded.space_id
+           and (
+             excluded.sync_xid > highlights.sync_xid
+             or (
+               excluded.sync_xid = highlights.sync_xid
+               and excluded.sync_seq > highlights.sync_seq
+             )
+             or (
+               excluded.sync_xid = highlights.sync_xid
+               and excluded.sync_seq = highlights.sync_seq
+               and highlights.deleted_at is null
+               and (
+                 excluded.sync_xid > 0
+                 or excluded.sync_seq > 0
+                 or excluded.updated_at >= highlights.updated_at
+               )
+             )
+           )`,
+        [
+          params.id,
+          params.spaceId,
+          params.text,
+          params.note,
+          params.color,
+          params.provenance,
+          params.attributedTo,
+          params.attributedWork,
+          params.attributedUrl,
+          params.attributedLocator,
+          params.convertedFromDocumentId,
+          params.contentHash,
+          params.syncSeq,
+          params.syncXid,
+          normalizeComparableIso(params.updatedAt),
+        ],
+      );
+      refreshSearchIndexInTx(driver, { highlightIds: [params.id] });
+      wrote = true;
+    }
+    if (params.provisionalProjects.size > 0) {
+      const [liveHighlight] = driver.all(
+        "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+        [params.id, params.spaceId],
+      );
+      if (liveHighlight !== undefined) {
+        for (const attachment of params.provisionalProjects.values()) {
+          if (
+            !isProjectEligibleForProvisionalHighlight(
+              params.spaceId,
+              attachment,
+              params.id,
+            )
+          ) {
+            continue;
+          }
+          driver.run(
+            `insert into project_items (
+               id, space_id, project_id, document_id, highlight_id, note_id,
+               sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+             on conflict(id) do update set
+               updated_at = excluded.updated_at,
+               deleted_at = null
+             where excluded.updated_at > project_items.updated_at`,
+            [
+              provisionalHighlightProjectItemId(
+                attachment.projectId,
+                params.id,
+              ),
+              params.spaceId,
+              attachment.projectId,
+              params.id,
+              normalizeComparableIso(attachment.attachedAt),
+            ],
+          );
+          wrote = true;
+        }
+      }
+    }
+    return wrote;
+  }
+
+  function isPendingStandaloneHighlightSpaceEligible(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    const activeSpaceId = getActiveSpaceId();
+    if (params.requireActiveSpaceMatch === true) {
+      return activeSpaceId === params.spaceId;
+    }
+    return activeSpaceId === null || activeSpaceId === params.spaceId;
+  }
+
+  function isPendingStandaloneHighlightLiveOrAbsent(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    if (!isPendingStandaloneHighlightSpaceEligible(params)) {
+      return false;
+    }
+    const existingRows = rawDriver.all(
+      "select space_id, sync_xid, sync_seq, deleted_at, updated_at from highlights where id = ? limit 1",
+      [params.id],
+    );
+    const existing = existingRows[0];
+    if (existing === undefined) {
+      return true;
+    }
+    const parsed = HighlightRevisionStateRowSchema.parse(existing);
+    if (parsed.space_id !== params.spaceId) {
+      return false;
+    }
+    if (parsed.deleted_at !== null) {
+      return (
+        params.syncXid > parsed.sync_xid ||
+        (params.syncXid === parsed.sync_xid && params.syncSeq > parsed.sync_seq)
+      );
+    }
+    return true;
+  }
+
+  function isPendingStandaloneHighlightEligible(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    if (!isPendingStandaloneHighlightSpaceEligible(params)) {
+      return false;
+    }
+    const existingRows = rawDriver.all(
+      "select space_id, sync_xid, sync_seq, deleted_at, updated_at from highlights where id = ? limit 1",
+      [params.id],
+    );
+    const existing = existingRows[0];
+    if (existing !== undefined) {
+      const parsed = HighlightRevisionStateRowSchema.parse(existing);
+      if (parsed.space_id !== params.spaceId) {
+        return false;
+      }
+      if (parsed.sync_xid > params.syncXid) {
+        return false;
+      }
+      if (
+        parsed.sync_xid === params.syncXid &&
+        (parsed.sync_seq > params.syncSeq ||
+          (parsed.sync_seq === params.syncSeq && parsed.deleted_at !== null))
+      ) {
+        return false;
+      }
+      if (
+        parsed.sync_xid === 0 &&
+        parsed.sync_seq === 0 &&
+        params.syncXid === 0 &&
+        params.syncSeq === 0 &&
+        normalizeComparableIso(params.updatedAt) <
+          normalizeComparableIso(parsed.updated_at)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function listEligibleProvisionalProjectIdsForEntry(
+    entry: PendingStandaloneHighlightEntry,
+  ): readonly string[] {
+    if (
+      entry.provisionalProjects.size === 0 ||
+      !isPendingStandaloneHighlightLiveOrAbsent(entry)
+    ) {
+      return [];
+    }
+    const eligible: string[] = [];
+    for (const attachment of entry.provisionalProjects.values()) {
+      if (
+        isProjectEligibleForProvisionalHighlight(
+          entry.spaceId,
+          attachment,
+          entry.id,
+        )
+      ) {
+        eligible.push(attachment.projectId);
+      }
+    }
+    return eligible;
+  }
+
+  function schedulePendingStandaloneFlush(): void {
+    if (
+      storeClosed ||
+      pendingStandaloneHighlights.size === 0 ||
+      pendingStandaloneFlushTimer !== null
+    ) {
+      return;
+    }
+    pendingStandaloneFlushTimer = setTimeout(() => {
+      pendingStandaloneFlushTimer = null;
+      flushPendingStandaloneHighlights();
+    }, 10);
+    unrefSweepTimerIfSupported(pendingStandaloneFlushTimer);
+  }
+
+  function flushPendingStandaloneHighlights(): void {
+    if (
+      storeClosed ||
+      pendingStandaloneHighlights.size === 0 ||
+      readSnapshotDepth > 0 ||
+      syncWriteTxDepth > 0 ||
+      exclusiveAsyncWriteActive
+    ) {
+      return;
+    }
+    const batch = [...pendingStandaloneHighlights.entries()];
+    try {
+      driver.transaction(() => {
+        for (const [, entry] of batch) {
+          upsertStandaloneHighlightInTx(entry);
+        }
+      });
+    } catch (error) {
+      if (isTransientBusyError(error)) {
+        schedulePendingStandaloneFlush();
+      }
+      return;
+    }
+    for (const [id, entry] of batch) {
+      if (pendingStandaloneHighlights.get(id) === entry) {
+        pendingStandaloneHighlights.delete(id);
+      }
+    }
+    if (pendingStandaloneHighlights.size === 0) {
+      clearPendingStandaloneFlushTimer();
+    } else {
+      schedulePendingStandaloneFlush();
+    }
+  }
 
   function isOutboxInFlight(id: string): boolean {
     return (inFlightOutboxCounts.get(id) ?? 0) > 0;
@@ -1054,6 +2001,7 @@ export function createLocalSpaceStore(
 
   function initSchema(): void {
     driver.transaction(() => {
+      const hadSearchIndex = tableExists("library_search_fts");
       const hadSyncMetaTable = tableExists("sync_meta");
       const hadCaptureEventsTable = tableExists("capture_events");
       const hadKnowledgeLinksTable = tableExists("knowledge_links");
@@ -1067,6 +2015,41 @@ export function createLocalSpaceStore(
             `alter table ${table} add column sync_xid integer not null default 0`,
           );
         }
+      }
+      const mediaCacheCols = readTableColumns("document_media_cache");
+      if (mediaCacheCols.has("storage_root") === false) {
+        driver.exec(
+          "alter table document_media_cache add column storage_root text not null default 'cache' check(storage_root in ('cache','document'))",
+        );
+      }
+      if (mediaCacheCols.has("revision") === false) {
+        driver.exec(
+          "alter table document_media_cache add column revision integer not null default 0",
+        );
+      }
+      const pendingDeleteCols = readTableColumns("pending_media_deletes");
+      for (const [col, def] of [
+        ["entry_seq", "integer not null default 0"],
+        ["space_id", "text"],
+        ["document_id", "text"],
+        ["media_id", "text"],
+        ["storage_root", "text"],
+        ["mime_type", "text"],
+        ["byte_size", "integer"],
+        ["width", "integer"],
+        ["height", "integer"],
+      ] as const) {
+        if (pendingDeleteCols.has(col) === false) {
+          driver.exec(
+            `alter table pending_media_deletes add column ${col} ${def}`,
+          );
+        }
+      }
+      const mediaLeaseCols = readTableColumns("media_write_leases");
+      if (mediaLeaseCols.has("liveness_socket") === false) {
+        driver.exec(
+          "alter table media_write_leases add column liveness_socket text",
+        );
       }
       const docCols = readTableColumns("documents");
       if (!docCols.has("reading_progress")) {
@@ -1202,7 +2185,21 @@ export function createLocalSpaceStore(
       ) {
         evictSnapshotsToCapInTx();
       }
+      if (
+        (hadSearchIndex === false ||
+          readMetaNumber("library_search_version") !== 1) &&
+        driver.all(
+          "select id from documents union all select id from highlights union all select id from notes limit 1",
+        ).length > 0
+      ) {
+        rebuildSearchIndexInTx();
+      }
     });
+  }
+
+  function rebuildSearchIndexInTx(): void {
+    refreshSearchIndexInTx(driver);
+    writeMeta("library_search_version", "1");
   }
 
   function readMetaNumber(key: string): number {
@@ -1359,6 +2356,7 @@ export function createLocalSpaceStore(
     writeMeta("active_space_id", spaceId);
     if (previousActiveSpaceId !== spaceId) {
       clearVerifiedUserId();
+      prunePendingStandaloneHighlightsForSpace(spaceId);
     }
     assignUnassignedOutboxSpace(spaceId);
     if (previousActiveSpaceId === spaceId && spaceId.length > 0) {
@@ -1729,6 +2727,7 @@ export function createLocalSpaceStore(
               updatedAt,
             ],
           );
+          refreshSearchIndexInTx(driver, { noteIds: [noteId] });
           return 0;
         }
       }
@@ -1777,6 +2776,7 @@ export function createLocalSpaceStore(
           `update documents set ${updates.join(", ")} where id = ?`,
           updateParams,
         );
+        refreshSearchIndexInTx(driver, { documentIds: [localRow.id] });
         break;
       }
       case "project": {
@@ -1851,6 +2851,7 @@ export function createLocalSpaceStore(
           `update highlights set ${updates.join(", ")} where id = ?`,
           updateParams,
         );
+        refreshSearchIndexInTx(driver, { highlightIds: [localRow.id] });
         break;
       }
       case "note": {
@@ -1874,6 +2875,7 @@ export function createLocalSpaceStore(
           `update notes set ${updates.join(", ")} where id = ?`,
           updateParams,
         );
+        refreshSearchIndexInTx(driver, { noteIds: [localRow.id] });
         break;
       }
       default: {
@@ -2139,43 +3141,123 @@ export function createLocalSpaceStore(
     return rows.map((row) => parseAcknowledgedEntityRevisionRow(row));
   }
 
-  function readTotalMediaBytes(): number {
-    const rows = driver.all(
-      `select coalesce(sum(media_bytes), 0) as total_bytes
-       from (
+  const liveMedia = `select m.* from document_media_cache m
+    join documents d on d.id=m.document_id and d.space_id=m.space_id
+    where m.evicted_at is null and m.local_path is not null and d.deleted_at is null
+      and exists (select 1 from document_snapshots s where s.document_id=m.document_id
+        and s.space_id=m.space_id and s.deleted_at is null)`;
+
+  function readTotalMediaBytes(spaceId?: string, pinnedOnly = false): number {
+    const [row] = driver.all(
+      `select coalesce(sum(media_bytes), 0) as total_bytes from (
          select m.local_path, max(m.byte_size) as media_bytes
-         from document_media_cache m
-         inner join documents d on d.id = m.document_id
-         where m.evicted_at is null
-           and m.local_path is not null
-           and d.deleted_at is null
-           and exists (
-             select 1 from document_snapshots ds
-             where ds.document_id = m.document_id and ds.deleted_at is null
-           )
+         from (${liveMedia}) m
+         where (? is null or m.space_id = ?)
          group by m.local_path
+         ${pinnedOnly ? "having max(m.document_id in (select document_id from pinned_offline_documents))" : ""}
        )`,
+      [spaceId ?? null, spaceId ?? null],
     );
-    const first = rows[0];
-    return first === undefined
-      ? 0
-      : TotalBytesRowSchema.parse(first).total_bytes;
+    return TotalBytesRowSchema.parse(row).total_bytes;
+  }
+
+  function hasLiveMediaPathReference(localPath: string): boolean {
+    return (
+      driver.all(`select 1 from (${liveMedia}) where local_path = ? limit 1`, [
+        localPath,
+      ]).length > 0
+    );
   }
 
   const PendingMediaDeleteRowSchema = z.object({
     local_path: z.string(),
   });
 
-  function enqueuePendingMediaDeleteInTx(
+  interface PendingMediaDeleteProvenance {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly mediaId: string;
+    readonly storageRoot: MediaStorageRoot;
+    readonly mimeType: string;
+    readonly byteSize: number;
+    readonly width: number | null;
+    readonly height: number | null;
+  }
+
+  function nextPendingMediaDeleteSeqInTx(): number {
+    const metaRow = driver.all(
+      "select value from sync_meta where key = 'pending_media_delete_seq' limit 1",
+    )[0];
+    const parsedMeta =
+      metaRow !== undefined &&
+      typeof metaRow === "object" &&
+      metaRow !== null &&
+      "value" in metaRow &&
+      typeof metaRow.value === "string"
+        ? Number.parseInt(metaRow.value, 10)
+        : 0;
+    const currentMeta =
+      Number.isFinite(parsedMeta) && parsedMeta > 0 ? parsedMeta : 0;
+    const maxRow = driver.all(
+      "select coalesce(max(entry_seq), 0) as max_seq from pending_media_deletes",
+    )[0];
+    const currentMax =
+      maxRow !== undefined &&
+      typeof maxRow === "object" &&
+      maxRow !== null &&
+      "max_seq" in maxRow &&
+      typeof maxRow.max_seq === "number" &&
+      Number.isFinite(maxRow.max_seq)
+        ? maxRow.max_seq
+        : 0;
+    const nextSeq = Math.max(currentMeta, currentMax) + 1;
+    driver.run(
+      `insert into sync_meta (key, value) values ('pending_media_delete_seq', ?)
+       on conflict(key) do update set value = excluded.value`,
+      [String(nextSeq)],
+    );
+    return nextSeq;
+  }
+
+  function queueUnreferencedMediaInTx(
     localPath: string,
     queuedAt: string,
-  ): void {
+    provenance?: PendingMediaDeleteProvenance,
+  ): number | null {
+    if (hasLiveMediaPathReference(localPath)) return null;
+    const entrySeq = nextPendingMediaDeleteSeqInTx();
     driver.run(
-      `insert into pending_media_deletes (local_path, queued_at)
-       values (?, ?)
-       on conflict(local_path) do update set queued_at = excluded.queued_at`,
-      [localPath, queuedAt],
+      `insert into pending_media_deletes (
+         local_path, queued_at, entry_seq, space_id, document_id, media_id,
+         storage_root, mime_type, byte_size, width, height
+       )
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       on conflict(local_path) do update set
+         queued_at = excluded.queued_at,
+         entry_seq = excluded.entry_seq,
+         space_id = coalesce(excluded.space_id, pending_media_deletes.space_id),
+         document_id = coalesce(excluded.document_id, pending_media_deletes.document_id),
+         media_id = coalesce(excluded.media_id, pending_media_deletes.media_id),
+         storage_root = coalesce(excluded.storage_root, pending_media_deletes.storage_root),
+         mime_type = coalesce(excluded.mime_type, pending_media_deletes.mime_type),
+         byte_size = coalesce(excluded.byte_size, pending_media_deletes.byte_size),
+         width = coalesce(excluded.width, pending_media_deletes.width),
+         height = coalesce(excluded.height, pending_media_deletes.height)`,
+      [
+        localPath,
+        queuedAt,
+        entrySeq,
+        provenance?.spaceId ?? null,
+        provenance?.documentId ?? null,
+        provenance?.mediaId ?? null,
+        provenance?.storageRoot ?? null,
+        provenance?.mimeType ?? null,
+        provenance?.byteSize ?? null,
+        provenance?.width ?? null,
+        provenance?.height ?? null,
+      ],
     );
+    return entrySeq;
   }
 
   function listPendingMediaDeletes(): readonly string[] {
@@ -2183,33 +3265,877 @@ export function createLocalSpaceStore(
       .all(
         `select p.local_path
          from pending_media_deletes p
-         where not exists (
-           select 1
-           from document_media_cache m
-           inner join documents d on d.id = m.document_id
-           where m.local_path = p.local_path
-             and m.evicted_at is null
-             and d.deleted_at is null
-             and exists (
-               select 1 from document_snapshots ds
-               where ds.document_id = m.document_id and ds.deleted_at is null
-             )
-         )
+         where not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
          order by p.queued_at asc, p.local_path asc`,
       )
       .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
   }
 
-  function acknowledgeMediaDeletes(paths: readonly string[]): void {
-    const unique = [...new Set(paths)];
-    if (unique.length === 0) return;
+  function listPendingMediaDeleteEntries(): readonly LocalPendingMediaDeleteRow[] {
+    return driver
+      .all(
+        `select p.local_path, p.queued_at, p.entry_seq, p.space_id, p.document_id, p.media_id,
+                p.storage_root, p.mime_type, p.byte_size, p.width, p.height
+         from pending_media_deletes p
+         where not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
+         order by p.queued_at asc, p.local_path asc`,
+      )
+      .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
+  }
+
+  const PendingMediaDeleteEntrySeqRowSchema = z.object({
+    entry_seq: z.number().int().nonnegative(),
+  });
+
+  const MediaPathDeleteGuardRowSchema = z.object({
+    is_live: z.number().int(),
+    entry_seq: z.number().int().nonnegative().nullable(),
+  });
+
+  const MediaPathCommitSeqRowSchema = z.object({
+    commit_seq: z.number().int().nonnegative(),
+  });
+
+  const MediaWriteLeaseRowSchema = z.object({
+    lease_id: z.string().min(1),
+    local_path: z.string().min(1),
+    owner_pid: z.number().int().nullable(),
+    owner_instance_id: z.string(),
+    acquired_at: z.string(),
+    liveness_socket: z.string().nullable().optional().default(null),
+  });
+
+  const localLeaseSockets = new Map<string, string>();
+  const DEFAULT_UNKNOWN_PID_LEASE_TTL_MS = 5 * 60 * 1000;
+
+  function releaseLocalLeaseSocket(leaseId: string): void {
+    const socketPath = localLeaseSockets.get(leaseId);
+    if (socketPath === undefined) {
+      return;
+    }
+    localLeaseSockets.delete(leaseId);
+    rawDriver.leaseLiveness?.release(socketPath);
+  }
+
+  function defaultIsPidAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return false;
+    }
+    if (typeof process === "undefined" || typeof process.kill !== "function") {
+      return false;
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (
+        typeof error === "object" &&
+        error !== null &&
+        Reflect.get(error, "code") === "EPERM"
+      );
+    }
+  }
+
+  async function isMediaWriteLeaseRowAlive(
+    row: z.infer<typeof MediaWriteLeaseRowSchema>,
+    checkOptions?: ActiveMediaWriteLeaseCheckOptions,
+  ): Promise<boolean> {
+    if (row.liveness_socket !== null && rawDriver.leaseLiveness !== undefined) {
+      return await rawDriver.leaseLiveness.isAlive(row.liveness_socket);
+    }
+    if (
+      checkOptions?.currentOwnerInstanceId !== undefined &&
+      row.owner_instance_id === checkOptions.currentOwnerInstanceId
+    ) {
+      if (checkOptions.liveLocalLeaseIds !== undefined) {
+        return checkOptions.liveLocalLeaseIds.has(row.lease_id);
+      }
+      return true;
+    }
+    if (row.owner_pid !== null) {
+      if (
+        checkOptions?.isPidAlive !== undefined ||
+        (typeof process !== "undefined" && typeof process.kill === "function")
+      ) {
+        const checkPid = checkOptions?.isPidAlive ?? defaultIsPidAlive;
+        return checkPid(row.owner_pid);
+      }
+    }
+    const nowMs = Date.parse(checkOptions?.nowIso ?? new Date().toISOString());
+    const acquiredMs = Date.parse(row.acquired_at);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(acquiredMs)) {
+      return false;
+    }
+    const ttlMs =
+      checkOptions?.unknownPidTtlMs ?? DEFAULT_UNKNOWN_PID_LEASE_TTL_MS;
+    return nowMs - acquiredMs <= ttlMs;
+  }
+
+  function acquireMediaWriteLease(input: AcquireMediaWriteLeaseInput): void {
+    const acquiredAt = input.nowIso ?? new Date().toISOString();
+    const ownerPid =
+      input.ownerPid !== undefined
+        ? input.ownerPid
+        : typeof process !== "undefined" && typeof process.pid === "number"
+          ? process.pid
+          : null;
+    const ownerInstanceId = input.ownerInstanceId ?? "";
+    releaseLocalLeaseSocket(input.leaseId);
+    const livenessSocket =
+      input.trackLiveness === true
+        ? (rawDriver.leaseLiveness?.acquire(input.leaseId) ?? null)
+        : null;
+    try {
+      driver.transaction(() => {
+        assertNotMediaSweepLocked({ skipMetaRead: true });
+        driver.run(
+          `insert into media_write_leases (
+             lease_id, local_path, owner_pid, owner_instance_id, acquired_at, liveness_socket
+           ) values (?, ?, ?, ?, ?, ?)
+           on conflict(lease_id) do update set
+             local_path = excluded.local_path,
+             owner_pid = excluded.owner_pid,
+             owner_instance_id = excluded.owner_instance_id,
+             acquired_at = excluded.acquired_at,
+             liveness_socket = excluded.liveness_socket`,
+          [
+            input.leaseId,
+            input.localPath,
+            ownerPid,
+            ownerInstanceId,
+            acquiredAt,
+            livenessSocket,
+          ],
+        );
+        assertNotMediaSweepLocked();
+      });
+    } catch (error) {
+      if (livenessSocket !== null) {
+        rawDriver.leaseLiveness?.release(livenessSocket);
+      }
+      throw error;
+    }
+    if (livenessSocket !== null) {
+      localLeaseSockets.set(input.leaseId, livenessSocket);
+    }
+  }
+
+  function touchMediaWriteLease(
+    leaseId: string,
+    nowIso?: string | undefined,
+  ): void {
+    const acquiredAt = nowIso ?? new Date().toISOString();
     driver.transaction(() => {
-      for (const localPath of unique) {
+      driver.run(
+        "update media_write_leases set acquired_at = ? where lease_id = ?",
+        [acquiredAt, leaseId],
+      );
+    });
+  }
+
+  function releaseMediaWriteLease(leaseId: string): void {
+    releaseLocalLeaseSocket(leaseId);
+    driver.transaction(() => {
+      driver.run("delete from media_write_leases where lease_id = ?", [
+        leaseId,
+      ]);
+    });
+  }
+
+  async function evaluateActiveMediaWriteLeases(
+    rows: readonly z.infer<typeof MediaWriteLeaseRowSchema>[],
+    checkOptions: ActiveMediaWriteLeaseCheckOptions | undefined,
+    pruneStaleMode: "none" | "in_open_tx" | "standalone_tx",
+  ): Promise<readonly string[]> {
+    const staleRows: z.infer<typeof MediaWriteLeaseRowSchema>[] = [];
+    const activePaths = new Set<string>();
+    for (const row of rows) {
+      if (checkOptions?.excludeLeaseIds?.has(row.lease_id) === true) {
+        continue;
+      }
+      if (await isMediaWriteLeaseRowAlive(row, checkOptions)) {
+        activePaths.add(row.local_path);
+      } else {
+        staleRows.push(row);
+      }
+    }
+    if (pruneStaleMode !== "none" && staleRows.length > 0) {
+      if (pruneStaleMode === "in_open_tx") {
+        internalTxAccessDepth += 1;
+        try {
+          for (const stale of staleRows) {
+            driver.run("delete from media_write_leases where lease_id = ?", [
+              stale.lease_id,
+            ]);
+          }
+        } finally {
+          internalTxAccessDepth -= 1;
+        }
+      } else {
+        await runShortMainDbTransactionWithRetry(() => {
+          for (const stale of staleRows) {
+            driver.run("delete from media_write_leases where lease_id = ?", [
+              stale.lease_id,
+            ]);
+          }
+        });
+      }
+      for (const stale of staleRows) {
+        if (stale.liveness_socket !== null) {
+          await rawDriver.leaseLiveness?.cleanupDeadSocket(
+            stale.liveness_socket,
+          );
+        }
+      }
+    }
+    return [...activePaths];
+  }
+
+  function readMediaWriteLeaseRows(
+    localPath?: string,
+  ): readonly z.infer<typeof MediaWriteLeaseRowSchema>[] {
+    const rawRows =
+      localPath !== undefined
+        ? driver.all(
+            `select lease_id, local_path, owner_pid, owner_instance_id, acquired_at, liveness_socket
+             from media_write_leases
+             where local_path = ?`,
+            [localPath],
+          )
+        : driver.all(
+            `select lease_id, local_path, owner_pid, owner_instance_id, acquired_at, liveness_socket
+             from media_write_leases`,
+          );
+    return rawRows.map((row) => MediaWriteLeaseRowSchema.parse(row));
+  }
+
+  async function hasActiveMediaWriteLease(
+    localPath: string,
+    checkOptions?: ActiveMediaWriteLeaseCheckOptions,
+  ): Promise<boolean> {
+    return (
+      (
+        await evaluateActiveMediaWriteLeases(
+          readMediaWriteLeaseRows(localPath),
+          checkOptions,
+          "none",
+        )
+      ).length > 0
+    );
+  }
+
+  async function listActiveMediaWriteLeasePaths(
+    checkOptions?: ActiveMediaWriteLeaseCheckOptions,
+  ): Promise<readonly string[]> {
+    return await evaluateActiveMediaWriteLeases(
+      readMediaWriteLeaseRows(),
+      checkOptions,
+      "none",
+    );
+  }
+
+  function getMediaPathCommitSeq(localPath: string): number {
+    const [row] = driver.all(
+      `select commit_seq
+       from media_path_commits
+       where local_path = ?
+       limit 1`,
+      [localPath],
+    );
+    return row === undefined
+      ? 0
+      : MediaPathCommitSeqRowSchema.parse(row).commit_seq;
+  }
+
+  function bumpMediaPathCommitSeqInTx(localPath: string): void {
+    driver.run(
+      `insert into media_path_commits (local_path, commit_seq)
+       values (?, 1)
+       on conflict(local_path) do update set
+         commit_seq = media_path_commits.commit_seq + 1`,
+      [localPath],
+    );
+  }
+
+  function getPendingMediaDeleteEntrySeq(localPath: string): number | null {
+    const [row] = driver.all(
+      `select entry_seq
+       from pending_media_deletes
+       where local_path = ?
+       limit 1`,
+      [localPath],
+    );
+    return row === undefined
+      ? null
+      : PendingMediaDeleteEntrySeqRowSchema.parse(row).entry_seq;
+  }
+
+  function getMediaPathDeleteGuardState(
+    localPath: string,
+  ): MediaPathDeleteGuardState {
+    const [row] = driver.all(
+      `select
+         exists (select 1 from (${liveMedia}) m where m.local_path = ?) as is_live,
+         (select p.entry_seq from pending_media_deletes p where p.local_path = ? limit 1) as entry_seq`,
+      [localPath, localPath],
+    );
+    const parsed = MediaPathDeleteGuardRowSchema.parse(row);
+    if (parsed.is_live !== 0) {
+      return { kind: "live" };
+    }
+    if (parsed.entry_seq !== null) {
+      return { kind: "pending", entrySeq: parsed.entry_seq };
+    }
+    return { kind: "untracked" };
+  }
+
+  function listPendingMediaDeletesForMedia(
+    spaceId: string,
+    mediaId: string,
+  ): readonly LocalPendingMediaDeleteRow[] {
+    return driver
+      .all(
+        `select p.local_path, p.queued_at, p.entry_seq, p.space_id, p.document_id, p.media_id,
+                p.storage_root, p.mime_type, p.byte_size, p.width, p.height
+         from pending_media_deletes p
+         where p.space_id = ?
+           and lower(p.media_id) = lower(?)
+           and not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
+         order by case when p.storage_root = 'document' then 0 else 1 end asc,
+                  p.queued_at desc, p.local_path asc`,
+        [spaceId, mediaId],
+      )
+      .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
+  }
+
+  function acknowledgeMediaDeletesInTx(
+    paths: readonly MediaDeleteAcknowledgement[],
+  ): void {
+    for (const entry of paths) {
+      const localPath = typeof entry === "string" ? entry : entry.localPath;
+      const existedBefore = getPendingMediaDeleteEntrySeq(localPath) !== null;
+      if (typeof entry === "string") {
         driver.run("delete from pending_media_deletes where local_path = ?", [
-          localPath,
+          entry,
+        ]);
+      } else if (
+        entry.expectedEntrySeq !== undefined &&
+        entry.onlyIfLive === true
+      ) {
+        driver.run(
+          `delete from pending_media_deletes
+           where local_path = ?
+             and entry_seq = ?
+             and exists (select 1 from (${liveMedia}) m where m.local_path = pending_media_deletes.local_path)`,
+          [entry.localPath, entry.expectedEntrySeq],
+        );
+      } else if (entry.expectedEntrySeq !== undefined) {
+        driver.run(
+          "delete from pending_media_deletes where local_path = ? and entry_seq = ?",
+          [entry.localPath, entry.expectedEntrySeq],
+        );
+      } else {
+        driver.run("delete from pending_media_deletes where local_path = ?", [
+          entry.localPath,
         ]);
       }
+      if (existedBefore && getPendingMediaDeleteEntrySeq(localPath) === null) {
+        bumpMediaPathCommitSeqInTx(localPath);
+      }
+    }
+  }
+
+  function acknowledgeMediaDeletes(
+    paths: readonly MediaDeleteAcknowledgement[],
+  ): void {
+    if (paths.length === 0) return;
+    driver.transaction(() => {
+      assertNotMediaSweepLocked();
+      acknowledgeMediaDeletesInTx(paths);
     });
+  }
+
+  function listLiveMediaInSpace(
+    spaceId: string,
+    mediaId: string,
+  ): readonly LocalDocumentMediaRow[] {
+    const normalized = mediaId.trim().toLowerCase();
+    if (normalized.length === 0) return [];
+    return driver
+      .all(
+        `select document_id, media_id, space_id, local_path, storage_root, mime_type,
+                byte_size, width, height, evicted_at, last_accessed_at, revision
+         from document_media_cache
+         where space_id = ?
+           and lower(media_id) = ?
+           and local_path is not null
+           and evicted_at is null
+         order by case when storage_root = 'document' then 0 else 1 end asc,
+                  last_accessed_at desc`,
+        [spaceId, normalized],
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
+  }
+
+  function listMediaRowsWithLiveSnapshotInSpace(
+    spaceId: string,
+    mediaId: string,
+  ): readonly LocalDocumentMediaRow[] {
+    const normalized = mediaId.trim().toLowerCase();
+    if (normalized.length === 0) return [];
+    return driver
+      .all(
+        `select m.document_id, m.media_id, m.space_id, m.local_path, m.storage_root,
+                m.mime_type, m.byte_size, m.width, m.height, m.evicted_at,
+                m.last_accessed_at, m.revision
+         from document_media_cache m
+         join documents d on d.id = m.document_id
+         where m.space_id = ?
+           and lower(m.media_id) = ?
+           and d.deleted_at is null
+           and exists (
+             select 1 from document_snapshots ds
+             where ds.document_id = m.document_id and ds.deleted_at is null
+           )
+         order by case when m.storage_root = 'document' then 0 else 1 end asc,
+                  m.last_accessed_at desc`,
+        [spaceId, normalized],
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
+  }
+
+  function listAllLiveMediaPaths(): readonly string[] {
+    return driver
+      .all(`select distinct local_path from (${liveMedia}) order by local_path`)
+      .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
+  }
+
+  async function waitBeforeLockRetry(
+    ms: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      throw new Error("Aborted while waiting for media write lock");
+    }
+    if (storeClosed) {
+      throw new Error("SQLITE_MISUSE: local space store is closed");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        closeListeners.delete(onClose);
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(new Error("Aborted while waiting for media write lock"));
+      };
+      const onClose = (): void => {
+        cleanup();
+        reject(new Error("SQLITE_MISUSE: local space store is closed"));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, ms);
+      closeListeners.add(onClose);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  async function withMediaWriteLock<T>(
+    fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+    options?: MediaWriteLockOptions,
+  ): Promise<T> {
+    while (true) {
+      if (options?.signal?.aborted) {
+        throw new Error("Aborted while waiting for media write lock");
+      }
+      if (storeClosed) {
+        throw new Error("SQLITE_MISUSE: local space store is closed");
+      }
+      let releaseQueue = (): void => {};
+      const previous = mediaWriteLockTail;
+      mediaWriteLockTail = new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      });
+      await previous;
+      let shouldRetryAfterRelease = false;
+      try {
+        if (options?.signal?.aborted) {
+          throw new Error("Aborted while waiting for media write lock");
+        }
+        if (storeClosed) {
+          throw new Error("SQLITE_MISUSE: local space store is closed");
+        }
+        let nativeLockHeld = false;
+        let mainTxOpen = false;
+        try {
+          rawDriver.mediaSweepLock?.acquireExclusive();
+          nativeLockHeld = true;
+          rawDriver.exec("BEGIN IMMEDIATE");
+          mainTxOpen = true;
+          assertNoExternalMediaSweepMetaInTx({
+            nativeLockHeldByCaller: rawDriver.mediaSweepLock !== undefined,
+          });
+        } catch (error) {
+          if (mainTxOpen) {
+            try {
+              rawDriver.exec("ROLLBACK");
+            } catch {}
+          }
+          if (nativeLockHeld) {
+            try {
+              rawDriver.mediaSweepLock?.releaseExclusive();
+            } catch {}
+          }
+          if (options?.waitForLock === true && isTransientBusyError(error)) {
+            shouldRetryAfterRelease = true;
+          } else {
+            throw error;
+          }
+        }
+        if (!shouldRetryAfterRelease) {
+          try {
+            exclusiveAsyncWriteActive = true;
+            let wipedInTx = false;
+            let closeAfterCommitRequested = false;
+            const runInternalWrite = <R>(write: () => R): R => {
+              internalTxAccessDepth += 1;
+              try {
+                return write();
+              } finally {
+                internalTxAccessDepth -= 1;
+              }
+            };
+            try {
+              const tx: LocalMediaWriteLockTx = {
+                getActiveSpaceId,
+                getVerifiedUserId,
+                getMediaPathDeleteGuardState,
+                getMediaPathCommitSeq,
+                async hasActiveMediaWriteLease(localPath, checkOptions) {
+                  return (
+                    (
+                      await evaluateActiveMediaWriteLeases(
+                        readMediaWriteLeaseRows(localPath),
+                        checkOptions,
+                        "in_open_tx",
+                      )
+                    ).length > 0
+                  );
+                },
+                async listActiveMediaWriteLeasePaths(checkOptions) {
+                  return await evaluateActiveMediaWriteLeases(
+                    readMediaWriteLeaseRows(),
+                    checkOptions,
+                    "in_open_tx",
+                  );
+                },
+                listAllLiveMediaPaths,
+                listPendingMediaDeletes,
+                listPendingMediaDeleteEntries,
+                listLiveMediaInSpace,
+                listMediaRowsWithLiveSnapshotInSpace,
+                acknowledgeMediaDeletes(paths) {
+                  if (paths.length === 0) return;
+                  runInternalWrite(() => {
+                    acknowledgeMediaDeletesInTx(paths);
+                  });
+                },
+                resolveCachedSpace() {
+                  return runInternalWrite(() => resolveCachedSpace());
+                },
+                setActiveSpaceId(spaceId) {
+                  runInternalWrite(() => {
+                    setActiveSpaceId(spaceId);
+                  });
+                },
+                clearVerifiedUserId() {
+                  runInternalWrite(() => {
+                    clearVerifiedUserId();
+                  });
+                },
+                wipe() {
+                  runInternalWrite(() => {
+                    wipeTablesInTx();
+                  });
+                  wipedInTx = true;
+                },
+                closeAfterCommit() {
+                  closeAfterCommitRequested = true;
+                },
+              };
+              const result = await fn(tx);
+              rawDriver.exec("COMMIT");
+              if (wipedInTx) {
+                finalizeWipeMemoryState();
+              }
+              if (closeAfterCommitRequested) {
+                closeStoreNow();
+              }
+              return result;
+            } catch (error) {
+              try {
+                rawDriver.exec("ROLLBACK");
+              } catch {}
+              throw error;
+            } finally {
+              exclusiveAsyncWriteActive = false;
+            }
+          } finally {
+            try {
+              rawDriver.mediaSweepLock?.releaseExclusive();
+            } catch {}
+          }
+        }
+      } finally {
+        releaseQueue();
+      }
+      if (shouldRetryAfterRelease) {
+        await waitBeforeLockRetry(10, options?.signal);
+      }
+    }
+  }
+
+  async function withMediaSweepLock<T>(
+    fn: (snapshot: LocalMediaSweepSnapshot) => Promise<T> | T,
+    options?: {
+      readonly leaseCheckOptions?:
+        ActiveMediaWriteLeaseCheckOptions | undefined;
+      readonly waitForLock?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<T> {
+    while (true) {
+      if (options?.signal?.aborted) {
+        throw new Error("Aborted while waiting for media sweep lock");
+      }
+      if (storeClosed) {
+        throw new Error("SQLITE_MISUSE: local space store is closed");
+      }
+      let releaseQueue = (): void => {};
+      const previous = mediaWriteLockTail;
+      mediaWriteLockTail = new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      });
+      await previous;
+      let retryDelayMs: number | null = null;
+      try {
+        if (options?.signal?.aborted) {
+          throw new Error("Aborted while waiting for media sweep lock");
+        }
+        if (storeClosed) {
+          throw new Error("SQLITE_MISUSE: local space store is closed");
+        }
+        let nativeLockHeld = false;
+        try {
+          rawDriver.mediaSweepLock?.acquireExclusive();
+          nativeLockHeld = true;
+        } catch (error) {
+          if (options?.waitForLock === true && isTransientBusyError(error)) {
+            retryDelayMs = 25;
+          } else {
+            throw error;
+          }
+        }
+        if (retryDelayMs === null) {
+          mediaSweepLockActive = true;
+          mediaSweepLockSeq += 1;
+          const sweepId = `${LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID}:${mediaSweepLockSeq}`;
+          const ownerPid =
+            typeof process !== "undefined" &&
+            typeof process.pid === "number" &&
+            process.pid > 0
+              ? process.pid
+              : null;
+          const hasNativeSweepLock = rawDriver.mediaSweepLock !== undefined;
+          let sweepMetaWritten = false;
+          let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+          let removeCloseListener: (() => void) | null = null;
+          const stopHeartbeat = (): void => {
+            if (heartbeatTimer !== null) {
+              clearInterval(heartbeatTimer);
+              heartbeatTimer = null;
+            }
+            if (removeCloseListener !== null) {
+              const unsubscribe = removeCloseListener;
+              removeCloseListener = null;
+              unsubscribe();
+            }
+          };
+          try {
+            let snapshotOutcome:
+              | {
+                  readonly kind: "held_by_other";
+                  readonly retryAfterMs: number;
+                }
+              | {
+                  readonly kind: "acquired";
+                  readonly snapshot: {
+                    readonly activeSpaceId: string | null;
+                    readonly allLiveMediaPaths: readonly string[];
+                    readonly pendingMediaDeletes: readonly string[];
+                    readonly pendingMediaDeleteEntries: readonly LocalPendingMediaDeleteRow[];
+                    readonly leaseRows: ReturnType<
+                      typeof readMediaWriteLeaseRows
+                    >;
+                  };
+                };
+            try {
+              snapshotOutcome = await runShortMainDbTransactionWithRetry(() => {
+                try {
+                  assertNoExternalMediaSweepMetaInTx({
+                    nativeLockHeldByCaller:
+                      rawDriver.mediaSweepLock !== undefined,
+                  });
+                } catch (error) {
+                  if (isTransientBusyError(error)) {
+                    const activeMeta = readActiveMediaSweepMetaInTx();
+                    const updatedAtMs =
+                      activeMeta !== null
+                        ? Date.parse(activeMeta.updatedAt)
+                        : Number.NaN;
+                    const remainingTtlMs = Number.isFinite(updatedAtMs)
+                      ? Math.max(
+                          0,
+                          MEDIA_SWEEP_LOCK_TTL_MS - (Date.now() - updatedAtMs),
+                        )
+                      : 100;
+                    return {
+                      kind: "held_by_other" as const,
+                      retryAfterMs: Math.max(
+                        25,
+                        Math.min(250, remainingTtlMs + 25),
+                      ),
+                    };
+                  }
+                  throw error;
+                }
+                const payload = JSON.stringify({
+                  sweepId,
+                  ownerInstanceId: LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID,
+                  ownerPid,
+                  hasNativeSweepLock,
+                  updatedAt: new Date().toISOString(),
+                });
+                writeMeta(ACTIVE_MEDIA_SWEEP_META_KEY, payload);
+                return {
+                  kind: "acquired" as const,
+                  snapshot: {
+                    activeSpaceId: getActiveSpaceId(),
+                    allLiveMediaPaths: listAllLiveMediaPaths(),
+                    pendingMediaDeletes: listPendingMediaDeletes(),
+                    pendingMediaDeleteEntries: listPendingMediaDeleteEntries(),
+                    leaseRows: readMediaWriteLeaseRows(),
+                  },
+                };
+              });
+            } catch (error) {
+              if (
+                options?.waitForLock === true &&
+                isTransientBusyError(error)
+              ) {
+                retryDelayMs = 25;
+                snapshotOutcome = { kind: "held_by_other", retryAfterMs: 25 };
+              } else {
+                throw error;
+              }
+            }
+            if (snapshotOutcome.kind === "held_by_other") {
+              if (options?.waitForLock === true) {
+                retryDelayMs = snapshotOutcome.retryAfterMs;
+              } else {
+                throw new Error(
+                  "SQLITE_BUSY: database is locked by an active media sweep lock",
+                );
+              }
+            } else {
+              sweepMetaWritten = true;
+              activeMediaSweepIdsInProcess.add(sweepId);
+              heartbeatTimer = setInterval(() => {
+                if (storeClosed) {
+                  stopHeartbeat();
+                  return;
+                }
+                try {
+                  internalTxAccessDepth += 1;
+                  try {
+                    driver.transaction(() => {
+                      const current = readActiveMediaSweepMetaInTx();
+                      if (current === null || current.sweepId !== sweepId) {
+                        stopHeartbeat();
+                        return;
+                      }
+                      writeMeta(
+                        ACTIVE_MEDIA_SWEEP_META_KEY,
+                        JSON.stringify({
+                          ...current,
+                          updatedAt: new Date().toISOString(),
+                        }),
+                      );
+                    });
+                  } finally {
+                    internalTxAccessDepth -= 1;
+                  }
+                } catch {}
+              }, MEDIA_SWEEP_LOCK_HEARTBEAT_MS);
+              unrefSweepTimerIfSupported(heartbeatTimer);
+              const onStoreClose = (): void => {
+                stopHeartbeat();
+                activeMediaSweepIdsInProcess.delete(sweepId);
+              };
+              closeListeners.add(onStoreClose);
+              removeCloseListener = () => {
+                closeListeners.delete(onStoreClose);
+              };
+
+              const activeMediaWriteLeasePaths =
+                await evaluateActiveMediaWriteLeases(
+                  snapshotOutcome.snapshot.leaseRows,
+                  options?.leaseCheckOptions,
+                  "standalone_tx",
+                );
+              return await fn({
+                activeSpaceId: snapshotOutcome.snapshot.activeSpaceId,
+                allLiveMediaPaths: snapshotOutcome.snapshot.allLiveMediaPaths,
+                pendingMediaDeletes:
+                  snapshotOutcome.snapshot.pendingMediaDeletes,
+                pendingMediaDeleteEntries:
+                  snapshotOutcome.snapshot.pendingMediaDeleteEntries,
+                activeMediaWriteLeasePaths,
+              });
+            }
+          } finally {
+            stopHeartbeat();
+            activeMediaSweepIdsInProcess.delete(sweepId);
+            if (sweepMetaWritten && !storeClosed) {
+              try {
+                await runShortMainDbTransactionWithRetry(() => {
+                  const current = readActiveMediaSweepMetaInTx();
+                  if (current !== null && current.sweepId === sweepId) {
+                    rawDriver.run("delete from sync_meta where key = ?", [
+                      ACTIVE_MEDIA_SWEEP_META_KEY,
+                    ]);
+                  }
+                });
+              } catch {}
+            }
+            mediaSweepLockActive = false;
+            if (nativeLockHeld) {
+              try {
+                rawDriver.mediaSweepLock?.releaseExclusive();
+              } catch {}
+            }
+          }
+        }
+      } finally {
+        releaseQueue();
+      }
+      if (retryDelayMs !== null) {
+        await waitBeforeLockRetry(retryDelayMs, options?.signal);
+      }
+    }
   }
 
   function reclaimOrphanedDeletedMediaInTx(
@@ -2219,7 +4145,7 @@ export function createLocalSpaceStore(
   ): void {
     const orphanRows = driver
       .all(
-        `select m.document_id, m.media_id, m.space_id, m.local_path, m.mime_type, m.byte_size, m.width, m.height, m.evicted_at, m.last_accessed_at
+        `select m.document_id, m.media_id, m.space_id, m.local_path, m.storage_root, m.mime_type, m.byte_size, m.width, m.height, m.evicted_at, m.last_accessed_at
          from document_media_cache m
          left join documents d on d.id = m.document_id
          where m.evicted_at is null
@@ -2241,7 +4167,8 @@ export function createLocalSpaceStore(
         `update document_media_cache
          set local_path = null,
              byte_size = 0,
-             evicted_at = ?
+             evicted_at = ?,
+             revision = revision + 1
          where document_id = ? and media_id = ? and evicted_at is null`,
         [nowIso, row.document_id, row.media_id],
       );
@@ -2250,39 +4177,46 @@ export function createLocalSpaceStore(
       if (row.local_path === null || seenEvictedPaths.has(row.local_path)) {
         continue;
       }
-      const remainingRefs = driver.all(
-        `select count(*) as count
-         from document_media_cache m
-         inner join documents d on d.id = m.document_id
-         where m.local_path = ?
-           and m.evicted_at is null
-           and d.deleted_at is null
-           and exists (
-             select 1 from document_snapshots ds
-             where ds.document_id = m.document_id and ds.deleted_at is null
-           )`,
-        [row.local_path],
-      )[0];
-      const refCount =
-        remainingRefs === undefined
-          ? 0
-          : CountRowSchema.parse(remainingRefs).count;
-      if (refCount === 0) {
-        enqueuePendingMediaDeleteInTx(row.local_path, nowIso);
+      if (queueUnreferencedMediaInTx(row.local_path, nowIso) !== null) {
         seenEvictedPaths.add(row.local_path);
         evictedMediaPaths.push(row.local_path);
       }
     }
   }
 
-  function readTotalSnapshotBytes(): number {
-    const rows = driver.all(
-      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+  function readTotalSnapshotBytes(
+    spaceId?: string,
+    pinnedOnly = false,
+  ): number {
+    const [row] = driver.all(
+      `select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots
+       where deleted_at is null and (? is null or space_id = ?)
+       ${pinnedOnly ? "and document_id in (select document_id from pinned_offline_documents)" : ""}`,
+      [spaceId ?? null, spaceId ?? null],
     );
-    const first = rows[0];
-    const snapshotBytes =
-      first === undefined ? 0 : TotalBytesRowSchema.parse(first).total_bytes;
-    return snapshotBytes + readTotalMediaBytes();
+    return (
+      TotalBytesRowSchema.parse(row).total_bytes +
+      readTotalMediaBytes(spaceId, pinnedOnly)
+    );
+  }
+
+  function isDocumentPinnedOffline(documentId: string): boolean {
+    return (
+      driver.all(
+        "select 1 from pinned_offline_documents where document_id = ?",
+        [documentId],
+      ).length > 0
+    );
+  }
+
+  function listPinnedOfflineDocumentIds(spaceId?: string): readonly string[] {
+    return driver
+      .all(
+        `select document_id from pinned_offline_documents
+      where ? is null or space_id = ? order by pinned_at, document_id`,
+        [spaceId ?? null, spaceId ?? null],
+      )
+      .map((row) => z.string().parse(row.document_id));
   }
 
   function isSnapshotAutoCachePaused(): boolean {
@@ -2332,6 +4266,7 @@ export function createLocalSpaceStore(
        inner join documents d on d.id = ds.document_id
        where ds.deleted_at is null
          and d.deleted_at is null
+         and ds.document_id not in (select document_id from pinned_offline_documents)
          and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
          and (? is null or ds.document_id <> ?)`,
       [pinnedDocumentId, pinnedDocumentId],
@@ -2386,6 +4321,7 @@ export function createLocalSpaceStore(
            inner join documents d on d.id = ds.document_id
            where ds.deleted_at is null
              and d.deleted_at is null
+             and ds.document_id not in (select document_id from pinned_offline_documents)
              and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
              ${exclusionClause}
            group by ds.document_id, ds.space_id
@@ -2401,7 +4337,7 @@ export function createLocalSpaceStore(
         const beforeBytes = remainingBytes;
         const docMediaRows = driver
           .all(
-            `select document_id, media_id, space_id, local_path, mime_type, byte_size, width, height, evicted_at, last_accessed_at
+            `select document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height, evicted_at, last_accessed_at
              from document_media_cache
              where document_id = ? and evicted_at is null and local_path is not null`,
             [candidate.document_id],
@@ -2415,31 +4351,18 @@ export function createLocalSpaceStore(
           `update document_media_cache
            set local_path = null,
                byte_size = 0,
-               evicted_at = ?
+               evicted_at = ?,
+               revision = revision + 1
            where document_id = ? and evicted_at is null`,
           [options.nowIso, candidate.document_id],
         );
         for (const mediaRow of docMediaRows) {
           if (mediaRow.local_path === null) continue;
-          const remainingRefs = driver.all(
-            `select count(*) as count
-             from document_media_cache m
-             inner join documents d on d.id = m.document_id
-             where m.local_path = ?
-               and m.evicted_at is null
-               and d.deleted_at is null
-               and exists (
-                 select 1 from document_snapshots ds
-                 where ds.document_id = m.document_id and ds.deleted_at is null
-               )`,
-            [mediaRow.local_path],
-          )[0];
-          const refCount =
-            remainingRefs === undefined
-              ? 0
-              : CountRowSchema.parse(remainingRefs).count;
-          if (refCount === 0 && !seenEvictedPaths.has(mediaRow.local_path)) {
-            enqueuePendingMediaDeleteInTx(mediaRow.local_path, options.nowIso);
+          if (
+            seenEvictedPaths.has(mediaRow.local_path) === false &&
+            queueUnreferencedMediaInTx(mediaRow.local_path, options.nowIso) !==
+              null
+          ) {
             seenEvictedPaths.add(mediaRow.local_path);
             evictedMediaPaths.push(mediaRow.local_path);
           }
@@ -2465,6 +4388,7 @@ export function createLocalSpaceStore(
       }
     }
 
+    refreshSearchIndexInTx(driver, { snapshotDocumentIds: evictedDocumentIds });
     return {
       evictedDocumentIds,
       evictedMediaPaths,
@@ -2525,7 +4449,10 @@ export function createLocalSpaceStore(
     readonly pinnedDocumentId?: string | null | undefined;
     readonly nowIso?: string | undefined;
   }): SnapshotEvictionReport {
-    return driver.transaction(() => evictSnapshotsToCapInTx(options));
+    return driver.transaction(() => {
+      assertNotMediaSweepLocked();
+      return evictSnapshotsToCapInTx(options);
+    });
   }
 
   function touchDocumentSnapshot(documentId: string, nowIso?: string): void {
@@ -2544,78 +4471,315 @@ export function createLocalSpaceStore(
     );
   }
 
+  const MediaStorageStateRowSchema = z.object({
+    space_id: z.string(),
+    storage_root: z.string(),
+    local_path: z.string().nullable(),
+    mime_type: z.string(),
+    byte_size: z.number().int().nonnegative(),
+    width: z.number().int().positive().nullable(),
+    height: z.number().int().positive().nullable(),
+    evicted_at: z.string().nullable(),
+    revision: z.number().int().nonnegative().default(0),
+  });
+
+  function readMediaStorageState(
+    documentId: string,
+    mediaId: string,
+  ): z.infer<typeof MediaStorageStateRowSchema> | null {
+    const [row] = driver.all(
+      `select space_id, storage_root, local_path, mime_type, byte_size, width, height, evicted_at, revision
+       from document_media_cache
+       where document_id = ? and media_id = ?`,
+      [documentId, mediaId],
+    );
+    return row === undefined ? null : MediaStorageStateRowSchema.parse(row);
+  }
+
+  function reconcileMediaPathsInTx(
+    previousPath: string | null,
+    localPath: string,
+    nowIso: string,
+    provenance?: PendingMediaDeleteProvenance,
+  ): number | null {
+    driver.run("delete from pending_media_deletes where local_path = ?", [
+      localPath,
+    ]);
+    if (previousPath !== null && previousPath !== localPath) {
+      return queueUnreferencedMediaInTx(previousPath, nowIso, provenance);
+    }
+    return null;
+  }
+
+  function bumpSiblingMediaPathRevisionsInTx(
+    localPath: string,
+    excludeDocumentId: string,
+    excludeMediaId: string,
+  ): void {
+    driver.run(
+      `update document_media_cache
+       set revision = revision + 1
+       where local_path = ?
+         and evicted_at is null
+         and not (document_id = ? and lower(media_id) = lower(?))`,
+      [localPath, excludeDocumentId, excludeMediaId],
+    );
+  }
+
+  function updateDocumentMediaPath(
+    input: UpdateDocumentMediaPathInput,
+    options?: {
+      readonly releaseLeaseId?: string | null | undefined;
+      readonly onQueuedPendingDelete?: (entry: {
+        readonly localPath: string;
+        readonly entrySeq: number;
+      }) => void;
+    },
+  ): boolean {
+    const media = UpdateDocumentMediaPathInputSchema.parse(input);
+    const nowIso = media.nowIso ?? new Date().toISOString();
+    let queuedPendingDelete: {
+      readonly localPath: string;
+      readonly entrySeq: number;
+    } | null = null;
+    const updated = driver.transaction(() => {
+      assertNotMediaSweepLocked();
+      const existing = readMediaStorageState(media.documentId, media.mediaId);
+      const previous =
+        existing !== null &&
+        existing.evicted_at === null &&
+        existing.local_path !== null
+          ? existing.local_path
+          : null;
+      if (previous === null || existing === null) return false;
+      if (
+        (media.expectedLocalPath !== undefined &&
+          existing.local_path !== media.expectedLocalPath) ||
+        (media.expectedRevision !== undefined &&
+          existing.revision !== media.expectedRevision) ||
+        (media.expectedStorageRoot !== undefined &&
+          existing.storage_root !== media.expectedStorageRoot)
+      ) {
+        return false;
+      }
+      const allowsRevert =
+        media.allowDowngrade === true &&
+        media.expectedLocalPath !== undefined &&
+        media.expectedRevision !== undefined;
+      if (
+        !allowsRevert &&
+        media.storageRoot !== "document" &&
+        (existing.storage_root === "document" ||
+          isDocumentPinnedOffline(media.documentId))
+      ) {
+        return false;
+      }
+      driver.run(
+        `update document_media_cache set local_path=?,storage_root=?,byte_size=coalesce(?,byte_size),last_accessed_at=?,revision=revision+1
+        where document_id=? and media_id=?`,
+        [
+          media.localPath,
+          media.storageRoot,
+          media.byteSize ?? null,
+          nowIso,
+          media.documentId,
+          media.mediaId,
+        ],
+      );
+      bumpSiblingMediaPathRevisionsInTx(
+        media.localPath,
+        media.documentId,
+        media.mediaId,
+      );
+      bumpMediaPathCommitSeqInTx(media.localPath);
+      if (
+        options?.releaseLeaseId !== undefined &&
+        options.releaseLeaseId !== null
+      ) {
+        driver.run("delete from media_write_leases where lease_id = ?", [
+          options.releaseLeaseId,
+        ]);
+      }
+      const queuedSeq = reconcileMediaPathsInTx(
+        previous,
+        media.localPath,
+        nowIso,
+        {
+          spaceId: existing.space_id,
+          documentId: media.documentId,
+          mediaId: media.mediaId,
+          storageRoot:
+            existing.storage_root === "document" ? "document" : "cache",
+          mimeType: existing.mime_type,
+          byteSize: existing.byte_size,
+          width: existing.width,
+          height: existing.height,
+        },
+      );
+      if (queuedSeq !== null) {
+        queuedPendingDelete = { localPath: previous, entrySeq: queuedSeq };
+      }
+      evictSnapshotsToCapInTx({
+        nowIso,
+        extraProtectedDocumentIds: [media.documentId],
+      });
+      return true;
+    });
+    if (updated) {
+      if (
+        options?.releaseLeaseId !== undefined &&
+        options.releaseLeaseId !== null
+      ) {
+        releaseLocalLeaseSocket(options.releaseLeaseId);
+      }
+      if (queuedPendingDelete !== null) {
+        options?.onQueuedPendingDelete?.(queuedPendingDelete);
+      }
+    }
+    return updated;
+  }
+
   function upsertDocumentMediaCache(
     rawMedia: z.input<typeof UpsertDocumentMediaCacheInputSchema>,
     options?: {
       readonly nowIso?: string | undefined;
       readonly pinDocument?: boolean | undefined;
+      readonly expectedRevision?: number | undefined;
+      readonly onlyIfEvicted?: boolean | undefined;
+      readonly allowReplaceLiveRevision?: number | undefined;
+      readonly releaseLeaseId?: string | null | undefined;
+      readonly onApplied?: (appliedRevision: number) => void;
     },
   ): SnapshotEvictionReport {
     const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
     const accessedAt = options?.nowIso ?? new Date().toISOString();
-    return driver.transaction(() => {
-      const prevRows = driver.all(
-        `select local_path
-         from document_media_cache
-         where document_id = ? and media_id = ? and evicted_at is null and local_path is not null
-         limit 1`,
-        [media.documentId, media.mediaId],
-      );
+    let appliedRevision: number | null = null;
+    const report = driver.transaction(() => {
+      assertNotMediaSweepLocked();
+      const existing = readMediaStorageState(media.documentId, media.mediaId);
       const previousPath =
-        prevRows[0] !== undefined
-          ? PendingMediaDeleteRowSchema.parse(prevRows[0]).local_path
+        existing !== null &&
+        existing.evicted_at === null &&
+        existing.local_path !== null
+          ? existing.local_path
           : null;
+      if (
+        options?.onlyIfEvicted === true &&
+        existing !== null &&
+        previousPath !== null &&
+        (options.allowReplaceLiveRevision === undefined ||
+          existing.revision !== options.allowReplaceLiveRevision)
+      ) {
+        return {
+          evictedDocumentIds: [],
+          evictedMediaPaths: listPendingMediaDeletes(),
+          freedBytes: 0,
+          remainingBytes: readTotalSnapshotBytes(),
+          autoCachePaused: isSnapshotAutoCachePaused(),
+        };
+      }
+      if (
+        options?.expectedRevision !== undefined &&
+        (existing === null || existing.revision !== options.expectedRevision)
+      ) {
+        return {
+          evictedDocumentIds: [],
+          evictedMediaPaths: listPendingMediaDeletes(),
+          freedBytes: 0,
+          remainingBytes: readTotalSnapshotBytes(),
+          autoCachePaused: isSnapshotAutoCachePaused(),
+        };
+      }
+      const incomingRoot = media.storageRoot ?? "cache";
+      if (incomingRoot !== "document") {
+        const existingIsLiveDurable =
+          existing !== null &&
+          previousPath !== null &&
+          existing.storage_root === "document";
+        const preservesExistingDurable =
+          existingIsLiveDurable &&
+          previousPath === media.localPath &&
+          media.storageRoot === undefined;
+        if (
+          !preservesExistingDurable &&
+          (existingIsLiveDurable || isDocumentPinnedOffline(media.documentId))
+        ) {
+          return {
+            evictedDocumentIds: [],
+            evictedMediaPaths: listPendingMediaDeletes(),
+            freedBytes: 0,
+            remainingBytes: readTotalSnapshotBytes(),
+            autoCachePaused: isSnapshotAutoCachePaused(),
+          };
+        }
+      }
       driver.run(
         `insert into document_media_cache (
-          document_id, media_id, space_id, local_path, mime_type,
-          byte_size, width, height, evicted_at, last_accessed_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, null, ?)
+          document_id, media_id, space_id, local_path, storage_root, mime_type,
+          byte_size, width, height, evicted_at, last_accessed_at, revision
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?, 1)
         on conflict(document_id, media_id) do update set
           space_id = excluded.space_id,
           local_path = excluded.local_path,
+          storage_root = case
+            when document_media_cache.local_path = excluded.local_path and ? is null
+              then document_media_cache.storage_root
+            else excluded.storage_root
+          end,
           mime_type = excluded.mime_type,
           byte_size = excluded.byte_size,
           width = coalesce(excluded.width, document_media_cache.width),
           height = coalesce(excluded.height, document_media_cache.height),
           evicted_at = null,
-          last_accessed_at = excluded.last_accessed_at`,
+          last_accessed_at = excluded.last_accessed_at,
+          revision = document_media_cache.revision + 1`,
         [
           media.documentId,
           media.mediaId,
           media.spaceId,
           media.localPath,
+          media.storageRoot ?? "cache",
           media.mimeType,
           media.byteSize,
           media.width ?? null,
           media.height ?? null,
           accessedAt,
+          media.storageRoot ?? null,
         ],
       );
-      driver.run("delete from pending_media_deletes where local_path = ?", [
+      appliedRevision = existing !== null ? existing.revision + 1 : 1;
+      bumpSiblingMediaPathRevisionsInTx(
         media.localPath,
-      ]);
-      if (previousPath !== null && previousPath !== media.localPath) {
-        const remainingPrev = driver.all(
-          `select count(*) as count
-           from document_media_cache m
-           inner join documents d on d.id = m.document_id
-           where m.local_path = ?
-             and m.evicted_at is null
-             and d.deleted_at is null
-             and exists (
-               select 1 from document_snapshots ds
-               where ds.document_id = m.document_id and ds.deleted_at is null
-             )`,
-          [previousPath],
-        )[0];
-        const prevRefCount =
-          remainingPrev === undefined
-            ? 0
-            : CountRowSchema.parse(remainingPrev).count;
-        if (prevRefCount === 0) {
-          enqueuePendingMediaDeleteInTx(previousPath, accessedAt);
-        }
+        media.documentId,
+        media.mediaId,
+      );
+      bumpMediaPathCommitSeqInTx(media.localPath);
+      if (
+        options?.releaseLeaseId !== undefined &&
+        options.releaseLeaseId !== null
+      ) {
+        driver.run("delete from media_write_leases where lease_id = ?", [
+          options.releaseLeaseId,
+        ]);
       }
+      reconcileMediaPathsInTx(
+        previousPath,
+        media.localPath,
+        accessedAt,
+        existing !== null
+          ? {
+              spaceId: existing.space_id,
+              documentId: media.documentId,
+              mediaId: media.mediaId,
+              storageRoot:
+                existing.storage_root === "document" ? "document" : "cache",
+              mimeType: existing.mime_type,
+              byteSize: existing.byte_size,
+              width: existing.width,
+              height: existing.height,
+            }
+          : undefined,
+      );
       const extraProtectedDocumentIds =
         options?.pinDocument !== false ? [media.documentId] : [];
       return evictSnapshotsToCapInTx({
@@ -2623,6 +4787,16 @@ export function createLocalSpaceStore(
         nowIso: accessedAt,
       });
     });
+    if (appliedRevision !== null) {
+      if (
+        options?.releaseLeaseId !== undefined &&
+        options.releaseLeaseId !== null
+      ) {
+        releaseLocalLeaseSocket(options.releaseLeaseId);
+      }
+      options?.onApplied?.(appliedRevision);
+    }
+    return report;
   }
 
   function listDocumentMedia(
@@ -2630,8 +4804,8 @@ export function createLocalSpaceStore(
   ): readonly LocalDocumentMediaRow[] {
     return driver
       .all(
-        `select document_id, media_id, space_id, local_path, mime_type,
-                byte_size, width, height, evicted_at, last_accessed_at
+        `select document_id, media_id, space_id, local_path, storage_root, mime_type,
+                byte_size, width, height, evicted_at, last_accessed_at, revision
          from document_media_cache
          where document_id = ?
          order by media_id asc`,
@@ -2653,6 +4827,7 @@ export function createLocalSpaceStore(
       snap.deletedAt === null ? computeUtf8ByteLength(snap.markdownContent) : 0;
 
     return driver.transaction(() => {
+      assertNotMediaSweepLocked({ skipMetaRead: true });
       driver.run(
         `insert into document_snapshots (
           id, space_id, document_id, markdown_content, extracted_with,
@@ -2690,9 +4865,13 @@ export function createLocalSpaceStore(
           snap.deletedAt,
         ],
       );
+      assertNotMediaSweepLocked();
       driver.run("delete from evicted_snapshots where document_id = ?", [
         snap.documentId,
       ]);
+      refreshSearchIndexInTx(driver, {
+        snapshotDocumentIds: [snap.documentId],
+      });
       const extraProtectedDocumentIds =
         options?.pinDocument !== false ? [snap.documentId] : [];
       return evictSnapshotsToCapInTx({
@@ -2725,34 +4904,38 @@ export function createLocalSpaceStore(
   }
 
   function getSnapshotCacheStats(): SnapshotCacheStats {
-    const mediaBytes = readTotalMediaBytes();
-    const totalBytes = readTotalSnapshotBytes();
-    const snapCountRow = driver.all(
-      "select count(*) as count from document_snapshots where deleted_at is null",
-    )[0];
-    const evictedCountRow = driver.all(
-      "select count(*) as count from evicted_snapshots",
-    )[0];
-    return {
-      totalBytes,
-      mediaBytes,
-      maxBytes: snapshotCacheCapBytes,
-      snapshotCount:
-        snapCountRow === undefined
-          ? 0
-          : CountRowSchema.parse(snapCountRow).count,
-      evictedCount:
-        evictedCountRow === undefined
-          ? 0
-          : CountRowSchema.parse(evictedCountRow).count,
-      autoCachePaused: isSnapshotAutoCachePaused(),
-      pinnedDocumentId,
-    };
+    return readSnapshot(() => {
+      const mediaBytes = readTotalMediaBytes();
+      const totalBytes = readTotalSnapshotBytes();
+      const snapCountRow = driver.all(
+        "select count(*) as count from document_snapshots where deleted_at is null",
+      )[0];
+      const evictedCountRow = driver.all(
+        "select count(*) as count from evicted_snapshots",
+      )[0];
+      return {
+        totalBytes,
+        mediaBytes,
+        maxBytes: snapshotCacheCapBytes,
+        snapshotCount:
+          snapCountRow === undefined
+            ? 0
+            : CountRowSchema.parse(snapCountRow).count,
+        evictedCount:
+          evictedCountRow === undefined
+            ? 0
+            : CountRowSchema.parse(evictedCountRow).count,
+        autoCachePaused: isSnapshotAutoCachePaused(),
+        pinnedDocumentId,
+      };
+    });
   }
 
   function applyDelta(rawPayload: SyncDeltaPayload): SyncCursorState {
     const payload = SyncDeltaPayloadSchema.parse(rawPayload);
-    return driver.transaction(() => {
+    const pendingSnapshot = [...pendingStandaloneHighlights.entries()];
+    const result = driver.transaction(() => {
+      assertNotMediaSweepLocked();
       let observedSpaceId: string | null = null;
 
       let deletedDocumentInDelta = false;
@@ -2888,6 +5071,7 @@ export function createLocalSpaceStore(
         const byteSize = computeUtf8ByteLength(snap.markdownContent);
         const isUnpinnedNewSnapshot =
           snap.documentId !== pinnedDocumentId &&
+          isDocumentPinnedOffline(snap.documentId) === false &&
           !hasActiveSnapshotForDocument(snap.documentId);
         if (isUnpinnedNewSnapshot) {
           if (isSnapshotAutoCachePaused()) {
@@ -2920,6 +5104,11 @@ export function createLocalSpaceStore(
         }
       }
 
+      if (deletedDocumentInDelta) {
+        driver.run(
+          "delete from pinned_offline_documents where document_id in (select id from documents where deleted_at is not null)",
+        );
+      }
       if (deletedDocumentInDelta || tombstoneSnapshots.length > 0) {
         reclaimOrphanedDeletedMediaInTx(
           new Date().toISOString(),
@@ -2998,6 +5187,22 @@ export function createLocalSpaceStore(
           updatedAt: hl.updatedAt,
           deletedAt: hl.deletedAt,
         });
+        if (hl.deletedAt !== null) {
+          const [deletedHighlight] = driver.all(
+            "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is not null limit 1",
+            [hl.id, hl.spaceId],
+          );
+          if (deletedHighlight !== undefined) {
+            driver.run(
+              "delete from project_items where id like ? and space_id = ? and highlight_id = ?",
+              [
+                `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                hl.spaceId,
+                hl.id,
+              ],
+            );
+          }
+        }
       }
 
       for (const card of payload.recallCards) {
@@ -3205,10 +5410,44 @@ export function createLocalSpaceStore(
           updatedAt: project.updatedAt,
           deletedAt: project.deletedAt,
         });
+        if (project.deletedAt !== null) {
+          const [deletedProject] = driver.all(
+            "select 1 as found from projects where id = ? and space_id = ? and deleted_at is not null limit 1",
+            [project.id, project.spaceId],
+          );
+          if (deletedProject !== undefined) {
+            driver.run(
+              "delete from project_items where id like ? and space_id = ? and project_id = ?",
+              [
+                `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                project.spaceId,
+                project.id,
+              ],
+            );
+          }
+        }
       }
 
+      const touchedHighlightProjectPairs = new Map<
+        string,
+        {
+          readonly spaceId: string;
+          readonly projectId: string;
+          readonly highlightId: string;
+        }
+      >();
       for (const item of payload.projectItems) {
         observedSpaceId ??= item.spaceId;
+        if (item.highlightId !== null) {
+          touchedHighlightProjectPairs.set(
+            `${item.spaceId}:${item.projectId}:${item.highlightId}`,
+            {
+              spaceId: item.spaceId,
+              projectId: item.projectId,
+              highlightId: item.highlightId,
+            },
+          );
+        }
         driver.run(
           `insert into project_items (
             id, space_id, project_id, document_id, highlight_id, note_id,
@@ -3238,6 +5477,57 @@ export function createLocalSpaceStore(
             item.deletedAt,
           ],
         );
+      }
+      for (const pair of touchedHighlightProjectPairs.values()) {
+        const provisionalId = provisionalHighlightProjectItemId(
+          pair.projectId,
+          pair.highlightId,
+        );
+        const [provisionalRow] = driver.all(
+          "select updated_at from project_items where id = ? and space_id = ? limit 1",
+          [provisionalId, pair.spaceId],
+        );
+        if (provisionalRow === undefined) {
+          continue;
+        }
+        const provisionalUpdatedAt = normalizeComparableIso(
+          UpdatedAtRowSchema.parse(provisionalRow).updated_at,
+        );
+        const canonicalRows = driver
+          .all(
+            `select deleted_at, updated_at
+             from project_items
+             where space_id = ?
+               and project_id = ?
+               and highlight_id = ?
+               and id not like ?`,
+            [
+              pair.spaceId,
+              pair.projectId,
+              pair.highlightId,
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+            ],
+          )
+          .map((row) => CanonicalProjectItemRowSchema.parse(row));
+        let maxCanonicalUpdatedAt: string | null = null;
+        for (const row of canonicalRows) {
+          const normalized = normalizeComparableIso(row.updated_at);
+          if (
+            maxCanonicalUpdatedAt === null ||
+            normalized > maxCanonicalUpdatedAt
+          ) {
+            maxCanonicalUpdatedAt = normalized;
+          }
+        }
+        if (
+          maxCanonicalUpdatedAt !== null &&
+          provisionalUpdatedAt <= maxCanonicalUpdatedAt
+        ) {
+          driver.run(
+            "delete from project_items where id = ? and space_id = ?",
+            [provisionalId, pair.spaceId],
+          );
+        }
       }
 
       for (const ev of payload.captureEvents) {
@@ -3369,6 +5659,12 @@ export function createLocalSpaceStore(
         );
       }
 
+      refreshSearchIndexInTx(driver, {
+        documentIds: payload.documents.map((doc) => doc.id),
+        snapshotDocumentIds: payload.snapshots.map((snap) => snap.documentId),
+        highlightIds: payload.highlights.map((hl) => hl.id),
+        noteIds: payload.notes.map((note) => note.id),
+      });
       if (observedSpaceId !== null && getActiveSpaceId() === null) {
         setActiveSpaceId(observedSpaceId);
       }
@@ -3385,8 +5681,21 @@ export function createLocalSpaceStore(
       writeMeta("cursor_xid", String(nextCursor.xid));
       writeMeta("cursor_seq", String(nextCursor.seq));
 
+      for (const [, entry] of pendingSnapshot) {
+        upsertStandaloneHighlightInTx(entry);
+      }
+
       return getStats();
     });
+    for (const [id, entry] of pendingSnapshot) {
+      if (pendingStandaloneHighlights.get(id) === entry) {
+        pendingStandaloneHighlights.delete(id);
+      }
+    }
+    if (pendingStandaloneHighlights.size === 0) {
+      clearPendingStandaloneFlushTimer();
+    }
+    return result;
   }
 
   function readAcknowledgedReviewCardIds(): ReadonlySet<string> {
@@ -3551,6 +5860,187 @@ export function createLocalSpaceStore(
     assignUnassignedOutboxSpace,
     getTableRowCounts,
     applyDelta,
+    searchLocalLibrary(params) {
+      flushPendingStandaloneHighlights();
+      if (pendingStandaloneHighlights.size === 0) {
+        return searchLocalLibrary(driver, params);
+      }
+      const overriddenHighlightIds = new Set<string>();
+      const pendingCandidates: {
+        readonly entry: PendingStandaloneHighlightEntry;
+        readonly overridesRow: boolean;
+        readonly eligibleProjectIds: readonly string[];
+      }[] = [];
+      for (const [id, entry] of pendingStandaloneHighlights) {
+        const overridesRow = isPendingStandaloneHighlightEligible(entry);
+        const eligibleProjectIds =
+          listEligibleProvisionalProjectIdsForEntry(entry);
+        if (!overridesRow && eligibleProjectIds.length === 0) {
+          pendingStandaloneHighlights.delete(id);
+          continue;
+        }
+        if (entry.spaceId !== params.spaceId) {
+          continue;
+        }
+        if (overridesRow) {
+          overriddenHighlightIds.add(entry.id);
+        }
+        pendingCandidates.push({
+          entry,
+          overridesRow,
+          eligibleProjectIds,
+        });
+      }
+      if (pendingStandaloneHighlights.size === 0) {
+        clearPendingStandaloneFlushTimer();
+      }
+      if (pendingCandidates.length === 0) {
+        return searchLocalLibrary(driver, params);
+      }
+      const requestedLimit = params.limit ?? 20;
+      const requestedOffset = params.offset ?? 0;
+      const baseHits = searchLocalLibrary(driver, {
+        ...params,
+        limit: requestedOffset + requestedLimit + overriddenHighlightIds.size,
+        offset: 0,
+      }).filter(
+        (hit) =>
+          !(hit.kind === "highlight" && overriddenHighlightIds.has(hit.id)),
+      );
+      const typesAllowHighlight =
+        params.types === undefined || params.types.includes("highlight");
+      const brainAllowEvergreen =
+        params.brainStatuses === undefined ||
+        params.brainStatuses.includes("evergreen");
+      if (!typesAllowHighlight || !brainAllowEvergreen) {
+        return baseHits.slice(
+          requestedOffset,
+          requestedOffset + requestedLimit,
+        );
+      }
+      const baseHighlightIds = new Set(
+        baseHits.filter((hit) => hit.kind === "highlight").map((hit) => hit.id),
+      );
+      const candidates: {
+        readonly id: string;
+        readonly title: string | null;
+        readonly text: string;
+      }[] = [];
+      const candidateTexts: string[] = [];
+      for (const item of pendingCandidates) {
+        const { entry, overridesRow, eligibleProjectIds } = item;
+        if (!overridesRow && baseHighlightIds.has(entry.id)) {
+          continue;
+        }
+        if (params.projectIds !== undefined) {
+          const requestedProjects = new Set(params.projectIds);
+          const provisionalMatch = eligibleProjectIds.some((projectId) =>
+            requestedProjects.has(projectId),
+          );
+          if (!provisionalMatch) {
+            const [persistedProjectMatch] = rawDriver.all(
+              `select 1 as found
+               from project_items i
+               join projects p on p.id = i.project_id and p.space_id = i.space_id and p.deleted_at is null
+               where i.space_id = ?
+                 and i.deleted_at is null
+                 and i.highlight_id = ?
+                 and i.project_id in (select value from json_each(?))
+               limit 1`,
+              [params.spaceId, entry.id, JSON.stringify(params.projectIds)],
+            );
+            if (persistedProjectMatch === undefined) {
+              continue;
+            }
+          }
+        }
+        if (!overridesRow) {
+          const [persistedRow] = rawDriver.all(
+            `select
+               id, document_id, text, note, color, provenance,
+               attributed_to, attributed_work, attributed_url,
+               attributed_locator, converted_from_document_id,
+               anchor_json, sync_seq
+             from highlights
+             where id = ? and space_id = ? and deleted_at is null
+             limit 1`,
+            [entry.id, params.spaceId],
+          );
+          if (persistedRow === undefined) {
+            continue;
+          }
+          const parsedRow = LocalHighlightRowSchema.parse(persistedRow);
+          const combined = [
+            parsedRow.attributed_to,
+            parsedRow.attributed_work,
+            parsedRow.attributed_url,
+            parsedRow.attributed_locator,
+            parsedRow.text,
+            parsedRow.note,
+          ]
+            .filter((part): part is string => part !== null && part.length > 0)
+            .join(" ");
+          candidates.push({
+            id: parsedRow.id,
+            title: parsedRow.attributed_work,
+            text: parsedRow.text,
+          });
+          candidateTexts.push(combined);
+          continue;
+        }
+        const combined = [
+          entry.attributedTo,
+          entry.attributedWork,
+          entry.attributedUrl,
+          entry.attributedLocator,
+          entry.text,
+          entry.note,
+        ]
+          .filter((part): part is string => part !== null && part.length > 0)
+          .join(" ");
+        candidates.push({
+          id: entry.id,
+          title: entry.attributedWork,
+          text: entry.text,
+        });
+        candidateTexts.push(combined);
+      }
+      if (candidates.length === 0) {
+        return baseHits.slice(
+          requestedOffset,
+          requestedOffset + requestedLimit,
+        );
+      }
+      const matchedIndexes = matchLocalSearchTexts(
+        rawDriver,
+        params.query,
+        candidateTexts,
+      );
+      const pendingHits: LocalLibrarySearchHit[] = [];
+      for (const index of matchedIndexes) {
+        const candidate = candidates[index];
+        if (candidate === undefined) continue;
+        const combinedText = candidateTexts[index] ?? candidate.text;
+        pendingHits.push({
+          kind: "highlight",
+          id: candidate.id,
+          documentId: null,
+          title: candidate.title,
+          snippet: buildSafeLocalSearchSnippet(combinedText, params.query),
+          score: 0.001,
+        });
+      }
+      return [...baseHits, ...pendingHits].slice(
+        requestedOffset,
+        requestedOffset + requestedLimit,
+      );
+    },
+    matchLocalSearchTexts(query, candidates) {
+      return matchLocalSearchTexts(rawDriver, query, candidates);
+    },
+    rebuildSearchIndex() {
+      driver.transaction(rebuildSearchIndexInTx);
+    },
     listDocuments() {
       return driver
         .all(
@@ -3607,7 +6097,7 @@ export function createLocalSpaceStore(
            byte_size, last_accessed_at, sync_seq, sync_xid, captured_at
          from document_snapshots
          where deleted_at is null and document_id = ?
-         order by captured_at desc limit 1`,
+         order by captured_at desc, id desc limit 1`,
         [documentId],
       );
       const first = rows[0];
@@ -3624,6 +6114,88 @@ export function createLocalSpaceStore(
       ) {
         evictSnapshotsToCap();
       }
+    },
+    pinDocumentOffline(documentId, spaceId, nowIso) {
+      driver.transaction(() => {
+        assertNotMediaSweepLocked({ skipMetaRead: true });
+        driver.run(
+          `insert into pinned_offline_documents(document_id,space_id,pinned_at)
+        select id,space_id,? from documents where id=? and space_id=? and deleted_at is null
+        on conflict(document_id) do nothing`,
+          [nowIso ?? new Date().toISOString(), documentId, spaceId],
+        );
+        assertNotMediaSweepLocked();
+      });
+    },
+    pinDocumentOfflineIfMediaDurable(documentId, spaceId, nowIso) {
+      return driver.transaction(() => {
+        assertNotMediaSweepLocked({ skipMetaRead: true });
+        driver.run(
+          `insert into pinned_offline_documents(document_id, space_id, pinned_at)
+           select d.id, d.space_id, ?
+           from documents d
+           where d.id = ?
+             and d.space_id = ?
+             and d.deleted_at is null
+             and not exists (
+               select 1
+               from document_media_cache m
+               where m.document_id = d.id
+                 and m.evicted_at is null
+                 and m.local_path is not null
+                 and m.storage_root <> 'document'
+             )
+           on conflict(document_id) do nothing`,
+          [nowIso ?? new Date().toISOString(), documentId, spaceId],
+        );
+        assertNotMediaSweepLocked();
+        const [verifiedPin] = driver.all(
+          `select 1 as found
+           from pinned_offline_documents p
+           join documents d on d.id = p.document_id
+           where p.document_id = ?
+             and p.space_id = ?
+             and d.space_id = ?
+             and d.deleted_at is null
+             and not exists (
+               select 1
+               from document_media_cache m
+               where m.document_id = d.id
+                 and m.evicted_at is null
+                 and m.local_path is not null
+                 and m.storage_root <> 'document'
+             )
+           limit 1`,
+          [documentId, spaceId, spaceId],
+        );
+        return verifiedPin !== undefined;
+      });
+    },
+    unpinDocumentOffline(documentId, nowIso) {
+      return driver.transaction(() => {
+        assertNotMediaSweepLocked({ skipMetaRead: true });
+        driver.run("delete from pinned_offline_documents where document_id=?", [
+          documentId,
+        ]);
+        assertNotMediaSweepLocked();
+        return evictSnapshotsToCapInTx({ nowIso });
+      });
+    },
+    isDocumentPinnedOffline,
+    listPinnedOfflineDocumentIds,
+    getCacheBreakdown(spaceId) {
+      return readSnapshot(() => {
+        const totalBytes = readTotalSnapshotBytes(spaceId);
+        const pinnedBytes = readTotalSnapshotBytes(spaceId, true);
+        return {
+          totalBytes,
+          pinnedBytes,
+          unpinnedBytes: totalBytes - pinnedBytes,
+          pinnedCount: listPinnedOfflineDocumentIds(spaceId).length,
+          autoCachePaused: isSnapshotAutoCachePaused(),
+          capBytes: snapshotCacheCapBytes,
+        };
+      });
     },
     getSnapshotCacheStats,
     touchDocumentSnapshot,
@@ -3650,119 +6222,317 @@ export function createLocalSpaceStore(
       }
       return PendingMediaDeleteRowSchema.parse(first).local_path;
     },
-    hasLiveMediaPathReference(localPath) {
-      if (localPath.length === 0) return false;
-      const rows = driver.all(
-        `select count(*) as count
-         from document_media_cache
-         where local_path = ?
-           and evicted_at is null`,
-        [localPath],
-      );
-      const first = rows[0];
-      return first !== undefined && CountRowSchema.parse(first).count > 0;
-    },
+    listLiveMediaInSpace,
+    listMediaRowsWithLiveSnapshotInSpace,
+    hasLiveMediaPathReference,
+    updateDocumentMediaPath,
+    listAllLiveMediaPaths,
     markDocumentMediaMissingOnDisk(documentId, mediaIds, nowIso) {
-      const normalized = [
-        ...new Set(
-          mediaIds
-            .map((id) => id.trim().toLowerCase())
-            .filter((id) => id.length > 0),
-        ),
-      ];
-      if (normalized.length === 0) return;
+      const entries = mediaIds
+        .map((entry) =>
+          typeof entry === "string"
+            ? { mediaId: entry.trim().toLowerCase() }
+            : {
+                mediaId: entry.mediaId.trim().toLowerCase(),
+                ...(entry.expectedLocalPath !== undefined
+                  ? { expectedLocalPath: entry.expectedLocalPath }
+                  : {}),
+                ...(entry.expectedRevision !== undefined
+                  ? { expectedRevision: entry.expectedRevision }
+                  : {}),
+              },
+        )
+        .filter((entry) => entry.mediaId.length > 0);
+      if (entries.length === 0) return [];
       const evictedAt = nowIso ?? new Date().toISOString();
-      const placeholders = normalized.map(() => "?").join(", ");
-      driver.run(
-        `update document_media_cache
-         set local_path = null,
-             byte_size = 0,
-             evicted_at = coalesce(evicted_at, ?)
-         where document_id = ?
-           and lower(media_id) in (${placeholders})
-           and local_path is not null`,
-        [evictedAt, documentId, ...normalized],
-      );
+      const MissingMediaRowSchema = z.object({
+        document_id: z.string(),
+        media_id: z.string(),
+        space_id: z.string(),
+        local_path: z.string().nullable(),
+        storage_root: z.string(),
+        mime_type: z.string(),
+        byte_size: z.number().int().nonnegative(),
+        width: z.number().int().positive().nullable(),
+        height: z.number().int().positive().nullable(),
+      });
+      const queuedDeletes: {
+        readonly localPath: string;
+        readonly entrySeq: number;
+      }[] = [];
+      driver.transaction(() => {
+        assertNotMediaSweepLocked();
+        for (const entry of entries) {
+          const matchingRows = (
+            entry.expectedLocalPath !== undefined
+              ? driver.all(
+                  `select document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height
+                   from document_media_cache
+                   where document_id = ?
+                     and lower(media_id) = ?
+                     and local_path = ?
+                     and (? is null or revision = ?)`,
+                  [
+                    documentId,
+                    entry.mediaId,
+                    entry.expectedLocalPath,
+                    entry.expectedRevision ?? null,
+                    entry.expectedRevision ?? null,
+                  ],
+                )
+              : driver.all(
+                  `select document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height
+                   from document_media_cache
+                   where document_id = ?
+                     and lower(media_id) = ?
+                     and local_path is not null
+                     and (? is null or revision = ?)`,
+                  [
+                    documentId,
+                    entry.mediaId,
+                    entry.expectedRevision ?? null,
+                    entry.expectedRevision ?? null,
+                  ],
+                )
+          ).map((row) => MissingMediaRowSchema.parse(row));
+          if (matchingRows.length === 0) {
+            continue;
+          }
+          if (entry.expectedLocalPath !== undefined) {
+            driver.run(
+              `update document_media_cache
+               set local_path = null,
+                   byte_size = 0,
+                   evicted_at = coalesce(evicted_at, ?),
+                   revision = revision + 1
+               where document_id = ?
+                 and lower(media_id) = ?
+                 and local_path = ?
+                 and (? is null or revision = ?)`,
+              [
+                evictedAt,
+                documentId,
+                entry.mediaId,
+                entry.expectedLocalPath,
+                entry.expectedRevision ?? null,
+                entry.expectedRevision ?? null,
+              ],
+            );
+          } else {
+            driver.run(
+              `update document_media_cache
+               set local_path = null,
+                   byte_size = 0,
+                   evicted_at = coalesce(evicted_at, ?),
+                   revision = revision + 1
+               where document_id = ?
+                 and lower(media_id) = ?
+                 and local_path is not null
+                 and (? is null or revision = ?)`,
+              [
+                evictedAt,
+                documentId,
+                entry.mediaId,
+                entry.expectedRevision ?? null,
+                entry.expectedRevision ?? null,
+              ],
+            );
+          }
+          for (const row of matchingRows) {
+            if (row.local_path === null) continue;
+            const entrySeq = queueUnreferencedMediaInTx(
+              row.local_path,
+              evictedAt,
+              {
+                spaceId: row.space_id,
+                documentId: row.document_id,
+                mediaId: row.media_id,
+                storageRoot:
+                  row.storage_root === "document" ? "document" : "cache",
+                mimeType: row.mime_type,
+                byteSize: row.byte_size,
+                width: row.width,
+                height: row.height,
+              },
+            );
+            if (entrySeq !== null) {
+              queuedDeletes.push({ localPath: row.local_path, entrySeq });
+            }
+          }
+        }
+      });
+      return queuedDeletes;
     },
     listPendingMediaDeletes,
+    listPendingMediaDeleteEntries,
+    getPendingMediaDeleteEntrySeq,
+    getMediaPathDeleteGuardState,
+    getMediaPathCommitSeq,
+    acquireMediaWriteLease,
+    touchMediaWriteLease,
+    releaseMediaWriteLease,
+    hasActiveMediaWriteLease,
+    listActiveMediaWriteLeasePaths,
+    listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
+    withMediaWriteLock,
+    withMediaSweepLock,
+    readSnapshot,
     listHighlights(documentId) {
+      flushPendingStandaloneHighlights();
+      if (documentId !== undefined || pendingStandaloneHighlights.size === 0) {
+        const rows =
+          documentId !== undefined
+            ? driver.all(
+                `select
+                   id, document_id, text, note, color, provenance,
+                   attributed_to, attributed_work, attributed_url,
+                   attributed_locator, converted_from_document_id,
+                   anchor_json, sync_seq
+                 from highlights where deleted_at is null and document_id = ?
+                 order by updated_at desc`,
+                [documentId],
+              )
+            : driver.all(
+                `select
+                   id, document_id, text, note, color, provenance,
+                   attributed_to, attributed_work, attributed_url,
+                   attributed_locator, converted_from_document_id,
+                   anchor_json, sync_seq
+                 from highlights where deleted_at is null order by updated_at desc`,
+              );
+        return rows.map((row) => LocalHighlightRowSchema.parse(row));
+      }
+      const persisted = driver
+        .all(
+          `select
+             id, document_id, text, note, color, provenance,
+             attributed_to, attributed_work, attributed_url,
+             attributed_locator, converted_from_document_id,
+             anchor_json, sync_seq, updated_at
+           from highlights where deleted_at is null order by updated_at desc`,
+        )
+        .map((row) => HighlightUpdatedAtRowSchema.parse(row));
+      const mergedById = new Map<
+        string,
+        z.infer<typeof HighlightUpdatedAtRowSchema>
+      >();
+      for (const row of persisted) {
+        mergedById.set(row.id, row);
+      }
+      for (const [id, entry] of pendingStandaloneHighlights) {
+        const overridesRow = isPendingStandaloneHighlightEligible(entry);
+        if (!overridesRow) {
+          if (listEligibleProvisionalProjectIdsForEntry(entry).length === 0) {
+            pendingStandaloneHighlights.delete(id);
+          }
+          continue;
+        }
+        mergedById.set(entry.id, {
+          id: entry.id,
+          document_id: null,
+          text: entry.text,
+          note: entry.note,
+          color: entry.color,
+          provenance: entry.provenance,
+          attributed_to: entry.attributedTo,
+          attributed_work: entry.attributedWork,
+          attributed_url: entry.attributedUrl,
+          attributed_locator: entry.attributedLocator,
+          converted_from_document_id: entry.convertedFromDocumentId,
+          anchor_json: null,
+          sync_seq: entry.syncSeq,
+          updated_at: entry.updatedAt,
+        });
+      }
+      if (pendingStandaloneHighlights.size === 0) {
+        clearPendingStandaloneFlushTimer();
+      }
+      return [...mergedById.values()]
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at))
+        .map((row) => LocalHighlightRowSchema.parse(row));
+    },
+    getHighlightDocumentPresence(highlightId, documentId, spaceId) {
+      const resolvedSpaceId = spaceId ?? getActiveSpaceId();
       const rows =
-        documentId !== undefined
+        resolvedSpaceId !== null
           ? driver.all(
-              `select
-                 id, document_id, text, note, color, provenance,
-                 attributed_to, attributed_work, attributed_url,
-                 attributed_locator, converted_from_document_id,
-                 anchor_json, sync_seq
-               from highlights where deleted_at is null and document_id = ?
-               order by updated_at desc`,
-              [documentId],
+              "select document_id, deleted_at from highlights where id = ? and space_id = ? limit 1",
+              [highlightId, resolvedSpaceId],
             )
           : driver.all(
-              `select
-                 id, document_id, text, note, color, provenance,
-                 attributed_to, attributed_work, attributed_url,
-                 attributed_locator, converted_from_document_id,
-                 anchor_json, sync_seq
-               from highlights where deleted_at is null order by updated_at desc`,
+              "select document_id, deleted_at from highlights where id = ? limit 1",
+              [highlightId],
             );
-      return rows.map((row) => LocalHighlightRowSchema.parse(row));
+      const first = rows[0];
+      if (first === undefined) {
+        return "unknown";
+      }
+      const parsed = LocalHighlightPresenceRowSchema.parse(first);
+      if (parsed.deleted_at !== null) {
+        return "deleted";
+      }
+      if (parsed.document_id !== documentId) {
+        return "detached";
+      }
+      return "live";
     },
     listDueRecallCards(nowIso = new Date().toISOString(), limit = 15) {
       if (limit <= 0) {
         return [];
       }
-      const suppressedCardIds = readSuppressedReviewCardIds();
-      const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
-      const rows = driver
-        .all(
-          `select
-             rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
-             rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
-             rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.muted, rc.created_at,
-             coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
-           from recall_cards rc
-           left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
-           left join documents d on d.id = h.document_id and d.deleted_at is null
-           left join notes n on n.id = rc.note_id and n.deleted_at is null
-           where rc.deleted_at is null
-             and rc.mode in ('cloze', 'qa')
-             and rc.muted = 0
-             and rc.due_at <= ?
-             and not (
-               d.id is not null
-               and d.brain_status = 'none'
-               and d.reading_status <> 'archived'
-             )
-             and exists (
-               select 1 from learning_enrolments le
-               where le.deleted_at is null
-                 and le.status = 'active'
-                 and (
-                   (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
-                   or (rc.note_id is not null and le.note_id = rc.note_id)
-                 )
-             )
-           order by rc.due_at asc, rc.id asc`,
-          [nowIso],
-        )
-        .map((row) => LocalRecallCardRowSchema.parse(row));
-      const eligible = rows.filter((row) => {
-        if (suppressedCardIds.has(row.id)) return false;
-        const subjectKey =
-          row.highlight_id !== null
-            ? `highlight:${row.highlight_id}`
-            : row.note_id !== null
-              ? `note:${row.note_id}`
-              : null;
-        if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
-          return false;
-        }
-        return true;
+      return readSnapshot(() => {
+        const suppressedCardIds = readSuppressedReviewCardIds();
+        const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
+        const rows = driver
+          .all(
+            `select
+               rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
+               rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
+               rc.scheduled_days, rc.reps, rc.lapses, rc.state,
+               rc.last_review_at, rc.muted, rc.created_at,
+               coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
+             from recall_cards rc
+             left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
+             left join documents d on d.id = h.document_id and d.deleted_at is null
+             left join notes n on n.id = rc.note_id and n.deleted_at is null
+             where rc.deleted_at is null
+               and rc.mode in ('cloze', 'qa')
+               and rc.muted = 0
+               and rc.due_at <= ?
+               and not (
+                 d.id is not null
+                 and d.brain_status = 'none'
+                 and d.reading_status <> 'archived'
+               )
+               and exists (
+                 select 1 from learning_enrolments le
+                 where le.deleted_at is null
+                   and le.status = 'active'
+                   and (
+                     (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
+                     or (rc.note_id is not null and le.note_id = rc.note_id)
+                   )
+               )
+             order by rc.due_at asc, rc.id asc`,
+            [nowIso],
+          )
+          .map((row) => LocalRecallCardRowSchema.parse(row));
+        const eligible = rows.filter((row) => {
+          if (suppressedCardIds.has(row.id)) return false;
+          const subjectKey =
+            row.highlight_id !== null
+              ? `highlight:${row.highlight_id}`
+              : row.note_id !== null
+                ? `note:${row.note_id}`
+                : null;
+          if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
+            return false;
+          }
+          return true;
+        });
+        return eligible.slice(0, limit);
       });
-      return eligible.slice(0, limit);
     },
     listRecallCards() {
       return driver
@@ -4029,6 +6799,16 @@ export function createLocalSpaceStore(
         )
         .map((row) => LocalProjectRowSchema.parse(row));
     },
+    listDeletedProjectIds(spaceId) {
+      const rows =
+        spaceId !== undefined
+          ? driver.all(
+              "select id from projects where space_id = ? and deleted_at is not null",
+              [spaceId],
+            )
+          : driver.all("select id from projects where deleted_at is not null");
+      return rows.map((row) => IdRowSchema.parse(row).id);
+    },
     resolveCreatedProjectId(spaceId, draftId) {
       if (spaceId.length === 0 || draftId.length === 0) {
         return null;
@@ -4178,6 +6958,7 @@ export function createLocalSpaceStore(
       return readAcknowledgedReviewCardIds();
     },
     listProjectItems(projectId) {
+      flushPendingStandaloneHighlights();
       const rows =
         projectId !== undefined
           ? driver.all(
@@ -4190,7 +6971,63 @@ export function createLocalSpaceStore(
               `select id, project_id, document_id, highlight_id, note_id, sync_seq
                from project_items where deleted_at is null order by updated_at desc`,
             );
-      return rows.map((row) => LocalProjectItemRowSchema.parse(row));
+      const parsedRows = rows.map((row) =>
+        LocalProjectItemRowSchema.parse(row),
+      );
+      const liveCanonicalHighlightPairs = new Set<string>();
+      for (const row of parsedRows) {
+        if (
+          row.highlight_id !== null &&
+          !row.id.startsWith(PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX)
+        ) {
+          liveCanonicalHighlightPairs.add(
+            `${row.project_id}:${row.highlight_id}`,
+          );
+        }
+      }
+      const deduplicatedRows = parsedRows.filter(
+        (row) =>
+          row.highlight_id === null ||
+          !row.id.startsWith(PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX) ||
+          !liveCanonicalHighlightPairs.has(
+            `${row.project_id}:${row.highlight_id}`,
+          ),
+      );
+      if (pendingStandaloneHighlights.size === 0) {
+        return deduplicatedRows;
+      }
+      const existingPairKeys = new Set<string>();
+      for (const row of deduplicatedRows) {
+        if (row.highlight_id !== null) {
+          existingPairKeys.add(`${row.project_id}:${row.highlight_id}`);
+        }
+      }
+      const extras: LocalProjectItemRow[] = [];
+      for (const entry of pendingStandaloneHighlights.values()) {
+        for (const candidateProjectId of listEligibleProvisionalProjectIdsForEntry(
+          entry,
+        )) {
+          if (projectId !== undefined && candidateProjectId !== projectId) {
+            continue;
+          }
+          const pairKey = `${candidateProjectId}:${entry.id}`;
+          if (existingPairKeys.has(pairKey)) {
+            continue;
+          }
+          existingPairKeys.add(pairKey);
+          extras.push({
+            id: provisionalHighlightProjectItemId(candidateProjectId, entry.id),
+            project_id: candidateProjectId,
+            document_id: null,
+            highlight_id: entry.id,
+            note_id: null,
+            sync_seq: 0,
+          });
+        }
+      }
+      return extras.length === 0
+        ? deduplicatedRows
+        : [...extras, ...deduplicatedRows];
     },
     listCaptureEvents(state) {
       const rows =
@@ -4673,8 +7510,86 @@ export function createLocalSpaceStore(
             params.updatedAt,
           ],
         );
+        refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
+    },
+    upsertStandaloneHighlight(params) {
+      if (params.id.trim().length === 0 || storeClosed) {
+        return false;
+      }
+      const prior = pendingStandaloneHighlights.get(params.id);
+      const matchingPrior =
+        prior !== undefined && prior.spaceId === params.spaceId
+          ? prior
+          : undefined;
+      const winningHighlight =
+        matchingPrior !== undefined &&
+        !shouldIncomingHighlightReplacePrior(matchingPrior, params)
+          ? matchingPrior
+          : params;
+      const nextAttachment = buildProvisionalProjectAttachment(params);
+      const entry: PendingStandaloneHighlightEntry = {
+        ...winningHighlight,
+        updatedAt: normalizeComparableIso(winningHighlight.updatedAt),
+        requireActiveSpaceMatch:
+          winningHighlight.requireActiveSpaceMatch === true ||
+          params.requireActiveSpaceMatch === true,
+        provisionalProjects: mergeProvisionalProjects(
+          matchingPrior?.provisionalProjects,
+          nextAttachment,
+        ),
+      };
+      try {
+        const applied = driver.transaction(() =>
+          upsertStandaloneHighlightInTx(entry),
+        );
+        pendingStandaloneHighlights.delete(params.id);
+        if (pendingStandaloneHighlights.size === 0) {
+          clearPendingStandaloneFlushTimer();
+        }
+        return applied;
+      } catch (error) {
+        if (isTransientBusyError(error)) {
+          const prunedProjects = new Map<
+            string,
+            ProvisionalProjectAttachment
+          >();
+          let overridesRow = false;
+          try {
+            overridesRow = isPendingStandaloneHighlightEligible(entry);
+            if (isPendingStandaloneHighlightLiveOrAbsent(entry)) {
+              for (const [projectId, attachment] of entry.provisionalProjects) {
+                if (
+                  isProjectEligibleForProvisionalHighlight(
+                    entry.spaceId,
+                    attachment,
+                    entry.id,
+                  )
+                ) {
+                  prunedProjects.set(projectId, attachment);
+                }
+              }
+            }
+          } catch {
+            return false;
+          }
+          if (!overridesRow && prunedProjects.size === 0) {
+            pendingStandaloneHighlights.delete(params.id);
+            if (pendingStandaloneHighlights.size === 0) {
+              clearPendingStandaloneFlushTimer();
+            }
+            return false;
+          }
+          pendingStandaloneHighlights.set(params.id, {
+            ...entry,
+            provisionalProjects: prunedProjects,
+          });
+          schedulePendingStandaloneFlush();
+          return true;
+        }
+        throw error;
+      }
     },
     acknowledgeCreatedProjectOutboxItem(params) {
       driver.transaction(() => {
@@ -4880,33 +7795,89 @@ export function createLocalSpaceStore(
       return CountRowSchema.parse(first).count;
     },
     wipe() {
-      inFlightOutboxCounts.clear();
-      pinnedDocumentId = null;
       driver.transaction(() => {
-        driver.run("delete from documents");
-        driver.run("delete from document_snapshots");
-        driver.run("delete from evicted_snapshots");
-        driver.run("delete from document_media_cache");
-        driver.run("delete from pending_media_deletes");
-        driver.run("delete from highlights");
-        driver.run("delete from recall_cards");
-        driver.run("delete from notes");
-        driver.run("delete from knowledge_links");
-        driver.run("delete from projects");
-        driver.run("delete from project_items");
-        driver.run("delete from capture_events");
-        driver.run("delete from learning_enrolments");
-        driver.run("delete from review_events");
-        driver.run("delete from sync_meta");
-        driver.run("delete from sync_outbox");
-        driver.run("delete from acknowledged_reviews");
-        driver.run("delete from acknowledged_entity_revisions");
+        assertNotMediaSweepLocked();
+        wipeTablesInTx();
       });
+      finalizeWipeMemoryState();
     },
     getStats,
+    isClosed() {
+      return storeClosed;
+    },
+    onClose(listener) {
+      if (storeClosed) {
+        try {
+          listener();
+        } catch {}
+        return () => {};
+      }
+      closeListeners.add(listener);
+      return () => {
+        closeListeners.delete(listener);
+      };
+    },
     close() {
-      inFlightOutboxCounts.clear();
-      driver.close();
+      closeStoreNow();
     },
   };
+
+  function wipeTablesInTx(): void {
+    driver.run("delete from library_search_fts");
+    driver.run("delete from pinned_offline_documents");
+    driver.run("delete from documents");
+    driver.run("delete from document_snapshots");
+    driver.run("delete from evicted_snapshots");
+    driver.run("delete from document_media_cache");
+    driver.run("delete from pending_media_deletes");
+    driver.run("delete from media_path_commits");
+    driver.run("delete from media_write_leases");
+    driver.run("delete from highlights");
+    driver.run("delete from recall_cards");
+    driver.run("delete from notes");
+    driver.run("delete from knowledge_links");
+    driver.run("delete from projects");
+    driver.run("delete from project_items");
+    driver.run("delete from capture_events");
+    driver.run("delete from learning_enrolments");
+    driver.run("delete from review_events");
+    driver.run("delete from sync_meta");
+    driver.run("delete from sync_outbox");
+    driver.run("delete from acknowledged_reviews");
+    driver.run("delete from acknowledged_entity_revisions");
+  }
+
+  function finalizeWipeMemoryState(): void {
+    inFlightOutboxCounts.clear();
+    pendingStandaloneHighlights.clear();
+    clearPendingStandaloneFlushTimer();
+    for (const leaseId of localLeaseSockets.keys()) {
+      releaseLocalLeaseSocket(leaseId);
+    }
+    pinnedDocumentId = null;
+  }
+
+  function closeStoreNow(): void {
+    if (storeClosed) {
+      return;
+    }
+    try {
+      flushPendingStandaloneHighlights();
+    } catch {}
+    pendingStandaloneHighlights.clear();
+    clearPendingStandaloneFlushTimer();
+    storeClosed = true;
+    const listeners = [...closeListeners];
+    closeListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {}
+    }
+    inFlightOutboxCounts.clear();
+    for (const leaseId of localLeaseSockets.keys()) {
+      releaseLocalLeaseSocket(leaseId);
+    }
+    driver.close();
+  }
 }

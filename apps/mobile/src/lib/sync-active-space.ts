@@ -1,3 +1,4 @@
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { Alert } from "react-native";
 import {
   dailyRecallWidget,
@@ -9,12 +10,19 @@ import {
   switchMobileSpace,
 } from "./auth/supabase";
 import { getMobileSpaceStore, getOpenMobileSpaceStore } from "./local-db";
-import { drainPendingMediaDeletes } from "./mobile-media";
+import {
+  drainPendingMediaDeletes,
+  ensureDocumentMediaCached,
+  migratePinnedDocumentMedia,
+  recoverMediaStorageOnStartup,
+} from "./mobile-media";
 import { createExpoMediaFileBackend } from "./mobile-media-fs";
 import { executeActiveMobileSpaceSync } from "./mobile-space-view";
-import type {
-  ActiveMobileSpaceSyncOptions,
-  ActiveMobileSpaceSyncOutcome,
+import {
+  type ActiveMobileSpaceSyncOptions,
+  type ActiveMobileSpaceSyncOutcome,
+  type CoalescedSyncScheduler,
+  createCoalescedSyncScheduler,
 } from "./mobile-sync";
 
 export function confirmPendingSpaceSwitchChanges(
@@ -70,9 +78,53 @@ export async function syncActiveMobileSpace(
         dailyRecallWidget.updateSnapshot(props);
       },
       resetWidget: resetDailyRecallWidget,
+      hydratePinnedDocumentMedia: async ({
+        documentId,
+        spaceId,
+        markdownContent,
+        authToken,
+        userId,
+        signal,
+      }) => {
+        if (signal?.aborted || userId === undefined || userId.length === 0) {
+          return;
+        }
+        const mediaSlots = projectMarkdownToReaderText(markdownContent).media;
+        if (mediaSlots.length === 0) {
+          return;
+        }
+        const fileBackend = createExpoMediaFileBackend();
+        const cached = await ensureDocumentMediaCached({
+          apiBaseUrl: DEFAULT_MOBILE_API_URL,
+          authToken,
+          sessionUserId: userId,
+          spaceId,
+          documentId,
+          mediaSlots,
+          getStore: getMobileSpaceStore,
+          fileBackend,
+          signal,
+          getCurrentSessionUserId: async () =>
+            (await getMobileSession())?.user.id ?? null,
+        });
+        if (signal?.aborted || cached.kind === "cancelled") {
+          return;
+        }
+        await migratePinnedDocumentMedia({
+          documentId,
+          sessionUserId: userId,
+          spaceId,
+          getStore: getMobileSpaceStore,
+          fileBackend,
+          signal,
+        });
+      },
     },
     options,
   );
+  if (!outcome.ok && outcome.reason === "cancelled") {
+    return outcome;
+  }
   const openStore = getOpenMobileSpaceStore();
   if (openStore !== null) {
     await drainPendingMediaDeletes(
@@ -81,4 +133,17 @@ export async function syncActiveMobileSpace(
     ).catch(() => undefined);
   }
   return outcome;
+}
+
+export async function recoverMobileMediaStorage(): Promise<void> {
+  await recoverMediaStorageOnStartup({
+    getStore: getMobileSpaceStore,
+    fileBackend: createExpoMediaFileBackend(),
+  }).catch(() => undefined);
+}
+
+export function createReconnectSyncScheduler(
+  runDrain: () => Promise<void>,
+): CoalescedSyncScheduler {
+  return createCoalescedSyncScheduler(runDrain);
 }

@@ -1,4 +1,5 @@
-import { Link, useFocusEffect } from "expo-router";
+import type { LocalDocumentRow } from "@almetia/sqlite-sync";
+import { Link, useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FlatList,
@@ -10,18 +11,18 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { DocumentRow } from "@/components/DocumentRow";
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
-import { describeDownloadState } from "@/components/reader/geist-theme";
+import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import {
   discardFailedOutboxEntry,
   retryFailedOutboxEntry,
 } from "@/lib/failed-outbox";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
-  formatBrainStatusLabel,
-  formatDocumentKindLabel,
-  formatReadingStatusLabel,
   type LibraryBrainFilter,
   type LibraryReadingFilter,
   type MobileLibraryView,
@@ -60,10 +61,12 @@ const BRAIN_FILTERS: readonly {
 ];
 
 export default function MobileLibraryScreen() {
+  const router = useRouter();
   const { session, userEmail } = useMobileAuth();
-  const { scheme, tokens } = useMobileTheme();
+  const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
 
   const [readingFilter, setReadingFilter] =
     useState<LibraryReadingFilter>("all");
@@ -81,7 +84,8 @@ export default function MobileLibraryScreen() {
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
-  }, [sessionUserId]);
+    accessTokenRef.current = session?.access_token ?? null;
+  }, [session?.access_token, sessionUserId]);
 
   const reload = useCallback(() => {
     setLibrary(
@@ -107,6 +111,26 @@ export default function MobileLibraryScreen() {
     reload();
   }, [reload, sessionUserId]);
 
+  const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const getAuthToken = useCallback(() => accessTokenRef.current, []);
+  const rowActions = useDocumentRowActions({
+    getSessionUserId,
+    getAuthToken,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
+    getStore: getMobileSpaceStore,
+    getFileBackend: createExpoMediaFileBackend,
+    spaceId: library.spaceId,
+    onReload: reload,
+  });
+  const pinnedIds = rowActions.readPinnedIds();
+
+  const handleOpenDocument = useCallback(
+    (documentId: string) => {
+      router.push({ pathname: "/document/[id]", params: { id: documentId } });
+    },
+    [router],
+  );
+
   const handleSync = useCallback(async () => {
     const activeUserId = sessionUserIdRef.current;
     if (activeUserId === null) return;
@@ -128,6 +152,25 @@ export default function MobileLibraryScreen() {
     }
   }, [reload]);
 
+  const renderItem = useCallback(
+    ({ item }: { readonly item: LocalDocumentRow }) => (
+      <DocumentRow
+        document={item}
+        showReadingStatus
+        isPinnedOffline={pinnedIds.has(item.id)}
+        onOpen={handleOpenDocument}
+        onTriage={rowActions.handleTriage}
+        onTogglePinOffline={rowActions.handleTogglePinOffline}
+      />
+    ),
+    [
+      handleOpenDocument,
+      pinnedIds,
+      rowActions.handleTogglePinOffline,
+      rowActions.handleTriage,
+    ],
+  );
+
   return (
     <View
       style={[styles.screen, { backgroundColor: tokens.colors.background }]}
@@ -144,9 +187,31 @@ export default function MobileLibraryScreen() {
         }
         ListHeaderComponent={
           <View style={styles.headerBlock}>
-            <Text style={[styles.heading, { color: tokens.colors.text }]}>
-              Library ({String(library.items.length)})
-            </Text>
+            <View style={styles.headerRow}>
+              <Text style={[styles.heading, { color: tokens.colors.text }]}>
+                Library ({String(library.items.length)})
+              </Text>
+              <Link href="/share" asChild>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Save link or passage"
+                  style={StyleSheet.flatten([
+                    styles.addButton,
+                    {
+                      borderColor: tokens.colors.border,
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ])}
+                >
+                  <Text
+                    style={[styles.addLabel, { color: tokens.colors.accent }]}
+                  >
+                    + Save
+                  </Text>
+                </Pressable>
+              </Link>
+            </View>
             <TextInput
               value={query}
               onChangeText={setQuery}
@@ -247,6 +312,16 @@ export default function MobileLibraryScreen() {
                 );
               })}
             </ScrollView>
+            {rowActions.actionNotice !== null ? (
+              <Text style={[styles.notice, { color: tokens.colors.accent }]}>
+                {rowActions.actionNotice}
+              </Text>
+            ) : null}
+            <UndoToast
+              entry={rowActions.undoEntry}
+              onUndo={rowActions.handleUndo}
+              onDismiss={rowActions.dismissUndo}
+            />
             <FailedSyncBanner
               items={library.failedItems}
               busyId={busyOutboxId}
@@ -300,97 +375,7 @@ export default function MobileLibraryScreen() {
             </Text>
           </View>
         }
-        renderItem={({ item }) => {
-          const download = describeDownloadState(item.download_state, scheme);
-          const brainLabel = formatBrainStatusLabel(item.brain_status);
-          return (
-            <Link href={`/document/${item.id}`} asChild>
-              <Pressable
-                style={[
-                  styles.card,
-                  {
-                    backgroundColor: tokens.colors.surface,
-                    borderColor: tokens.colors.border,
-                    borderRadius: tokens.radii.medium,
-                  },
-                ]}
-              >
-                <Text
-                  style={[styles.title, { color: tokens.colors.text }]}
-                  numberOfLines={2}
-                >
-                  {item.title}
-                </Text>
-                <Text
-                  style={[styles.meta, { color: tokens.colors.textMuted }]}
-                  numberOfLines={1}
-                >
-                  {formatDocumentKindLabel(item.kind)}
-                  {item.author ? ` · ${item.author}` : ""} ·{" "}
-                  {Math.round(item.reading_progress * 100)}%
-                </Text>
-                <View style={styles.pillRow}>
-                  <View
-                    style={[
-                      styles.pill,
-                      {
-                        backgroundColor: tokens.colors.surfaceRaised,
-                        borderColor: tokens.colors.border,
-                        borderRadius: tokens.radii.small,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.pillText,
-                        { color: tokens.colors.textMuted },
-                      ]}
-                    >
-                      {formatReadingStatusLabel(item.reading_status)}
-                    </Text>
-                  </View>
-                  {brainLabel !== null ? (
-                    <View
-                      style={[
-                        styles.pill,
-                        {
-                          backgroundColor: tokens.colors.surfaceRaised,
-                          borderColor: tokens.colors.border,
-                          borderRadius: tokens.radii.small,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.pillText,
-                          { color: tokens.colors.accent },
-                        ]}
-                      >
-                        {brainLabel}
-                      </Text>
-                    </View>
-                  ) : null}
-                  <View
-                    style={[
-                      styles.pill,
-                      {
-                        backgroundColor: download.backgroundColor,
-                        borderColor: download.borderColor,
-                        borderRadius: tokens.radii.small,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[styles.pillText, { color: download.textColor }]}
-                    >
-                      {download.label}
-                    </Text>
-                  </View>
-                </View>
-              </Pressable>
-            </Link>
-          );
-        }}
+        renderItem={renderItem}
       />
     </View>
   );
@@ -400,7 +385,16 @@ const styles = StyleSheet.create({
   screen: { flex: 1 },
   listContent: { padding: 16, gap: 10, paddingBottom: 32 },
   headerBlock: { gap: 10, marginBottom: 4 },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
   heading: { fontSize: 22, fontWeight: "700" },
+  addButton: { borderWidth: 1, paddingHorizontal: 10, paddingVertical: 6 },
+  addLabel: { fontSize: 13, fontWeight: "600" },
+  notice: { fontSize: 12, fontWeight: "600" },
   searchInput: {
     borderWidth: 1,
     paddingHorizontal: 12,
@@ -416,10 +410,4 @@ const styles = StyleSheet.create({
   filterLabel: { fontSize: 12, fontWeight: "600" },
   emptyCard: { borderWidth: 1, padding: 16 },
   emptyTitle: { fontSize: 15, fontWeight: "600" },
-  card: { borderWidth: 1, padding: 12, gap: 6 },
-  title: { fontSize: 15, fontWeight: "600", lineHeight: 20 },
-  meta: { fontSize: 12 },
-  pillRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  pill: { borderWidth: 1, paddingHorizontal: 7, paddingVertical: 2 },
-  pillText: { fontSize: 11, fontWeight: "600" },
 });

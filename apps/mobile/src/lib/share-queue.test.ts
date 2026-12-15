@@ -32,6 +32,9 @@ import {
   writePendingCaptureAtomic,
 } from "./share-queue";
 
+import * as queue from "./share-queue";
+import { withMobileSyncSuspended } from "./sync-lifecycle";
+
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const SPACE_B = "22222222-2222-4222-8222-222222222222";
 const PROJECT_ACTIVE_1 = "33333333-3333-4333-8333-333333333331";
@@ -982,7 +985,7 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     ).toBeNull();
   });
 
-  test("keeps staged media intact and defers cleanup when deleting the pending capture record returns false after server ack", async () => {
+  test("[criterion:CAP-2] [control:finalized-ack-restart] keeps staged media intact and defers cleanup when deleting the pending capture record returns false after server ack", async () => {
     const u32BE = (n: number): number[] => [
       (n >>> 24) & 0xff,
       (n >>> 16) & 0xff,
@@ -1049,7 +1052,9 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
       },
     };
 
+    const effects: string[] = [];
     const okFetch = async (input: string | URL | Request) => {
+      effects.push(String(input));
       const url = String(input);
       if (url.endsWith("/v1/media/uploads")) {
         return new Response(
@@ -1131,6 +1136,13 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
       backend: flakyBackend,
       fetchFn: okFetch,
     });
+    expect(effects).toEqual([
+      "https://api.almetia.test/v1/media/uploads",
+      "https://storage.almetia.test/put/flaky-1",
+      "https://api.almetia.test/v1/media/finalize",
+      "https://api.almetia.test/v1/captures/image",
+      "https://api.almetia.test/v1/captures/image",
+    ]);
     expect(retryDrain.uploadedCount).toBe(1);
     expect(retryDrain.quarantinedCount).toBe(0);
     expect(
@@ -1305,7 +1317,10 @@ print("reader-scroll-restore: 5 scenarios passed")
       const compile = spawnSync(
         "xcrun",
         ["swiftc", restoreStatePath, harnessPath, "-o", binPath],
-        { encoding: "utf8", timeout: 30_000 },
+        {
+          encoding: "utf8",
+          timeout: 30_000,
+        },
       );
       expect(compile.status).toBe(0);
       const run = spawnSync(binPath, [], {
@@ -1399,4 +1414,406 @@ print("reader-scroll-restore: 5 scenarios passed")
     ).not.toBeNull();
     store.close();
   });
+});
+
+const sharedFile = {
+  path: "content://photos/42",
+  fileName: "photo.gif",
+  mimeType: "image/gif",
+  width: 2,
+  height: 2,
+};
+const imageBytes = Uint8Array.from([
+  71, 73, 70, 56, 57, 97, 2, 0, 2, 0, 128, 0, 0, 0, 0, 0, 255, 255, 255, 44, 0,
+  0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 132, 81, 0, 59,
+]);
+const captureId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee44";
+test("[criterion:CAP-3] [control:android-byte-limit] accepts 10,485,760 bytes and rejects oversized, empty, corrupt or revoked sources", async () => {
+  const bytes = new Uint8Array(10_485_760);
+  bytes.set(imageBytes);
+  expect(
+    (await queue.readShareImage(sharedFile, async () => bytes)).byteLength,
+  ).toBe(10_485_760);
+  const oversized = new Uint8Array(10_485_761);
+  oversized.set(imageBytes);
+  for (const invalid of [
+    new Uint8Array(0),
+    oversized,
+    new Uint8Array([1, 2, 3]),
+  ]) {
+    await expect(
+      queue.readShareImage(sharedFile, async () => invalid),
+    ).rejects.toThrow(/image/i);
+  }
+  for (const invalid of [
+    { width: 0 },
+    { height: -1 },
+    { width: NaN },
+    { height: Infinity },
+    { mimeType: "image/png" },
+    { mimeType: "image/heic" },
+    { size: 10_485_761 },
+    { size: 0 },
+  ]) {
+    await expect(
+      queue.readShareImage(
+        { ...sharedFile, ...invalid },
+        async () => imageBytes,
+      ),
+    ).rejects.toThrow(/image/i);
+  }
+  await expect(
+    queue.readShareImage(sharedFile, async () => {
+      throw new Error("revoked");
+    }),
+  ).rejects.toThrow(/share the image again/i);
+});
+
+test("[criterion:CAP-2] [control:android-write-order] commits verified bytes before publishing the queue entry and rejects partial writes", async () => {
+  const backend = createInMemoryAppGroupBackend();
+  const input = {
+    backend,
+    captureId,
+    spaceId: SPACE_A,
+    bytes: imageBytes.slice(),
+    createdAt: "2026-12-14T10:00:00.000Z",
+  };
+  await expect(
+    queue.stageImageShare({
+      ...input,
+      backend: {
+        ...backend,
+        writeBinaryFile(path, bytes) {
+          backend.writeBinaryFile(path, bytes.slice(1));
+        },
+      },
+    }),
+  ).rejects.toThrow(/staged/i);
+  expect(await countPendingAppGroupCaptures(backend)).toBe(0);
+  await queue.stageImageShare(input);
+  input.bytes.fill(0);
+  expect(await countPendingAppGroupCaptures(backend)).toBe(1);
+  expect(
+    backend.binaryFiles.get(PENDING_MEDIA_DIR + "/" + captureId + ".gif"),
+  ).toEqual(imageBytes);
+});
+
+test("[criterion:CAP-2] [criterion:CACHE-5] includes the document image share queue in iOS pending counts, sync drain, and sign-out wipe", async () => {
+  const appGroupBackend = createInMemoryAppGroupBackend();
+  const docImageBackend = createInMemoryAppGroupBackend();
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceId(SPACE_A);
+
+  queue.setDefaultAppGroupBackendForTests(appGroupBackend);
+  queue.setDefaultImageShareBackendForTests(docImageBackend);
+  try {
+    const offlineOutcome = await queue.submitImageShare({
+      apiBaseUrl: "https://api.example.test",
+      authToken: "token",
+      provider: "api",
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      idempotencyKey: captureId,
+      createdAt: "2026-12-14T10:00:00.000Z",
+      verifyAuthorizedSpace: () => SPACE_A,
+      fetchFn: async () => {
+        throw new TypeError("Offline");
+      },
+    });
+    expect(offlineOutcome).toEqual({ status: "queued" });
+    expect(await countPendingAppGroupCaptures()).toBe(1);
+    expect(await queue.countPendingOutboxAndAppGroup(store)).toBe(1);
+
+    const mediaId = "99999999-9999-4999-8999-999999999901";
+    const documentId = "99999999-9999-4999-8999-999999999902";
+    const drained = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.example.test",
+      authToken: "token",
+      verifyAuthorizedSpace: () => SPACE_A,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/media/uploads")) {
+          return new Response(
+            JSON.stringify({
+              mediaId,
+              storageKey: `${SPACE_A}/${mediaId}`,
+              uploadUrl: "https://uploads.example.test/put",
+              token: "tok",
+              expiresAt: "2026-12-14T11:00:00.000Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://uploads.example.test/put") {
+          return new Response(null, { status: 200 });
+        }
+        if (url.endsWith("/v1/media/finalize")) {
+          return new Response(
+            JSON.stringify({
+              media: {
+                id: mediaId,
+                spaceId: SPACE_A,
+                storageKey: `${SPACE_A}/${mediaId}`,
+                contentHash: "a".repeat(64),
+                mimeType: "image/gif",
+                byteSize: imageBytes.byteLength,
+                width: 2,
+                height: 2,
+                origin: "share",
+                sourceUrl: null,
+                status: "ready",
+                expiresAt: null,
+                createdAt: "2026-12-14T10:00:00.000Z",
+                updatedAt: "2026-12-14T10:00:00.000Z",
+              },
+              deduplicated: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/captures/image")) {
+          return new Response(
+            JSON.stringify({
+              captureEventId: "88888888-8888-4888-8888-888888888840",
+              documentId,
+              snapshotId: "88888888-8888-4888-8888-888888888842",
+              mediaId,
+              duplicate: false,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    expect(drained.uploadedCount).toBe(1);
+    expect(await countPendingAppGroupCaptures()).toBe(0);
+
+    const secondId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee45";
+    await queue.stageImageShare({
+      backend: docImageBackend,
+      captureId: secondId,
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      createdAt: "2026-12-14T10:05:00.000Z",
+    });
+    await writePendingCaptureAtomic(appGroupBackend, {
+      version: 1,
+      captureId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee46",
+      spaceId: SPACE_A,
+      kind: "url",
+      url: "https://almetia.com/post",
+      createdAt: "2026-12-14T10:06:00.000Z",
+    });
+    expect(await countPendingAppGroupCaptures()).toBe(2);
+    expect(await wipeAppGroupQueue()).toBe(true);
+    expect(await countPendingAppGroupCaptures()).toBe(0);
+    expect(appGroupBackend.files.size).toBe(0);
+    expect(docImageBackend.files.size).toBe(0);
+    expect(docImageBackend.binaryFiles.size).toBe(0);
+  } finally {
+    queue.setDefaultAppGroupBackendForTests(undefined);
+    queue.setDefaultImageShareBackendForTests(undefined);
+    store.close();
+  }
+});
+
+test("[criterion:CACHE-5] [criterion:CAP-2] sign-out cancels stalled serialized image uploads across all request stages without blocking wipe", async () => {
+  const mediaId = "99999999-9999-4999-8999-999999999911";
+  const documentId = "99999999-9999-4999-8999-999999999912";
+  const stages = ["reserve", "put", "finalize", "capture"] as const;
+
+  for (const useBackend of [true, false]) {
+    for (const stallStage of stages) {
+      const backend = createInMemoryAppGroupBackend();
+      queue.setDefaultImageShareBackendForTests(useBackend ? backend : null);
+      let releaseStalledFetch: ((resp: Response) => void) | undefined;
+      let stalledSignal: AbortSignal | undefined;
+      let markStalled: (() => void) | undefined;
+      const reachedStall = new Promise<void>((resolve) => {
+        markStalled = resolve;
+      });
+      let activeSpace: string | null = SPACE_A;
+
+      try {
+        const submitPromise = queue.submitImageShare({
+          apiBaseUrl: "https://api.example.test",
+          authToken: "token",
+          provider: "api",
+          spaceId: SPACE_A,
+          bytes: imageBytes,
+          idempotencyKey: captureId,
+          createdAt: "2026-12-14T10:00:00.000Z",
+          verifyAuthorizedSpace: () => activeSpace,
+          ...(useBackend ? { backend } : {}),
+          fetchFn: async (url, init) => {
+            const stage = url.endsWith("/v1/media/uploads")
+              ? "reserve"
+              : url === "https://uploads.example.test/put"
+                ? "put"
+                : url.endsWith("/v1/media/finalize")
+                  ? "finalize"
+                  : "capture";
+            if (stage === stallStage) {
+              stalledSignal = init?.signal ?? undefined;
+              markStalled?.();
+              return await new Promise<Response>((resolve) => {
+                releaseStalledFetch = resolve;
+              });
+            }
+            if (stage === "reserve") {
+              return new Response(
+                JSON.stringify({
+                  mediaId,
+                  storageKey: `${SPACE_A}/${mediaId}`,
+                  uploadUrl: "https://uploads.example.test/put",
+                  token: "tok",
+                  expiresAt: "2026-12-14T11:00:00.000Z",
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            if (stage === "put") {
+              return new Response(null, { status: 200 });
+            }
+            if (stage === "finalize") {
+              return new Response(
+                JSON.stringify({
+                  media: {
+                    id: mediaId,
+                    spaceId: SPACE_A,
+                    storageKey: `${SPACE_A}/${mediaId}`,
+                    contentHash: "a".repeat(64),
+                    mimeType: "image/gif",
+                    byteSize: imageBytes.byteLength,
+                    width: 2,
+                    height: 2,
+                    origin: "share",
+                    sourceUrl: null,
+                    status: "ready",
+                    expiresAt: null,
+                    createdAt: "2026-12-14T10:00:00.000Z",
+                    updatedAt: "2026-12-14T10:00:00.000Z",
+                  },
+                  deduplicated: false,
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                captureEventId: "88888888-8888-4888-8888-888888888840",
+                documentId,
+                snapshotId: "88888888-8888-4888-8888-888888888842",
+                mediaId,
+                duplicate: false,
+                resolvedToInbox: true,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+
+        await reachedStall;
+        activeSpace = null;
+        let wiped = false;
+        const suspendResult = await Promise.race([
+          withMobileSyncSuspended(async () => {
+            wiped = true;
+            return "wiped" as const;
+          }),
+          new Promise<"timed_out">((resolve) =>
+            setTimeout(() => resolve("timed_out"), 150),
+          ),
+        ]);
+
+        expect(suspendResult).toBe("wiped");
+        expect(wiped).toBe(true);
+        expect(stalledSignal?.aborted).toBe(true);
+        expect(await submitPromise).toEqual({ status: "aborted" });
+        expect(
+          [...backend.files.keys()].filter((k) => k.startsWith("receipts/")),
+        ).toEqual([]);
+      } finally {
+        releaseStalledFetch?.(new Response(null, { status: 500 }));
+        queue.setDefaultImageShareBackendForTests(undefined);
+      }
+    }
+  }
+});
+
+test("[criterion:CAP-2] [criterion:CAP-3] stageImageShare repairs missing or corrupt staged media bytes when resubmitted with the same capture ID", async () => {
+  for (const mode of [
+    "missing",
+    "corrupt_short",
+    "corrupt_same_len",
+  ] as const) {
+    const backend = createInMemoryAppGroupBackend();
+    const staged = await queue.stageImageShare({
+      backend,
+      captureId,
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      createdAt: "2026-12-14T10:00:00.000Z",
+    });
+    expect(staged).toEqual({ status: "staged" });
+
+    const manifestPath = `${PENDING_CAPTURES_DIR}/${captureId}.json`;
+    const mediaPath = `${PENDING_MEDIA_DIR}/${captureId}.gif`;
+    const manifestRaw = await backend.readFile(manifestPath);
+    expect(manifestRaw).not.toBeNull();
+    const parsedManifest = parseAppGroupCapture(manifestRaw ?? "");
+    expect(parsedManifest.ok).toBe(true);
+    const finalizedMediaId = "99999999-9999-4999-8999-999999999977";
+    if (parsedManifest.ok && parsedManifest.item.kind === "image") {
+      await writePendingCaptureAtomic(backend, {
+        ...parsedManifest.item,
+        mediaId: finalizedMediaId,
+      });
+    }
+
+    if (mode === "missing") {
+      await backend.deleteFile(mediaPath);
+    } else if (mode === "corrupt_short") {
+      backend.writeBinaryFile(mediaPath, new Uint8Array([0, 1, 2]));
+    } else {
+      const mutated = new Uint8Array(imageBytes);
+      mutated[mutated.length - 1] = (mutated[mutated.length - 1] ?? 0) ^ 0xff;
+      backend.writeBinaryFile(mediaPath, mutated);
+    }
+
+    const outcome = await queue.submitImageShare({
+      apiBaseUrl: "https://api.example.test",
+      authToken: "token",
+      provider: "api",
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      idempotencyKey: captureId,
+      createdAt: "2026-12-14T10:00:00.000Z",
+      backend,
+      verifyAuthorizedSpace: () => SPACE_A,
+      fetchFn: async () => {
+        throw new TypeError("Offline");
+      },
+    });
+
+    expect(outcome).toEqual({ status: "queued" });
+    expect(backend.binaryFiles.get(mediaPath)).toEqual(imageBytes);
+    const afterManifest = parseAppGroupCapture(
+      (await backend.readFile(manifestPath)) ?? "",
+    );
+    expect(afterManifest.ok).toBe(true);
+    if (afterManifest.ok && afterManifest.item.kind === "image") {
+      expect(afterManifest.item.mediaId).toBe(finalizedMediaId);
+    }
+  }
 });

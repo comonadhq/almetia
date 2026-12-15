@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { createClient, type Session } from "@supabase/supabase-js";
 import {
@@ -10,7 +13,9 @@ import {
   PROJECTS_SNAPSHOT_FILE,
   QUARANTINE_DIR,
   setDefaultAppGroupBackendForTests,
+  setDefaultImageShareBackendForTests,
   syncProjectsSnapshot,
+  wipeAppGroupQueue,
   writePendingCaptureAtomic,
 } from "../share-queue";
 import {
@@ -33,6 +38,7 @@ import {
   performMobileLocalWipe,
   performMobileSignOut,
   performMobileSpaceSwitch,
+  recoverPendingMobileMediaPurge,
   revokeSupabaseSessionWithLocalFallback,
 } from "./sign-out";
 
@@ -1263,6 +1269,569 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     } finally {
       setDefaultAppGroupBackendForTests(undefined);
       store.close();
+    }
+  });
+
+  test("marks recoverable wipe across both storage roots when sign-out purge fails mid-way and sweeps leftovers on restart [criterion:CACHE-5] [prop:reading-s1-local] [control:signout-both-roots-recovery]", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111155";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: "22222222-2222-4222-8222-222222222255",
+          spaceId: spaceA,
+          kind: "web",
+          title: "Pinned Before Signout",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+    store.pinDocumentOffline("22222222-2222-4222-8222-222222222255", spaceA);
+
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-5"}');
+
+    const cacheRootFiles = new Set(["cache/a.png"]);
+    const documentRootFiles = new Set(["document/a.png", "staging/tmp-1.jpg"]);
+    let pendingMarker = false;
+    let shouldFailPurge = true;
+
+    const wipeMedia = async () => {
+      if (shouldFailPurge) {
+        cacheRootFiles.clear();
+        throw new Error("Simulated crash before Paths.document delete");
+      }
+      cacheRootFiles.clear();
+      documentRootFiles.clear();
+    };
+
+    const result = await performMobileSignOut({
+      store,
+      storage,
+      force: true,
+      markPendingMediaPurge: () => {
+        pendingMarker = true;
+      },
+      clearPendingMediaPurge: () => {
+        pendingMarker = false;
+      },
+      purgeLocalMedia: wipeMedia,
+    });
+
+    expect(result.status).toBe("signed_out");
+    expect(store.listPinnedOfflineDocumentIds()).toEqual([]);
+    expect(store.listDocuments()).toEqual([]);
+    expect(pendingMarker).toBe(true);
+    expect(documentRootFiles.size).toBe(2);
+
+    shouldFailPurge = false;
+    const recovered = await recoverPendingMobileMediaPurge({
+      hasPendingMediaPurge: () => pendingMarker,
+      purgeLocalMedia: wipeMedia,
+      clearPendingMediaPurge: () => {
+        pendingMarker = false;
+      },
+    });
+    expect(recovered).toBe(true);
+    expect(pendingMarker).toBe(false);
+    expect(cacheRootFiles.size).toBe(0);
+    expect(documentRootFiles.size).toBe(0);
+
+    const secondRecovery = await recoverPendingMobileMediaPurge({
+      hasPendingMediaPurge: () => pendingMarker,
+      purgeLocalMedia: wipeMedia,
+      clearPendingMediaPurge: () => {
+        pendingMarker = false;
+      },
+    });
+    expect(secondRecovery).toBe(false);
+
+    store.close();
+  });
+
+  test("[criterion:CACHE-5] surfaces media purge errors on wipe and sign-out when no durable purge marker is configured", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceId("11111111-1111-4111-8111-111111111111");
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-6"}');
+
+    await expect(
+      performMobileSignOut({
+        store,
+        storage,
+        force: true,
+        getPendingCount: () => 0,
+        getPendingAppGroupCount: () => 0,
+        purgeLocalMedia: async () => {
+          throw new Error("Disk busy during purge");
+        },
+        wipeAppGroup: async () => true,
+      }),
+    ).rejects.toThrow("Disk busy during purge");
+    expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
+    store.close();
+  });
+
+  test("[criterion:CACHE-5] rejects sign-out and Space switch when pending capture wipe returns false", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const nativeBackend = createInMemoryAppGroupBackend();
+    const documentBackend = createInMemoryAppGroupBackend();
+    const failingNativeBackend: AppGroupFileBackend = {
+      ...nativeBackend,
+      async wipeQueue() {
+        return false;
+      },
+    };
+    const nativeId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const docId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    await writePendingCaptureAtomic(nativeBackend, {
+      version: 1,
+      captureId: nativeId,
+      spaceId: spaceA,
+      kind: "url",
+      url: "https://example.com/native",
+      createdAt: "2026-12-10T00:00:00.000Z",
+    });
+    await writePendingCaptureAtomic(documentBackend, {
+      version: 1,
+      captureId: docId,
+      spaceId: spaceA,
+      kind: "url",
+      url: "https://example.com/document",
+      createdAt: "2026-12-10T00:00:01.000Z",
+    });
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-7"}');
+
+    setDefaultAppGroupBackendForTests(failingNativeBackend);
+    setDefaultImageShareBackendForTests({
+      ...documentBackend,
+      writeBinaryFile: documentBackend.writeBinaryFile,
+    });
+    try {
+      await expect(
+        performMobileSignOut({
+          store,
+          storage,
+          force: true,
+          wipeAppGroup: wipeAppGroupQueue,
+        }),
+      ).rejects.toThrow("Failed to wipe pending shared capture queue.");
+      expect(await documentBackend.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await nativeBackend.listFiles(PENDING_CAPTURES_DIR)).toEqual([
+        `${nativeId}.json`,
+      ]);
+
+      store.setActiveSpaceId(spaceA);
+      await expect(
+        performMobileSpaceSwitch({
+          store,
+          nextSpaceId: spaceB,
+          force: true,
+          clearSessionKeys: false,
+          clearProjectsSnapshot: async () => true,
+          wipeAppGroup: wipeAppGroupQueue,
+        }),
+      ).rejects.toThrow("Failed to wipe pending shared capture queue.");
+      expect(store.getActiveSpaceId()).not.toBe(spaceB);
+
+      const retriedWithoutForce = await performMobileSpaceSwitch({
+        store,
+        nextSpaceId: spaceB,
+        clearSessionKeys: false,
+        clearProjectsSnapshot: async () => true,
+        wipeAppGroup: wipeAppGroupQueue,
+      });
+      expect(retriedWithoutForce).toEqual({
+        status: "cancelled",
+        pendingCount: 1,
+        warned: true,
+      });
+      expect(store.getActiveSpaceId()).not.toBe(spaceB);
+      expect(await nativeBackend.listFiles(PENDING_CAPTURES_DIR)).toEqual([
+        `${nativeId}.json`,
+      ]);
+    } finally {
+      setDefaultAppGroupBackendForTests(undefined);
+      setDefaultImageShareBackendForTests(undefined);
+      store.close();
+    }
+  });
+
+  test("[criterion:CACHE-5] clears durable share payloads on local wipe, sign-out, and Space switch and wires Expo kv-store cleanup", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const {
+      buildShareIntentFingerprint,
+      clearShareKeyNamespace,
+      createPrefixedShareKeyStore,
+      createShareIntentGuard,
+    } = await import("../share-intent-guard");
+
+    const kv = new Map<string, string>([["unrelated:pref", "keep"]]);
+    const kvBackend = {
+      getAllKeysSync: () => [...kv.keys()],
+      getItemSync: (key: string) => kv.get(key) ?? null,
+      setItemSync: (key: string, value: string) => {
+        kv.set(key, value);
+      },
+      removeItemSync: (key: string) => kv.delete(key),
+    };
+    const shareStore = createPrefixedShareKeyStore(kvBackend);
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const fp1 = buildShareIntentFingerprint({ text: "Private quote one" });
+    const fp2 = buildShareIntentFingerprint({ text: "Private quote two" });
+
+    const seedShareEntries = () => {
+      const guard = createShareIntentGuard(shareStore);
+      guard.beginSubmit(
+        fp1,
+        () => "op-done",
+        { title: "Done Title", note: "Done secret", projectId: null },
+        spaceA,
+      );
+      guard.finishSubmit("succeeded");
+      guard.beginSubmit(
+        fp2,
+        () => "op-pending",
+        { title: "Pending Title", note: "Pending secret", projectId: null },
+        spaceA,
+      );
+    };
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+
+    seedShareEntries();
+    expect([...kv.keys()].filter((k) => k.startsWith("share:")).length).toBe(2);
+    await performMobileLocalWipe({
+      store,
+      storage,
+      clearShareKeys: () => {
+        clearShareKeyNamespace(kvBackend);
+      },
+    });
+    expect([...kv.keys()]).toEqual(["unrelated:pref"]);
+
+    seedShareEntries();
+    store.setActiveSpaceId(spaceA);
+    await performMobileSignOut({
+      store,
+      storage,
+      force: true,
+      clearShareKeys: () => {
+        clearShareKeyNamespace(kvBackend);
+      },
+    });
+    expect([...kv.keys()]).toEqual(["unrelated:pref"]);
+
+    seedShareEntries();
+    store.setActiveSpaceId(spaceA);
+    await performMobileSpaceSwitch({
+      store,
+      nextSpaceId: spaceB,
+      force: true,
+      clearSessionKeys: false,
+      clearProjectsSnapshot: async () => true,
+      clearShareKeys: () => {
+        clearShareKeyNamespace(kvBackend);
+      },
+    });
+    expect([...kv.keys()]).toEqual(["unrelated:pref"]);
+
+    const supabaseSource = readFileSync(
+      join(import.meta.dir, "supabase.ts"),
+      "utf8",
+    );
+    expect(
+      supabaseSource.match(/clearShareKeys:\s*clearExpoShareKeyStore/g)?.length,
+    ).toBe(3);
+    store.close();
+  });
+
+  test("[criterion:CACHE-5] completes SQLite, media, and auth cleanup even when markPendingMediaPurge throws", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceA, "owner-1");
+
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-8"}');
+
+    let mediaPurged = false;
+    const okSignOut = await performMobileSignOut({
+      store,
+      storage,
+      force: true,
+      markPendingMediaPurge: async () => {
+        throw new Error("ENOSPC writing purge marker");
+      },
+      purgeLocalMedia: async () => {
+        mediaPurged = true;
+      },
+      wipeAppGroup: async () => true,
+    });
+    expect(okSignOut.status).toBe("signed_out");
+    expect(mediaPurged).toBe(true);
+    expect(store.getVerifiedUserId()).toBeNull();
+    expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
+
+    store.setActiveSpaceOwner(spaceA, "owner-2");
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-9"}');
+    await expect(
+      performMobileSignOut({
+        store,
+        storage,
+        force: true,
+        markPendingMediaPurge: async () => {
+          throw new Error("ENOSPC writing purge marker");
+        },
+        purgeLocalMedia: async () => {
+          throw new Error("ENOSPC deleting media");
+        },
+        wipeAppGroup: async () => true,
+      }),
+    ).rejects.toThrow("ENOSPC deleting media");
+    expect(store.getVerifiedUserId()).toBeNull();
+    expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
+    store.close();
+  });
+
+  test("[criterion:CACHE-5] deleteMobileSpaceDatabase prevents getMobileSpaceStore from opening a second handle before deleteDatabaseSync and completes local wipe", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r33-f4-local-db-"));
+    try {
+      const localDbPath = join(import.meta.dir, "..", "local-db.ts");
+      const signOutPath = join(import.meta.dir, "sign-out.ts");
+      const scriptPath = join(tmpDir, "probe-local-db.ts");
+      writeFileSync(
+        scriptPath,
+        `import { Database } from "bun:sqlite";
+import { existsSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+
+const tmpDir = ${JSON.stringify(tmpDir)};
+let openHandles = 0;
+let openCallCount = 0;
+const kv = new Map<string, string>();
+
+Bun.plugin({
+  name: "expo-sqlite-open-handle-rule",
+  setup(build) {
+    build.module("expo-sqlite", () => ({
+      loader: "object",
+      exports: {
+        openDatabaseSync(name: string) {
+          openCallCount += 1;
+          openHandles += 1;
+          let closed = false;
+          const raw = new Database(join(tmpDir, name));
+          return {
+            execSync(sql: string) {
+              raw.exec(sql);
+            },
+            runSync(sql: string, ...params: unknown[]) {
+              return raw.query(sql).run(...(params as never[]));
+            },
+            getAllSync(sql: string, ...params: unknown[]) {
+              return raw.query(sql).all(...(params as never[]));
+            },
+            withTransactionSync(fn: () => void) {
+              raw.transaction(fn).immediate();
+            },
+            closeSync() {
+              if (closed) return;
+              closed = true;
+              openHandles -= 1;
+              raw.close();
+            },
+          };
+        },
+        deleteDatabaseSync(name: string) {
+          if (openHandles > 0) {
+            throw new Error(\`Cannot delete database \${name} with \${openHandles} open handle(s)\`);
+          }
+          const filePath = join(tmpDir, name);
+          for (const candidate of [filePath, \`\${filePath}-wal\`, \`\${filePath}-shm\`]) {
+            if (existsSync(candidate)) {
+              unlinkSync(candidate);
+            }
+          }
+        },
+      },
+    }));
+    build.module("expo-sqlite/kv-store", () => ({
+      loader: "object",
+      exports: {
+        default: {
+          getAllKeysSync: () => [...kv.keys()],
+          getItemSync: (key: string) => kv.get(key) ?? null,
+          setItemSync: (key: string, value: string) => {
+            kv.set(key, value);
+          },
+          removeItemSync: (key: string) => {
+            kv.delete(key);
+          },
+        },
+      },
+    }));
+  },
+});
+
+const localDb = await import(${JSON.stringify(localDbPath)});
+const signOut = await import(${JSON.stringify(signOutPath)});
+
+const spaceA = "11111111-1111-4111-8111-111111111111";
+await localDb.deleteMobileSpaceDatabase();
+
+const store1 = localDb.getMobileSpaceStore();
+store1.setActiveSpaceOwner(spaceA, "user-r33-f4");
+const dbFile = join(tmpDir, localDb.MOBILE_SQLITE_DB_NAME);
+
+let releaseLock: () => void = () => {};
+const lockEntered = new Promise<void>((resolve) => {
+  void store1.withMediaWriteLock(async () => {
+    resolve();
+    await new Promise<void>((done) => {
+      releaseLock = done;
+    });
+  });
+});
+await lockEntered;
+
+const deleteA = localDb.deleteMobileSpaceDatabase();
+const deleteB = localDb.deleteMobileSpaceDatabase();
+const duringDeleteStore = localDb.getMobileSpaceStore();
+if (duringDeleteStore !== store1) {
+  throw new Error("getMobileSpaceStore opened a replacement handle during delete");
+}
+if (openCallCount !== 1) {
+  throw new Error(\`Expected openCallCount=1 during delete, got \${openCallCount}\`);
+}
+
+releaseLock();
+await Promise.all([deleteA, deleteB]);
+if (openHandles !== 0) {
+  throw new Error(\`Expected 0 open handles after delete, got \${openHandles}\`);
+}
+if (existsSync(dbFile)) {
+  throw new Error("Expected DB file deleted after first delete");
+}
+
+const store2 = localDb.getMobileSpaceStore();
+if (openCallCount !== 2 || openHandles !== 1) {
+  throw new Error(\`Expected fresh second handle, got calls=\${openCallCount} handles=\${openHandles}\`);
+}
+store2.setActiveSpaceOwner(spaceA, "user-r33-f4-2");
+
+let releaseWipeLock: () => void = () => {};
+const wipeLockEntered = new Promise<void>((resolve) => {
+  void store2.withMediaWriteLock(async () => {
+    resolve();
+    await new Promise<void>((done) => {
+      releaseWipeLock = done;
+    });
+  });
+});
+await wipeLockEntered;
+
+let mediaPurged = false;
+let credentialsCleared = false;
+let reopenDuringDeleteCount = 0;
+const wipePromise = signOut.performMobileLocalWipe({
+  getStore: localDb.getOpenMobileSpaceStore,
+  storage: {
+    getItem: async () => "token",
+    setItem: async () => {},
+    removeItem: async () => {},
+    clearAll: async () => {
+      credentialsCleared = true;
+    },
+  },
+  deleteLocalDatabaseFile: async () => {
+    const p = localDb.deleteMobileSpaceDatabase();
+    const reopened = localDb.getMobileSpaceStore();
+    if (reopened === store2) {
+      reopenDuringDeleteCount += 1;
+    }
+    await p;
+  },
+  purgeLocalMedia: async () => {
+    mediaPurged = true;
+  },
+  wipeAppGroup: async () => true,
+});
+
+await new Promise((r) => setTimeout(r, 15));
+releaseWipeLock();
+await wipePromise;
+
+if (!mediaPurged || !credentialsCleared || openHandles !== 0 || existsSync(dbFile) || reopenDuringDeleteCount !== 1) {
+  throw new Error(
+    JSON.stringify({
+      mediaPurged,
+      credentialsCleared,
+      openHandles,
+      dbExists: existsSync(dbFile),
+      reopenDuringDeleteCount,
+      openCallCount,
+    }),
+  );
+}
+console.log("LOCAL_DB_DELETE_OK");
+`,
+      );
+      const proc = Bun.spawnSync(["bun", scriptPath], {
+        cwd: join(import.meta.dir, "..", "..", ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = new TextDecoder().decode(proc.stdout);
+      const stderr = new TextDecoder().decode(proc.stderr);
+      expect({
+        exitCode: proc.exitCode,
+        stdout: stdout.trim(),
+        stderr,
+      }).toEqual({
+        exitCode: 0,
+        stdout: "LOCAL_DB_DELETE_OK",
+        stderr: "",
+      });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

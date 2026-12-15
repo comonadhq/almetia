@@ -634,3 +634,360 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(layoutSource).toContain("resetOnBackground: false");
   });
 });
+
+test("[criterion:CAP-1] [prop:reading-s1-replay] [control:restart-project-key] replay retains one key per Space and Project across restart and explicit saves stay distinct", () => {
+  const storage = new Map<string, string>();
+  let next = 0;
+  const save = (
+    fingerprint: string | null,
+    projectId: string | null,
+    spaceId = SPACE_A,
+  ) => {
+    const guard = createShareIntentGuard(storage);
+    const result = guard.beginSubmit(
+      fingerprint,
+      () => String(++next),
+      { projectId },
+      spaceId,
+    );
+    guard.finishSubmit("succeeded");
+    return result.ok ? result.idempotencyKey : result.reason;
+  };
+  for (const text of ["https://example.org", "Read this passage"]) {
+    const fp = buildShareIntentFingerprint({ text });
+    const start = next;
+    expect([
+      save(fp, null),
+      save(fp, null),
+      save(fp, PROJECT_A),
+      save(fp, PROJECT_A),
+      save(null, null),
+      save(null, null),
+      save(fp, null, "other"),
+    ]).toEqual([1, 1, 2, 2, 3, 4, 5].map((n) => String(start + n)));
+  }
+});
+
+test("[criterion:CAP-4] [control:retry-space-lock] blocks a retry in another Space before reading the original draft", () => {
+  const guard = createShareIntentGuard();
+  const start = guard.beginSubmit("intent", () => "key", "original", SPACE_A);
+  guard.finishSubmit("failed_retryable");
+  expect(guard.beginSubmit("intent", () => "other", "new", "other")).toEqual({
+    ok: false,
+    reason: "different_space",
+  });
+  expect(guard.beginSubmit("intent", () => "other", "new", SPACE_A)).toEqual(
+    start,
+  );
+});
+
+test("[criterion:CAP-1] persists edited payload with durable key across crash before ack and mints a fresh key when re-sharing with different edits", async () => {
+  const storage = new Map<string, string>();
+  let next = 0;
+  const mint = () => `op-${String(++next)}`;
+  const fp = buildShareIntentFingerprint({
+    text: "Spaced repetition builds durable memory",
+  });
+
+  interface TextShareDraft {
+    readonly kind: "text";
+    readonly rawText: string;
+    readonly title: string;
+    readonly note: string;
+    readonly sourceUrl: string | null;
+    readonly projectId: string | null;
+  }
+
+  const beforeCrash = createShareIntentGuard<TextShareDraft>(storage);
+
+  const editedDraft: TextShareDraft = {
+    kind: "text",
+    rawText: "Spaced repetition builds durable memory",
+    title: "Custom Edited Title",
+    note: "My edited annotation",
+    sourceUrl: null,
+    projectId: PROJECT_A,
+  };
+  const firstStart = beforeCrash.beginSubmit(fp, mint, editedDraft, SPACE_A);
+  expect(firstStart).toEqual({
+    ok: true,
+    idempotencyKey: "op-1",
+    payload: editedDraft,
+  });
+
+  const afterRestart = createShareIntentGuard<TextShareDraft>(storage);
+  const uneditedHydrated: TextShareDraft = {
+    kind: "text",
+    rawText: "Spaced repetition builds durable memory",
+    title: "",
+    note: "",
+    sourceUrl: null,
+    projectId: null,
+  };
+  const recovered = afterRestart.beginSubmit(
+    fp,
+    mint,
+    uneditedHydrated,
+    SPACE_A,
+  );
+  expect(recovered).toEqual({
+    ok: true,
+    idempotencyKey: "op-1",
+    payload: editedDraft,
+  });
+  afterRestart.finishSubmit("succeeded");
+
+  const reSharedDifferent = createShareIntentGuard<TextShareDraft>(storage);
+  const secondEditedDraft: TextShareDraft = {
+    ...editedDraft,
+    title: "Second Title",
+    note: "Different annotation in same Project",
+  };
+  const secondStart = reSharedDifferent.beginSubmit(
+    fp,
+    mint,
+    secondEditedDraft,
+    SPACE_A,
+  );
+  expect(secondStart).toEqual({
+    ok: true,
+    idempotencyKey: "op-2",
+    payload: secondEditedDraft,
+  });
+  reSharedDifferent.finishSubmit("succeeded");
+
+  const exactReplay = createShareIntentGuard<TextShareDraft>(storage);
+  const replayed = exactReplay.beginSubmit(fp, mint, editedDraft, SPACE_A);
+  expect(replayed).toEqual({
+    ok: true,
+    idempotencyKey: "op-1",
+    payload: editedDraft,
+  });
+
+  const { createHash } = await import("node:crypto");
+  const { sha256BytesHex } = await import("./share-intent-guard");
+  for (const sample of [
+    new Uint8Array([]),
+    new TextEncoder().encode("abc"),
+    new Uint8Array([1, 2, 3, 4]),
+    new Uint8Array([1, 2, 3, 9]),
+    new TextEncoder().encode("a".repeat(200)),
+  ]) {
+    expect(sha256BytesHex(sample)).toBe(
+      createHash("sha256").update(sample).digest("hex"),
+    );
+  }
+});
+
+test("[criterion:CAP-1] clears persisted pending share with matching digest on cancel after restart so re-sharing uses the new edits", () => {
+  const storage = new Map<string, string>();
+  const fp = buildShareIntentFingerprint({
+    text: "Cancel after restart passage",
+  });
+  const digest = "sha256-digest-from-share-screen";
+  const PROJECT_B = "44444444-4444-4444-8444-444444444444";
+
+  interface TextShareDraft {
+    readonly kind: "text";
+    readonly rawText: string;
+    readonly title: string;
+    readonly note: string;
+    readonly sourceUrl: string | null;
+    readonly projectId: string | null;
+  }
+
+  const firstDraft: TextShareDraft = {
+    kind: "text",
+    rawText: "Cancel after restart passage",
+    title: "Cancelled Title",
+    note: "Cancelled Note",
+    sourceUrl: null,
+    projectId: PROJECT_A,
+  };
+  const beforeRestart = createShareIntentGuard<TextShareDraft>(storage);
+  const started = beforeRestart.beginSubmit(
+    fp,
+    () => "op-cancelled-1",
+    firstDraft,
+    SPACE_A,
+    digest,
+  );
+  expect(started.ok).toBe(true);
+  expect(storage.size).toBe(1);
+
+  const afterRestart = createShareIntentGuard<TextShareDraft>(storage);
+  afterRestart.cancelDraft(fp);
+  afterRestart.clearPendingRecord(SPACE_A, digest);
+  expect(storage.size).toBe(0);
+
+  const secondDraft: TextShareDraft = {
+    kind: "text",
+    rawText: "Cancel after restart passage",
+    title: "Fresh Title",
+    note: "Fresh Note",
+    sourceUrl: null,
+    projectId: PROJECT_B,
+  };
+  const nextStart = afterRestart.beginSubmit(
+    fp,
+    () => "op-fresh-2",
+    secondDraft,
+    SPACE_A,
+    digest,
+  );
+  expect(nextStart).toEqual({
+    ok: true,
+    idempotencyKey: "op-fresh-2",
+    payload: secondDraft,
+  });
+});
+
+test("[criterion:CAP-1] writes completed share key before deleting pending key so crashes mid-finishSubmit never duplicate offline outbox ops or resurrect stale drafts", async () => {
+  const { createLocalSpaceStore, openAutoSqlite } =
+    await import("@almetia/sqlite-sync");
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_A, "user-cap1-crash");
+
+  try {
+    interface TextShareDraft {
+      readonly kind: "text";
+      readonly rawText: string;
+      readonly title: string;
+      readonly note: string;
+      readonly sourceUrl: string | null;
+      readonly projectId: string | null;
+    }
+
+    const fp = buildShareIntentFingerprint({
+      text: "Crash-safe passage replay check",
+    });
+    const draftA: TextShareDraft = {
+      kind: "text",
+      rawText: "Crash-safe passage replay check",
+      title: "Passage Title",
+      note: "Offline note",
+      sourceUrl: null,
+      projectId: PROJECT_A,
+    };
+    const draftB: TextShareDraft = {
+      ...draftA,
+      title: "Edited After Crash",
+      projectId: "44444444-4444-4444-8444-444444444444",
+    };
+
+    const backing = new Map<string, string>();
+    const opsDuringFinish: string[] = [];
+    let crashAfterFirstFinishMutation = false;
+    let recordingFinish = false;
+
+    const crashStore = {
+      get: (key: string) => backing.get(key),
+      set: (key: string, value: string) => {
+        backing.set(key, value);
+        if (recordingFinish) {
+          opsDuringFinish.push(
+            `set:${key.startsWith('["pending"') ? "pending" : "completed"}`,
+          );
+          if (crashAfterFirstFinishMutation) {
+            throw new Error("SIMULATED_SIGKILL_AFTER_SET");
+          }
+        }
+      },
+      delete: (key: string) => {
+        backing.delete(key);
+        if (recordingFinish) {
+          opsDuringFinish.push(
+            `delete:${key.startsWith('["pending"') ? "pending" : "completed"}`,
+          );
+          if (crashAfterFirstFinishMutation) {
+            throw new Error("SIMULATED_SIGKILL_AFTER_DELETE");
+          }
+        }
+      },
+    };
+
+    let seq = 0;
+    const mint = () => {
+      seq += 1;
+      return `op-crash-${String(seq)}`;
+    };
+
+    const guardBeforeCrash = createShareIntentGuard<TextShareDraft>(crashStore);
+    const first = guardBeforeCrash.beginSubmit(fp, mint, draftA, SPACE_A);
+    expect(first).toEqual({
+      ok: true,
+      idempotencyKey: "op-crash-1",
+      payload: draftA,
+    });
+    if (!first.ok) throw new Error("expected ok");
+    store.enqueueOutbox(
+      first.idempotencyKey,
+      "highlight.standalone.create",
+      { text: draftA.rawText },
+      { spaceId: SPACE_A },
+    );
+
+    recordingFinish = true;
+    crashAfterFirstFinishMutation = true;
+    expect(() => guardBeforeCrash.finishSubmit("succeeded")).toThrow(
+      /SIMULATED_SIGKILL_/,
+    );
+    recordingFinish = false;
+    crashAfterFirstFinishMutation = false;
+
+    expect(opsDuringFinish).toEqual(["set:completed"]);
+
+    const guardReplayAfterCrash =
+      createShareIntentGuard<TextShareDraft>(crashStore);
+    const replayed = guardReplayAfterCrash.beginSubmit(
+      fp,
+      mint,
+      draftA,
+      SPACE_A,
+    );
+    expect(replayed).toEqual({
+      ok: true,
+      idempotencyKey: "op-crash-1",
+      payload: draftA,
+    });
+    if (!replayed.ok) throw new Error("expected ok");
+    store.enqueueOutbox(
+      replayed.idempotencyKey,
+      "highlight.standalone.create",
+      { text: draftA.rawText },
+      { spaceId: SPACE_A },
+    );
+    expect(store.listOutbox().map((op) => op.id)).toEqual(["op-crash-1"]);
+
+    recordingFinish = true;
+    crashAfterFirstFinishMutation = true;
+    expect(() => guardReplayAfterCrash.finishSubmit("succeeded")).toThrow(
+      /SIMULATED_SIGKILL_AFTER_SET/,
+    );
+    recordingFinish = false;
+    crashAfterFirstFinishMutation = false;
+
+    const guardEditedAfterCrash =
+      createShareIntentGuard<TextShareDraft>(crashStore);
+    const editedNext = guardEditedAfterCrash.beginSubmit(
+      fp,
+      mint,
+      draftB,
+      SPACE_A,
+    );
+    expect(editedNext).toEqual({
+      ok: true,
+      idempotencyKey: "op-crash-2",
+      payload: draftB,
+    });
+
+    opsDuringFinish.length = 0;
+    recordingFinish = true;
+    guardEditedAfterCrash.finishSubmit("succeeded");
+    recordingFinish = false;
+    expect(opsDuringFinish).toEqual(["set:completed", "delete:pending"]);
+  } finally {
+    store.close();
+  }
+});

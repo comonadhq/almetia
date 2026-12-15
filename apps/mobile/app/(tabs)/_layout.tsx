@@ -12,14 +12,14 @@ function AccountHeaderButton() {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={session !== null ? "Account" : "Sign in"}
-        style={[
+        style={StyleSheet.flatten([
           styles.accountButton,
           {
             borderColor: tokens.colors.border,
             backgroundColor: tokens.colors.surfaceRaised,
             borderRadius: tokens.radii.small,
           },
-        ]}
+        ])}
       >
         <Text style={[styles.accountText, { color: tokens.colors.accent }]}>
           {session !== null ? "Account" : "Sign in"}

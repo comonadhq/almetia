@@ -15,10 +15,14 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { DocumentRow } from "@/components/DocumentRow";
+import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
   filterAvailableProjectDocuments,
   type MobileProjectDetailView,
@@ -38,6 +42,7 @@ export default function MobileProjectDetailScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
   const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const activeProjectIdRef = useRef(projectId);
   const trackedDraftNameRef = useRef<string | null>(null);
@@ -94,12 +99,33 @@ export default function MobileProjectDetailScreen() {
     const sessionChanged = lastSessionUserIdRef.current !== sessionUserId;
     lastSessionUserIdRef.current = sessionUserId;
     sessionUserIdRef.current = sessionUserId;
+    accessTokenRef.current = session?.access_token ?? null;
     if (sessionChanged || activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       trackedDraftNameRef.current = null;
     }
     reload(projectId);
-  }, [projectId, reload, sessionUserId]);
+  }, [projectId, reload, session?.access_token, sessionUserId]);
+
+  const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const getAuthToken = useCallback(() => accessTokenRef.current, []);
+  const rowActions = useDocumentRowActions({
+    getSessionUserId,
+    getAuthToken,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
+    getStore: getMobileSpaceStore,
+    getFileBackend: createExpoMediaFileBackend,
+    spaceId: detail?.authorized ? detail.spaceId : null,
+    onReload: reload,
+  });
+  const pinnedIds = rowActions.readPinnedIds();
+
+  const handleOpenDocument = useCallback(
+    (documentId: string) => {
+      router.push({ pathname: "/document/[id]", params: { id: documentId } });
+    },
+    [router],
+  );
 
   const project = detail?.project ?? null;
   const availableDocuments = detail?.availableDocuments;
@@ -269,14 +295,14 @@ export default function MobileProjectDetailScreen() {
             >
               <Pressable
                 accessibilityRole="button"
-                style={[
+                style={StyleSheet.flatten([
                   styles.secondaryButton,
                   {
                     borderColor: tokens.colors.border,
                     backgroundColor: tokens.colors.surfaceRaised,
                     borderRadius: tokens.radii.small,
                   },
-                ]}
+                ])}
               >
                 <Text
                   style={[styles.linkText, { color: tokens.colors.accent }]}
@@ -287,11 +313,17 @@ export default function MobileProjectDetailScreen() {
             </Link>
           </View>
 
-          {notice !== null ? (
+          {notice !== null || rowActions.actionNotice !== null ? (
             <Text style={[styles.notice, { color: tokens.colors.accent }]}>
-              {notice}
+              {rowActions.actionNotice ?? notice}
             </Text>
           ) : null}
+
+          <UndoToast
+            entry={rowActions.undoEntry}
+            onUndo={rowActions.handleUndo}
+            onDismiss={rowActions.dismissUndo}
+          />
 
           <View style={styles.rowBetween}>
             <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>
@@ -377,22 +409,15 @@ export default function MobileProjectDetailScreen() {
           ) : null}
 
           {(detail?.documents ?? []).map((doc) => (
-            <Link key={doc.id} href={`/document/${doc.id}`} asChild>
-              <Pressable
-                style={[
-                  styles.itemCard,
-                  {
-                    backgroundColor: tokens.colors.surface,
-                    borderColor: tokens.colors.border,
-                    borderRadius: tokens.radii.medium,
-                  },
-                ]}
-              >
-                <Text style={[styles.itemTitle, { color: tokens.colors.text }]}>
-                  {doc.title}
-                </Text>
-              </Pressable>
-            </Link>
+            <DocumentRow
+              key={doc.id}
+              document={doc}
+              showReadingStatus
+              isPinnedOffline={pinnedIds.has(doc.id)}
+              onOpen={handleOpenDocument}
+              onTriage={rowActions.handleTriage}
+              onTogglePinOffline={rowActions.handleTogglePinOffline}
+            />
           ))}
 
           <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>
@@ -429,14 +454,14 @@ export default function MobileProjectDetailScreen() {
               asChild
             >
               <Pressable
-                style={[
+                style={StyleSheet.flatten([
                   styles.itemCard,
                   {
                     backgroundColor: tokens.colors.surface,
                     borderColor: tokens.colors.border,
                     borderRadius: tokens.radii.medium,
                   },
-                ]}
+                ])}
               >
                 <Text style={[styles.itemTitle, { color: tokens.colors.text }]}>
                   {note.title}

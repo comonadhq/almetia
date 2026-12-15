@@ -37,6 +37,7 @@
     "expo-dev-client": "catalog:",
     "expo-file-system": "catalog:",
     "expo-linking": "catalog:",
+    "expo-network": "catalog:",
     "expo-router": "catalog:",
     "expo-secure-store": "catalog:",
     "expo-share-intent": "catalog:",
@@ -58,15 +59,21 @@
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",
+    "@testing-library/dom": "catalog:",
+    "@testing-library/react": "catalog:",
     "@tiptap/core": "catalog:",
     "@tiptap/extension-table": "catalog:",
     "@tiptap/markdown": "catalog:",
     "@tiptap/pm": "catalog:",
     "@tiptap/starter-kit": "catalog:",
     "@types/bun": "catalog:",
+    "@types/jsdom": "catalog:",
     "@types/mdast": "catalog:",
     "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "jsdom": "catalog:",
     "react-doctor": "catalog:",
+    "react-dom": "catalog:",
     "typescript": "catalog:"
   }
 }

@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { openAutoSqlite } from "./driver";
-import type { SqliteDriver } from "./expo-driver";
+import {
+  createBunRuntimeLeaseLiveness,
+  type SqliteDriver,
+} from "./expo-driver";
 import type { SyncDeltaPayload } from "./schema";
 import { createLocalSpaceStore, markFailed, recordReview, wipe } from "./store";
 import {
@@ -5317,5 +5320,1760 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getCachedMediaPathById("missing-media-id")).toBeNull();
 
     store.close();
+  });
+});
+
+describe("Keep offline", () => {
+  const spaceId = "offline";
+  const nowIso = "2026-12-14T10:00:00Z";
+  const documents = ["a", "b"].map((id) => ({
+    id,
+    spaceId,
+    kind: "book",
+    title: "Archive",
+    author: null,
+    canonicalUrl: null,
+    readingStatus: id === "a" ? "archived" : "later",
+    readingProgress: id === "a" ? 0 : 0.9,
+    brainStatus: "reference",
+    fetchStatus: "ready",
+    syncSeq: 1,
+    updatedAt: nowIso,
+    deletedAt: null,
+  }));
+  const page = {
+    documents,
+    snapshots: documents.map(({ id }) => ({
+      id,
+      spaceId,
+      documentId: id,
+      markdownContent: "voyage",
+      extractedWith: "test",
+      contentHash: id,
+      syncSeq: 1,
+      capturedAt: nowIso,
+      deletedAt: null,
+    })),
+    cursorSeq: 1,
+    hasMore: false,
+    highlights: [],
+    notes: [],
+    recallCards: [],
+  } satisfies SyncDeltaPayload;
+  const media = {
+    spaceId,
+    mediaId: "map",
+    localPath: "/cache/map",
+    mimeType: "image/png",
+    byteSize: 50,
+  };
+
+  test("pins survive restart and release a shared file only on final eviction [criterion:CACHE-1] [criterion:CACHE-2] [control:reading-s1-pins] [prop:reading-s1-local]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    let fail = false;
+    const store = createLocalSpaceStore({
+      ...driver,
+      run(sql, params) {
+        driver.run(sql, params);
+        if (fail && sql.includes("insert into evicted_snapshots"))
+          throw new Error("eviction failed");
+      },
+    });
+    store.initSchema();
+    store.applyDelta(page);
+    const capBytes = 500 * 1024 * 1024;
+    for (const documentId of ["a", "b"])
+      store.pinDocumentOffline(documentId, spaceId, nowIso);
+    for (const documentId of ["a", "b"])
+      store.upsertDocumentMediaCache(
+        { ...media, documentId, byteSize: capBytes, storageRoot: "document" },
+        { pinDocument: false },
+      );
+    const reopened = createLocalSpaceStore(driver);
+    reopened.initSchema();
+    expect(reopened.listPinnedOfflineDocumentIds(spaceId)).toEqual(["a", "b"]);
+    expect(reopened.listPinnedOfflineDocumentIds("other")).toEqual([]);
+    expect(reopened.getCacheBreakdown(spaceId)).toEqual({
+      totalBytes: capBytes + 12,
+      pinnedBytes: capBytes + 12,
+      unpinnedBytes: 0,
+      pinnedCount: 2,
+      autoCachePaused: true,
+      capBytes,
+    });
+    expect(reopened.getCacheBreakdown("other").totalBytes).toBe(0);
+    expect(reopened.evictSnapshotsToCap().evictedDocumentIds).toEqual([]);
+    fail = true;
+    expect(() => store.unpinDocumentOffline("a", nowIso)).toThrow(
+      "eviction failed",
+    );
+    expect(store.isDocumentPinnedOffline("a")).toBe(true);
+    expect(store.getLatestSnapshot("a")?.markdown_content).toBe("voyage");
+    fail = false;
+    store.unpinDocumentOffline("a", nowIso);
+    expect(store.isDocumentPinnedOffline("a")).toBe(false);
+    expect(
+      store
+        .searchLocalLibrary({ spaceId, query: "voyage" })
+        .map((hit) => hit.id),
+    ).toEqual(["b"]);
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.listAllLiveMediaPaths()).toEqual([media.localPath]);
+    store.unpinDocumentOffline("b", nowIso);
+    expect(store.listPendingMediaDeletes()).toEqual([media.localPath]);
+    expect(store.listAllLiveMediaPaths()).toEqual([]);
+    expect(store.getCacheBreakdown()).toEqual({
+      totalBytes: 0,
+      pinnedBytes: 0,
+      unpinnedBytes: 0,
+      pinnedCount: 0,
+      autoCachePaused: false,
+      capBytes,
+    });
+    store.close();
+  });
+
+  test("migrates cache paths, switches roots, and reclaims only the last reference [criterion:CACHE-2] [control:reading-s1-media]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`create table document_media_cache (
+      document_id text not null,media_id text not null,space_id text not null,
+      local_path text,mime_type text not null,byte_size integer not null,
+      width integer,height integer,evicted_at text,last_accessed_at text not null,
+      primary key(document_id,media_id));
+      insert into document_media_cache values ('a','map','offline','/cache/map','image/png',50,null,null,null,'today');`);
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("cache");
+    store.upsertDocumentMediaCache({ ...media, documentId: "b" });
+    store.pinDocumentOffline("a", spaceId);
+    expect(store.getCacheBreakdown().pinnedBytes).toBe(56);
+    expect(store.getCacheBreakdown().unpinnedBytes).toBe(6);
+    const move = {
+      mediaId: "map",
+      localPath: "/document/map",
+      storageRoot: "document",
+      nowIso,
+    } as const;
+    store.updateDocumentMediaPath({ ...move, documentId: "a", byteSize: 51 });
+    expect(store.listDocumentMedia("a")[0]).toMatchObject({
+      local_path: move.localPath,
+      storage_root: "document",
+      byte_size: 51,
+    });
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "a",
+      localPath: move.localPath,
+      byteSize: 51,
+    });
+    expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("document");
+    expect(driver.all("select local_path from pending_media_deletes")).toEqual(
+      [],
+    );
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.listAllLiveMediaPaths()).toEqual([
+      media.localPath,
+      move.localPath,
+    ]);
+    store.updateDocumentMediaPath({ ...move, documentId: "b" });
+    expect(store.listPendingMediaDeletes()).toEqual([media.localPath]);
+    expect(driver.all("select local_path from pending_media_deletes")).toEqual([
+      { local_path: media.localPath },
+    ]);
+    expect(store.listDocumentMedia("b")[0]?.byte_size).toBe(50);
+    for (const id of ["a", "b"]) {
+      store.applyDelta({
+        ...page,
+        documents: documents
+          .filter((doc) => doc.id === id)
+          .map((doc) => ({ ...doc, syncSeq: 2, deletedAt: nowIso })),
+        snapshots: [],
+      });
+      expect(store.listPendingMediaDeletes()).toEqual(
+        id === "a" ? [media.localPath] : [media.localPath, move.localPath],
+      );
+    }
+    expect(store.listPinnedOfflineDocumentIds()).toEqual([]);
+    store.close();
+  });
+
+  test("rolls back both storage roots, pins and search together on failed wipe [criterion:CACHE-1] [criterion:CACHE-2] [control:reading-s1-wipe]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    let fail = false;
+    const store = createLocalSpaceStore({
+      ...driver,
+      run(sql, params) {
+        driver.run(sql, params);
+        if (fail && sql === "delete from sync_meta")
+          throw new Error("wipe failed");
+      },
+    });
+    store.initSchema();
+    store.applyDelta(page);
+    store.upsertDocumentMediaCache({ ...media, documentId: "a" });
+    store.updateDocumentMediaPath({
+      documentId: "a",
+      mediaId: "map",
+      localPath: "/document/map",
+      storageRoot: "document",
+    });
+    store.pinDocumentOffline("a", spaceId);
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      localPath: "/cache/other",
+    });
+    fail = true;
+    expect(() => store.wipe()).toThrow("wipe failed");
+    expect(store.getCursor()).toBe(1);
+    expect(store.listPinnedOfflineDocumentIds()).toEqual(["a"]);
+    expect(store.listPendingMediaDeletes()).toEqual([media.localPath]);
+    expect(store.listAllLiveMediaPaths()).toEqual([
+      "/cache/other",
+      "/document/map",
+    ]);
+    expect(store.searchLocalLibrary({ spaceId, query: "voyage" })).toHaveLength(
+      2,
+    );
+    fail = false;
+    store.wipe();
+    expect(store.getCursor()).toBe(0);
+    expect(store.listPinnedOfflineDocumentIds()).toEqual([]);
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.listAllLiveMediaPaths()).toEqual([]);
+    expect(
+      store.searchLocalLibrary({
+        spaceId,
+        query: "voyage",
+        includeDiscarded: true,
+      }),
+    ).toEqual([]);
+    store.close();
+  });
+
+  test("rejects omitted storageRoot cache inserts on offline-pinned Documents [criterion:CACHE-3]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    store.pinDocumentOffline("a", spaceId, nowIso);
+    store.upsertDocumentMediaCache({ ...media, documentId: "a" });
+    expect(store.listDocumentMedia("a")).toEqual([]);
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "a",
+      localPath: "/document/map",
+      storageRoot: "document",
+    });
+    expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("document");
+    store.close();
+  });
+
+  test("bumps revision across sibling rows sharing a repaired local media path [criterion:CACHE-3] [criterion:CACHE-4]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    const sharedPath = "/document/shared-map";
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "a",
+      localPath: sharedPath,
+      storageRoot: "document",
+    });
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      localPath: sharedPath,
+      storageRoot: "document",
+    });
+    store.pinDocumentOffline("a", spaceId, nowIso);
+    store.pinDocumentOffline("b", spaceId, nowIso);
+
+    const revABeforeUpsert = store.listDocumentMedia("a")[0]?.revision ?? 0;
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      localPath: sharedPath,
+      storageRoot: "document",
+    });
+    const revAAfterUpsert = store.listDocumentMedia("a")[0]?.revision ?? 0;
+    expect(revAAfterUpsert).toBeGreaterThan(revABeforeUpsert);
+
+    store.markDocumentMediaMissingOnDisk(
+      "a",
+      [
+        {
+          mediaId: media.mediaId,
+          expectedLocalPath: sharedPath,
+          expectedRevision: revABeforeUpsert,
+        },
+      ],
+      nowIso,
+    );
+    expect(store.listDocumentMedia("a")[0]?.local_path).toBe(sharedPath);
+    expect(store.listDocumentMedia("a")[0]?.evicted_at).toBeNull();
+
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      mediaId: "map-2",
+      localPath: "/cache/temp-map",
+      storageRoot: "document",
+    });
+    const revABeforePathUpdate = store.listDocumentMedia("a")[0]?.revision ?? 0;
+    expect(
+      store.updateDocumentMediaPath({
+        documentId: "b",
+        mediaId: "map-2",
+        localPath: sharedPath,
+        storageRoot: "document",
+        nowIso,
+      }),
+    ).toBe(true);
+    expect(store.listDocumentMedia("a")[0]?.revision ?? 0).toBeGreaterThan(
+      revABeforePathUpdate,
+    );
+    store.close();
+  });
+
+  test("lists all live media rows in a space ordered durable-first without cross-space leakage [criterion:CACHE-3] [criterion:CACHE-4]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "a",
+        localPath: "/cache/map",
+        storageRoot: "cache",
+      },
+      { nowIso: "2026-04-12T00:00:02.000Z" },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "b",
+        localPath: "/document/map",
+        storageRoot: "document",
+      },
+      { nowIso: "2026-04-12T00:00:01.000Z" },
+    );
+    const listed = store.listLiveMediaInSpace(spaceId, media.mediaId);
+    expect(listed.map((row) => [row.document_id, row.storage_root])).toEqual([
+      ["b", "document"],
+      ["a", "cache"],
+    ]);
+    expect(store.listLiveMediaInSpace("other-space", media.mediaId)).toEqual(
+      [],
+    );
+    store.close();
+  });
+
+  test("distinguishes live, deleted, detached, and unknown Highlights per Document and Space [criterion:SEARCH-6]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta({
+      ...page,
+      highlights: [
+        {
+          id: "hl-live",
+          spaceId,
+          documentId: "a",
+          text: "Live quote",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-live",
+          anchor: null,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-04-12T00:00:01.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "hl-deleted",
+          spaceId,
+          documentId: "a",
+          text: "Deleted quote",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-deleted",
+          anchor: null,
+          syncSeq: 3,
+          syncXid: 1,
+          updatedAt: "2026-04-12T00:00:02.000Z",
+          deletedAt: "2026-04-12T00:00:02.000Z",
+        },
+        {
+          id: "hl-detached",
+          spaceId,
+          documentId: null,
+          text: "Standalone quote",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-detached",
+          anchor: null,
+          syncSeq: 4,
+          syncXid: 1,
+          updatedAt: "2026-04-12T00:00:03.000Z",
+          deletedAt: null,
+        },
+      ],
+    });
+    expect(store.getHighlightDocumentPresence("hl-live", "a", spaceId)).toBe(
+      "live",
+    );
+    expect(store.getHighlightDocumentPresence("hl-live", "b", spaceId)).toBe(
+      "detached",
+    );
+    expect(store.getHighlightDocumentPresence("hl-deleted", "a", spaceId)).toBe(
+      "deleted",
+    );
+    expect(
+      store.getHighlightDocumentPresence("hl-detached", "a", spaceId),
+    ).toBe("detached");
+    expect(
+      store.getHighlightDocumentPresence("hl-uncached", "a", spaceId),
+    ).toBe("unknown");
+    expect(
+      store.getHighlightDocumentPresence("hl-deleted", "a", "other-space"),
+    ).toBe("unknown");
+    store.close();
+  });
+
+  test("migrates legacy pending_media_deletes and records Space-scoped provenance on path switch [criterion:CACHE-4]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(
+      "create table pending_media_deletes (local_path text primary key, queued_at text not null)",
+    );
+    driver.run(
+      "insert into pending_media_deletes (local_path, queued_at) values (?, ?)",
+      ["/cache/legacy.png", "2026-04-11T00:00:00.000Z"],
+    );
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "a",
+        localPath: "/cache/map",
+        storageRoot: "cache",
+      },
+      { nowIso: "2026-04-12T00:00:01.000Z" },
+    );
+    expect(
+      store.updateDocumentMediaPath({
+        documentId: "a",
+        mediaId: media.mediaId,
+        localPath: "/document/map",
+        storageRoot: "document",
+        nowIso: "2026-04-12T00:00:02.000Z",
+      }),
+    ).toBe(true);
+    const entries = store.listPendingMediaDeleteEntries();
+    expect(entries.map((entry) => entry.local_path)).toEqual([
+      "/cache/legacy.png",
+      "/cache/map",
+    ]);
+    expect(entries[0]?.space_id).toBeNull();
+    const byMedia = store.listPendingMediaDeletesForMedia(
+      spaceId,
+      media.mediaId,
+    );
+    expect(byMedia).toHaveLength(1);
+    expect(byMedia[0]?.local_path).toBe("/cache/map");
+    expect(byMedia[0]?.storage_root).toBe("cache");
+    expect(byMedia[0]?.byte_size).toBe(media.byteSize);
+    const firstSeq = byMedia[0]?.entry_seq ?? 0;
+    expect(firstSeq).toBeGreaterThan(0);
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBe(firstSeq);
+    expect(store.getMediaPathDeleteGuardState("/cache/map")).toEqual({
+      kind: "pending",
+      entrySeq: firstSeq,
+    });
+    expect(store.getMediaPathDeleteGuardState("/document/map")).toEqual({
+      kind: "live",
+    });
+    expect(store.getMediaPathDeleteGuardState("/cache/unknown")).toEqual({
+      kind: "untracked",
+    });
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "b",
+        localPath: "/cache/map",
+        storageRoot: "cache",
+      },
+      { nowIso: "2026-04-12T00:00:03.000Z" },
+    );
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBeNull();
+    const reportedPendingSeqs: number[] = [];
+    expect(
+      store.updateDocumentMediaPath(
+        {
+          documentId: "b",
+          mediaId: media.mediaId,
+          localPath: "/document/map-b",
+          storageRoot: "document",
+          nowIso: "2026-04-12T00:00:04.000Z",
+        },
+        {
+          onQueuedPendingDelete: (entry) => {
+            if (entry.localPath === "/cache/map") {
+              reportedPendingSeqs.push(entry.entrySeq);
+            }
+          },
+        },
+      ),
+    ).toBe(true);
+    const reQueued = store.listPendingMediaDeletesForMedia(
+      spaceId,
+      media.mediaId,
+    );
+    expect(reQueued[0]?.entry_seq ?? 0).toBeGreaterThan(firstSeq);
+    expect(reportedPendingSeqs).toEqual(
+      reQueued[0] !== undefined ? [reQueued[0].entry_seq] : [],
+    );
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBe(
+      reQueued[0]?.entry_seq ?? null,
+    );
+    store.acknowledgeMediaDeletes([
+      { localPath: "/cache/map", expectedEntrySeq: firstSeq },
+    ]);
+    expect(store.listPendingMediaDeletes()).toContain("/cache/map");
+    store.acknowledgeMediaDeletes([
+      { localPath: "/cache/map", expectedEntrySeq: reQueued[0]?.entry_seq },
+    ]);
+    expect(store.listPendingMediaDeletes()).not.toContain("/cache/map");
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBeNull();
+    expect(
+      store.listPendingMediaDeletesForMedia("other-space", media.mediaId),
+    ).toEqual([]);
+
+    const missingQueued = store.markDocumentMediaMissingOnDisk(
+      "b",
+      [media.mediaId],
+      "2026-04-12T00:00:05.000Z",
+    );
+    expect(missingQueued).toHaveLength(1);
+    expect(missingQueued[0]?.localPath).toBe("/document/map-b");
+    expect(store.getPendingMediaDeleteEntrySeq("/document/map-b")).toBe(
+      missingQueued[0]?.entrySeq ?? null,
+    );
+    const missingEntries = store.listPendingMediaDeletesForMedia(
+      spaceId,
+      media.mediaId,
+    );
+    expect(missingEntries).toHaveLength(1);
+    expect(missingEntries[0]?.storage_root).toBe("document");
+    store.close();
+  });
+
+  test("withMediaWriteLock holds BEGIN IMMEDIATE across async work, rejects concurrent writes, and rolls back on error", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-media-write-lock-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      const spaceId = "11111111-1111-4111-8111-111111119611";
+      storeA.setActiveSpaceOwner(spaceId, "user-lock");
+      storeA.applyDelta({
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-lock-1",
+            spaceId,
+            kind: "web",
+            title: "Lock Doc",
+            author: null,
+            canonicalUrl: "https://example.com/lock-1",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-15T05:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "snap-lock-1",
+            documentId: "doc-lock-1",
+            spaceId,
+            markdownContent: "![Img](almetia-media:media-lock-1)",
+            extractedWith: "defuddle",
+            contentHash: "hash-lock-1",
+            capturedAt: "2026-12-15T05:00:00.000Z",
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/cache/lock-1.png",
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: 8,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T05:00:01.000Z" },
+      );
+      storeA.updateDocumentMediaPath({
+        documentId: "doc-lock-1",
+        mediaId: "media-lock-1",
+        localPath: "/document/lock-1.png",
+        storageRoot: "document",
+        byteSize: 8,
+        nowIso: "2026-12-15T05:00:02.000Z",
+      });
+      const seq = storeA.getPendingMediaDeleteEntrySeq("/cache/lock-1.png");
+      expect(seq).not.toBeNull();
+
+      let releaseGate = (): void => {};
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let entered = false;
+      const order: string[] = [];
+
+      const first = storeA.withMediaWriteLock(async (tx) => {
+        order.push("first-start");
+        entered = true;
+        expect(tx.getMediaPathDeleteGuardState("/cache/lock-1.png")).toEqual({
+          kind: "pending",
+          entrySeq: seq ?? -1,
+        });
+        await gate;
+        tx.acknowledgeMediaDeletes([
+          { localPath: "/cache/lock-1.png", expectedEntrySeq: seq ?? -1 },
+        ]);
+        order.push("first-end");
+      });
+
+      const second = storeA.withMediaWriteLock(async (tx) => {
+        order.push("second-start");
+        expect(tx.getMediaPathDeleteGuardState("/cache/lock-1.png")).toEqual({
+          kind: "untracked",
+        });
+        order.push("second-end");
+      });
+
+      await Promise.resolve();
+      expect(entered).toBe(true);
+      expect(() =>
+        storeA.upsertDocumentMediaCache({
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/cache/lock-1.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        }),
+      ).toThrow(/SQLITE_BUSY/);
+      expect(() =>
+        storeB.upsertDocumentMediaCache({
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/cache/lock-1.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        }),
+      ).toThrow();
+
+      releaseGate();
+      await Promise.all([first, second]);
+      expect(order).toEqual([
+        "first-start",
+        "first-end",
+        "second-start",
+        "second-end",
+      ]);
+      expect(
+        storeA.getPendingMediaDeleteEntrySeq("/cache/lock-1.png"),
+      ).toBeNull();
+
+      const missingQueued = storeA.markDocumentMediaMissingOnDisk(
+        "doc-lock-1",
+        ["media-lock-1"],
+        "2026-12-15T05:00:05.000Z",
+      );
+      const docSeq = missingQueued[0]?.entrySeq ?? 0;
+      await expect(
+        storeA.withMediaWriteLock(async (tx) => {
+          tx.acknowledgeMediaDeletes([
+            { localPath: "/document/lock-1.png", expectedEntrySeq: docSeq },
+          ]);
+          throw new Error("abort lock");
+        }),
+      ).rejects.toThrow("abort lock");
+      expect(storeA.getPendingMediaDeleteEntrySeq("/document/lock-1.png")).toBe(
+        docSeq,
+      );
+
+      const evictedRev = storeA.listDocumentMedia("doc-lock-1")[0]?.revision;
+      expect(evictedRev).toBeDefined();
+      let appliedWrongRev = false;
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/document/stale.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        },
+        {
+          nowIso: "2026-12-15T05:00:06.000Z",
+          expectedRevision: (evictedRev ?? 0) + 99,
+          onlyIfEvicted: true,
+          onApplied: () => {
+            appliedWrongRev = true;
+          },
+        },
+      );
+      expect(appliedWrongRev).toBe(false);
+      expect(storeA.listDocumentMedia("doc-lock-1")[0]?.local_path).toBeNull();
+
+      let appliedRightRev = false;
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/document/repaired.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        },
+        {
+          nowIso: "2026-12-15T05:00:07.000Z",
+          expectedRevision: evictedRev,
+          onlyIfEvicted: true,
+          onApplied: () => {
+            appliedRightRev = true;
+          },
+        },
+      );
+      expect(appliedRightRev).toBe(true);
+      expect(storeA.listDocumentMedia("doc-lock-1")[0]?.local_path).toBe(
+        "/document/repaired.png",
+      );
+
+      let overwroteLive = false;
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/document/clobber.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        },
+        {
+          nowIso: "2026-12-15T05:00:08.000Z",
+          onlyIfEvicted: true,
+          onApplied: () => {
+            overwroteLive = true;
+          },
+        },
+      );
+      expect(overwroteLive).toBe(false);
+      expect(storeA.listDocumentMedia("doc-lock-1")[0]?.local_path).toBe(
+        "/document/repaired.png",
+      );
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("media_path_commits increments across connections on commit and delete acknowledgement and resets on wipe", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-sqlite-commit-seq-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      const spaceId = "10000000-0000-4000-8000-000000000098";
+      storeA.setActiveSpaceOwner(spaceId, "user-seq");
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-seq-1",
+            spaceId,
+            kind: "web",
+            title: "Seq Doc",
+            author: null,
+            canonicalUrl: "https://example.com/seq",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-15T07:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "snap-seq-1",
+            documentId: "doc-seq-1",
+            spaceId,
+            markdownContent: "Body",
+            extractedWith: "defuddle",
+            contentHash: "h-seq-1",
+            capturedAt: "2026-12-15T07:00:00.000Z",
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      const cachePath = "/cache/seq.png";
+      const durablePath = "/document/seq.png";
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(0);
+      expect(storeA.getMediaPathCommitSeq(durablePath)).toBe(0);
+
+      storeB.upsertDocumentMediaCache({
+        documentId: "doc-seq-1",
+        mediaId: "media-seq-1",
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: 8,
+      });
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(1);
+
+      expect(
+        storeB.updateDocumentMediaPath({
+          documentId: "doc-seq-1",
+          mediaId: "media-seq-1",
+          localPath: durablePath,
+          storageRoot: "document",
+          byteSize: 8,
+          nowIso: "2026-12-15T07:00:01.000Z",
+        }),
+      ).toBe(true);
+      expect(storeA.getMediaPathCommitSeq(durablePath)).toBe(1);
+
+      storeB.acknowledgeMediaDeletes(["/nonexistent/path.png"]);
+      expect(storeA.getMediaPathCommitSeq("/nonexistent/path.png")).toBe(0);
+
+      const pendingSeq = storeB.getPendingMediaDeleteEntrySeq(cachePath);
+      expect(pendingSeq).not.toBeNull();
+      storeB.acknowledgeMediaDeletes([
+        { localPath: cachePath, expectedEntrySeq: pendingSeq ?? -1 },
+      ]);
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(2);
+
+      const lockSeq = await storeA.withMediaWriteLock((tx) =>
+        tx.getMediaPathCommitSeq(durablePath),
+      );
+      expect(lockSeq).toBe(1);
+
+      storeA.wipe();
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(0);
+      expect(storeA.getMediaPathCommitSeq(durablePath)).toBe(0);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("media_write_leases protects live cross-process leases, prunes dead or orphaned leases under lock, and clears on wipe", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-sqlite-write-leases-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.acquireMediaWriteLease({
+        leaseId: "live-foreign",
+        localPath: "/document/live-foreign.png",
+        ownerPid: process.pid,
+        ownerInstanceId: "other-instance",
+        nowIso: "2026-12-15T07:20:00.000Z",
+      });
+      storeA.acquireMediaWriteLease({
+        leaseId: "dead-foreign",
+        localPath: "/document/dead-foreign.png",
+        ownerPid: 99999999,
+        ownerInstanceId: "dead-instance",
+        nowIso: "2026-12-15T07:20:00.000Z",
+      });
+      storeA.acquireMediaWriteLease({
+        leaseId: "orphan-local",
+        localPath: "/document/orphan-local.png",
+        ownerPid: process.pid,
+        ownerInstanceId: "self-instance",
+        nowIso: "2026-12-15T07:20:00.000Z",
+      });
+      storeA.acquireMediaWriteLease({
+        leaseId: "expired-null-pid",
+        localPath: "/document/expired-null.png",
+        ownerPid: null,
+        ownerInstanceId: "rn-instance",
+        nowIso: "2026-12-15T07:00:00.000Z",
+      });
+
+      const checkOpts = {
+        currentOwnerInstanceId: "self-instance",
+        liveLocalLeaseIds: new Set<string>(),
+        isPidAlive: (pid: number) => pid === process.pid,
+        nowIso: "2026-12-15T07:20:00.000Z",
+      };
+
+      expect(
+        await storeB.hasActiveMediaWriteLease(
+          "/document/live-foreign.png",
+          checkOpts,
+        ),
+      ).toBe(true);
+      expect(
+        await storeB.hasActiveMediaWriteLease("/document/live-foreign.png", {
+          ...checkOpts,
+          excludeLeaseIds: new Set(["live-foreign"]),
+        }),
+      ).toBe(false);
+      expect(
+        await storeB.hasActiveMediaWriteLease(
+          "/document/dead-foreign.png",
+          checkOpts,
+        ),
+      ).toBe(false);
+
+      const livePathsUnderLock = await storeB.withMediaWriteLock((tx) =>
+        tx.listActiveMediaWriteLeasePaths(checkOpts),
+      );
+      expect(livePathsUnderLock).toEqual(["/document/live-foreign.png"]);
+      expect(
+        await storeB.listActiveMediaWriteLeasePaths({
+          isPidAlive: () => true,
+          nowIso: "2026-12-15T07:01:00.000Z",
+        }),
+      ).toEqual(["/document/live-foreign.png"]);
+
+      storeA.releaseMediaWriteLease("live-foreign");
+      expect(
+        await storeB.hasActiveMediaWriteLease(
+          "/document/live-foreign.png",
+          checkOpts,
+        ),
+      ).toBe(false);
+
+      storeA.acquireMediaWriteLease({
+        leaseId: "renewed-null-pid",
+        localPath: "/document/renewed.png",
+        ownerPid: null,
+        ownerInstanceId: "rn-instance",
+        nowIso: "2026-12-15T07:00:00.000Z",
+      });
+      storeA.touchMediaWriteLease(
+        "renewed-null-pid",
+        "2026-12-15T07:19:00.000Z",
+      );
+      expect(
+        await storeB.hasActiveMediaWriteLease(
+          "/document/renewed.png",
+          checkOpts,
+        ),
+      ).toBe(true);
+
+      storeA.acquireMediaWriteLease({
+        leaseId: "to-wipe",
+        localPath: "/document/to-wipe.png",
+        ownerPid: process.pid,
+        ownerInstanceId: "other-instance",
+      });
+      storeA.wipe();
+      expect(await storeB.listActiveMediaWriteLeasePaths(checkOpts)).toEqual(
+        [],
+      );
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("readSnapshot isolates reads from concurrent commits, supports nesting, and rolls back on throw", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-sqlite-read-snap-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      const spaceId = "10000000-0000-4000-8000-000000000097";
+      storeA.setActiveSpaceOwner(spaceId, "user-snap");
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-snap-1",
+            spaceId,
+            kind: "web",
+            title: "Snap Doc",
+            author: null,
+            canonicalUrl: "https://example.com/snap",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-15T07:40:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      const snapshotResult = storeA.readSnapshot(() => {
+        const firstRead = storeA.listDocuments()[0]?.reading_status;
+        storeB.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [
+            {
+              id: "doc-snap-1",
+              spaceId,
+              kind: "web",
+              title: "Snap Doc",
+              author: null,
+              canonicalUrl: "https://example.com/snap",
+              readingStatus: "discarded",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 2,
+              updatedAt: "2026-12-15T07:41:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+        const nestedRead = storeA.readSnapshot(
+          () => storeA.listDocuments()[0]?.reading_status,
+        );
+        return { firstRead, nestedRead };
+      });
+      expect(snapshotResult).toEqual({
+        firstRead: "inbox",
+        nestedRead: "inbox",
+      });
+      expect(storeA.listDocuments()[0]?.reading_status).toBe("discarded");
+
+      expect(() =>
+        storeA.readSnapshot(() => {
+          storeA.listDocuments();
+          throw new Error("snapshot read error");
+        }),
+      ).toThrow("snapshot read error");
+      expect(
+        storeA.readSnapshot(() => storeA.listDocuments()[0]?.reading_status),
+      ).toBe("discarded");
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Unix socket lease liveness treats ambiguous probe errors as alive, survives SIGKILL cleanup, and falls back from read-only TMPDIR", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r27-liveness-"));
+    const restrictedSocket = join("/tmp", `almetia-r27-perm-${Date.now()}.s`);
+    const childSocket = join("/tmp", `almetia-r27-kill-${Date.now()}.s`);
+    const liveness = createBunRuntimeLeaseLiveness(tmpDir);
+    expect(liveness).toBeDefined();
+    if (liveness === undefined) {
+      rmSync(tmpDir, { recursive: true, force: true });
+      return;
+    }
+
+    const resettingServer = Bun.listen({
+      unix: restrictedSocket,
+      socket: {
+        open(socket) {
+          socket.terminate();
+        },
+        data() {},
+      },
+    });
+    const child = Bun.spawn(
+      [
+        "bun",
+        "-e",
+        `const s = Bun.listen({ unix: ${JSON.stringify(childSocket)}, socket: { open() {}, data() {} } }); console.log("READY"); setInterval(() => {}, 10000);`,
+      ],
+      { stdout: "pipe" },
+    );
+    try {
+      await child.stdout.getReader().read();
+      for (let i = 0; i < 30; i += 1) {
+        expect(await liveness.isAlive(restrictedSocket)).toBe(true);
+      }
+      chmodSync(restrictedSocket, 0o000);
+      expect(await liveness.isAlive(restrictedSocket)).toBe(true);
+
+      expect(await liveness.isAlive(childSocket)).toBe(true);
+      child.kill(9);
+      await child.exited;
+      expect(existsSync(childSocket)).toBe(true);
+      expect(await liveness.isAlive(childSocket)).toBe(false);
+      await liveness.cleanupDeadSocket(childSocket);
+      expect(existsSync(childSocket)).toBe(false);
+      expect(await liveness.isAlive(childSocket)).toBe(false);
+    } finally {
+      try {
+        chmodSync(restrictedSocket, 0o600);
+      } catch {}
+      try {
+        resettingServer.stop(true);
+      } catch {}
+      try {
+        child.kill(9);
+      } catch {}
+      await liveness.cleanupDeadSocket(restrictedSocket);
+      await liveness.cleanupDeadSocket(childSocket);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("openBunSqlite stores absolute lease socket paths for relative filenames, and Node liveness preserves live leases under wrapExpoSqlite and EACCES", async () => {
+    const tmpDir = mkdtempSync(join("/tmp", "almetia-r28-sock-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(tmpDir);
+      const relDriver = await openAutoSqlite("space.sqlite");
+      const relSocket = relDriver.leaseLiveness?.acquire("rel-lease") ?? null;
+      try {
+        expect(relSocket).not.toBeNull();
+        expect(relSocket?.startsWith("/")).toBe(true);
+      } finally {
+        if (relSocket !== null) {
+          relDriver.leaseLiveness?.release(relSocket);
+        }
+        relDriver.close();
+      }
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    const socketDir = mkdtempSync(join("/tmp", "almetia-r28-eacces-"));
+    const bunLiveness = createBunRuntimeLeaseLiveness(socketDir);
+    const liveSock = bunLiveness?.acquire("eacces-lease") ?? null;
+    expect(liveSock).not.toBeNull();
+    const driverModulePath = join(import.meta.dir, "driver.ts");
+    const expoModulePath = join(import.meta.dir, "expo-driver.ts");
+    const builtDriver = await Bun.build({
+      entrypoints: [driverModulePath],
+      outdir: tmpDir,
+      target: "node",
+      external: ["bun:sqlite"],
+      naming: "driver-node.mjs",
+    });
+    expect(builtDriver.success).toBe(true);
+    const builtDriverPath = join(tmpDir, "driver-node.mjs");
+    try {
+      if (liveSock === null) {
+        return;
+      }
+      chmodSync(socketDir, 0o600);
+      const nodeOwner = Bun.spawn(
+        [
+          "node",
+          "--input-type=module",
+          "-e",
+          `import { wrapExpoSqlite } from ${JSON.stringify(expoModulePath)};
+import { DatabaseSync } from "node:sqlite";
+
+const raw = new DatabaseSync(${JSON.stringify(dbPath)});
+const expoDriver = wrapExpoSqlite({
+  execSync(sql) { raw.exec(sql); },
+  runSync(sql, ...params) { return raw.prepare(sql).run(...params); },
+  getAllSync(sql, ...params) { return raw.prepare(sql).all(...params); },
+  withTransactionSync(fn) {
+    raw.exec("BEGIN");
+    try { fn(); raw.exec("COMMIT"); } catch (e) { try { raw.exec("ROLLBACK"); } catch {} throw e; }
+  },
+  closeSync() { raw.close(); },
+});
+const expoSock = expoDriver.leaseLiveness?.acquire("node-expo-lease") ?? null;
+console.log(JSON.stringify({ expoSock }));
+setInterval(() => {}, 10_000);`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      try {
+        const ownerChunk = await nodeOwner.stdout.getReader().read();
+        const ownerPayload = z
+          .object({ expoSock: z.string().nullable() })
+          .parse(JSON.parse(new TextDecoder().decode(ownerChunk.value).trim()));
+        expect(ownerPayload.expoSock).not.toBeNull();
+        expect(ownerPayload.expoSock?.startsWith("/")).toBe(true);
+        const ownerSock = ownerPayload.expoSock ?? "";
+
+        const runNodeProbe = (targetSock: string, cleanupDead: boolean) => {
+          const proc = Bun.spawnSync(
+            [
+              "node",
+              "--input-type=module",
+              "-e",
+              `import { openNodeSqlite } from ${JSON.stringify(builtDriverPath)};
+const nodeDriver = await openNodeSqlite(${JSON.stringify(dbPath)});
+const eaccesAlive = await nodeDriver.leaseLiveness?.isAlive(${JSON.stringify(liveSock)});
+const ownerAlive = await nodeDriver.leaseLiveness?.isAlive(${JSON.stringify(targetSock)});
+if (${JSON.stringify(cleanupDead)} && ownerAlive === false) {
+  await nodeDriver.leaseLiveness?.cleanupDeadSocket(${JSON.stringify(targetSock)});
+}
+nodeDriver.close();
+console.log(JSON.stringify({ eaccesAlive, ownerAlive }));`,
+            ],
+            { stdout: "pipe", stderr: "pipe" },
+          );
+          if (proc.exitCode !== 0) {
+            throw new Error(
+              `Node liveness check failed: ${new TextDecoder().decode(proc.stderr)}`,
+            );
+          }
+          return z
+            .object({
+              eaccesAlive: z.boolean().optional(),
+              ownerAlive: z.boolean().optional(),
+            })
+            .parse(JSON.parse(new TextDecoder().decode(proc.stdout).trim()));
+        };
+
+        const whileAlive = runNodeProbe(ownerSock, false);
+        expect(whileAlive.eaccesAlive).toBe(true);
+        expect(whileAlive.ownerAlive).toBe(true);
+
+        nodeOwner.kill(9);
+        await nodeOwner.exited;
+        expect(existsSync(ownerSock)).toBe(true);
+
+        const afterKill = runNodeProbe(ownerSock, true);
+        expect(afterKill.ownerAlive).toBe(false);
+        expect(existsSync(ownerSock)).toBe(false);
+      } finally {
+        try {
+          nodeOwner.kill(9);
+        } catch {}
+      }
+    } finally {
+      try {
+        chmodSync(socketDir, 0o700);
+      } catch {}
+      if (liveSock !== null) {
+        bunLiveness?.release(liveSock);
+      }
+      rmSync(socketDir, { recursive: true, force: true });
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("withMediaWriteLock keeps external outbox writes blocked during async dead-socket cleanup so failed sweeps cannot roll them back", async () => {
+    const tmpDir = mkdtempSync(join("/tmp", "almetia-r28-f2-lock-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const baseDriver = await openAutoSqlite(dbPath);
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    let enqueueErrorDuringCleanup: unknown = null;
+    let enqueueSucceededDuringCleanup = false;
+    let storeARef: ReturnType<typeof createLocalSpaceStore> | null = null;
+
+    const wrappedDriver: SqliteDriver = {
+      ...baseDriver,
+      ...(baseDriver.leaseLiveness !== undefined
+        ? {
+            leaseLiveness: {
+              ...baseDriver.leaseLiveness,
+              async cleanupDeadSocket(socketPath) {
+                await Promise.resolve();
+                try {
+                  storeARef?.enqueueOutbox(
+                    "op-during-cleanup",
+                    "save_url",
+                    { url: "https://example.com/r28-f2" },
+                    { spaceId: "10000000-0000-4000-8000-000000000098" },
+                  );
+                  enqueueSucceededDuringCleanup = true;
+                } catch (error) {
+                  enqueueErrorDuringCleanup = error;
+                }
+                await baseDriver.leaseLiveness?.cleanupDeadSocket(socketPath);
+              },
+            },
+          }
+        : {}),
+    };
+
+    const storeA = createLocalSpaceStore(wrappedDriver);
+    storeARef = storeA;
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(
+        "10000000-0000-4000-8000-000000000098",
+        "user-r28-f2",
+      );
+      storeA.acquireMediaWriteLease({
+        leaseId: "stale-dead-socket-lease",
+        localPath: "/document/r28-f2.png",
+        ownerPid: null,
+        ownerInstanceId: "dead-instance",
+        trackLiveness: true,
+      });
+      const deadSock = baseDriver.all(
+        "select liveness_socket from media_write_leases where lease_id = 'stale-dead-socket-lease'",
+      )[0]?.liveness_socket;
+      expect(typeof deadSock).toBe("string");
+      if (typeof deadSock === "string") {
+        baseDriver.leaseLiveness?.release(deadSock);
+      }
+
+      await expect(
+        storeA.withMediaWriteLock(async (tx) => {
+          await tx.listActiveMediaWriteLeasePaths();
+          throw new Error("EIO: simulated sweep failure");
+        }),
+      ).rejects.toThrow("EIO: simulated sweep failure");
+
+      expect(enqueueSucceededDuringCleanup).toBe(false);
+      expect(enqueueErrorDuringCleanup).toBeInstanceOf(Error);
+      expect(String(enqueueErrorDuringCleanup)).toContain("SQLITE_BUSY");
+      expect(storeB.listOutbox()).toEqual([]);
+
+      storeA.enqueueOutbox(
+        "op-after-lock",
+        "save_url",
+        { url: "https://example.com/r28-f2-after" },
+        { spaceId: "10000000-0000-4000-8000-000000000098" },
+      );
+      expect(storeB.listOutbox().map((item) => item.id)).toEqual([
+        "op-after-lock",
+      ]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Node wrapExpoSqlite recovery probe destroys the client socket and exits cleanly while the lease writer is suspended with SIGSTOP", async () => {
+    const tmpDir = mkdtempSync(join("/tmp", "almetia-r29-sigstop-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeModulePath = join(import.meta.dir, "store.ts");
+    const expoModulePath = join(import.meta.dir, "expo-driver.ts");
+    const builtBundle = await Bun.build({
+      entrypoints: [storeModulePath, expoModulePath],
+      outdir: tmpDir,
+      target: "node",
+      external: ["bun:sqlite"],
+      naming: "[name].mjs",
+    });
+    expect(builtBundle.success).toBe(true);
+    const storeMjsPath = join(tmpDir, "store.mjs");
+    const expoMjsPath = join(tmpDir, "expo-driver.mjs");
+
+    const openExpoSnippet = `
+import { DatabaseSync } from "node:sqlite";
+import { wrapExpoSqlite } from ${JSON.stringify(expoMjsPath)};
+import { createLocalSpaceStore } from ${JSON.stringify(storeMjsPath)};
+
+function openExpoStore(filePath) {
+  const raw = new DatabaseSync(filePath);
+  const driver = wrapExpoSqlite({
+    execSync(sql) { raw.exec(sql); },
+    runSync(sql, ...params) { return raw.prepare(sql).run(...params); },
+    getAllSync(sql, ...params) { return raw.prepare(sql).all(...params); },
+    withTransactionSync(fn) {
+      raw.exec("BEGIN");
+      try { fn(); raw.exec("COMMIT"); } catch (e) { try { raw.exec("ROLLBACK"); } catch {} throw e; }
+    },
+    closeSync() { raw.close(); },
+  });
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  return store;
+}
+`;
+
+    const writer = Bun.spawn(
+      [
+        "node",
+        "--input-type=module",
+        "-e",
+        `${openExpoSnippet}
+const store = openExpoStore(${JSON.stringify(dbPath)});
+store.acquireMediaWriteLease({
+  leaseId: "r29-sigstop-lease",
+  localPath: "/document/r29-sigstop.png",
+  ownerPid: null,
+  ownerInstanceId: "node-writer-1",
+  trackLiveness: true,
+});
+console.log("WRITER_READY");
+setInterval(() => {}, 10_000);`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+
+    let writerStopped = false;
+    try {
+      const readyChunk = await writer.stdout.getReader().read();
+      expect(new TextDecoder().decode(readyChunk.value)).toContain(
+        "WRITER_READY",
+      );
+
+      process.kill(writer.pid, "SIGSTOP");
+      writerStopped = true;
+
+      const reader = Bun.spawn(
+        [
+          "node",
+          "--input-type=module",
+          "-e",
+          `${openExpoSnippet}
+const store = openExpoStore(${JSON.stringify(dbPath)});
+const activePaths = await store.withMediaWriteLock((tx) =>
+  tx.listActiveMediaWriteLeasePaths({ staleAfterMs: 0 }),
+);
+store.close();
+console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      try {
+        const exitedPromise: Promise<
+          | { readonly exited: true; readonly code: number }
+          | { readonly exited: false }
+        > = reader.exited.then((code) => ({ exited: true, code }));
+        const timeoutPromise: Promise<
+          | { readonly exited: true; readonly code: number }
+          | { readonly exited: false }
+        > = new Promise((resolve) => {
+          setTimeout(() => resolve({ exited: false }), 1500);
+        });
+        const outcome = await Promise.race([exitedPromise, timeoutPromise]);
+        expect(outcome).toEqual({ exited: true, code: 0 });
+        const readerOut = await new Response(reader.stdout).text();
+        expect(JSON.parse(readerOut.trim())).toEqual({
+          activePaths: ["/document/r29-sigstop.png"],
+        });
+      } finally {
+        try {
+          reader.kill(9);
+        } catch {}
+      }
+    } finally {
+      if (writerStopped) {
+        try {
+          process.kill(writer.pid, "SIGCONT");
+        } catch {}
+      }
+      try {
+        writer.kill(9);
+      } catch {}
+      await writer.exited;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("withMediaWriteLock serializes tx.wipe, space metadata writes, rollback, and closeAfterCommit", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-store-lock-wipe-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const observer = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      const spaceA = "11111111-1111-4111-8111-111111111111";
+      const spaceB = "22222222-2222-4222-8222-222222222222";
+      store.setActiveSpaceOwner(spaceA, "user-1");
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: "33333333-3333-4333-8333-333333333333",
+            spaceId: spaceA,
+            kind: "web",
+            title: "Locked Wipe Doc",
+            author: null,
+            canonicalUrl: "https://example.com/locked-wipe",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-15T12:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      await expect(
+        store.withMediaWriteLock((tx) => {
+          tx.wipe();
+          tx.closeAfterCommit();
+          throw new Error("Simulated failure before commit");
+        }),
+      ).rejects.toThrow("Simulated failure before commit");
+
+      expect(store.isClosed?.()).toBe(false);
+      expect(observer.listDocuments().length).toBe(1);
+      expect(observer.getActiveSpaceId()).toBe(spaceA);
+      expect(observer.getVerifiedUserId()).toBe("user-1");
+
+      const gate: { release?: () => void } = {};
+      const firstGate = new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      const first = store.withMediaWriteLock(async () => {
+        await firstGate;
+      });
+      const second = store.withMediaWriteLock((tx) => {
+        const resolved = tx.resolveCachedSpace();
+        expect(resolved).toEqual({ kind: "assigned", spaceId: spaceA });
+        tx.clearVerifiedUserId();
+        tx.wipe();
+        tx.setActiveSpaceId(spaceB);
+      });
+      const third = store.withMediaWriteLock((tx) => {
+        tx.wipe();
+        tx.closeAfterCommit();
+      });
+      const fourth = store.withMediaWriteLock(() => "unreachable");
+
+      gate.release?.();
+      await first;
+      await second;
+      expect(observer.listDocuments()).toEqual([]);
+      expect(observer.getActiveSpaceId()).toBe(spaceB);
+      expect(observer.getVerifiedUserId()).toBeNull();
+
+      await third;
+      expect(store.isClosed?.()).toBe(true);
+      expect(observer.getActiveSpaceId()).toBeNull();
+      await expect(fourth).rejects.toThrow("local space store is closed");
+    } finally {
+      observer.close();
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("listDeletedProjectIds returns tombstoned Projects per Space and clears when restored or wiped", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    try {
+      store.initSchema();
+      const spaceA = "11111111-1111-4111-8111-111111111111";
+      const projectA = "22222222-2222-4222-8222-222222222221";
+      const projectB = "22222222-2222-4222-8222-222222222222";
+      store.setActiveSpaceId(spaceA);
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectA,
+            spaceId: spaceA,
+            name: "Alpha",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-15T12:00:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: projectB,
+            spaceId: spaceA,
+            name: "Beta",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-15T12:00:00.000Z",
+            deletedAt: "2026-12-15T12:01:00.000Z",
+          },
+        ],
+        projectItems: [],
+      });
+
+      expect(store.listDeletedProjectIds(spaceA)).toEqual([projectB]);
+      expect(store.listDeletedProjectIds("other-space")).toEqual([]);
+      expect(store.listDeletedProjectIds()).toEqual([projectB]);
+
+      store.applyDelta({
+        cursorXid: 2,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectB,
+            spaceId: spaceA,
+            name: "Beta Restored",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 2,
+            syncXid: 2,
+            updatedAt: "2026-12-15T12:02:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        projectItems: [],
+      });
+      expect(store.listDeletedProjectIds(spaceA)).toEqual([]);
+
+      store.applyDelta({
+        cursorXid: 3,
+        cursorSeq: 3,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectA,
+            spaceId: spaceA,
+            name: "Alpha",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 3,
+            syncXid: 3,
+            updatedAt: "2026-12-15T12:03:00.000Z",
+            deletedAt: "2026-12-15T12:03:00.000Z",
+          },
+        ],
+        projectItems: [],
+      });
+      expect(store.listDeletedProjectIds(spaceA)).toEqual([projectA]);
+
+      store.wipe();
+      expect(store.listDeletedProjectIds()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("[criterion:CACHE-4] clears stale native active_media_sweep_lock metadata when caller already holds the native sweep lock", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-stale-native-sweep-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const driver = await openAutoSqlite(dbPath);
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      const stalePayload = JSON.stringify({
+        sweepId: "crashed-sweep-1",
+        ownerInstanceId: "crashed-process-instance",
+        ownerPid: process.pid,
+        hasNativeSweepLock: true,
+        updatedAt: new Date().toISOString(),
+      });
+      driver.run(
+        "insert or replace into sync_meta (key, value) values ('active_media_sweep_lock', ?)",
+        [stalePayload],
+      );
+
+      const abortController = new AbortController();
+      const timer = setTimeout(() => {
+        abortController.abort();
+      }, 150);
+      try {
+        const writeResult = await store.withMediaWriteLock(
+          () => "recovered-write",
+          { waitForLock: true, signal: abortController.signal },
+        );
+        expect(writeResult).toBe("recovered-write");
+      } finally {
+        clearTimeout(timer);
+      }
+
+      driver.run(
+        "insert or replace into sync_meta (key, value) values ('active_media_sweep_lock', ?)",
+        [stalePayload],
+      );
+      const sweepResult = await store.withMediaSweepLock(
+        () => "recovered-sweep",
+      );
+      expect(sweepResult).toBe("recovered-sweep");
+    } finally {
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

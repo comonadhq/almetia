@@ -42,6 +42,10 @@ import {
   startForegroundShareDrainBootstrap,
 } from "./share-capture";
 import {
+  createCoalescedSyncScheduler,
+  invalidateMobileSync as invalidateLifecycleSync,
+} from "./sync-lifecycle";
+import {
   createInMemoryAppGroupBackend,
   PENDING_CAPTURES_DIR,
   PENDING_MEDIA_DIR,
@@ -1369,7 +1373,7 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     store.close();
   });
 
-  test("[control:b12-queue-idempotent] serializes concurrent foreground and background App Group drains through sync.push, refreshes projects-snapshot.json, and clears snapshot on HTTP 401", async () => {
+  test("[control:b12-sync-queue-idempotent] serializes concurrent foreground and background App Group drains through sync.push, refreshes projects-snapshot.json, and clears snapshot on HTTP 401", async () => {
     const spaceId = "11111111-1111-4111-8111-111111111111";
     const userId = "user-share-drain";
     const projectActiveId = "33333333-3333-4333-8333-333333333331";
@@ -1828,5 +1832,516 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
 
     store.close();
+  });
+
+  test("coalesces reconnect bursts into one drain, runs one follow-up for mid-drain work, and drops follow-ups on invalidation [criterion:SYNC-1] [control:reconnect-coalesce]", async () => {
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    let totalRuns = 0;
+    let releaseFirstRun: () => void = () => {};
+
+    const scheduler = createCoalescedSyncScheduler(async () => {
+      totalRuns += 1;
+      activeCount += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeCount);
+      if (totalRuns === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstRun = resolve;
+        });
+      }
+      activeCount -= 1;
+    });
+
+    const p1 = scheduler.trigger();
+    const p2 = scheduler.trigger();
+    const p3 = scheduler.trigger();
+    await Promise.resolve();
+    expect(totalRuns).toBe(1);
+
+    const midDrainTrigger = scheduler.trigger();
+    const midDrainBurst = scheduler.trigger();
+    releaseFirstRun();
+    await Promise.all([p1, p2, p3, midDrainTrigger, midDrainBurst]);
+
+    expect(maxConcurrent).toBe(1);
+    expect(totalRuns).toBe(2);
+
+    let releaseSecondCycle: () => void = () => {};
+    const cancellingScheduler = createCoalescedSyncScheduler(async () => {
+      totalRuns += 1;
+      if (totalRuns === 3) {
+        await new Promise<void>((resolve) => {
+          releaseSecondCycle = resolve;
+        });
+      }
+    });
+    const first = cancellingScheduler.trigger();
+    await Promise.resolve();
+    const queuedDuringInvalidation = cancellingScheduler.trigger();
+    const invalidatePromise = invalidateLifecycleSync();
+    releaseSecondCycle();
+    await Promise.all([first, queuedDuringInvalidation, invalidatePromise]);
+    expect(totalRuns).toBe(3);
+  });
+
+  test("resumes mid-drain disconnects before and after server ack using original keys and tuple cursor order [criterion:SYNC-2] [prop:reading-s1-replay] [control:mid-drain-disconnect]", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111199";
+    const userId = "user-sync-2";
+    const opKey = "99999999-9999-4999-8999-999999999901";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    queueOfflineCapture(store, {
+      id: opKey,
+      url: "https://example.com/sync-2-article",
+      spaceId,
+    });
+
+    const seenPushKeys: string[] = [];
+    const appliedKeys = new Set<string>();
+    const pullCursors: string[] = [];
+    let phase: "drop_before_ack" | "drop_after_ack_lost_pull" | "online" =
+      "drop_before_ack";
+
+    const fetchFn = async (
+      url: string,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: spaceId }), { status: 200 });
+      }
+      if (url.endsWith("/v1/sync/push")) {
+        const body = SyncPushInputSchema.parse(
+          JSON.parse(String(init?.body ?? "{}")),
+        );
+        for (const op of body.ops) {
+          seenPushKeys.push(op.clientOpId);
+        }
+        if (phase === "drop_before_ack") {
+          throw new TypeError("network lost before ack");
+        }
+        const results = body.ops.map((op) => {
+          const already = appliedKeys.has(op.clientOpId);
+          appliedKeys.add(op.clientOpId);
+          return {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: already,
+            entityId: DOC_ID,
+          };
+        });
+        if (phase === "drop_after_ack_lost_pull") {
+          throw new TypeError("network lost after server applied");
+        }
+        return new Response(JSON.stringify({ results }), { status: 200 });
+      }
+      if (url.includes("/v1/sync/pull")) {
+        if (phase === "drop_before_ack") {
+          throw new TypeError("network still disconnected during pull");
+        }
+        const parsedUrl = new URL(url);
+        const sinceXid = parsedUrl.searchParams.get("sinceXid") ?? "0";
+        const sinceSeq = parsedUrl.searchParams.get("sinceSeq") ?? "0";
+        pullCursors.push(`${sinceXid}:${sinceSeq}`);
+        if (sinceSeq === "0") {
+          return new Response(
+            JSON.stringify({
+              cursorXid: 1,
+              cursorSeq: 1,
+              nextCursor: { xid: 1, seq: 1 },
+              hasMore: true,
+              documents: [
+                {
+                  id: DOC_ID,
+                  spaceId,
+                  kind: "web",
+                  title: "Sync 2 Article",
+                  author: null,
+                  canonicalUrl: "https://example.com/sync-2-article",
+                  readingStatus: "inbox",
+                  brainStatus: "none",
+                  fetchStatus: "ready",
+                  readingProgress: 0,
+                  syncSeq: 1,
+                  syncXid: 1,
+                  updatedAt: "2026-12-10T00:00:00.000Z",
+                  deletedAt: null,
+                },
+              ],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+              projects: [],
+              projectItems: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (phase === "drop_after_ack_lost_pull") {
+          throw new TypeError("network lost on pull page 2");
+        }
+        return new Response(
+          JSON.stringify({
+            cursorXid: 1,
+            cursorSeq: 2,
+            nextCursor: { xid: 1, seq: 2 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [],
+            projectItems: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    await expect(
+      syncMobileSpace({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok-sync-2",
+        userId,
+        spaceId,
+        nowIso: "2026-12-10T00:00:00.000Z",
+        fetchFn,
+      }),
+    ).rejects.toThrow("network still disconnected during pull");
+    expect(store.getOutboxItem(opKey)?.client_op_id).toBe(opKey);
+    expect(store.getCursor()).toBe(0);
+
+    phase = "drop_after_ack_lost_pull";
+    await expect(
+      syncMobileSpace({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok-sync-2",
+        userId,
+        spaceId,
+        nowIso: "2026-12-10T00:05:00.000Z",
+        fetchFn,
+      }),
+    ).rejects.toThrow("network lost on pull page 2");
+    expect(store.getOutboxItem(opKey)?.client_op_id).toBe(opKey);
+    expect(appliedKeys.size).toBe(1);
+    expect(store.getCursor()).toBe(1);
+
+    phase = "online";
+    const thirdAttempt = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok-sync-2",
+      userId,
+      spaceId,
+      nowIso: "2026-12-10T00:15:00.000Z",
+      fetchFn,
+    });
+    expect(thirdAttempt.flushedCount).toBe(1);
+    expect(seenPushKeys).toEqual([opKey, opKey, opKey]);
+    expect(appliedKeys.size).toBe(1);
+    expect(pullCursors).toEqual(["0:0", "1:1", "1:1"]);
+    expect(store.getCursor()).toBe(2);
+    expect(store.listDocuments().map((doc) => doc.id)).toEqual([DOC_ID]);
+
+    store.close();
+  });
+
+  test("[criterion:SYNC-1] drains triage queued during an active pull automatically via startMobileSyncBootstrap without waiting for reconnect", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const layoutSource = readFileSync(
+      join(import.meta.dir, "..", "..", "app", "_layout.tsx"),
+      "utf8",
+    );
+    expect(layoutSource).toContain("startMobileSyncBootstrap");
+
+    const captureModule = await import("./share-capture");
+    const parityModule = await import("./mobile-parity");
+    expect(typeof captureModule.startMobileSyncBootstrap).toBe("function");
+
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-mid-drain-bootstrap";
+    const docId = "22222222-2222-4222-8222-222222222299";
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Mid-drain doc",
+          author: null,
+          canonicalUrl: "https://example.com/mid-drain",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    let emitNetwork: (state: {
+      readonly isConnected?: boolean | null;
+      readonly isInternetReachable?: boolean | null;
+    }) => void = () => {};
+    let runs = 0;
+    const pushed: string[] = [];
+    const gate: {
+      firstRunStarted: (() => void) | null;
+      releaseFirstRun: (() => void) | null;
+      secondRunDone: (() => void) | null;
+      thirdRunDone: (() => void) | null;
+    } = {
+      firstRunStarted: null,
+      releaseFirstRun: null,
+      secondRunDone: null,
+      thirdRunDone: null,
+    };
+    const firstRunStartedPromise = new Promise<void>((resolve) => {
+      gate.firstRunStarted = resolve;
+    });
+    const secondRunDonePromise = new Promise<void>((resolve) => {
+      gate.secondRunDone = resolve;
+    });
+    const thirdRunDonePromise = new Promise<void>((resolve) => {
+      gate.thirdRunDone = resolve;
+    });
+
+    const stop = captureModule.startMobileSyncBootstrap({
+      initialAppState: "active",
+      subscribeAppState: () => () => {},
+      subscribeNetwork: (listener) => {
+        emitNetwork = listener;
+        return () => {
+          emitNetwork = () => {};
+        };
+      },
+      runDrain: async () => {
+        runs += 1;
+        const currentRun = runs;
+        if (currentRun === 1) {
+          gate.firstRunStarted?.();
+          await new Promise<void>((resolve) => {
+            gate.releaseFirstRun = resolve;
+          });
+          return;
+        }
+        for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+          pushed.push(item.id);
+          store.deleteOutboxItem(item.id);
+        }
+        if (currentRun === 2) {
+          gate.secondRunDone?.();
+        }
+        if (currentRun === 3) {
+          gate.thirdRunDone?.();
+        }
+      },
+    });
+
+    try {
+      await firstRunStartedPromise;
+      const queued = parityModule.queueMobileDocumentTriage({
+        sessionUserId: userId,
+        getStore: () => store,
+        documentId: docId,
+        readingStatus: "later",
+        clientOpId: "mid-drain",
+      });
+      expect(queued).toEqual({ kind: "ok", clientOpId: "mid-drain" });
+
+      gate.releaseFirstRun?.();
+      await secondRunDonePromise;
+
+      expect(runs).toBe(2);
+      expect(pushed).toEqual(["mid-drain"]);
+      expect(store.listOutbox({ spaceId, status: "queued" })).toEqual([]);
+
+      emitNetwork({ isConnected: false, isInternetReachable: false });
+      const offlineQueued = parityModule.queueMobileDocumentTriage({
+        sessionUserId: userId,
+        getStore: () => store,
+        documentId: docId,
+        readingStatus: "archived",
+        clientOpId: "queued-offline",
+      });
+      expect(offlineQueued).toEqual({
+        kind: "ok",
+        clientOpId: "queued-offline",
+      });
+      await Promise.resolve();
+      expect(runs).toBe(2);
+
+      emitNetwork({ isConnected: true, isInternetReachable: true });
+      await thirdRunDonePromise;
+      expect(runs).toBe(3);
+      expect(pushed).toEqual(["mid-drain", "queued-offline"]);
+      expect(store.listOutbox({ spaceId, status: "queued" })).toEqual([]);
+    } finally {
+      stop();
+      store.close();
+    }
+  });
+
+  test("[criterion:SYNC-1] ignores stale initial network probe results after live events and cancels pending follow-up drains on disconnect", async () => {
+    const captureModule = await import("./share-capture");
+    const { notifyMobileOutboxEnqueued } = await import("./sync-lifecycle");
+
+    {
+      let emitNetwork: (state: {
+        readonly isConnected?: boolean | null;
+        readonly isInternetReachable?: boolean | null;
+      }) => void = () => {};
+      const probeGate: {
+        resolve: ((state: { readonly isConnected: boolean }) => void) | null;
+      } = { resolve: null };
+      let runs = 0;
+
+      const stop = captureModule.startMobileSyncBootstrap({
+        initialAppState: "background",
+        subscribeAppState: () => () => {},
+        subscribeNetwork: (listener) => {
+          emitNetwork = listener;
+          return () => {};
+        },
+        getInitialNetworkState: () =>
+          new Promise((resolve) => {
+            probeGate.resolve = resolve;
+          }),
+        runDrain: async () => {
+          runs += 1;
+        },
+      });
+      try {
+        emitNetwork({ isConnected: true, isInternetReachable: true });
+        probeGate.resolve?.({ isConnected: false });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        notifyMobileOutboxEnqueued();
+        await Promise.resolve();
+        expect(runs).toBe(1);
+      } finally {
+        stop();
+      }
+    }
+
+    {
+      let emitNetwork: (state: {
+        readonly isConnected?: boolean | null;
+        readonly isInternetReachable?: boolean | null;
+      }) => void = () => {};
+      const probeGate: {
+        resolve: ((state: { readonly isConnected: boolean }) => void) | null;
+      } = { resolve: null };
+      let runs = 0;
+
+      const stop = captureModule.startMobileSyncBootstrap({
+        initialAppState: "background",
+        subscribeAppState: () => () => {},
+        subscribeNetwork: (listener) => {
+          emitNetwork = listener;
+          return () => {};
+        },
+        getInitialNetworkState: () =>
+          new Promise((resolve) => {
+            probeGate.resolve = resolve;
+          }),
+        runDrain: async () => {
+          runs += 1;
+        },
+      });
+      try {
+        emitNetwork({ isConnected: false, isInternetReachable: false });
+        probeGate.resolve?.({ isConnected: true });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        notifyMobileOutboxEnqueued();
+        await Promise.resolve();
+        expect(runs).toBe(0);
+      } finally {
+        stop();
+      }
+    }
+
+    {
+      let emitNetwork: (state: {
+        readonly isConnected?: boolean | null;
+        readonly isInternetReachable?: boolean | null;
+      }) => void = () => {};
+      const drainGate: { releaseFirst: (() => void) | null } = {
+        releaseFirst: null,
+      };
+      let runs = 0;
+
+      const stop = captureModule.startMobileSyncBootstrap({
+        initialAppState: "active",
+        subscribeAppState: () => () => {},
+        subscribeNetwork: (listener) => {
+          emitNetwork = listener;
+          return () => {};
+        },
+        runDrain: async () => {
+          runs += 1;
+          if (runs === 1) {
+            await new Promise<void>((resolve) => {
+              drainGate.releaseFirst = resolve;
+            });
+          }
+        },
+      });
+      try {
+        await Promise.resolve();
+        expect(runs).toBe(1);
+        notifyMobileOutboxEnqueued();
+        emitNetwork({ isConnected: false, isInternetReachable: false });
+        drainGate.releaseFirst?.();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runs).toBe(1);
+
+        emitNetwork({ isConnected: true, isInternetReachable: true });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runs).toBe(2);
+      } finally {
+        stop();
+      }
+    }
   });
 });

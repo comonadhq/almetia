@@ -1,4 +1,4 @@
-import { Link, useFocusEffect } from "expo-router";
+import { Link, useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Pressable,
@@ -8,20 +8,21 @@ import {
   Text,
   View,
 } from "react-native";
+import { DocumentRow } from "@/components/DocumentRow";
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
 import { MobileQuoteOfTheDayCard } from "@/components/MobileQuoteOfTheDayCard";
+import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import {
   discardFailedOutboxEntry,
   retryFailedOutboxEntry,
 } from "@/lib/failed-outbox";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
-  formatBrainStatusLabel,
-  formatDocumentKindLabel,
   type MobileTodayView,
-  queueMobileDocumentTriage,
   readVerifiedMobileTodayView,
 } from "@/lib/mobile-parity";
 import {
@@ -37,10 +38,12 @@ import { useMobileTodayQuote } from "@/lib/use-mobile-quote";
 import { useMobileTheme } from "@/theme/theme-context";
 
 export default function MobileTodayScreen() {
+  const router = useRouter();
   const { session, userEmail } = useMobileAuth();
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
 
   const [today, setToday] = useState<MobileTodayView | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -54,7 +57,8 @@ export default function MobileTodayScreen() {
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
-  }, [sessionUserId]);
+    accessTokenRef.current = session?.access_token ?? null;
+  }, [session?.access_token, sessionUserId]);
 
   const reload = useCallback(() => {
     setToday(
@@ -141,17 +145,24 @@ export default function MobileTodayScreen() {
     [reload],
   );
 
-  const handleQuickTriage = useCallback(
-    (documentId: string, readingStatus: "later" | "archived") => {
-      queueMobileDocumentTriage({
-        sessionUserId: sessionUserIdRef.current,
-        getStore: getMobileSpaceStore,
-        documentId,
-        readingStatus,
-      });
-      reload();
+  const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const getAuthToken = useCallback(() => accessTokenRef.current, []);
+  const rowActions = useDocumentRowActions({
+    getSessionUserId,
+    getAuthToken,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
+    getStore: getMobileSpaceStore,
+    getFileBackend: createExpoMediaFileBackend,
+    spaceId: today?.authorized ? today.spaceId : null,
+    onReload: reload,
+  });
+  const pinnedIds = rowActions.readPinnedIds();
+
+  const handleOpenDocument = useCallback(
+    (documentId: string) => {
+      router.push({ pathname: "/document/[id]", params: { id: documentId } });
     },
-    [reload],
+    [router],
   );
 
   return (
@@ -176,24 +187,56 @@ export default function MobileTodayScreen() {
               : "Sign in to sync your Space"}
           </Text>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Sync Space"
-          onPress={() => void handleSync()}
-          style={[
-            styles.syncButton,
-            {
-              borderColor: tokens.colors.border,
-              backgroundColor: tokens.colors.surfaceRaised,
-              borderRadius: tokens.radii.small,
-            },
-          ]}
-        >
-          <Text style={[styles.syncLabel, { color: tokens.colors.accent }]}>
-            {refreshing ? "Syncing..." : "Sync"}
-          </Text>
-        </Pressable>
+        <View style={styles.headerActions}>
+          <Link href="/share" asChild>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Save link or passage"
+              style={StyleSheet.flatten([
+                styles.syncButton,
+                {
+                  borderColor: tokens.colors.border,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  borderRadius: tokens.radii.small,
+                },
+              ])}
+            >
+              <Text style={[styles.syncLabel, { color: tokens.colors.accent }]}>
+                + Save
+              </Text>
+            </Pressable>
+          </Link>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Sync Space"
+            onPress={() => void handleSync()}
+            style={[
+              styles.syncButton,
+              {
+                borderColor: tokens.colors.border,
+                backgroundColor: tokens.colors.surfaceRaised,
+                borderRadius: tokens.radii.small,
+              },
+            ]}
+          >
+            <Text style={[styles.syncLabel, { color: tokens.colors.accent }]}>
+              {refreshing ? "Syncing..." : "Sync"}
+            </Text>
+          </Pressable>
+        </View>
       </View>
+
+      {rowActions.actionNotice !== null ? (
+        <Text style={[styles.syncLabel, { color: tokens.colors.accent }]}>
+          {rowActions.actionNotice}
+        </Text>
+      ) : null}
+
+      <UndoToast
+        entry={rowActions.undoEntry}
+        onUndo={rowActions.handleUndo}
+        onDismiss={rowActions.dismissUndo}
+      />
 
       {syncError !== null ? (
         <Text style={[styles.errorText, { color: tokens.colors.danger }]}>
@@ -230,13 +273,13 @@ export default function MobileTodayScreen() {
           <Link href="/login" asChild>
             <Pressable
               accessibilityRole="button"
-              style={[
+              style={StyleSheet.flatten([
                 styles.primaryButton,
                 {
                   backgroundColor: tokens.colors.accent,
                   borderRadius: tokens.radii.small,
                 },
-              ]}
+              ])}
             >
               <Text
                 style={[styles.primaryLabel, { color: tokens.colors.onAccent }]}
@@ -290,13 +333,13 @@ export default function MobileTodayScreen() {
             <Link href="/(tabs)/review" asChild>
               <Pressable
                 accessibilityRole="button"
-                style={[
+                style={StyleSheet.flatten([
                   styles.primaryButton,
                   {
                     backgroundColor: tokens.colors.accent,
                     borderRadius: tokens.radii.small,
                   },
-                ]}
+                ])}
               >
                 <Text
                   style={[
@@ -333,75 +376,14 @@ export default function MobileTodayScreen() {
             </Text>
           ) : (
             today.inboxItems.map((doc) => (
-              <View
+              <DocumentRow
                 key={doc.id}
-                style={[
-                  styles.rowCard,
-                  {
-                    backgroundColor: tokens.colors.surface,
-                    borderColor: tokens.colors.border,
-                    borderRadius: tokens.radii.medium,
-                  },
-                ]}
-              >
-                <Link href={`/document/${doc.id}`} asChild>
-                  <Pressable style={styles.rowBody}>
-                    <Text
-                      numberOfLines={2}
-                      style={[styles.rowTitle, { color: tokens.colors.text }]}
-                    >
-                      {doc.title}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.rowMeta,
-                        { color: tokens.colors.textMuted },
-                      ]}
-                    >
-                      {formatDocumentKindLabel(doc.kind)}
-                      {doc.author ? ` · ${doc.author}` : ""}
-                    </Text>
-                  </Pressable>
-                </Link>
-                <View style={styles.triageRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => handleQuickTriage(doc.id, "later")}
-                    style={[
-                      styles.chipButton,
-                      {
-                        borderColor: tokens.colors.border,
-                        backgroundColor: tokens.colors.surfaceRaised,
-                        borderRadius: tokens.radii.small,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[styles.chipText, { color: tokens.colors.text }]}
-                    >
-                      Later
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => handleQuickTriage(doc.id, "archived")}
-                    style={[
-                      styles.chipButton,
-                      {
-                        borderColor: tokens.colors.border,
-                        backgroundColor: tokens.colors.surfaceRaised,
-                        borderRadius: tokens.radii.small,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[styles.chipText, { color: tokens.colors.text }]}
-                    >
-                      Archive
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
+                document={doc}
+                isPinnedOffline={pinnedIds.has(doc.id)}
+                onOpen={handleOpenDocument}
+                onTriage={rowActions.handleTriage}
+                onTogglePinOffline={rowActions.handleTogglePinOffline}
+              />
             ))
           )}
 
@@ -427,39 +409,17 @@ export default function MobileTodayScreen() {
               No articles in progress yet.
             </Text>
           ) : (
-            today.continueReading.map((doc) => {
-              const brainLabel = formatBrainStatusLabel(doc.brain_status);
-              return (
-                <Link key={doc.id} href={`/document/${doc.id}`} asChild>
-                  <Pressable
-                    style={[
-                      styles.rowCard,
-                      {
-                        backgroundColor: tokens.colors.surface,
-                        borderColor: tokens.colors.border,
-                        borderRadius: tokens.radii.medium,
-                      },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={2}
-                      style={[styles.rowTitle, { color: tokens.colors.text }]}
-                    >
-                      {doc.title}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.rowMeta,
-                        { color: tokens.colors.textMuted },
-                      ]}
-                    >
-                      {Math.round(doc.reading_progress * 100)}% read
-                      {brainLabel !== null ? ` · ${brainLabel}` : ""}
-                    </Text>
-                  </Pressable>
-                </Link>
-              );
-            })
+            today.continueReading.map((doc) => (
+              <DocumentRow
+                key={doc.id}
+                document={doc}
+                showReadingStatus
+                isPinnedOffline={pinnedIds.has(doc.id)}
+                onOpen={handleOpenDocument}
+                onTriage={rowActions.handleTriage}
+                onTogglePinOffline={rowActions.handleTogglePinOffline}
+              />
+            ))
           )}
 
           <View style={styles.sectionHeader}>
@@ -538,14 +498,14 @@ export default function MobileTodayScreen() {
               {today.activeProjects.map((project) => (
                 <Link key={project.id} href={`/projects/${project.id}`} asChild>
                   <Pressable
-                    style={[
+                    style={StyleSheet.flatten([
                       styles.rowCard,
                       {
                         backgroundColor: tokens.colors.surface,
                         borderColor: tokens.colors.border,
                         borderRadius: tokens.radii.medium,
                       },
-                    ]}
+                    ])}
                   >
                     <Text
                       style={[styles.rowTitle, { color: tokens.colors.text }]}
@@ -580,6 +540,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: 8,
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   heading: { fontSize: 22, fontWeight: "700" },
   subheading: { fontSize: 13, marginTop: 2 },

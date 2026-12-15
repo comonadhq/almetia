@@ -43,6 +43,8 @@ import {
   wipeAppGroupQueue,
 } from "./share-queue";
 import {
+  type CoalescedSyncScheduler,
+  createCoalescedSyncScheduler,
   getActiveMobileSessionUserId,
   getActiveMobileSyncEpoch,
   getMobileSyncEpoch,
@@ -52,6 +54,7 @@ import {
   isMobileSyncInvalidated,
   isMobileSyncSignalInvalidated,
   MobileSyncAbortedError,
+  notifyMobileOutboxEnqueued,
   raceMobileSyncWithAbort,
   recordMobileSyncResultEpoch,
   runWithMobileSyncAbort,
@@ -75,6 +78,8 @@ export {
   type OutboxReplyAction,
 } from "@almetia/sqlite-sync";
 export {
+  type CoalescedSyncScheduler,
+  createCoalescedSyncScheduler,
   getMobileSyncEpoch,
   invalidateMobileSync,
   isMobileSyncInvalidated,
@@ -149,6 +154,14 @@ export type MobileSyncOptions = MobileSyncStoreSource & {
   readonly resetWidget?: () => Promise<void> | void;
   readonly appGroupBackend?: AppGroupFileBackend | null;
   readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
+  readonly hydratePinnedDocumentMedia?: (params: {
+    readonly documentId: string;
+    readonly spaceId: string;
+    readonly markdownContent: string;
+    readonly authToken: string;
+    readonly userId?: string;
+    readonly signal: AbortSignal;
+  }) => Promise<void>;
 };
 
 export type FlushedOutboxResult = OutboxReport;
@@ -181,6 +194,7 @@ export function queueOfflineSyncOp(
   options?: { readonly spaceId?: string; readonly createdAtIso?: string },
 ): void {
   store.enqueueSyncOp(op, options);
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineHighlight(
@@ -217,6 +231,7 @@ export function queueOfflineHighlight(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineCapture(
@@ -251,6 +266,7 @@ export function queueOfflineCapture(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineProjectCreate(
@@ -273,6 +289,7 @@ export function queueOfflineProjectCreate(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineProjectUpdate(
@@ -307,6 +324,7 @@ export function queueOfflineProjectUpdate(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineProjectItemsAdd(
@@ -327,6 +345,7 @@ export function queueOfflineProjectItemsAdd(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 const PendingDocumentProgressPayloadSchema = z.object({
@@ -415,6 +434,7 @@ export function queueOfflineDocumentProgress(
       ...(input.spaceId !== undefined ? { spaceId: input.spaceId } : {}),
       supersedeIds,
     });
+    notifyMobileOutboxEnqueued();
     return;
   }
 
@@ -422,6 +442,7 @@ export function queueOfflineDocumentProgress(
     nextOp,
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineDocumentTriage(
@@ -456,6 +477,7 @@ export function queueOfflineDocumentTriage(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineReview(
@@ -470,7 +492,7 @@ export function queueOfflineReview(
     readonly spaceId?: string | undefined;
   },
 ): RecordedReview {
-  return recordReview(store, {
+  const recorded = recordReview(store, {
     id: input.id,
     cardId: input.cardId,
     rating: input.rating,
@@ -479,6 +501,8 @@ export function queueOfflineReview(
     reviewDurationMs: input.reviewDurationMs,
     spaceId: input.spaceId,
   });
+  notifyMobileOutboxEnqueued();
+  return recorded;
 }
 
 export function isTrustedOfflineCache(
@@ -1243,6 +1267,75 @@ async function drainPreparedAppGroupImageShares(
   return drained;
 }
 
+async function backfillPinnedOfflineDocuments(
+  options: MobileSyncOptions,
+  store: LocalSpaceStore,
+  spaceId: string,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const pinnedIds = store.listPinnedOfflineDocumentIds(spaceId);
+  if (pinnedIds.length === 0) {
+    return;
+  }
+  for (const documentId of pinnedIds) {
+    assertSyncValid(epoch, signal);
+    let snapshot = store.getLatestSnapshot(documentId);
+    if (snapshot === null) {
+      try {
+        const fetched = await ensureDocumentSnapshot({
+          getStore: () => store,
+          documentId,
+          apiBaseUrl: options.apiBaseUrl,
+          authToken: options.authToken,
+          sessionUserId: options.userId ?? store.getVerifiedUserId(),
+          ...(options.getCurrentSessionUserId !== undefined
+            ? { getCurrentSessionUserId: options.getCurrentSessionUserId }
+            : {}),
+          spaceId,
+          syncEpoch: epoch,
+          ...(options.fetchFn !== undefined
+            ? { fetchFn: options.fetchFn }
+            : {}),
+          ...(options.nowIso !== undefined ? { nowIso: options.nowIso } : {}),
+          signal,
+        });
+        if (fetched.kind === "cancelled") {
+          throw new MobileSyncAbortedError();
+        }
+      } catch (error) {
+        if (
+          error instanceof MobileSyncAbortedError ||
+          isMobileSyncSignalInvalidated(signal, epoch)
+        ) {
+          throw error;
+        }
+      }
+      snapshot = store.getLatestSnapshot(documentId);
+    }
+    assertSyncValid(epoch, signal);
+    if (snapshot !== null && options.hydratePinnedDocumentMedia !== undefined) {
+      try {
+        await options.hydratePinnedDocumentMedia({
+          documentId,
+          spaceId,
+          markdownContent: snapshot.markdown_content,
+          authToken: options.authToken,
+          ...(options.userId !== undefined ? { userId: options.userId } : {}),
+          signal,
+        });
+      } catch (error) {
+        if (
+          error instanceof MobileSyncAbortedError ||
+          isMobileSyncSignalInvalidated(signal, epoch)
+        ) {
+          throw error;
+        }
+      }
+    }
+  }
+}
+
 async function syncPreparedProjectsSnapshot(
   options: Pick<MobileSyncOptions, "appGroupBackend" | "nowIso" | "userId">,
   store: LocalSpaceStore,
@@ -1472,6 +1565,13 @@ async function syncMobileSpaceUnlocked(
     completionEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
     await resetAuthExposedSurfaces(options);
   } else {
+    await backfillPinnedOfflineDocuments(
+      options,
+      prepared.store,
+      prepared.spaceId,
+      epoch,
+      signal,
+    );
     await syncPreparedProjectsSnapshot(
       options,
       prepared.store,
@@ -1747,6 +1847,7 @@ export interface ActiveMobileSpaceSyncDependencies {
   readonly updateWidget: (props: DailyRecallWidgetProps) => void;
   readonly resetWidget?: () => Promise<void> | void;
   readonly appGroupBackend?: AppGroupFileBackend | null;
+  readonly hydratePinnedDocumentMedia?: MobileSyncOptions["hydratePinnedDocumentMedia"];
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
   readonly syncEpoch?: number;
@@ -1785,6 +1886,9 @@ export async function runActiveMobileSpaceSync(
       : {}),
     ...(deps.appGroupBackend !== undefined
       ? { appGroupBackend: deps.appGroupBackend }
+      : {}),
+    ...(deps.hydratePinnedDocumentMedia !== undefined
+      ? { hydratePinnedDocumentMedia: deps.hydratePinnedDocumentMedia }
       : {}),
     switchSpace: async (nextSpaceId, { signal }) => {
       if (isMobileSyncSignalInvalidated(signal, epoch)) {

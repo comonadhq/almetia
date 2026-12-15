@@ -22,6 +22,7 @@ const syncResultEpochs = new WeakMap<object, number>();
 const invalidationListeners = new Set<
   (reason: MobileSyncInvalidationReason) => void
 >();
+const outboxEnqueuedListeners = new Set<() => void>();
 
 function abortActiveMobileSyncControllers(keepSignal?: AbortSignal): void {
   for (const [signal, entry] of activeSyncs) {
@@ -63,6 +64,21 @@ export function subscribeMobileSyncInvalidation(
   return () => {
     invalidationListeners.delete(listener);
   };
+}
+
+export function subscribeMobileOutboxEnqueued(
+  listener: () => void,
+): () => void {
+  outboxEnqueuedListeners.add(listener);
+  return () => {
+    outboxEnqueuedListeners.delete(listener);
+  };
+}
+
+export function notifyMobileOutboxEnqueued(): void {
+  for (const listener of outboxEnqueuedListeners) {
+    listener();
+  }
 }
 
 export function notifyMobileLocalDataCleared(): void {
@@ -182,6 +198,60 @@ export function serializeMobileSync<T>(
     () => undefined,
   );
   return next;
+}
+
+export interface CoalescedSyncScheduler {
+  readonly trigger: () => Promise<void>;
+  readonly cancelPending: () => void;
+  readonly isRunning: () => boolean;
+}
+
+export function createCoalescedSyncScheduler(
+  run: () => Promise<void>,
+): CoalescedSyncScheduler {
+  let activeCycle: Promise<void> | null = null;
+  let pendingFollowUp = false;
+  let scheduledEpoch = getMobileSyncEpoch();
+
+  function startCycle(): Promise<void> {
+    let cycle: Promise<void> | null = null;
+    cycle = (async () => {
+      try {
+        while (true) {
+          await run();
+          if (!pendingFollowUp || isMobileSyncInvalidated(scheduledEpoch)) {
+            pendingFollowUp = false;
+            break;
+          }
+          pendingFollowUp = false;
+        }
+      } finally {
+        if (activeCycle === cycle) {
+          activeCycle = null;
+        }
+      }
+    })();
+    activeCycle = cycle;
+    return cycle;
+  }
+
+  return {
+    trigger() {
+      scheduledEpoch = getMobileSyncEpoch();
+      if (activeCycle !== null) {
+        pendingFollowUp = true;
+        return activeCycle;
+      }
+      pendingFollowUp = false;
+      return startCycle();
+    },
+    cancelPending() {
+      pendingFollowUp = false;
+    },
+    isRunning() {
+      return activeCycle !== null;
+    },
+  };
 }
 
 export async function runWithMobileSyncAbort<T>(

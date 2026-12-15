@@ -1,4 +1,6 @@
 import {
+  CaptureEventSummarySchema,
+  DEFAULT_CAPTURE_MAX_RETRIES,
   type SyncPushOp,
   SyncPushOpSchema,
   SyncPushResultSchema,
@@ -7,6 +9,7 @@ import {
   classifyOutboxReply,
   computeNextAttemptIso,
   createClientOpId,
+  type LocalCaptureEventRow,
   type LocalSpaceStore,
   readResponseReason,
   type SyncFetch,
@@ -14,6 +17,7 @@ import {
 import { z } from "zod";
 import {
   isTrustedOfflineCache,
+  notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
 import {
@@ -22,14 +26,23 @@ import {
   type SerializedShareDrainOptions,
 } from "./mobile-sync";
 import { classifySharedText, parseBareHttpUrl } from "./share-classify";
+import type { ShareKeyStore } from "./share-intent-guard";
 import {
   type AppGroupFileBackend,
   drainAppGroupShareQueue,
+  type ImageShareBackend,
   type ShareDrainResult,
+  submitImageShare,
   syncProjectsSnapshot,
-  uploadImageCapture,
   wipeAppGroupQueue,
 } from "./share-queue";
+import {
+  createCoalescedSyncScheduler,
+  getMobileSyncEpoch,
+  isMobileSyncInvalidated,
+  notifyMobileOutboxEnqueued,
+  subscribeMobileOutboxEnqueued,
+} from "./sync-lifecycle";
 
 export {
   drainAppGroupShareQueue,
@@ -55,6 +68,24 @@ const SaveUrlResponseSchema = z.object({
       id: z.string().min(1).optional(),
     })
     .optional(),
+});
+
+const AppliedStandaloneHighlightServerRecordSchema = z.object({
+  id: z.string().min(1).optional(),
+  text: z.string().optional(),
+  note: z.string().nullable().optional(),
+  color: z.string().nullable().optional(),
+  provenance: z.string().nullable().optional(),
+  attributedTo: z.string().nullable().optional(),
+  attributedWork: z.string().nullable().optional(),
+  attributedUrl: z.string().nullable().optional(),
+  attributedLocator: z.string().nullable().optional(),
+  convertedFromDocumentId: z.string().nullable().optional(),
+  contentHash: z.string().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
 });
 
 export interface IncomingShareIntentPayload {
@@ -190,6 +221,17 @@ export async function saveShare(
   const extracted = extractSharedUrl(options.rawText);
   if (extracted === null) {
     throw new Error("No valid HTTP or HTTPS URL found in shared text");
+  }
+  if (
+    options.authToken.trim().length === 0 ||
+    options.userId === null ||
+    options.userId === ""
+  ) {
+    return {
+      mode: "sign_in_required",
+      url: extracted.url,
+      reason: "Sign in to Almetia before saving.",
+    };
   }
   const fetchFn: MobileFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
@@ -341,6 +383,8 @@ export type SharedContentPayload =
     };
 
 export interface SaveSharedContentOptions {
+  readonly imageBackend?: ImageShareBackend;
+  readonly verifyAuthorizedSpace?: () => string | null;
   readonly payload: SharedContentPayload;
   readonly idempotencyKey?: string;
   readonly store: LocalSpaceStore;
@@ -359,10 +403,12 @@ export type SaveSharedContentResult =
       readonly contentKind: "url" | "passage" | "image";
       readonly label: string;
       readonly entityId?: string;
+      readonly captureEventId?: string;
+      readonly resolvedToInbox?: boolean;
     }
   | {
       readonly mode: "queued_offline";
-      readonly contentKind: "url" | "passage";
+      readonly contentKind: "url" | "passage" | "image";
       readonly label: string;
       readonly reason?: string;
     }
@@ -395,39 +441,114 @@ export type SaveSharedContentResult =
 export async function saveSharedContent(
   options: SaveSharedContentOptions,
 ): Promise<SaveSharedContentResult> {
+  const classified =
+    options.payload.kind === "image"
+      ? options.payload
+      : {
+          ...classifySharedText(options.payload.rawText),
+          payload: options.payload,
+        };
+  const content = classified.kind;
+  if (content === "empty")
+    return {
+      mode: "failed_terminal",
+      contentKind: content,
+      reason: "Enter a link or passage to save.",
+    };
+  const userId = options.userId ?? null;
+  if (
+    options.authToken.trim().length === 0 ||
+    userId === null ||
+    userId.length === 0
+  ) {
+    return {
+      mode: "sign_in_required",
+      contentKind: content,
+      reason: "Sign in to Almetia before saving.",
+    };
+  }
+  const startEpoch = getMobileSyncEpoch();
+  let spaceId: string | null = null;
+  try {
+    spaceId = options.spaceId ?? options.store.getActiveSpaceId();
+  } catch {
+    spaceId = null;
+  }
+  function verifyAuthorizedSpace(): string | null {
+    if (
+      options.signal?.aborted ||
+      isMobileSyncInvalidated(startEpoch) ||
+      spaceId === null
+    ) {
+      return null;
+    }
+    try {
+      if (
+        isTrustedOfflineCache(options.store, userId) === false ||
+        options.store.getActiveSpaceId() !== spaceId ||
+        (options.verifyAuthorizedSpace &&
+          options.verifyAuthorizedSpace() !== spaceId)
+      ) {
+        return null;
+      }
+      return spaceId;
+    } catch {
+      return null;
+    }
+  }
+  if (spaceId === null || verifyAuthorizedSpace() === null) {
+    return {
+      mode: "space_switch_required",
+      contentKind: content,
+      reason: SPACE_SWITCH_REQUIRED_REASON,
+    };
+  }
   const opId = options.idempotencyKey ?? createClientOpId();
   const fetchFn: MobileFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
   const nowIso = options.nowIso ?? new Date().toISOString();
 
-  if (options.payload.kind === "image") {
-    const label = options.payload.title?.trim() || "Shared Image";
-    const uploaded = await uploadImageCapture({
+  if (classified.kind === "image") {
+    const label = classified.title?.trim() || "Shared Image";
+    const uploaded = await submitImageShare({
+      spaceId,
+      createdAt: nowIso,
+      syncEpoch: startEpoch,
+      verifyAuthorizedSpace,
+      ...(options.imageBackend ? { backend: options.imageBackend } : {}),
       apiBaseUrl: base,
       authToken: options.authToken,
       provider: "api",
-      bytes: options.payload.bytes,
+      bytes: classified.bytes,
       idempotencyKey: opId,
-      ...(options.payload.title !== undefined
-        ? { title: options.payload.title }
+      ...(classified.title !== undefined ? { title: classified.title } : {}),
+      ...(classified.caption !== undefined
+        ? { caption: classified.caption }
         : {}),
-      ...(options.payload.caption !== undefined
-        ? { caption: options.payload.caption }
-        : {}),
-      ...(options.payload.projectId !== undefined
-        ? { projectId: options.payload.projectId }
+      ...(classified.projectId !== undefined
+        ? { projectId: classified.projectId }
         : {}),
       fetchFn,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
+    if (verifyAuthorizedSpace() !== spaceId)
+      return {
+        mode: "space_switch_required",
+        contentKind: "image",
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+      };
     switch (uploaded.status) {
+      case "queued":
+        return { mode: "queued_offline", contentKind: "image", label };
       case "uploaded":
         return {
           mode: "uploaded",
           contentKind: "image",
           label,
           entityId: uploaded.result.documentId,
+          captureEventId: uploaded.result.captureEventId,
+          resolvedToInbox: uploaded.result.resolvedToInbox,
         };
       case "auth_required":
         return {
@@ -467,24 +588,15 @@ export async function saveSharedContent(
     }
   }
 
-  const classified = classifySharedText(options.payload.rawText);
-  if (classified.kind === "empty") {
-    return {
-      mode: "failed_terminal",
-      contentKind: "empty",
-      reason: "Enter a link or passage to save.",
-    };
-  }
-
   const contentKind: "url" | "passage" = classified.kind;
   const label = classified.kind === "url" ? classified.url : "Passage";
-  const trimmedTitle = options.payload.title?.trim() ?? "";
-  const trimmedNote = options.payload.note?.trim() ?? "";
+  const trimmedTitle = classified.payload.title?.trim() ?? "";
+  const trimmedNote = classified.payload.note?.trim() ?? "";
   const projectId =
-    options.payload.projectId !== undefined &&
-    options.payload.projectId !== null &&
-    options.payload.projectId.trim().length > 0
-      ? options.payload.projectId
+    classified.payload.projectId !== undefined &&
+    classified.payload.projectId !== null &&
+    classified.payload.projectId.trim().length > 0
+      ? classified.payload.projectId
       : undefined;
 
   let candidateOp: unknown;
@@ -506,10 +618,10 @@ export async function saveSharedContent(
     };
   } else {
     const fallbackSourceUrl =
-      options.payload.sourceUrl !== undefined &&
-      options.payload.sourceUrl !== null &&
-      options.payload.sourceUrl.trim().length > 0
-        ? parseBareHttpUrl(options.payload.sourceUrl)
+      classified.payload.sourceUrl !== undefined &&
+      classified.payload.sourceUrl !== null &&
+      classified.payload.sourceUrl.trim().length > 0
+        ? parseBareHttpUrl(classified.payload.sourceUrl)
         : null;
     const rawAttributedUrl = classified.sourceUrl ?? fallbackSourceUrl;
     const attributedUrl =
@@ -541,8 +653,7 @@ export async function saveSharedContent(
   const syncOp: SyncPushOp = parsedOp.data;
 
   const queueOffline = (reason?: string): SaveSharedContentResult => {
-    const offlineTarget = resolveOfflineShareTarget(options);
-    if (offlineTarget.kind === "space_switch_required") {
+    if (verifyAuthorizedSpace() !== spaceId) {
       return {
         mode: "space_switch_required",
         contentKind,
@@ -552,9 +663,10 @@ export async function saveSharedContent(
     const existing = options.store.getOutboxItem(syncOp.clientOpId);
     if (existing === null) {
       options.store.enqueueSyncOp(syncOp, {
-        spaceId: offlineTarget.spaceId,
+        spaceId,
         createdAtIso: nowIso,
       });
+      notifyMobileOutboxEnqueued();
     }
     return {
       mode: "queued_offline",
@@ -563,14 +675,6 @@ export async function saveSharedContent(
       ...(reason !== undefined ? { reason } : {}),
     };
   };
-
-  if (options.authToken.trim().length === 0) {
-    return {
-      mode: "sign_in_required",
-      contentKind,
-      reason: "Sign in to Almetia before saving.",
-    };
-  }
 
   try {
     const resp = await fetchFn(`${base}/v1/sync/push`, {
@@ -583,25 +687,137 @@ export async function saveSharedContent(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
 
+    if (verifyAuthorizedSpace() !== spaceId) {
+      return {
+        mode: "space_switch_required",
+        contentKind,
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+      };
+    }
+
     if (resp.ok) {
-      const parsedReply = SyncPushResultSchema.safeParse(await resp.json());
+      const rawReply: unknown = await resp.json();
+      if (verifyAuthorizedSpace() !== spaceId) {
+        return {
+          mode: "space_switch_required",
+          contentKind,
+          reason: SPACE_SWITCH_REQUIRED_REASON,
+        };
+      }
+      const parsedReply = SyncPushResultSchema.safeParse(rawReply);
       if (!parsedReply.success) {
         return queueOffline("Unexpected sync response");
       }
       const opResult = parsedReply.data.results[0];
-      if (opResult === undefined) {
+      if (
+        opResult === undefined ||
+        opResult.clientOpId !== opId ||
+        opResult.kind !== syncOp.kind
+      ) {
         return queueOffline("Missing sync operation result");
       }
       switch (opResult.status) {
-        case "applied":
+        case "applied": {
+          if (syncOp.kind === "highlight.standalone.create") {
+            const parsedRecord =
+              opResult.serverRecord !== undefined
+                ? AppliedStandaloneHighlightServerRecordSchema.safeParse(
+                    opResult.serverRecord,
+                  )
+                : null;
+            const record = parsedRecord?.success
+              ? parsedRecord.data
+              : undefined;
+            const highlightId =
+              opResult.entityId !== null &&
+              opResult.entityId !== undefined &&
+              opResult.entityId.length > 0
+                ? opResult.entityId
+                : record?.id;
+            if (
+              highlightId !== undefined &&
+              verifyAuthorizedSpace() === spaceId
+            ) {
+              try {
+                const hydrated = options.store.upsertStandaloneHighlight({
+                  id: highlightId,
+                  spaceId,
+                  text: record?.text ?? syncOp.text,
+                  note:
+                    record !== undefined && record.note !== undefined
+                      ? record.note
+                      : (syncOp.note ?? null),
+                  color:
+                    record !== undefined && record.color !== undefined
+                      ? record.color
+                      : (syncOp.color ?? null),
+                  provenance:
+                    record !== undefined && record.provenance !== undefined
+                      ? record.provenance
+                      : (syncOp.provenance ?? "unverified"),
+                  attributedTo:
+                    record !== undefined && record.attributedTo !== undefined
+                      ? record.attributedTo
+                      : (syncOp.attributedTo ?? null),
+                  attributedWork:
+                    record !== undefined && record.attributedWork !== undefined
+                      ? record.attributedWork
+                      : (syncOp.attributedWork ?? null),
+                  attributedUrl:
+                    record !== undefined && record.attributedUrl !== undefined
+                      ? record.attributedUrl
+                      : (syncOp.attributedUrl ?? null),
+                  attributedLocator:
+                    record !== undefined &&
+                    record.attributedLocator !== undefined
+                      ? record.attributedLocator
+                      : (syncOp.attributedLocator ?? null),
+                  convertedFromDocumentId:
+                    record !== undefined &&
+                    record.convertedFromDocumentId !== undefined
+                      ? record.convertedFromDocumentId
+                      : null,
+                  contentHash: record?.contentHash ?? `ack:${highlightId}`,
+                  syncSeq: record?.syncSeq ?? 0,
+                  syncXid: record?.syncXid ?? 0,
+                  updatedAt: opResult.replayed
+                    ? (record?.updatedAt ??
+                      record?.createdAt ??
+                      "1970-01-01T00:00:00.000Z")
+                    : (record?.updatedAt ?? record?.createdAt ?? nowIso),
+                  ...(syncOp.projectId !== undefined &&
+                  opResult.resolvedToInbox !== true
+                    ? {
+                        projectId: syncOp.projectId,
+                        projectAttachedAt: opResult.replayed
+                          ? "1970-01-01T00:00:00.000Z"
+                          : nowIso,
+                        projectAllowAfterTombstone: !opResult.replayed,
+                      }
+                    : {}),
+                  requireActiveSpaceMatch: true,
+                });
+                if (hydrated) {
+                  notifyMobileSpaceViewChange();
+                }
+              } catch {}
+            }
+          }
           return {
             mode: "uploaded",
             contentKind,
             label,
+            ...(opResult.captureEventId
+              ? { captureEventId: opResult.captureEventId }
+              : {}),
+            ...(opResult.resolvedToInbox === undefined
+              ? {}
+              : { resolvedToInbox: opResult.resolvedToInbox }),
             ...(opResult.entityId !== null && opResult.entityId !== undefined
               ? { entityId: opResult.entityId }
               : {}),
           };
+        }
         case "conflict":
         case "rejected":
           return {
@@ -617,6 +833,13 @@ export async function saveSharedContent(
     }
 
     const reason = await readResponseReason(resp);
+    if (verifyAuthorizedSpace() !== spaceId) {
+      return {
+        mode: "space_switch_required",
+        contentKind,
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+      };
+    }
     if (resp.status === 402) {
       return { mode: "billing_required", contentKind, reason };
     }
@@ -638,6 +861,147 @@ export async function saveSharedContent(
   } catch {
     return queueOffline();
   }
+}
+
+export function canResumeShareDraft(
+  draft: { readonly userId: string | null; readonly spaceId: string | null },
+  userId: string | null,
+  spaceId: string | null,
+): boolean {
+  return (
+    userId !== null &&
+    spaceId !== null &&
+    (draft.userId === null || draft.userId === userId) &&
+    (draft.spaceId === null || draft.spaceId === spaceId)
+  );
+}
+
+export type ShareCaptureEvent = Pick<
+  LocalCaptureEventRow,
+  | "id"
+  | "space_id"
+  | "idempotency_key"
+  | "state"
+  | "retry_count"
+  | "resolved_to_inbox"
+  | "result_document_id"
+  | "payload_purged_at"
+>;
+
+export function takeInboxNotice(
+  event: Pick<ShareCaptureEvent, "id" | "resolved_to_inbox">,
+  storage: ShareKeyStore,
+): string | null {
+  const key = "capture-inbox:" + event.id;
+  if (event.resolved_to_inbox !== 1 || storage.get(key) !== undefined)
+    return null;
+  storage.set(key, "seen");
+  return "Project was removed; saved to Inbox";
+}
+
+export function canRetryCapture(
+  event: ShareCaptureEvent,
+  maxRetries = DEFAULT_CAPTURE_MAX_RETRIES,
+): boolean {
+  return (
+    event.state === "failed" &&
+    event.retry_count < maxRetries &&
+    event.payload_purged_at === null
+  );
+}
+
+const CaptureReplySchema = z.object({
+  capture: CaptureEventSummarySchema.pick({
+    id: true,
+    spaceId: true,
+    idempotencyKey: true,
+    state: true,
+    retryCount: true,
+    resolvedToInbox: true,
+    resultDocumentId: true,
+    payloadPurgedAt: true,
+  }).strip(),
+});
+
+export async function retryCaptureEvent(
+  event: ShareCaptureEvent,
+  options: {
+    readonly spaceId: string;
+    readonly authToken: string;
+    readonly apiBaseUrl: string;
+    readonly maxRetries?: number;
+    readonly fetchFn?: MobileFetch;
+    readonly signal?: AbortSignal;
+  },
+): Promise<ShareCaptureEvent | null> {
+  if (
+    event.space_id !== options.spaceId ||
+    options.authToken.trim().length === 0 ||
+    options.signal?.aborted ||
+    canRetryCapture(event, options.maxRetries) === false
+  )
+    return null;
+  const request: MobileFetch = options.fetchFn ?? fetch;
+  const response = await request(
+    options.apiBaseUrl.replace(/\/$/, "") + "/v1/captures/retry",
+    {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + options.authToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: event.id }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+  );
+  if (response.ok === false)
+    throw new Error(await readResponseReason(response));
+  const { capture } = CaptureReplySchema.parse(await response.json());
+  if (
+    capture.spaceId !== options.spaceId ||
+    capture.id !== event.id ||
+    capture.idempotencyKey !== event.idempotency_key
+  )
+    throw new Error("The retry returned a different Capture Event.");
+  return {
+    id: capture.id,
+    space_id: capture.spaceId,
+    idempotency_key: capture.idempotencyKey,
+    state: capture.state,
+    retry_count: capture.retryCount,
+    resolved_to_inbox: Number(capture.resolvedToInbox),
+    result_document_id: capture.resultDocumentId,
+    payload_purged_at: capture.payloadPurgedAt,
+  };
+}
+
+export async function waitForCaptureDocument(options: {
+  readonly documentId?: string | null;
+  readonly poll: () => string | null | Promise<string | null>;
+  readonly signal: AbortSignal;
+  readonly maxAttempts?: number;
+  readonly intervalMs?: number;
+}): Promise<string | null> {
+  const { signal, documentId, maxAttempts = 12, intervalMs = 500 } = options;
+  if (signal.aborted) return null;
+  if (documentId) return documentId;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const id = await options.poll();
+    if (signal.aborted) return null;
+    if (id) return id;
+    if (attempt + 1 < maxAttempts)
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, intervalMs);
+        signal.addEventListener("abort", done, { once: true });
+      });
+    if (signal.aborted) return null;
+  }
+  return null;
 }
 
 export type ForegroundShareDrainOutcome =
@@ -702,4 +1066,103 @@ export function startForegroundShareDrainBootstrap(
       runDrain();
     }
   });
+}
+
+export interface MobileSyncNetworkState {
+  readonly isConnected?: boolean | null | undefined;
+  readonly isInternetReachable?: boolean | null | undefined;
+}
+
+export interface MobileSyncBootstrapOptions {
+  readonly initialAppState: string | null | undefined;
+  readonly subscribeAppState: (
+    listener: (nextState: string) => void,
+  ) => () => void;
+  readonly subscribeNetwork: (
+    listener: (state: MobileSyncNetworkState) => void,
+  ) => () => void;
+  readonly getInitialNetworkState?: () => Promise<MobileSyncNetworkState>;
+  readonly runDrain: () => Promise<void>;
+}
+
+function isNetworkOnline(state: MobileSyncNetworkState): boolean {
+  return state.isConnected === true && state.isInternetReachable !== false;
+}
+
+export function startMobileSyncBootstrap(
+  options: MobileSyncBootstrapOptions,
+): () => void {
+  let active = true;
+  let isOnline = true;
+  let wasOffline = false;
+  let hasNetworkEvent = false;
+  let pendingWhileOffline = false;
+
+  const scheduler = createCoalescedSyncScheduler(async () => {
+    if (!active || !isOnline) {
+      pendingWhileOffline = true;
+      return;
+    }
+    pendingWhileOffline = false;
+    await options.runDrain();
+  });
+
+  if (options.getInitialNetworkState !== undefined) {
+    void options
+      .getInitialNetworkState()
+      .then((state) => {
+        if (!active || hasNetworkEvent) return;
+        const online = isNetworkOnline(state);
+        isOnline = online;
+        if (!online) {
+          wasOffline = true;
+          scheduler.cancelPending();
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  const stopForegroundDrain = startForegroundShareDrainBootstrap({
+    initialState: options.initialAppState,
+    subscribeAppState: options.subscribeAppState,
+    drain: () => {
+      if (!isOnline) {
+        pendingWhileOffline = true;
+        return Promise.resolve();
+      }
+      return scheduler.trigger();
+    },
+  });
+
+  const stopNetwork = options.subscribeNetwork((state) => {
+    hasNetworkEvent = true;
+    const online = isNetworkOnline(state);
+    isOnline = online;
+    if (!online) {
+      wasOffline = true;
+      scheduler.cancelPending();
+      return;
+    }
+    if (wasOffline || pendingWhileOffline) {
+      wasOffline = false;
+      pendingWhileOffline = false;
+      void scheduler.trigger().catch(() => undefined);
+    }
+  });
+
+  const stopOutbox = subscribeMobileOutboxEnqueued(() => {
+    if (isOnline) {
+      void scheduler.trigger().catch(() => undefined);
+    } else {
+      pendingWhileOffline = true;
+    }
+  });
+
+  return () => {
+    active = false;
+    stopOutbox();
+    stopForegroundDrain();
+    stopNetwork();
+    scheduler.cancelPending();
+  };
 }

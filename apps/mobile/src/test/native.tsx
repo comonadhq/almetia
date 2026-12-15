@@ -1,0 +1,702 @@
+import { mock } from "bun:test";
+import { JSDOM } from "jsdom";
+import * as React from "react";
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
+}
+
+export interface RecordedAlertButton {
+  readonly text?: string;
+  readonly style?: "default" | "cancel" | "destructive";
+  readonly onPress?: () => void;
+}
+
+export interface RecordedAlert {
+  readonly title: string;
+  readonly message?: string;
+  readonly buttons?: readonly RecordedAlertButton[];
+}
+
+export interface TestWindowDimensions {
+  readonly width: number;
+  readonly height: number;
+  readonly scale: number;
+  readonly fontScale: number;
+}
+
+let testPlatformOs: "ios" | "android" = "ios";
+let testColorScheme: "light" | "dark" = "light";
+let testWindowDimensions: TestWindowDimensions = {
+  width: 390,
+  height: 844,
+  scale: 3,
+  fontScale: 1,
+};
+let testReduceMotion = false;
+const recordedAlerts: RecordedAlert[] = [];
+export interface RecordedScrollToCall {
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+  readonly animated?: boolean | undefined;
+}
+const recordedScrollCalls: RecordedScrollToCall[] = [];
+let activeScrollViewLayoutHandler:
+  | ((event: {
+      readonly nativeEvent: {
+        readonly layout: {
+          readonly x: number;
+          readonly y: number;
+          readonly width: number;
+          readonly height: number;
+        };
+      };
+    }) => void)
+  | undefined;
+let activeScrollViewContentSizeHandler:
+  ((width: number, height: number) => void) | undefined;
+const viewLayoutHandlers = new Map<
+  string,
+  (event: {
+    readonly nativeEvent: {
+      readonly layout: {
+        readonly x: number;
+        readonly y: number;
+        readonly width: number;
+        readonly height: number;
+      };
+    };
+  }) => void
+>();
+
+export function getRecordedScrollCalls(): readonly RecordedScrollToCall[] {
+  return recordedScrollCalls;
+}
+
+export function triggerMockScrollViewLayout(layout: {
+  readonly x?: number;
+  readonly y?: number;
+  readonly width: number;
+  readonly height: number;
+}): void {
+  activeScrollViewLayoutHandler?.({
+    nativeEvent: {
+      layout: {
+        x: layout.x ?? 0,
+        y: layout.y ?? 0,
+        width: layout.width,
+        height: layout.height,
+      },
+    },
+  });
+}
+
+export function triggerMockScrollViewContentSize(
+  width: number,
+  height: number,
+): void {
+  activeScrollViewContentSizeHandler?.(width, height);
+}
+
+export function triggerMockViewLayout(
+  testID: string,
+  layout: {
+    readonly x?: number;
+    readonly y: number;
+    readonly width?: number;
+    readonly height: number;
+  },
+): void {
+  viewLayoutHandlers.get(testID)?.({
+    nativeEvent: {
+      layout: {
+        x: layout.x ?? 0,
+        y: layout.y,
+        width: layout.width ?? 320,
+        height: layout.height,
+      },
+    },
+  });
+}
+
+export function setTestPlatformOs(os: "ios" | "android"): void {
+  testPlatformOs = os;
+}
+
+export function setTestColorScheme(scheme: "light" | "dark"): void {
+  testColorScheme = scheme;
+}
+
+export function setTestWindowDimensions(
+  dimensions: Partial<TestWindowDimensions>,
+): void {
+  testWindowDimensions = {
+    ...testWindowDimensions,
+    ...dimensions,
+  };
+}
+
+export function setTestReduceMotion(enabled: boolean): void {
+  testReduceMotion = enabled;
+}
+
+export function getRecordedAlerts(): readonly RecordedAlert[] {
+  return recordedAlerts;
+}
+
+export function resetMobileTestHarness(): void {
+  testPlatformOs = "ios";
+  testColorScheme = "light";
+  testWindowDimensions = {
+    width: 390,
+    height: 844,
+    scale: 3,
+    fontScale: 1,
+  };
+  testReduceMotion = false;
+  recordedAlerts.length = 0;
+  recordedScrollCalls.length = 0;
+  activeScrollViewLayoutHandler = undefined;
+  activeScrollViewContentSizeHandler = undefined;
+  viewLayoutHandlers.clear();
+}
+
+const FORCE_WINDOW_GLOBALS = new Set([
+  "window",
+  "document",
+  "navigator",
+  "Event",
+  "EventTarget",
+  "CustomEvent",
+  "getComputedStyle",
+  "localStorage",
+  "sessionStorage",
+]);
+
+const SKIP_WINDOW_GLOBALS = new Set([
+  "globalThis",
+  "self",
+  "top",
+  "parent",
+  "frames",
+  "length",
+  "name",
+  "location",
+  "history",
+  "console",
+  "setTimeout",
+  "clearTimeout",
+  "setInterval",
+  "clearInterval",
+  "queueMicrotask",
+  "fetch",
+  "Request",
+  "Response",
+  "Headers",
+  "URL",
+  "URLSearchParams",
+  "AbortController",
+  "AbortSignal",
+  "TextEncoder",
+  "TextDecoder",
+  "atob",
+  "btoa",
+  "structuredClone",
+  "performance",
+  "crypto",
+]);
+
+let domInitialized = false;
+
+export function ensureMobileTestDom(): void {
+  if (domInitialized) {
+    return;
+  }
+  domInitialized = true;
+
+  if (typeof globalThis.document === "undefined") {
+    const dom = new JSDOM(
+      "<!doctype html><html><head></head><body></body></html>",
+      { url: "http://localhost/" },
+    );
+
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (SKIP_WINDOW_GLOBALS.has(key)) {
+        continue;
+      }
+      const shouldCopy =
+        FORCE_WINDOW_GLOBALS.has(key) ||
+        (/^[A-Z]/.test(key) && Reflect.get(globalThis, key) === undefined);
+      if (!shouldCopy) {
+        continue;
+      }
+      const value: unknown = Reflect.get(dom.window, key);
+      if (value !== undefined) {
+        Reflect.set(globalThis, key, value);
+      }
+    }
+
+    if (
+      typeof Reflect.get(globalThis, "requestAnimationFrame") === "undefined"
+    ) {
+      const raf = (cb: FrameRequestCallback): number =>
+        Number(setTimeout(() => cb(Date.now()), 0));
+      const caf = (id: number): void => {
+        clearTimeout(id);
+      };
+      Reflect.set(dom.window, "requestAnimationFrame", raf);
+      Reflect.set(dom.window, "cancelAnimationFrame", caf);
+      Reflect.set(globalThis, "requestAnimationFrame", raf);
+      Reflect.set(globalThis, "cancelAnimationFrame", caf);
+    }
+  }
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+}
+
+interface NativeCommonProps {
+  readonly children?: React.ReactNode;
+  readonly style?: unknown;
+  readonly testID?: string;
+  readonly accessibilityLabel?: string;
+  readonly accessibilityHint?: string;
+  readonly accessibilityRole?: string;
+  readonly accessibilityLiveRegion?: "none" | "polite" | "assertive";
+  readonly accessibilityState?: {
+    readonly disabled?: boolean;
+    readonly selected?: boolean;
+    readonly checked?: boolean | "mixed";
+    readonly busy?: boolean;
+    readonly expanded?: boolean;
+  };
+  readonly nativeID?: string;
+}
+
+function mapAccessibilityProps(
+  props: Omit<NativeCommonProps, "children">,
+): Record<string, unknown> {
+  const mapped: Record<string, unknown> = {};
+  if (props.testID !== undefined) {
+    mapped["data-testid"] = props.testID;
+  }
+  if (props.nativeID !== undefined) {
+    mapped.id = props.nativeID;
+  }
+  if (props.accessibilityLabel !== undefined) {
+    mapped["aria-label"] = props.accessibilityLabel;
+  }
+  if (props.accessibilityHint !== undefined) {
+    mapped["aria-description"] = props.accessibilityHint;
+  }
+  if (props.accessibilityRole !== undefined) {
+    mapped.role = props.accessibilityRole;
+  }
+  if (
+    props.accessibilityLiveRegion !== undefined &&
+    props.accessibilityLiveRegion !== "none"
+  ) {
+    mapped["aria-live"] = props.accessibilityLiveRegion;
+  }
+  if (props.accessibilityState !== undefined) {
+    if (props.accessibilityState.disabled !== undefined) {
+      mapped["aria-disabled"] = props.accessibilityState.disabled
+        ? "true"
+        : "false";
+    }
+    if (props.accessibilityState.selected !== undefined) {
+      mapped["aria-selected"] = props.accessibilityState.selected
+        ? "true"
+        : "false";
+    }
+    if (props.accessibilityState.checked !== undefined) {
+      mapped["aria-checked"] =
+        props.accessibilityState.checked === "mixed"
+          ? "mixed"
+          : props.accessibilityState.checked
+            ? "true"
+            : "false";
+    }
+    if (props.accessibilityState.busy !== undefined) {
+      mapped["aria-busy"] = props.accessibilityState.busy ? "true" : "false";
+    }
+    if (props.accessibilityState.expanded !== undefined) {
+      mapped["aria-expanded"] = props.accessibilityState.expanded
+        ? "true"
+        : "false";
+    }
+  }
+  return mapped;
+}
+
+function flattenStyle(style: unknown): Record<string, unknown> {
+  if (style === null || style === undefined || typeof style !== "object") {
+    return {};
+  }
+  if (Array.isArray(style)) {
+    const merged: Record<string, unknown> = {};
+    for (const item of style) {
+      Object.assign(merged, flattenStyle(item));
+    }
+    return merged;
+  }
+  return { ...style };
+}
+
+interface MockViewProps extends NativeCommonProps {
+  readonly onLayout?: (event: {
+    readonly nativeEvent: {
+      readonly layout: {
+        readonly x: number;
+        readonly y: number;
+        readonly width: number;
+        readonly height: number;
+      };
+    };
+  }) => void;
+}
+
+function mapLayoutMetadata(style: unknown): Record<string, string> {
+  const flat = flattenStyle(style);
+  const metadata: Record<string, string> = {};
+  if (typeof flat.maxHeight === "number") {
+    metadata["data-max-height"] = String(flat.maxHeight);
+  }
+  if (typeof flat.flexGrow === "number") {
+    metadata["data-flex-grow"] = String(flat.flexGrow);
+  }
+  if (typeof flat.flexShrink === "number") {
+    metadata["data-flex-shrink"] = String(flat.flexShrink);
+  }
+  return metadata;
+}
+
+function MockView(props: MockViewProps) {
+  if (props.testID !== undefined && props.onLayout !== undefined) {
+    viewLayoutHandlers.set(props.testID, props.onLayout);
+  }
+  return React.createElement(
+    "div",
+    {
+      ...mapAccessibilityProps(props),
+      ...mapLayoutMetadata(props.style),
+    },
+    props.children,
+  );
+}
+
+interface MockScrollViewProps extends MockViewProps {
+  readonly onContentSizeChange?: (width: number, height: number) => void;
+}
+
+const MockScrollView = React.forwardRef<
+  { readonly scrollTo: (options: RecordedScrollToCall) => void },
+  MockScrollViewProps
+>(function MockScrollView(props, ref) {
+  if (props.onLayout !== undefined) {
+    activeScrollViewLayoutHandler = props.onLayout;
+  }
+  if (props.onContentSizeChange !== undefined) {
+    activeScrollViewContentSizeHandler = props.onContentSizeChange;
+  }
+  React.useImperativeHandle(ref, () => ({
+    scrollTo(options: RecordedScrollToCall) {
+      recordedScrollCalls.push(options);
+    },
+  }));
+  return React.createElement(
+    "div",
+    {
+      ...mapAccessibilityProps(props),
+      ...mapLayoutMetadata(props.style),
+      "data-scrollview": "true",
+    },
+    props.children,
+  );
+});
+
+function MockText(props: NativeCommonProps) {
+  return React.createElement(
+    "span",
+    mapAccessibilityProps(props),
+    props.children,
+  );
+}
+
+interface MockPressableProps extends Omit<NativeCommonProps, "children"> {
+  readonly children?:
+    | React.ReactNode
+    | ((state: { readonly pressed: boolean }) => React.ReactNode);
+  readonly disabled?: boolean | null;
+  readonly onPress?: () => void;
+  readonly onLongPress?: () => void;
+}
+
+function MockPressable(props: MockPressableProps) {
+  const isDisabled = Boolean(props.disabled);
+  const renderedChildren =
+    typeof props.children === "function"
+      ? props.children({ pressed: false })
+      : props.children;
+  const aria = mapAccessibilityProps(props);
+  return React.createElement(
+    "button",
+    {
+      type: "button",
+      ...aria,
+      disabled: isDisabled,
+      "aria-disabled": isDisabled ? "true" : aria["aria-disabled"],
+      onClick: isDisabled ? undefined : props.onPress,
+      onContextMenu: isDisabled
+        ? undefined
+        : (event: React.MouseEvent<HTMLButtonElement>) => {
+            event.preventDefault();
+            props.onLongPress?.();
+          },
+    },
+    renderedChildren,
+  );
+}
+
+interface MockTextInputProps extends NativeCommonProps {
+  readonly value?: string;
+  readonly defaultValue?: string;
+  readonly placeholder?: string;
+  readonly editable?: boolean;
+  readonly multiline?: boolean;
+  readonly onChangeText?: (text: string) => void;
+  readonly onSubmitEditing?: (event: {
+    readonly nativeEvent: { readonly text: string };
+  }) => void;
+}
+
+function MockTextInput(props: MockTextInputProps) {
+  const isDisabled = props.editable === false;
+  const aria = mapAccessibilityProps(props);
+  if (props.multiline) {
+    return React.createElement("textarea", {
+      ...aria,
+      value: props.value,
+      defaultValue: props.value === undefined ? props.defaultValue : undefined,
+      placeholder: props.placeholder,
+      disabled: isDisabled,
+      onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+        props.onChangeText?.(event.currentTarget.value);
+      },
+    });
+  }
+  return React.createElement("input", {
+    type: "text",
+    ...aria,
+    value: props.value,
+    defaultValue: props.value === undefined ? props.defaultValue : undefined,
+    placeholder: props.placeholder,
+    disabled: isDisabled,
+    onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+      props.onChangeText?.(event.currentTarget.value);
+    },
+    onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+      if (event.key === "Enter") {
+        props.onSubmitEditing?.({
+          nativeEvent: { text: event.currentTarget.value },
+        });
+      }
+    },
+  });
+}
+
+interface MockSwitchProps extends NativeCommonProps {
+  readonly value?: boolean;
+  readonly disabled?: boolean;
+  readonly onValueChange?: (value: boolean) => void;
+}
+
+function MockSwitch(props: MockSwitchProps) {
+  const aria = mapAccessibilityProps(props);
+  return React.createElement("input", {
+    type: "checkbox",
+    role: "switch",
+    ...aria,
+    checked: Boolean(props.value),
+    disabled: Boolean(props.disabled),
+    onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+      props.onValueChange?.(event.currentTarget.checked);
+    },
+  });
+}
+
+function MockActivityIndicator(props: NativeCommonProps) {
+  return React.createElement("div", {
+    role: "progressbar",
+    "aria-label": props.accessibilityLabel ?? "Loading",
+    ...mapAccessibilityProps(props),
+  });
+}
+
+interface MockModalProps extends NativeCommonProps {
+  readonly visible?: boolean;
+  readonly onRequestClose?: () => void;
+}
+
+function MockModal(props: MockModalProps) {
+  if (props.visible === false) {
+    return null;
+  }
+  return React.createElement(
+    "div",
+    {
+      role: "dialog",
+      "aria-modal": "true",
+      ...mapAccessibilityProps(props),
+    },
+    props.children,
+  );
+}
+
+interface MockImageProps extends NativeCommonProps {
+  readonly source?: { readonly uri?: string } | number;
+}
+
+function MockImage(props: MockImageProps) {
+  const src =
+    typeof props.source === "object" && props.source !== null
+      ? props.source.uri
+      : undefined;
+  return React.createElement("img", {
+    src,
+    alt: props.accessibilityLabel ?? "",
+    ...mapAccessibilityProps(props),
+  });
+}
+
+interface MockFlatListProps<T> extends NativeCommonProps {
+  readonly data?: readonly T[] | null;
+  readonly renderItem?: (info: {
+    readonly item: T;
+    readonly index: number;
+  }) => React.ReactNode;
+  readonly keyExtractor?: (item: T, index: number) => string;
+  readonly ListHeaderComponent?: React.ReactNode | React.ComponentType;
+  readonly ListFooterComponent?: React.ReactNode | React.ComponentType;
+  readonly ListEmptyComponent?: React.ReactNode | React.ComponentType;
+}
+
+function renderSlot(
+  slot: React.ReactNode | React.ComponentType | undefined,
+): React.ReactNode {
+  if (slot === undefined || slot === null) {
+    return null;
+  }
+  if (typeof slot === "function") {
+    const Component = slot;
+    return React.createElement(Component);
+  }
+  return slot;
+}
+
+function MockFlatList<T>(props: MockFlatListProps<T>) {
+  const items = props.data ?? [];
+  const rows =
+    items.length === 0
+      ? renderSlot(props.ListEmptyComponent)
+      : items.map((item, index) => {
+          const key = props.keyExtractor
+            ? props.keyExtractor(item, index)
+            : String(index);
+          return React.createElement(
+            React.Fragment,
+            { key },
+            props.renderItem ? props.renderItem({ item, index }) : null,
+          );
+        });
+  return React.createElement(
+    "div",
+    mapAccessibilityProps(props),
+    renderSlot(props.ListHeaderComponent),
+    rows,
+    renderSlot(props.ListFooterComponent),
+  );
+}
+
+function MockRefreshControl(props: NativeCommonProps) {
+  return React.createElement("div", mapAccessibilityProps(props));
+}
+
+ensureMobileTestDom();
+
+mock.module("react-native", () => ({
+  View: MockView,
+  SafeAreaView: MockView,
+  KeyboardAvoidingView: MockView,
+  ScrollView: MockScrollView,
+  Text: MockText,
+  Pressable: MockPressable,
+  TouchableOpacity: MockPressable,
+  TouchableHighlight: MockPressable,
+  TextInput: MockTextInput,
+  Switch: MockSwitch,
+  ActivityIndicator: MockActivityIndicator,
+  Modal: MockModal,
+  Image: MockImage,
+  FlatList: MockFlatList,
+  RefreshControl: MockRefreshControl,
+  StyleSheet: {
+    create: <T extends Record<string, unknown>>(styles: T): T => styles,
+    flatten: flattenStyle,
+    hairlineWidth: 1,
+    absoluteFillObject: {
+      position: "absolute",
+      left: 0,
+      right: 0,
+      top: 0,
+      bottom: 0,
+    },
+  },
+  Platform: {
+    get OS(): "ios" | "android" {
+      return testPlatformOs;
+    },
+    Version: 18,
+    select: <T,>(
+      spec: Partial<Record<"ios" | "android" | "web" | "default", T>>,
+    ): T | undefined => spec[testPlatformOs] ?? spec.default,
+  },
+  useColorScheme: () => testColorScheme,
+  useWindowDimensions: () => testWindowDimensions,
+  Appearance: {
+    getColorScheme: () => testColorScheme,
+    addChangeListener: () => ({ remove: () => {} }),
+  },
+  AccessibilityInfo: {
+    isReduceMotionEnabled: async () => testReduceMotion,
+    addEventListener: () => ({ remove: () => {} }),
+    announceForAccessibility: () => {},
+  },
+  Alert: {
+    alert: (
+      title: string,
+      message?: string,
+      buttons?: readonly RecordedAlertButton[],
+    ) => {
+      recordedAlerts.push({ title, message, buttons });
+    },
+  },
+  BackHandler: {
+    addEventListener: () => ({ remove: () => {} }),
+  },
+  Keyboard: {
+    dismiss: () => {},
+    addListener: () => ({ remove: () => {} }),
+  },
+  Linking: {
+    openURL: async () => {},
+    canOpenURL: async () => true,
+  },
+  Share: {
+    share: async () => ({ action: "sharedAction" }),
+  },
+}));
+
+const testingLibrary = await import("@testing-library/react/pure");
+
+export const { act, cleanup, fireEvent, render, screen, waitFor, within } =
+  testingLibrary;

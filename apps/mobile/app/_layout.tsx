@@ -1,3 +1,4 @@
+import * as Network from "expo-network";
 import { Stack, usePathname, useRouter } from "expo-router";
 import { ShareIntentProvider, useShareIntentContext } from "expo-share-intent";
 import { StatusBar } from "expo-status-bar";
@@ -8,13 +9,16 @@ import { bootstrapBackgroundSync, register } from "@/lib/background-sync";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   drainForegroundSharedCaptures,
-  startForegroundShareDrainBootstrap,
+  startMobileSyncBootstrap,
 } from "@/lib/share-capture";
 import {
   buildShareIntentFingerprint,
   createShareIntentGuard,
 } from "@/lib/share-intent-guard";
-import { syncActiveMobileSpace } from "@/lib/sync-active-space";
+import {
+  recoverMobileMediaStorage,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 import { MobileThemeProvider, useMobileTheme } from "@/theme/theme-context";
 
 export async function bootstrap(isSignedIn: boolean): Promise<boolean> {
@@ -28,27 +32,39 @@ function BackgroundSyncBootstrap() {
   const { loading, session } = useMobileAuth();
 
   useEffect(() => {
+    void recoverMobileMediaStorage();
+  }, []);
+
+  useEffect(() => {
     if (loading || session === null) {
       return;
     }
     const userId = session.user.id;
     void bootstrap(true);
 
-    return startForegroundShareDrainBootstrap({
-      initialState: AppState.currentState,
+    return startMobileSyncBootstrap({
+      initialAppState: AppState.currentState,
       subscribeAppState: (listener) => {
         const subscription = AppState.addEventListener("change", listener);
         return () => {
           subscription.remove();
         };
       },
-      drain: () =>
-        drainForegroundSharedCaptures({
+      subscribeNetwork: (listener) => {
+        const subscription = Network.addNetworkStateListener(listener);
+        return () => {
+          subscription.remove();
+        };
+      },
+      getInitialNetworkState: () => Network.getNetworkStateAsync(),
+      runDrain: async () => {
+        await drainForegroundSharedCaptures({
           sessionUserId: userId,
           getStore: getMobileSpaceStore,
           syncActiveSpace: () =>
             syncActiveMobileSpace({ expectedUserId: userId }),
-        }),
+        });
+      },
     });
   }, [loading, session]);
 

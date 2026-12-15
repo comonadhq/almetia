@@ -55,12 +55,26 @@ import {
   queueReadingProgress,
 } from "@/lib/mobile-sync";
 import {
+  applyManualReaderScrollJump,
+  buildReaderRouteScrollKey,
+  clearReaderHighlightAnchor,
+  clearReaderScrollRequests,
+  createInitialReaderScrollState,
   createReadingProgressDebouncer,
-  createScrollJumpRequest,
+  getActiveReaderScrollRequest,
+  parseReaderHighlightRouteParams,
+  type ReaderScrollState,
   type ReadingProgressDebouncer,
+  readReaderHighlightAnchor,
+  reconcileReaderScrollState,
+  resolveFallbackRouteHighlightAnchor,
   resolveFocusedPinDocumentId,
-  type ScrollJumpRequest,
+  resolveInitialReaderJumpOffset,
 } from "@/lib/reader-anchors";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 import { useMobileTheme } from "@/theme/theme-context";
 import type {
   NativeReaderHighlightSpanProp,
@@ -76,11 +90,30 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   media: [],
   downloadState: "not_downloaded",
   autoCachePaused: false,
+  targetHighlightDeleted: false,
 };
 
 export default function MobileDocumentReaderScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, highlightId, snapshotId, startOffset, endOffset } =
+    useLocalSearchParams<{
+      id?: string;
+      highlightId?: string;
+      snapshotId?: string;
+      startOffset?: string;
+      endOffset?: string;
+    }>();
   const documentId = typeof id === "string" && id.length > 0 ? id : null;
+  const routeHighlightTarget = useMemo(
+    () =>
+      parseReaderHighlightRouteParams({
+        highlightId,
+        snapshotId,
+        startOffset,
+        endOffset,
+      }),
+    [endOffset, highlightId, snapshotId, startOffset],
+  );
+  const targetRouteHighlightId = routeHighlightTarget?.highlightId ?? null;
   const { session, userEmail } = useMobileAuth();
   const { scheme, tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
@@ -94,15 +127,15 @@ export default function MobileDocumentReaderScreen() {
     theme: scheme,
   }));
   const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaRetryTick, setMediaRetryTick] = useState(0);
   const [showPrefs, setShowPrefs] = useState(false);
   const [showFind, setShowFind] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [scrollRequest, setScrollRequest] = useState<{
-    readonly documentKey: string;
-    readonly request: ScrollJumpRequest;
-  } | null>(null);
+  const [scrollState, setScrollState] = useState<ReaderScrollState>(
+    createInitialReaderScrollState,
+  );
   const [selection, setSelection] = useState<NativeSelectionPayload | null>(
     null,
   );
@@ -115,11 +148,26 @@ export default function MobileDocumentReaderScreen() {
   const [progressValue, setProgressValue] = useState(0);
   const [initialProgress, setInitialProgress] = useState(0);
   const [isFocused, setIsFocused] = useState(false);
+  const [fallbackAnchorTick, setFallbackAnchorTick] = useState(0);
+  const [seenRouteHighlightKey, setSeenRouteHighlightKey] = useState<
+    string | null
+  >(null);
 
   const lastQueuedProgressRef = useRef<number>(-1);
   const initializedProgressDocRef = useRef<string | null>(null);
   const activeDocumentIdRef = useRef<string | null>(documentId);
   const progressDebouncerRef = useRef<ReadingProgressDebouncer | null>(null);
+  const mountedRef = useRef(true);
+  const highlightHydrateTokenRef = useRef(0);
+  const pendingHighlightHydrateKeyRef = useRef<string | null>(null);
+  const completedHighlightHydrateKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
@@ -166,6 +214,7 @@ export default function MobileDocumentReaderScreen() {
   const reloadView = useCallback(() => {
     const next = readVerifiedDocumentReaderView({
       documentId,
+      targetHighlightId: targetRouteHighlightId,
       sessionUserId: sessionUserIdRef.current,
       getStore: getMobileSpaceStore,
     });
@@ -182,11 +231,11 @@ export default function MobileDocumentReaderScreen() {
       initializedProgressDocRef.current = null;
       lastQueuedProgressRef.current = -1;
       setInitialProgress(0);
-      setScrollRequest(null);
+      setScrollState(clearReaderScrollRequests);
       setSelection(null);
       setStatusNotice(null);
     }
-  }, [documentId]);
+  }, [documentId, targetRouteHighlightId]);
 
   useEffect(() => subscribeMobileSpaceView(reloadView), [reloadView]);
 
@@ -338,7 +387,17 @@ export default function MobileDocumentReaderScreen() {
     [mediaLoading, mediaSlots, view.media],
   );
 
+  const handleRetryMedia = useCallback(
+    (_mediaId: string) => {
+      if (documentId === null || !view.authorized) return;
+      reloadView();
+      setMediaRetryTick((prev) => prev + 1);
+    },
+    [documentId, reloadView, view.authorized],
+  );
+
   useEffect(() => {
+    void mediaRetryTick;
     if (
       !isFocused ||
       !view.authorized ||
@@ -379,6 +438,7 @@ export default function MobileDocumentReaderScreen() {
     authToken,
     documentId,
     isFocused,
+    mediaRetryTick,
     mediaSlots,
     sessionUserId,
     view.authorized,
@@ -399,6 +459,160 @@ export default function MobileDocumentReaderScreen() {
       })),
     [activeMatchIndex, matches],
   );
+
+  const hasRouteHighlightInView =
+    targetRouteHighlightId !== null &&
+    view.highlights.some((hl) => hl.id === targetRouteHighlightId);
+  const routeHighlightKey =
+    sessionUserId !== null &&
+    view.spaceId !== null &&
+    documentId !== null &&
+    targetRouteHighlightId !== null
+      ? `${sessionUserId}:${view.spaceId}:${documentId}:${targetRouteHighlightId}`
+      : null;
+  const isRouteHighlightDeleted =
+    view.targetHighlightDeleted ||
+    (routeHighlightKey !== null &&
+      !hasRouteHighlightInView &&
+      seenRouteHighlightKey === routeHighlightKey);
+  const effectiveRouteHighlightTarget = isRouteHighlightDeleted
+    ? null
+    : routeHighlightTarget;
+
+  useEffect(() => {
+    highlightHydrateTokenRef.current += 1;
+    pendingHighlightHydrateKeyRef.current = null;
+    completedHighlightHydrateKeyRef.current = null;
+  }, [documentId, sessionUserId, targetRouteHighlightId]);
+
+  useEffect(() => {
+    if (
+      !view.authorized ||
+      view.spaceId === null ||
+      documentId === null ||
+      targetRouteHighlightId === null ||
+      routeHighlightKey === null ||
+      (!hasRouteHighlightInView && !view.targetHighlightDeleted)
+    ) {
+      return;
+    }
+    clearReaderHighlightAnchor({
+      spaceId: view.spaceId,
+      documentId,
+      highlightId: targetRouteHighlightId,
+    });
+    setSeenRouteHighlightKey(routeHighlightKey);
+  }, [
+    documentId,
+    hasRouteHighlightInView,
+    routeHighlightKey,
+    targetRouteHighlightId,
+    view.authorized,
+    view.spaceId,
+    view.targetHighlightDeleted,
+  ]);
+
+  useEffect(() => {
+    if (
+      !isFocused ||
+      !view.authorized ||
+      view.spaceId === null ||
+      documentId === null ||
+      sessionUserId === null ||
+      targetRouteHighlightId === null ||
+      routeHighlightKey === null ||
+      hasRouteHighlightInView ||
+      isRouteHighlightDeleted
+    ) {
+      return;
+    }
+    const hydrateKey = routeHighlightKey;
+    if (
+      pendingHighlightHydrateKeyRef.current === hydrateKey ||
+      completedHighlightHydrateKeyRef.current === hydrateKey
+    ) {
+      return;
+    }
+    const token = highlightHydrateTokenRef.current;
+    const expectedSpaceId = view.spaceId;
+    pendingHighlightHydrateKeyRef.current = hydrateKey;
+    void syncActiveMobileSpace({
+      expectedUserId: sessionUserId,
+      confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+    })
+      .then((outcome) => {
+        if (!mountedRef.current || highlightHydrateTokenRef.current !== token) {
+          return;
+        }
+        pendingHighlightHydrateKeyRef.current = null;
+        completedHighlightHydrateKeyRef.current = hydrateKey;
+        const refreshed = readVerifiedDocumentReaderView({
+          documentId,
+          targetHighlightId: targetRouteHighlightId,
+          sessionUserId: sessionUserIdRef.current,
+          getStore: getMobileSpaceStore,
+        });
+        if (
+          outcome.ok &&
+          !outcome.result.cancelled &&
+          !outcome.result.requiresSignIn &&
+          outcome.result.pendingSpaceSwitchCount === undefined &&
+          outcome.result.failedCount === 0 &&
+          !refreshed.highlights.some((hl) => hl.id === targetRouteHighlightId)
+        ) {
+          clearReaderHighlightAnchor({
+            spaceId: expectedSpaceId,
+            documentId,
+            highlightId: targetRouteHighlightId,
+          });
+          setSeenRouteHighlightKey(hydrateKey);
+          setFallbackAnchorTick((prev) => prev + 1);
+        }
+        reloadView();
+      })
+      .catch(() => {
+        if (!mountedRef.current || highlightHydrateTokenRef.current !== token) {
+          return;
+        }
+        pendingHighlightHydrateKeyRef.current = null;
+      });
+  }, [
+    documentId,
+    hasRouteHighlightInView,
+    isFocused,
+    isRouteHighlightDeleted,
+    reloadView,
+    routeHighlightKey,
+    sessionUserId,
+    targetRouteHighlightId,
+    view.authorized,
+    view.spaceId,
+  ]);
+
+  const fallbackRouteAnchor = useMemo(() => {
+    void fallbackAnchorTick;
+    if (
+      !view.authorized ||
+      targetRouteHighlightId === null ||
+      hasRouteHighlightInView ||
+      isRouteHighlightDeleted
+    ) {
+      return null;
+    }
+    return readReaderHighlightAnchor({
+      spaceId: view.spaceId,
+      documentId,
+      highlightId: targetRouteHighlightId,
+    });
+  }, [
+    documentId,
+    fallbackAnchorTick,
+    hasRouteHighlightInView,
+    isRouteHighlightDeleted,
+    targetRouteHighlightId,
+    view.authorized,
+    view.spaceId,
+  ]);
 
   const resolvedHighlights = useMemo(() => {
     const items: ResolvedMobileHighlightItem[] = [];
@@ -450,8 +664,41 @@ export default function MobileDocumentReaderScreen() {
       });
     }
 
-    return { items, spans };
-  }, [projection, view.highlights, view.snapshot]);
+    if (
+      targetRouteHighlightId !== null &&
+      !hasRouteHighlightInView &&
+      !isRouteHighlightDeleted &&
+      projection !== null &&
+      fallbackRouteAnchor !== null
+    ) {
+      const fallbackSpan = resolveFallbackRouteHighlightAnchor({
+        target: effectiveRouteHighlightTarget,
+        plainText: projection.plainText,
+        activeSnapshotId: view.snapshot?.id ?? null,
+        resolutionIndex,
+        fallbackAnchor: fallbackRouteAnchor,
+      });
+      if (fallbackSpan !== null) {
+        spans.push({
+          id: targetRouteHighlightId,
+          startOffset: fallbackSpan.startOffset,
+          endOffset: fallbackSpan.endOffset,
+          color: "amber",
+        });
+      }
+    }
+
+    return { items, spans, resolutionIndex };
+  }, [
+    effectiveRouteHighlightTarget,
+    fallbackRouteAnchor,
+    hasRouteHighlightInView,
+    isRouteHighlightDeleted,
+    projection,
+    targetRouteHighlightId,
+    view.highlights,
+    view.snapshot,
+  ]);
 
   const handleSaveSelection = useCallback(
     (
@@ -539,25 +786,65 @@ export default function MobileDocumentReaderScreen() {
   );
 
   const readerDocumentKey = view.document?.id ?? documentId ?? "";
-  const activeScrollRequest =
-    scrollRequest !== null && scrollRequest.documentKey === readerDocumentKey
-      ? scrollRequest.request
-      : null;
+  const routeJumpOffset = useMemo(
+    () =>
+      resolveInitialReaderJumpOffset({
+        target: effectiveRouteHighlightTarget,
+        plainTextLength: projection?.plainText.length ?? 0,
+        activeSnapshotId: view.snapshot?.id ?? null,
+        resolvedHighlights: resolvedHighlights.items,
+        plainText: projection?.plainText ?? null,
+        resolutionIndex: resolvedHighlights.resolutionIndex,
+        fallbackAnchor: fallbackRouteAnchor,
+      }),
+    [
+      effectiveRouteHighlightTarget,
+      fallbackRouteAnchor,
+      projection?.plainText,
+      resolvedHighlights.items,
+      resolvedHighlights.resolutionIndex,
+      view.snapshot?.id,
+    ],
+  );
+  const routeScrollKey = useMemo(
+    () =>
+      buildReaderRouteScrollKey({
+        documentKey: readerDocumentKey,
+        target: effectiveRouteHighlightTarget,
+        jumpOffset: routeJumpOffset,
+      }),
+    [effectiveRouteHighlightTarget, readerDocumentKey, routeJumpOffset],
+  );
+  const reconciledScrollState = reconcileReaderScrollState(scrollState, {
+    documentKey: readerDocumentKey,
+    routeKey: routeScrollKey,
+    routeJumpOffset,
+  });
+  if (reconciledScrollState !== scrollState) {
+    setScrollState(reconciledScrollState);
+  }
+  const routeScrollRequest = reconciledScrollState.routeRequest;
+  const activeScrollRequest = getActiveReaderScrollRequest(
+    reconciledScrollState,
+  );
+  const effectiveInitialProgress =
+    routeScrollRequest !== null ? 0 : initialProgress;
 
   const jumpToOffset = useCallback(
     (offset: number) => {
       if (readerDocumentKey.length === 0) return;
-      setScrollRequest((prev) => ({
-        documentKey: readerDocumentKey,
-        request: createScrollJumpRequest(
-          prev !== null && prev.documentKey === readerDocumentKey
-            ? prev.request
-            : null,
-          offset,
+      setScrollState((prev) =>
+        applyManualReaderScrollJump(
+          reconcileReaderScrollState(prev, {
+            documentKey: readerDocumentKey,
+            routeKey: routeScrollKey,
+            routeJumpOffset,
+          }),
+          { documentKey: readerDocumentKey, offset },
         ),
-      }));
+      );
     },
-    [readerDocumentKey],
+    [readerDocumentKey, routeJumpOffset, routeScrollKey],
   );
 
   const handleStepMatch = useCallback(
@@ -817,7 +1104,7 @@ export default function MobileDocumentReaderScreen() {
           highlights={resolvedHighlights.spans}
           matches={matchSpans}
           scrollRequest={activeScrollRequest}
-          initialProgress={initialProgress}
+          initialProgress={effectiveInitialProgress}
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {
@@ -834,6 +1121,7 @@ export default function MobileDocumentReaderScreen() {
             handleSaveSelection(actionSelection, selectedColor, "");
           }}
           onScrollProgress={handleScrollProgress}
+          onRetryMedia={handleRetryMedia}
         />
       ) : (
         <View style={styles.offlineContainer}>

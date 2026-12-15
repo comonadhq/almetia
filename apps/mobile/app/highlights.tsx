@@ -1,5 +1,5 @@
-import { Link, useFocusEffect } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList,
   Pressable,
@@ -13,22 +13,40 @@ import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
+  hydrateMissingMobileHighlight,
   type MobileHighlightItem,
   type MobileHighlightsView,
+  orderMobileHighlightsForTarget,
   queueMobileStandaloneHighlight,
   queueMobileStandaloneHighlightUpdate,
   readVerifiedMobileHighlightsView,
 } from "@/lib/mobile-parity";
 import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 import { useMobileTheme } from "@/theme/theme-context";
 
 type HighlightFilter = "all" | "document" | "standalone";
 
 export default function MobileHighlightsScreen() {
+  const { highlightId } = useLocalSearchParams<{ highlightId?: string }>();
+  const targetHighlightId =
+    typeof highlightId === "string" && highlightId.trim().length > 0
+      ? highlightId.trim()
+      : null;
   const { session, userEmail } = useMobileAuth();
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const listRef = useRef<FlatList<MobileHighlightItem> | null>(null);
+  const navigationTokenRef = useRef(0);
+  const pendingHydrateKeyRef = useRef<string | null>(null);
+  const completedHydrateKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const reloadRef = useRef<() => void>(() => {});
+  const isDefaultUnfilteredViewRef = useRef(true);
 
   const [filter, setFilter] = useState<HighlightFilter>("all");
   const [query, setQuery] = useState("");
@@ -38,6 +56,9 @@ export default function MobileHighlightsScreen() {
     items: [],
     failedItems: [],
   });
+  const [hydratingTarget, setHydratingTarget] = useState(false);
+  const [targetNotFound, setTargetNotFound] = useState(false);
+  const [hydrateAttempt, setHydrateAttempt] = useState(0);
   const [composerOpen, setComposerOpen] = useState(false);
   const [quoteText, setQuoteText] = useState("");
   const [workTitle, setWorkTitle] = useState("");
@@ -46,6 +67,13 @@ export default function MobileHighlightsScreen() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editNoteDraft, setEditNoteDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
@@ -62,6 +90,10 @@ export default function MobileHighlightsScreen() {
     );
   }, [filter, query]);
 
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
+
   useEffect(() => subscribeMobileSpaceView(reload), [reload]);
 
   useFocusEffect(
@@ -73,6 +105,163 @@ export default function MobileHighlightsScreen() {
   useEffect(() => {
     reload();
   }, [reload, sessionUserId]);
+
+  useEffect(() => {
+    navigationTokenRef.current += 1;
+    pendingHydrateKeyRef.current = null;
+    completedHydrateKeyRef.current = null;
+    setHydratingTarget(false);
+    setTargetNotFound(false);
+    if (targetHighlightId !== null) {
+      setFilter("all");
+      setQuery("");
+    }
+  }, [sessionUserId, targetHighlightId]);
+
+  const orderedItems = useMemo(
+    () => orderMobileHighlightsForTarget(view.items, targetHighlightId),
+    [targetHighlightId, view.items],
+  );
+  const isDefaultUnfilteredView = filter === "all" && query.trim().length === 0;
+  useEffect(() => {
+    isDefaultUnfilteredViewRef.current = isDefaultUnfilteredView;
+  }, [isDefaultUnfilteredView]);
+  const hasTargetInView =
+    targetHighlightId !== null &&
+    view.items.some((item) => item.id === targetHighlightId);
+
+  useEffect(() => {
+    const hydrateKey =
+      sessionUserId !== null && targetHighlightId !== null
+        ? `${sessionUserId}:${targetHighlightId}:${hydrateAttempt}`
+        : null;
+    if (
+      !view.authorized ||
+      targetHighlightId === null ||
+      hasTargetInView ||
+      sessionUserId === null ||
+      hydrateKey === null
+    ) {
+      setHydratingTarget(false);
+      if (hasTargetInView) {
+        setTargetNotFound(false);
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      }
+      return;
+    }
+    if (!isDefaultUnfilteredView) {
+      setTargetNotFound(false);
+      setHydratingTarget(pendingHydrateKeyRef.current === hydrateKey);
+      return;
+    }
+    if (completedHydrateKeyRef.current === hydrateKey) {
+      const liveUnfiltered = readVerifiedMobileHighlightsView({
+        sessionUserId,
+        getStore: getMobileSpaceStore,
+        filter: "all",
+        query: "",
+      });
+      if (liveUnfiltered.items.some((item) => item.id === targetHighlightId)) {
+        setView(liveUnfiltered);
+        setHydratingTarget(false);
+        setTargetNotFound(false);
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        return;
+      }
+      setHydratingTarget(false);
+      setTargetNotFound(true);
+      return;
+    }
+    if (pendingHydrateKeyRef.current === hydrateKey) {
+      setHydratingTarget(true);
+      setTargetNotFound(false);
+      return;
+    }
+    pendingHydrateKeyRef.current = hydrateKey;
+    const startedToken = navigationTokenRef.current;
+    setHydratingTarget(true);
+    setTargetNotFound(false);
+    void (async () => {
+      try {
+        const result = await hydrateMissingMobileHighlight({
+          highlightId: targetHighlightId,
+          sessionUserId,
+          getStore: getMobileSpaceStore,
+          syncSpace: (expectedUserId) =>
+            syncActiveMobileSpace({
+              expectedUserId,
+              confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+            }),
+          isCurrentNavigation: () =>
+            mountedRef.current &&
+            navigationTokenRef.current === startedToken &&
+            sessionUserIdRef.current === sessionUserId,
+        });
+        if (pendingHydrateKeyRef.current === hydrateKey) {
+          pendingHydrateKeyRef.current = null;
+        }
+        if (
+          !mountedRef.current ||
+          navigationTokenRef.current !== startedToken ||
+          sessionUserIdRef.current !== sessionUserId
+        ) {
+          return;
+        }
+        switch (result.kind) {
+          case "loaded":
+            completedHydrateKeyRef.current = hydrateKey;
+            reloadRef.current();
+            setTargetNotFound(false);
+            if (isDefaultUnfilteredViewRef.current) {
+              listRef.current?.scrollToOffset({ offset: 0, animated: false });
+            }
+            break;
+          case "not_found":
+            completedHydrateKeyRef.current = hydrateKey;
+            reloadRef.current();
+            if (isDefaultUnfilteredViewRef.current) {
+              setTargetNotFound(true);
+            }
+            break;
+          case "unauthorized":
+            reloadRef.current();
+            setTargetNotFound(false);
+            break;
+          case "cancelled":
+            break;
+          default: {
+            const unhandled: never = result;
+            return unhandled;
+          }
+        }
+      } catch {
+        if (
+          mountedRef.current &&
+          navigationTokenRef.current === startedToken &&
+          sessionUserIdRef.current === sessionUserId
+        ) {
+          completedHydrateKeyRef.current = hydrateKey;
+          if (isDefaultUnfilteredViewRef.current) {
+            setTargetNotFound(true);
+          }
+        }
+      } finally {
+        if (pendingHydrateKeyRef.current === hydrateKey) {
+          pendingHydrateKeyRef.current = null;
+        }
+        if (mountedRef.current && navigationTokenRef.current === startedToken) {
+          setHydratingTarget(false);
+        }
+      }
+    })();
+  }, [
+    hasTargetInView,
+    hydrateAttempt,
+    isDefaultUnfilteredView,
+    sessionUserId,
+    targetHighlightId,
+    view.authorized,
+  ]);
 
   const handleCreateStandalone = useCallback(() => {
     const outcome = queueMobileStandaloneHighlight({
@@ -118,7 +307,8 @@ export default function MobileHighlightsScreen() {
       style={[styles.screen, { backgroundColor: tokens.colors.background }]}
     >
       <FlatList
-        data={view.items}
+        ref={listRef}
+        data={orderedItems}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.listContent}
         ListHeaderComponent={
@@ -212,6 +402,47 @@ export default function MobileHighlightsScreen() {
               <Text style={[styles.notice, { color: tokens.colors.accent }]}>
                 {notice}
               </Text>
+            ) : null}
+
+            {hydratingTarget ? (
+              <Text style={[styles.notice, { color: tokens.colors.textMuted }]}>
+                Loading Highlight...
+              </Text>
+            ) : null}
+
+            {targetNotFound &&
+            targetHighlightId !== null &&
+            !hydratingTarget ? (
+              <View style={styles.filterRow}>
+                <Text
+                  style={[styles.notice, { color: tokens.colors.textMuted }]}
+                >
+                  Highlight not found in the local Space cache.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry Highlight sync"
+                  onPress={() => {
+                    pendingHydrateKeyRef.current = null;
+                    completedHydrateKeyRef.current = null;
+                    setHydrateAttempt((prev) => prev + 1);
+                  }}
+                  style={[
+                    styles.chip,
+                    {
+                      borderColor: tokens.colors.border,
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.chipLabel, { color: tokens.colors.text }]}
+                  >
+                    Retry sync
+                  </Text>
+                </Pressable>
+              </View>
             ) : null}
 
             {composerOpen ? (
@@ -312,17 +543,26 @@ export default function MobileHighlightsScreen() {
         }
         renderItem={({ item }) => {
           const isEditing = editingId === item.id;
+          const isSelectedTarget =
+            targetHighlightId !== null && item.id === targetHighlightId;
           return (
             <View
               style={[
                 styles.card,
                 {
                   backgroundColor: tokens.colors.surface,
-                  borderColor: tokens.colors.border,
+                  borderColor: isSelectedTarget
+                    ? tokens.colors.accent
+                    : tokens.colors.border,
                   borderRadius: tokens.radii.medium,
                 },
               ]}
             >
+              {isSelectedTarget ? (
+                <Text style={[styles.notice, { color: tokens.colors.accent }]}>
+                  Selected Highlight
+                </Text>
+              ) : null}
               <Text style={[styles.quote, { color: tokens.colors.text }]}>
                 {item.text}
               </Text>
