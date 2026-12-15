@@ -3840,4 +3840,225 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       "32",
     );
   });
+
+  test("[criterion:READ-2] resolves Android WebView legacy bookmarks inside trailing images to the final prose offset instead of zero", () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+    const mediaId = "99999999-9999-4999-8999-999999999999";
+    const projection = projectMarkdownToReaderText(
+      `Opening note.\n\nClosing note before trailing gallery.\n\n![](almetia-media:${mediaId})`,
+    );
+
+    for (const mode of ["legacy_rebase", "initial_restore"] as const) {
+      const built = buildReaderWebViewHtml({
+        documentKey: `doc-android-legacy-trailing-${mode}`,
+        plainText: projection.plainText,
+        blocks: projection.blocks,
+        mediaSlots: projection.media,
+        media: projection.media.map((slot) => ({
+          id: slot.id,
+          mediaId: slot.mediaId,
+          anchorOffset: slot.anchorOffset,
+          alt: slot.alt,
+          placement: slot.placement,
+          localPath: "file:///cache/trailing.png",
+          width: 400,
+          height: 2400,
+          state: "cached" as const,
+        })),
+        mediaDataUris: new Map([[mediaId, validUri]]),
+        highlights: [],
+        matches: [],
+        initialProgress: mode === "initial_restore" ? 0.6 : 0,
+        initialProgressUnit: "scroll",
+        legacySavedProgress: mode === "legacy_rebase" ? 0.6 : undefined,
+        preferences: DEFAULT_READER_PREFERENCES,
+        palette: GEIST_MOBILE_PALETTES.light,
+        containerWidth: 375,
+        maxContentWidth: 680,
+      });
+
+      let currentScrollY = 0;
+      const messages: Record<string, unknown>[] = [];
+      const dom = new JSDOM(built.html, {
+        runScripts: "dangerously",
+        beforeParse(window) {
+          Object.defineProperty(window, "innerHeight", {
+            value: 800,
+            configurable: true,
+          });
+          Object.defineProperty(window, "scrollY", {
+            get: () => currentScrollY,
+            configurable: true,
+          });
+          Object.defineProperty(window.HTMLElement.prototype, "scrollHeight", {
+            get: () => 3_200,
+            configurable: true,
+          });
+          Object.defineProperty(window, "scrollTo", {
+            value: (arg1: unknown, arg2?: unknown) => {
+              if (typeof arg1 === "object" && arg1 !== null && "top" in arg1) {
+                const top = Reflect.get(arg1, "top");
+                if (typeof top === "number") {
+                  currentScrollY = Math.max(0, top);
+                }
+              } else if (typeof arg2 === "number") {
+                currentScrollY = Math.max(0, arg2);
+              }
+            },
+            configurable: true,
+          });
+          Object.defineProperty(window, "ReactNativeWebView", {
+            value: {
+              postMessage: (raw: string) => {
+                const parsed = JSON.parse(raw);
+                if (typeof parsed === "object" && parsed !== null) {
+                  messages.push(parsed);
+                }
+              },
+            },
+            configurable: true,
+          });
+        },
+      });
+      const domBlocks = dom.window.document.querySelectorAll(
+        "[data-reader-block-id]",
+      );
+      domBlocks.forEach((el, idx) => {
+        const top = idx === 0 ? 40 : 160;
+        const height = 120;
+        Object.defineProperty(el, "getBoundingClientRect", {
+          value: () => ({
+            top: top - currentScrollY,
+            bottom: top + height - currentScrollY,
+            left: 0,
+            right: 340,
+            width: 340,
+            height,
+            x: 0,
+            y: top - currentScrollY,
+            toJSON: () => ({}),
+          }),
+          configurable: true,
+        });
+      });
+
+      dom.window.dispatchEvent(new dom.window.Event("load"));
+      const readyMsg = messages.find((m) => m.type === "ready");
+      expect(readyMsg).toBeDefined();
+      expect(readyMsg?.scrollable).toBe(true);
+      expect(readyMsg?.progress).toBe(0.999998);
+      dom.window.close();
+    }
+
+    const manyParagraphs = Array.from(
+      { length: 120 },
+      (_, idx) => `Paragraph ${String(idx + 1)} short note.`,
+    );
+    const trailingFigs = Array.from(
+      { length: 11 },
+      (_, idx) =>
+        `![](almetia-media:99999999-9999-4999-8999-${String(idx + 1).padStart(12, "0")})`,
+    );
+    const longTrailingProjection = projectMarkdownToReaderText(
+      [...manyParagraphs, ...trailingFigs].join("\n\n"),
+    );
+    const mediaMap = new Map<string, string>();
+    for (const slot of longTrailingProjection.media) {
+      mediaMap.set(slot.mediaId, validUri);
+    }
+    const longBuilt = buildReaderWebViewHtml({
+      documentKey: "doc-android-120-para-trailing-figs",
+      plainText: longTrailingProjection.plainText,
+      blocks: longTrailingProjection.blocks,
+      mediaSlots: longTrailingProjection.media,
+      media: longTrailingProjection.media.map((slot) => ({
+        id: slot.id,
+        mediaId: slot.mediaId,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: "file:///cache/trailing.png",
+        width: 96,
+        height: 128,
+        state: "cached" as const,
+      })),
+      mediaDataUris: mediaMap,
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 375,
+      maxContentWidth: 680,
+    });
+
+    let scrollY120 = 0;
+    const msgs120: Record<string, unknown>[] = [];
+    const dom120 = new JSDOM(longBuilt.html, {
+      runScripts: "dangerously",
+      beforeParse(window) {
+        Object.defineProperty(window, "innerHeight", {
+          value: 667,
+          configurable: true,
+        });
+        Object.defineProperty(window, "scrollY", {
+          get: () => scrollY120,
+          configurable: true,
+        });
+        Object.defineProperty(window.HTMLElement.prototype, "scrollHeight", {
+          get: () => 8_000,
+          configurable: true,
+        });
+        Object.defineProperty(window, "ReactNativeWebView", {
+          value: {
+            postMessage: (raw: string) => {
+              const parsed = JSON.parse(raw);
+              if (typeof parsed === "object" && parsed !== null) {
+                msgs120.push(parsed);
+              }
+            },
+          },
+          configurable: true,
+        });
+      },
+    });
+    const domBlocks120 = dom120.window.document.querySelectorAll(
+      "[data-reader-block-id]",
+    );
+    domBlocks120.forEach((el, idx) => {
+      const top = 16 + idx * 44;
+      Object.defineProperty(el, "getBoundingClientRect", {
+        value: () => ({
+          top: top - scrollY120,
+          bottom: top + 36 - scrollY120,
+          left: 0,
+          right: 340,
+          width: 340,
+          height: 36,
+          x: 0,
+          y: top - scrollY120,
+          toJSON: () => ({}),
+        }),
+        configurable: true,
+      });
+    });
+
+    scrollY120 = 16 + 90 * 44 - 12;
+    dom120.window.dispatchEvent(new dom120.window.Event("scroll"));
+    const atBlock90 = msgs120
+      .filter((m) => m.type === "scroll_progress")
+      .at(-1);
+    expect(Number(atBlock90?.progress ?? 0)).toBeGreaterThan(0.7);
+    expect(Number(atBlock90?.progress ?? 1)).toBeLessThan(0.8);
+
+    scrollY120 = 16 + 120 * 44 + 500;
+    dom120.window.dispatchEvent(new dom120.window.Event("scroll"));
+    const pastFinalPara = msgs120
+      .filter((m) => m.type === "scroll_progress")
+      .at(-1);
+    expect(pastFinalPara?.progress).toBe(0.999998);
+    dom120.window.close();
+  });
 });

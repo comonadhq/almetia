@@ -1405,12 +1405,14 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   function captureTopVisibleOffsetAtAnchor(anchorY) {
     if (!prose) return lastAnchoredOffset;
     var blocks = prose.querySelectorAll("[data-reader-block-id]");
+    var lastEnd = null;
     for (var i = 0; i < blocks.length; i += 1) {
       var el = blocks[i];
+      var start = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
+      var end = parseInt(el.getAttribute("data-reader-block-end") || String(start), 10);
+      lastEnd = lastEnd === null ? end : Math.max(lastEnd, end);
       var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       if (!rect || rect.bottom > anchorY) {
-        var start = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
-        var end = parseInt(el.getAttribute("data-reader-block-end") || String(start), 10);
         if (rect && rect.height > 1 && rect.top < anchorY && end > start) {
           var localSpan = end - start;
           var firstTop = measureLocalOffsetClientTop(el, 0);
@@ -1437,7 +1439,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         return start;
       }
     }
-    return lastAnchoredOffset;
+    return lastEnd !== null ? lastEnd : lastAnchoredOffset;
   }
 
   function captureTopVisibleOffset() {
