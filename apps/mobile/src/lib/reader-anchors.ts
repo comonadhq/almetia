@@ -1081,8 +1081,8 @@ export function createDocumentBoundProgressController(options: {
     targetProgress: number,
     source: ProgressWriteSource,
   ): void => {
-    clearTimer();
     if (targetGen === generation && activeDocumentId === targetDocId) {
+      clearTimer();
       const started = reduceDualProgress(state, {
         kind: "write_started",
         target: targetProgress,

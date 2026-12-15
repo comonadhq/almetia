@@ -924,4 +924,68 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(controller.getState().savedProgress).toBe(0.3);
     expect(controller.getLastExplicitError()).toBe(false);
   });
+
+  test("[criterion:READ-2] draining a detached Document A write never cancels Document B's pending debounce timer", () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const commits: {
+        readonly documentId: string;
+        readonly progress: number;
+        readonly resolve: () => void;
+        readonly reject: () => void;
+      }[] = [];
+      let scheduled: (() => void) | null = null;
+      const runScheduled = (): void => {
+        const fn = scheduled;
+        scheduled = null;
+        fn?.();
+      };
+      const controller = createDocumentBoundProgressController({
+        delayMs: 400,
+        scheduleTimer: (cb) => {
+          scheduled = cb;
+          return () => {
+            if (scheduled === cb) {
+              scheduled = null;
+            }
+          };
+        },
+        onCommit: (commit) => {
+          commits.push({
+            documentId: commit.documentId,
+            progress: commit.progress,
+            resolve: commit.resolve,
+            reject: commit.reject,
+          });
+        },
+      });
+
+      controller.openDocument("doc-a", 0, true);
+      controller.handleUserScroll(0.6, "forward");
+      controller.flushPending();
+      controller.handleUserScroll(0.9, "forward");
+      controller.flushPending();
+
+      controller.openDocument("doc-b", 0.1, true);
+      controller.handleUserScroll(0.7, "forward");
+      expect(scheduled).not.toBeNull();
+
+      if (outcome === "resolve") {
+        commits[0]?.resolve();
+      } else {
+        commits[0]?.reject();
+      }
+      expect(commits).toHaveLength(2);
+      expect(commits[1]?.documentId).toBe("doc-a");
+      expect(commits[1]?.progress).toBe(0.9);
+      expect(scheduled).not.toBeNull();
+
+      runScheduled();
+      expect(commits).toHaveLength(3);
+      expect(commits[2]?.documentId).toBe("doc-b");
+      expect(commits[2]?.progress).toBe(0.7);
+      commits[2]?.resolve();
+      expect(controller.getState().pendingTarget).toBeNull();
+      expect(controller.getState().persistedProgress).toBe(0.7);
+    }
+  });
 });
