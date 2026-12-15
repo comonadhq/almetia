@@ -4061,4 +4061,106 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(pastFinalPara?.progress).toBe(0.999998);
     dom120.window.close();
   });
+
+  test("[criterion:READ-2] renders detached trailing media outside the prose block wrapper so fallback bookmarks reopen above trailing figures", () => {
+    setTestPlatformOs("ios");
+    const trailingFigs = Array.from(
+      { length: 11 },
+      (_, idx) =>
+        `![](almetia-media:88888888-8888-4888-8888-${String(idx + 1).padStart(12, "0")})`,
+    );
+    const projection = projectMarkdownToReaderText(
+      ["One short paragraph.", ...trailingFigs].join("\n\n"),
+    );
+    const block0 = projection.blocks[0];
+    if (block0 === undefined) {
+      throw new Error("Expected block 0");
+    }
+    const media = projection.media.map((slot) => ({
+      id: slot.id,
+      mediaId: slot.mediaId,
+      anchorOffset: slot.anchorOffset,
+      alt: slot.alt,
+      placement: slot.placement,
+      localPath: `file:///cache/${slot.mediaId}.png`,
+      width: 96,
+      height: 128,
+      state: "cached" as const,
+    }));
+
+    const scrollEvents: number[] = [];
+    const { container, unmount } = render(
+      <ReaderSurface
+        documentKey="doc-fallback-trailing-media:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        mediaSlots={projection.media}
+        media={media}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        initialProgressUnit="utf16"
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          scrollEvents.push(progress);
+        }}
+      />,
+    );
+
+    const blockEl = container.querySelector(
+      `[data-testid="reader-block-${block0.id}"]`,
+    );
+    const scrollEl = container.querySelector('[data-scrollview="true"]');
+    expect(blockEl).not.toBeNull();
+    expect(scrollEl?.querySelectorAll("img").length).toBe(11);
+    expect(blockEl?.querySelectorAll("img").length).toBe(0);
+
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 667 });
+      triggerMockScrollViewContentSize(375, 2153);
+      triggerMockViewLayout(`reader-block-${block0.id}`, { y: 16, height: 28 });
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 500,
+        contentHeight: 2153,
+        viewportHeight: 667,
+        width: 375,
+      });
+    });
+    expect(scrollEvents.at(-1)).toBe(0.999998);
+    unmount();
+
+    resetMobileTestHarness();
+    setTestPlatformOs("ios");
+    const reopen = render(
+      <ReaderSurface
+        documentKey="doc-fallback-trailing-media:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        mediaSlots={projection.media}
+        media={media}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0.999998}
+        initialProgressUnit="utf16"
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+      />,
+    );
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 667 });
+      triggerMockScrollViewContentSize(375, 2153);
+      triggerMockViewLayout(`reader-block-${block0.id}`, { y: 16, height: 28 });
+    });
+    expect(getRecordedScrollCalls().at(-1)?.y).toBe(16);
+    reopen.unmount();
+  });
 });

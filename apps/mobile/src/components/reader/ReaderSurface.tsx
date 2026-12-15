@@ -1,6 +1,7 @@
 import { type ReaderBlock, segmentReaderBlock } from "@almetia/schemas";
 import {
   type ComponentRef,
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -1332,54 +1333,56 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           const trailingDetached =
             detachedMediaByBlockIndex.get(blockIndex) ?? [];
           return (
-            <View
-              key={block.id}
-              testID={`reader-block-${block.id}`}
-              style={styles.fallbackBlock}
-              onLayout={(event) => {
-                fallbackBlockLayoutsRef.current.set(block.id, {
-                  y: event.nativeEvent.layout.y,
-                  height: event.nativeEvent.layout.height,
-                });
-                applyFallbackScrollPosition();
-              }}
-            >
-              {segments.map((segment, segIdx) => {
-                if (segment.kind === "media") {
-                  const mediaItem = mediaById.get(segment.slot.id);
-                  if (mediaItem === undefined) return null;
+            <Fragment key={block.id}>
+              <View
+                testID={`reader-block-${block.id}`}
+                style={styles.fallbackBlock}
+                onLayout={(event) => {
+                  fallbackBlockLayoutsRef.current.set(block.id, {
+                    y: event.nativeEvent.layout.y,
+                    height: event.nativeEvent.layout.height,
+                  });
+                  applyFallbackScrollPosition();
+                }}
+              >
+                {segments.map((segment, segIdx) => {
+                  if (segment.kind === "media") {
+                    const mediaItem = mediaById.get(segment.slot.id);
+                    if (mediaItem === undefined) return null;
+                    return (
+                      <FallbackMediaCard
+                        key={`${block.id}-m-${segIdx}`}
+                        item={mediaItem}
+                        containerWidth={contentWidth}
+                        palette={palette}
+                        onRetryMedia={onRetryMedia}
+                      />
+                    );
+                  }
                   return (
-                    <FallbackMediaCard
-                      key={`${block.id}-m-${segIdx}`}
-                      item={mediaItem}
-                      containerWidth={contentWidth}
-                      palette={palette}
-                      onRetryMedia={onRetryMedia}
-                    />
+                    <Text
+                      key={`${block.id}-t-${segIdx}`}
+                      selectable
+                      style={{
+                        color:
+                          block.kind === "blockquote"
+                            ? palette.textMuted
+                            : palette.text,
+                        fontSize:
+                          block.kind === "heading"
+                            ? Math.round(preferences.fontSize * 1.25)
+                            : preferences.fontSize,
+                        fontWeight: block.kind === "heading" ? "700" : "400",
+                        lineHeight,
+                        fontFamily:
+                          block.kind === "code" ? "Menlo" : fontFamily,
+                      }}
+                    >
+                      {segment.text}
+                    </Text>
                   );
-                }
-                return (
-                  <Text
-                    key={`${block.id}-t-${segIdx}`}
-                    selectable
-                    style={{
-                      color:
-                        block.kind === "blockquote"
-                          ? palette.textMuted
-                          : palette.text,
-                      fontSize:
-                        block.kind === "heading"
-                          ? Math.round(preferences.fontSize * 1.25)
-                          : preferences.fontSize,
-                      fontWeight: block.kind === "heading" ? "700" : "400",
-                      lineHeight,
-                      fontFamily: block.kind === "code" ? "Menlo" : fontFamily,
-                    }}
-                  >
-                    {segment.text}
-                  </Text>
-                );
-              })}
+                })}
+              </View>
               {trailingDetached.map((item) => (
                 <FallbackMediaCard
                   key={item.id}
@@ -1389,7 +1392,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                   onRetryMedia={onRetryMedia}
                 />
               ))}
-            </View>
+            </Fragment>
           );
         })
       ) : (
