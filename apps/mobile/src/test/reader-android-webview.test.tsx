@@ -1079,4 +1079,157 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       { requestId: 4, progress: 0.77, scrollable: true },
     ]);
   });
+
+  test("[criterion:READ-5] scrolls tall fenced code blocks to the exact DOM Range line rect instead of character-ratio estimation", () => {
+    const fenceLines = Array.from({ length: 90 }, () => "x").join("\n");
+    const needleLine = `needle ${"a".repeat(1700)}`;
+    const trailing = Array.from(
+      { length: 50 },
+      (_, i) => `Short trailing paragraph ${String(i)}.`,
+    ).join("\n\n");
+    const markdown = `\`\`\`\n${fenceLines}\n${needleLine}\n\`\`\`\n\n${trailing}`;
+    const projection = projectMarkdownToReaderText(markdown);
+    const needleOffset = projection.plainText.indexOf("needle");
+    expect(needleOffset).toBeGreaterThan(100);
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-tall-fence",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [
+        {
+          startOffset: needleOffset,
+          endOffset: needleOffset + "needle".length,
+          active: true,
+        },
+      ],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 335,
+      maxContentWidth: 680,
+    });
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      url: "about:blank",
+    });
+    const posted: string[] = [];
+    Object.defineProperty(dom.window, "ReactNativeWebView", {
+      value: {
+        postMessage(payload: string) {
+          posted.push(payload);
+        },
+      },
+      configurable: true,
+    });
+    let currentScrollY = 0;
+    Object.defineProperty(dom.window, "scrollY", {
+      get: () => currentScrollY,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "innerHeight", {
+      value: 667,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window.document.documentElement, "scrollHeight", {
+      value: 5200,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "scrollTo", {
+      value(options?: ScrollToOptions | number, y?: number) {
+        if (typeof options === "object" && options !== null) {
+          currentScrollY = Math.max(0, Math.min(4533, options.top ?? 0));
+        } else if (typeof y === "number") {
+          currentScrollY = Math.max(0, Math.min(4533, y));
+        }
+      },
+      configurable: true,
+    });
+
+    const codeBlockEl = dom.window.document.querySelector(
+      '[data-reader-block-kind="code"]',
+    );
+    expect(codeBlockEl).not.toBeNull();
+    if (codeBlockEl !== null) {
+      Object.defineProperty(codeBlockEl, "getBoundingClientRect", {
+        value: () => ({
+          top: 20 - currentScrollY,
+          bottom: 2420 - currentScrollY,
+          left: 0,
+          right: 335,
+          width: 335,
+          height: 2400,
+          x: 0,
+          y: 20 - currentScrollY,
+          toJSON: () => ({}),
+        }),
+        configurable: true,
+      });
+    }
+
+    const lineHeightPx = 22;
+    const computeRangeTop = (range: Range): number => {
+      if (codeBlockEl === null || !codeBlockEl.contains(range.startContainer)) {
+        return 20 - currentScrollY;
+      }
+      const prefixRange = dom.window.document.createRange();
+      prefixRange.setStart(codeBlockEl, 0);
+      prefixRange.setEnd(range.startContainer, range.startOffset);
+      const beforeText = prefixRange.toString();
+      const lineIndex = beforeText.split("\n").length - 1;
+      return 20 + lineIndex * lineHeightPx - currentScrollY;
+    };
+
+    const origCreateRange = dom.window.document.createRange.bind(
+      dom.window.document,
+    );
+    Object.defineProperty(dom.window.document, "createRange", {
+      value: () => {
+        const r = origCreateRange();
+        const makeRect = () => {
+          const top = computeRangeTop(r);
+          return {
+            top,
+            bottom: top + lineHeightPx,
+            left: 0,
+            right: 335,
+            width: 335,
+            height: lineHeightPx,
+            x: 0,
+            y: top,
+            toJSON: () => ({}),
+          };
+        };
+        Object.defineProperty(r, "getBoundingClientRect", {
+          value: makeRect,
+          configurable: true,
+        });
+        Object.defineProperty(r, "getClientRects", {
+          value: () => [makeRect()],
+          configurable: true,
+        });
+        return r;
+      },
+      configurable: true,
+    });
+
+    const rawReaderApi: unknown = Reflect.get(dom.window, "__almetiaReader");
+    const readerApi = toRecord(rawReaderApi);
+    const jumpToFn = readerApi?.jumpTo;
+    expect(typeof jumpToFn).toBe("function");
+    if (typeof jumpToFn === "function") {
+      jumpToFn({ offset: needleOffset, requestId: 1 });
+    }
+
+    const expectedNeedleDocTop = 20 + 90 * lineHeightPx;
+    const visibleNeedleTop = expectedNeedleDocTop - currentScrollY;
+    expect(visibleNeedleTop).toBeGreaterThanOrEqual(0);
+    expect(visibleNeedleTop).toBeLessThanOrEqual(60);
+    dom.window.close();
+  });
 });

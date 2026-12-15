@@ -1070,18 +1070,125 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     return { startOffset: start, endOffset: end, exact: exact };
   }
 
+  var TOP_ANCHOR_PX = 12;
+
+  function resolveDomPositionForLocalOffset(blockEl, targetLocal) {
+    var clamped = Math.max(0, targetLocal);
+    var total = 0;
+    var lastText = null;
+    function walk(node) {
+      if (node.nodeType === 1) {
+        if (node.getAttribute("data-reader-non-text") === "true") {
+          return null;
+        }
+        var atomicLen = readAtomicLength(node);
+        if (atomicLen !== null) {
+          if (clamped <= total + atomicLen) {
+            return { kind: "element", el: node };
+          }
+          total += atomicLen;
+          return null;
+        }
+        var children = node.childNodes;
+        for (var i = 0; i < children.length; i += 1) {
+          var found = walk(children[i]);
+          if (found !== null) return found;
+        }
+        return null;
+      }
+      if (node.nodeType === 3) {
+        var len = node.textContent ? node.textContent.length : 0;
+        lastText = node;
+        if (clamped <= total + len) {
+          return { kind: "text", node: node, offset: Math.max(0, Math.min(len, clamped - total)) };
+        }
+        total += len;
+        return null;
+      }
+      return null;
+    }
+    var resolved = walk(blockEl);
+    if (resolved !== null) return resolved;
+    if (lastText !== null) {
+      var tailLen = lastText.textContent ? lastText.textContent.length : 0;
+      return { kind: "text", node: lastText, offset: tailLen };
+    }
+    return null;
+  }
+
+  function measureLocalOffsetClientTop(blockEl, localOffset) {
+    var pos = resolveDomPositionForLocalOffset(blockEl, localOffset);
+    if (!pos) return null;
+    if (pos.kind === "text" && document.createRange) {
+      try {
+        var textLen = pos.node.textContent ? pos.node.textContent.length : 0;
+        var range = document.createRange();
+        if (textLen > 0) {
+          var s = pos.offset < textLen ? pos.offset : Math.max(0, textLen - 1);
+          var e = Math.min(textLen, s + 1);
+          range.setStart(pos.node, s);
+          range.setEnd(pos.node, e);
+        } else {
+          range.setStart(pos.node, 0);
+          range.setEnd(pos.node, 0);
+        }
+        var rects = range.getClientRects ? range.getClientRects() : null;
+        if (rects && rects.length > 0) {
+          for (var i = 0; i < rects.length; i += 1) {
+            var candidate = rects[i];
+            if (candidate && (candidate.height > 0 || candidate.width > 0)) {
+              return candidate.top;
+            }
+          }
+        }
+        var bound = range.getBoundingClientRect ? range.getBoundingClientRect() : null;
+        if (bound && (bound.height > 0 || bound.width > 0)) {
+          return bound.top;
+        }
+      } catch (err) {
+        return null;
+      }
+    }
+    if (pos.kind === "element" && pos.el.getBoundingClientRect) {
+      var elRect = pos.el.getBoundingClientRect();
+      if (elRect && (elRect.height > 0 || elRect.width > 0)) {
+        return elRect.top;
+      }
+    }
+    return null;
+  }
+
   function captureTopVisibleOffset() {
     if (!prose) return lastAnchoredOffset;
     var blocks = prose.querySelectorAll("[data-reader-block-id]");
     for (var i = 0; i < blocks.length; i += 1) {
       var el = blocks[i];
       var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-      if (!rect || rect.bottom > 4) {
+      if (!rect || rect.bottom > TOP_ANCHOR_PX) {
         var start = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
         var end = parseInt(el.getAttribute("data-reader-block-end") || String(start), 10);
-        if (rect && rect.height > 1 && rect.top < 0 && end > start) {
-          var frac = Math.max(0, Math.min(1, -rect.top / rect.height));
-          return start + Math.floor(frac * (end - start));
+        if (rect && rect.height > 1 && rect.top < TOP_ANCHOR_PX && end > start) {
+          var localSpan = end - start;
+          var firstTop = measureLocalOffsetClientTop(el, 0);
+          var lastTop = measureLocalOffsetClientTop(el, localSpan);
+          if (firstTop !== null && lastTop !== null && lastTop > firstTop) {
+            if (firstTop >= TOP_ANCHOR_PX - 1) return start;
+            if (lastTop < TOP_ANCHOR_PX - 1) return end;
+            var lo = 0;
+            var hi = localSpan;
+            while (lo < hi) {
+              var mid = Math.floor((lo + hi) / 2);
+              var midTop = measureLocalOffsetClientTop(el, mid);
+              if (midTop === null || midTop < TOP_ANCHOR_PX - 1) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+            return start + lo;
+          }
+          var frac = Math.max(0, Math.min(1, (TOP_ANCHOR_PX - rect.top) / rect.height));
+          return start + Math.floor(frac * localSpan);
         }
         return start;
       }
@@ -1115,12 +1222,19 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       };
     }
     if (!chosen) return;
-    var rect = chosen.el.getBoundingClientRect ? chosen.el.getBoundingClientRect() : { top: 0, height: 0 };
-    var span = Math.max(1, chosen.end - chosen.start);
-    var ratio = Math.max(0, Math.min(1, (targetOffset - chosen.start) / span));
-    var docTop = (window.scrollY || 0) + rect.top + ratio * Math.max(0, rect.height - 24);
+    var localTarget = Math.max(0, Math.min(Math.max(0, chosen.end - chosen.start), targetOffset - chosen.start));
+    var exactTop = measureLocalOffsetClientTop(chosen.el, localTarget);
+    var docTop;
+    if (exactTop !== null) {
+      docTop = (window.scrollY || 0) + exactTop;
+    } else {
+      var rect = chosen.el.getBoundingClientRect ? chosen.el.getBoundingClientRect() : { top: 0, height: 0 };
+      var span = Math.max(1, chosen.end - chosen.start);
+      var ratio = Math.max(0, Math.min(1, (targetOffset - chosen.start) / span));
+      docTop = (window.scrollY || 0) + rect.top + ratio * Math.max(0, rect.height - 24);
+    }
     var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-    var targetTop = Math.max(0, Math.min(maxScroll, docTop - 12));
+    var targetTop = Math.max(0, Math.min(maxScroll, docTop - TOP_ANCHOR_PX));
     window.scrollTo({ top: targetTop, behavior: "auto" });
     lastScrollY = window.scrollY || 0;
   }
