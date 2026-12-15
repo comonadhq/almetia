@@ -2480,3 +2480,330 @@ test("[criterion:SEARCH-1] [criterion:SEARCH-5] Expo SQLite driver supports onli
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("[criterion:SEARCH-6] already-mounted MobileDocumentReaderScreen mints fresh monotonic scrollRequest IDs when route Highlight changes while staying stable across unrelated renders", () => {
+  const script = `
+import React from "react";
+import { mock } from "bun:test";
+import { openAutoSqlite, createLocalSpaceStore } from "@almetia/sqlite-sync";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+
+const SPACE_ID = "10000000-0000-4000-8000-000000000031";
+const USER_ID = "user-r29-scroll";
+const DOC_ID = "20000000-0000-4000-8000-000000000031";
+const SNAP_ID = "30000000-0000-4000-8000-000000000031";
+const HL_1 = "40000000-0000-4000-8000-000000000031";
+const HL_2 = "40000000-0000-4000-8000-000000000032";
+
+const markdown = "Opening paragraph with First target quote here.\\n\\nMiddle filler text to separate passages cleanly.\\n\\nClosing paragraph with Second target quote here.";
+const projected = projectMarkdownToReaderText(markdown).plainText;
+const exact1 = "First target quote";
+const exact2 = "Second target quote";
+const start1 = projected.indexOf(exact1);
+const start2 = projected.indexOf(exact2);
+
+let activeStore = null;
+let activeRouteParams = {};
+const captured = [];
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+}));
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children,
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => activeRouteParams,
+  useRouter: () => ({ push: () => {}, replace: () => {}, back: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { user: { id: USER_ID }, access_token: "token" },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => activeStore }));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: {}, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props) => {
+    captured.push({
+      scrollRequest: props.scrollRequest,
+      initialProgress: props.initialProgress,
+    });
+    return null;
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFileIfExists: async () => {},
+    purgeAllMedia: async () => {},
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true, result: { failedCount: 0 } }),
+}));
+
+const { act, fireEvent, render, screen } = await import("./src/test/native");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+const driver = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(driver);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 1,
+  hasMore: false,
+  documents: [{
+    id: DOC_ID,
+    spaceId: SPACE_ID,
+    title: "Atlas",
+    author: null,
+    canonicalUrl: null,
+    kind: "book",
+    readingStatus: "later",
+    brainStatus: "none",
+    readingProgress: 0.75,
+    fetchStatus: "ready",
+    sourceType: "web",
+    wordCount: 24,
+    readingTimeMinutes: 1,
+    syncSeq: 1,
+    syncXid: 1,
+    updatedAt: "2026-12-15T10:00:00.000Z",
+    deletedAt: null,
+  }],
+  snapshots: [{
+    id: SNAP_ID,
+    spaceId: SPACE_ID,
+    documentId: DOC_ID,
+    markdownContent: markdown,
+    contentHash: "hash-r29-scroll",
+    extractedWith: "test",
+    capturedAt: "2026-12-15T10:00:00.000Z",
+    syncSeq: 1,
+    syncXid: 1,
+    deletedAt: null,
+  }],
+  highlights: [
+    {
+      id: HL_1,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      text: exact1,
+      note: null,
+      color: "amber",
+      locationStart: "offset:" + start1,
+      contentHash: "hash-hl-1",
+      anchor: {
+        snapshotId: SNAP_ID,
+        exact: exact1,
+        prefix: "Opening paragraph with ",
+        suffix: " here.",
+        startOffset: start1,
+        endOffset: start1 + exact1.length,
+      },
+      syncSeq: 1,
+      syncXid: 1,
+      updatedAt: "2026-12-15T10:00:00.000Z",
+      deletedAt: null,
+    },
+    {
+      id: HL_2,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      text: exact2,
+      note: null,
+      color: "amber",
+      locationStart: "offset:" + start2,
+      contentHash: "hash-hl-2",
+      anchor: {
+        snapshotId: SNAP_ID,
+        exact: exact2,
+        prefix: "Closing paragraph with ",
+        suffix: " here.",
+        startOffset: start2,
+        endOffset: start2 + exact2.length,
+      },
+      syncSeq: 1,
+      syncXid: 1,
+      updatedAt: "2026-12-15T10:00:00.000Z",
+      deletedAt: null,
+    },
+  ],
+  recallCards: [],
+  notes: [],
+  projects: [],
+  projectItems: [],
+  captureEvents: [],
+  learningEnrolments: [],
+  reviewEvents: [],
+});
+activeStore = store;
+
+const paramsHl1 = {
+  id: DOC_ID,
+  highlightId: HL_1,
+  snapshotId: SNAP_ID,
+  startOffset: String(start1),
+  endOffset: String(start1 + exact1.length),
+};
+const paramsHl2 = {
+  id: DOC_ID,
+  highlightId: HL_2,
+  snapshotId: SNAP_ID,
+  startOffset: String(start2),
+  endOffset: String(start2 + exact2.length),
+};
+const paramsPlain = { id: DOC_ID };
+
+const lastCaptured = () => captured[captured.length - 1] ?? null;
+
+activeRouteParams = paramsHl1;
+const rendered = render(React.createElement(MobileDocumentReaderScreen));
+await act(async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+});
+const afterInitial = lastCaptured();
+
+await act(async () => {
+  rendered.rerender(React.createElement(MobileDocumentReaderScreen));
+});
+const afterUnrelatedRerender = lastCaptured();
+
+await act(async () => {
+  fireEvent.click(screen.getByLabelText("Document Highlights"));
+});
+await act(async () => {
+  fireEvent.click(screen.getByText(exact2));
+});
+const afterManualJump = lastCaptured();
+
+await act(async () => {
+  rendered.rerender(React.createElement(MobileDocumentReaderScreen));
+});
+const afterManualRerender = lastCaptured();
+
+activeRouteParams = paramsHl2;
+await act(async () => {
+  rendered.rerender(React.createElement(MobileDocumentReaderScreen));
+});
+const afterRouteHl2 = lastCaptured();
+
+activeRouteParams = paramsHl1;
+await act(async () => {
+  rendered.rerender(React.createElement(MobileDocumentReaderScreen));
+});
+const afterRouteBackToHl1 = lastCaptured();
+
+activeRouteParams = paramsPlain;
+await act(async () => {
+  rendered.rerender(React.createElement(MobileDocumentReaderScreen));
+});
+const afterRouteCleared = lastCaptured();
+
+activeRouteParams = paramsHl2;
+await act(async () => {
+  rendered.rerender(React.createElement(MobileDocumentReaderScreen));
+});
+const afterRouteHl2Again = lastCaptured();
+
+rendered.unmount();
+store.close();
+
+console.log(JSON.stringify({
+  start1,
+  start2,
+  afterInitial,
+  afterUnrelatedRerender,
+  afterManualJump,
+  afterManualRerender,
+  afterRouteHl2,
+  afterRouteBackToHl1,
+  afterRouteCleared,
+  afterRouteHl2Again,
+}));
+`;
+
+  const proc = spawnSync(process.execPath, ["-e", script], {
+    cwd: path.resolve(import.meta.dir, "../.."),
+    encoding: "utf8",
+  });
+  if (proc.status !== 0) {
+    throw new Error(proc.stderr);
+  }
+  const captureSchema = z
+    .object({
+      scrollRequest: z
+        .object({ offset: z.number(), requestId: z.number() })
+        .nullable(),
+      initialProgress: z.number(),
+    })
+    .nullable();
+  const parsed = z
+    .object({
+      start1: z.number(),
+      start2: z.number(),
+      afterInitial: captureSchema,
+      afterUnrelatedRerender: captureSchema,
+      afterManualJump: captureSchema,
+      afterManualRerender: captureSchema,
+      afterRouteHl2: captureSchema,
+      afterRouteBackToHl1: captureSchema,
+      afterRouteCleared: captureSchema,
+      afterRouteHl2Again: captureSchema,
+    })
+    .parse(JSON.parse(proc.stdout.trim()));
+
+  expect(parsed.afterInitial).toEqual({
+    scrollRequest: { offset: parsed.start1, requestId: 1 },
+    initialProgress: 0,
+  });
+  expect(parsed.afterUnrelatedRerender?.scrollRequest).toEqual({
+    offset: parsed.start1,
+    requestId: 1,
+  });
+  expect(parsed.afterManualJump?.scrollRequest).toEqual({
+    offset: parsed.start2,
+    requestId: 2,
+  });
+  expect(parsed.afterManualRerender?.scrollRequest).toEqual({
+    offset: parsed.start2,
+    requestId: 2,
+  });
+  expect(parsed.afterRouteHl2?.scrollRequest).toEqual({
+    offset: parsed.start2,
+    requestId: 3,
+  });
+  expect(parsed.afterRouteBackToHl1?.scrollRequest).toEqual({
+    offset: parsed.start1,
+    requestId: 4,
+  });
+  expect(parsed.afterRouteCleared?.scrollRequest).toBeNull();
+  expect(parsed.afterRouteHl2Again?.scrollRequest).toEqual({
+    offset: parsed.start2,
+    requestId: 5,
+  });
+});

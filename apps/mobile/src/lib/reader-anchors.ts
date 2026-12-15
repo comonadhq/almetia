@@ -370,6 +370,176 @@ export function createScrollJumpRequest(
   };
 }
 
+export interface ReaderScrollState {
+  readonly documentKey: string;
+  readonly lastRequestId: number;
+  readonly routeKey: string | null;
+  readonly routeRequest: ScrollJumpRequest | null;
+  readonly manualRequest: ScrollJumpRequest | null;
+  readonly activeSource: "route" | "manual" | null;
+}
+
+export function createInitialReaderScrollState(): ReaderScrollState {
+  return {
+    documentKey: "",
+    lastRequestId: 0,
+    routeKey: null,
+    routeRequest: null,
+    manualRequest: null,
+    activeSource: null,
+  };
+}
+
+export function buildReaderRouteScrollKey(params: {
+  readonly documentKey: string;
+  readonly target: ReaderHighlightRouteTarget | null;
+  readonly jumpOffset: number | null;
+}): string | null {
+  if (
+    params.documentKey.length === 0 ||
+    params.target === null ||
+    params.jumpOffset === null
+  ) {
+    return null;
+  }
+  const normalizedOffset = Math.max(0, Math.floor(params.jumpOffset));
+  return [
+    params.target.highlightId ?? "",
+    params.target.snapshotId ?? "",
+    params.target.startOffset !== null ? String(params.target.startOffset) : "",
+    params.target.endOffset !== null ? String(params.target.endOffset) : "",
+    String(normalizedOffset),
+  ].join("|");
+}
+
+export function reconcileReaderScrollState(
+  state: ReaderScrollState,
+  input: {
+    readonly documentKey: string;
+    readonly routeKey: string | null;
+    readonly routeJumpOffset: number | null;
+  },
+): ReaderScrollState {
+  const base: ReaderScrollState =
+    input.documentKey !== state.documentKey
+      ? {
+          documentKey: input.documentKey,
+          lastRequestId: state.lastRequestId,
+          routeKey: null,
+          routeRequest: null,
+          manualRequest: null,
+          activeSource: null,
+        }
+      : state;
+
+  const effectiveRouteKey =
+    input.documentKey.length > 0 && input.routeJumpOffset !== null
+      ? input.routeKey
+      : null;
+
+  if (effectiveRouteKey === base.routeKey) {
+    return base;
+  }
+
+  if (effectiveRouteKey === null || input.routeJumpOffset === null) {
+    return {
+      ...base,
+      routeKey: null,
+      routeRequest: null,
+      activeSource: base.activeSource === "route" ? null : base.activeSource,
+    };
+  }
+
+  const nextRouteRequest = createScrollJumpRequest(
+    base.lastRequestId > 0
+      ? { offset: 0, requestId: base.lastRequestId }
+      : null,
+    input.routeJumpOffset,
+  );
+  return {
+    documentKey: input.documentKey,
+    lastRequestId: nextRouteRequest.requestId,
+    routeKey: effectiveRouteKey,
+    routeRequest: nextRouteRequest,
+    manualRequest: null,
+    activeSource: "route",
+  };
+}
+
+export function applyManualReaderScrollJump(
+  state: ReaderScrollState,
+  input: {
+    readonly documentKey: string;
+    readonly offset: number;
+  },
+): ReaderScrollState {
+  if (input.documentKey.length === 0) {
+    return state;
+  }
+  const base: ReaderScrollState =
+    input.documentKey !== state.documentKey
+      ? {
+          documentKey: input.documentKey,
+          lastRequestId: state.lastRequestId,
+          routeKey: null,
+          routeRequest: null,
+          manualRequest: null,
+          activeSource: null,
+        }
+      : state;
+  const nextManualRequest = createScrollJumpRequest(
+    base.lastRequestId > 0
+      ? { offset: 0, requestId: base.lastRequestId }
+      : null,
+    input.offset,
+  );
+  return {
+    ...base,
+    lastRequestId: nextManualRequest.requestId,
+    manualRequest: nextManualRequest,
+    activeSource: "manual",
+  };
+}
+
+export function clearReaderScrollRequests(
+  state: ReaderScrollState,
+): ReaderScrollState {
+  if (
+    state.documentKey === "" &&
+    state.routeKey === null &&
+    state.routeRequest === null &&
+    state.manualRequest === null &&
+    state.activeSource === null
+  ) {
+    return state;
+  }
+  return {
+    documentKey: "",
+    lastRequestId: state.lastRequestId,
+    routeKey: null,
+    routeRequest: null,
+    manualRequest: null,
+    activeSource: null,
+  };
+}
+
+export function getActiveReaderScrollRequest(
+  state: ReaderScrollState,
+): ScrollJumpRequest | null {
+  switch (state.activeSource) {
+    case "manual":
+      return state.manualRequest;
+    case "route":
+      return state.routeRequest;
+    case null:
+      return null;
+    default: {
+      const unhandled: never = state.activeSource;
+      return unhandled;
+    }
+  }
+}
+
 export interface ReadingProgressDebouncer {
   readonly schedule: (progress: number) => void;
   readonly scheduleIfChanged: (

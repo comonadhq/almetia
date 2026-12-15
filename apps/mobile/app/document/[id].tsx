@@ -55,16 +55,21 @@ import {
   queueReadingProgress,
 } from "@/lib/mobile-sync";
 import {
+  applyManualReaderScrollJump,
+  buildReaderRouteScrollKey,
   clearReaderHighlightAnchor,
+  clearReaderScrollRequests,
+  createInitialReaderScrollState,
   createReadingProgressDebouncer,
-  createScrollJumpRequest,
+  getActiveReaderScrollRequest,
   parseReaderHighlightRouteParams,
+  type ReaderScrollState,
   type ReadingProgressDebouncer,
   readReaderHighlightAnchor,
+  reconcileReaderScrollState,
   resolveFallbackRouteHighlightAnchor,
   resolveFocusedPinDocumentId,
   resolveInitialReaderJumpOffset,
-  type ScrollJumpRequest,
 } from "@/lib/reader-anchors";
 import {
   confirmPendingSpaceSwitchChanges,
@@ -128,10 +133,9 @@ export default function MobileDocumentReaderScreen() {
   const [showHighlights, setShowHighlights] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [scrollRequest, setScrollRequest] = useState<{
-    readonly documentKey: string;
-    readonly request: ScrollJumpRequest;
-  } | null>(null);
+  const [scrollState, setScrollState] = useState<ReaderScrollState>(
+    createInitialReaderScrollState,
+  );
   const [selection, setSelection] = useState<NativeSelectionPayload | null>(
     null,
   );
@@ -227,7 +231,7 @@ export default function MobileDocumentReaderScreen() {
       initializedProgressDocRef.current = null;
       lastQueuedProgressRef.current = -1;
       setInitialProgress(0);
-      setScrollRequest(null);
+      setScrollState(clearReaderScrollRequests);
       setSelection(null);
       setStatusNotice(null);
     }
@@ -802,34 +806,45 @@ export default function MobileDocumentReaderScreen() {
       view.snapshot?.id,
     ],
   );
-  const routeScrollRequest = useMemo<ScrollJumpRequest | null>(
+  const routeScrollKey = useMemo(
     () =>
-      routeJumpOffset !== null && readerDocumentKey.length > 0
-        ? { offset: routeJumpOffset, requestId: 1 }
-        : null,
-    [readerDocumentKey, routeJumpOffset],
+      buildReaderRouteScrollKey({
+        documentKey: readerDocumentKey,
+        target: effectiveRouteHighlightTarget,
+        jumpOffset: routeJumpOffset,
+      }),
+    [effectiveRouteHighlightTarget, readerDocumentKey, routeJumpOffset],
   );
-  const activeScrollRequest =
-    scrollRequest !== null && scrollRequest.documentKey === readerDocumentKey
-      ? scrollRequest.request
-      : routeScrollRequest;
+  const reconciledScrollState = reconcileReaderScrollState(scrollState, {
+    documentKey: readerDocumentKey,
+    routeKey: routeScrollKey,
+    routeJumpOffset,
+  });
+  if (reconciledScrollState !== scrollState) {
+    setScrollState(reconciledScrollState);
+  }
+  const routeScrollRequest = reconciledScrollState.routeRequest;
+  const activeScrollRequest = getActiveReaderScrollRequest(
+    reconciledScrollState,
+  );
   const effectiveInitialProgress =
     routeScrollRequest !== null ? 0 : initialProgress;
 
   const jumpToOffset = useCallback(
     (offset: number) => {
       if (readerDocumentKey.length === 0) return;
-      setScrollRequest((prev) => ({
-        documentKey: readerDocumentKey,
-        request: createScrollJumpRequest(
-          prev !== null && prev.documentKey === readerDocumentKey
-            ? prev.request
-            : routeScrollRequest,
-          offset,
+      setScrollState((prev) =>
+        applyManualReaderScrollJump(
+          reconcileReaderScrollState(prev, {
+            documentKey: readerDocumentKey,
+            routeKey: routeScrollKey,
+            routeJumpOffset,
+          }),
+          { documentKey: readerDocumentKey, offset },
         ),
-      }));
+      );
     },
-    [readerDocumentKey, routeScrollRequest],
+    [readerDocumentKey, routeJumpOffset, routeScrollKey],
   );
 
   const handleStepMatch = useCallback(

@@ -4,13 +4,19 @@ import {
   resolveHighlightAnchor,
 } from "@almetia/schemas";
 import {
+  applyManualReaderScrollJump,
+  buildReaderRouteScrollKey,
   buildSelectionSpikeProbes,
+  clearReaderScrollRequests,
+  createInitialReaderScrollState,
   createReadingProgressDebouncer,
   createScrollJumpRequest,
   createSelectionSpikeDocument,
   evaluateSelectionSubstrates,
+  getActiveReaderScrollRequest,
   mapNativeSelection,
   mapWebViewDomSelection,
+  reconcileReaderScrollState,
   resolveFocusedPinDocumentId,
 } from "./reader-anchors";
 
@@ -279,5 +285,138 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(screenSource).toContain(
       "routeScrollRequest !== null ? 0 : initialProgress",
     );
+  });
+
+  test("[criterion:SEARCH-6] reconciles route and manual Reader scroll requests with strictly monotonic requestIds", () => {
+    const doc1 = "doc-1";
+    const doc2 = "doc-2";
+    const targetA = {
+      highlightId: "hl-a",
+      snapshotId: "snap-1",
+      startOffset: 10,
+      endOffset: 24,
+    };
+    const targetB = {
+      highlightId: "hl-b",
+      snapshotId: "snap-1",
+      startOffset: 10,
+      endOffset: 30,
+    };
+    const keyA = buildReaderRouteScrollKey({
+      documentKey: doc1,
+      target: targetA,
+      jumpOffset: 10,
+    });
+    const keyB = buildReaderRouteScrollKey({
+      documentKey: doc1,
+      target: targetB,
+      jumpOffset: 10,
+    });
+    expect(keyA).not.toBeNull();
+    expect(keyB).not.toBeNull();
+    expect(keyB).not.toBe(keyA);
+
+    const s0 = createInitialReaderScrollState();
+    const s1 = reconcileReaderScrollState(s0, {
+      documentKey: doc1,
+      routeKey: keyA,
+      routeJumpOffset: 10,
+    });
+    expect(getActiveReaderScrollRequest(s1)).toEqual({
+      offset: 10,
+      requestId: 1,
+    });
+
+    const s1Same = reconcileReaderScrollState(s1, {
+      documentKey: doc1,
+      routeKey: keyA,
+      routeJumpOffset: 10,
+    });
+    expect(s1Same).toBe(s1);
+
+    const s2 = reconcileReaderScrollState(s1, {
+      documentKey: doc1,
+      routeKey: keyB,
+      routeJumpOffset: 10,
+    });
+    expect(getActiveReaderScrollRequest(s2)).toEqual({
+      offset: 10,
+      requestId: 2,
+    });
+
+    const s3 = applyManualReaderScrollJump(s2, {
+      documentKey: doc1,
+      offset: 88,
+    });
+    expect(getActiveReaderScrollRequest(s3)).toEqual({
+      offset: 88,
+      requestId: 3,
+    });
+    expect(
+      reconcileReaderScrollState(s3, {
+        documentKey: doc1,
+        routeKey: keyB,
+        routeJumpOffset: 10,
+      }),
+    ).toBe(s3);
+
+    const s3RouteDeleted = reconcileReaderScrollState(s3, {
+      documentKey: doc1,
+      routeKey: null,
+      routeJumpOffset: null,
+    });
+    expect(getActiveReaderScrollRequest(s3RouteDeleted)).toEqual({
+      offset: 88,
+      requestId: 3,
+    });
+    expect(s3RouteDeleted.routeRequest).toBeNull();
+
+    const s4 = reconcileReaderScrollState(s3, {
+      documentKey: doc1,
+      routeKey: keyA,
+      routeJumpOffset: 10,
+    });
+    expect(getActiveReaderScrollRequest(s4)).toEqual({
+      offset: 10,
+      requestId: 4,
+    });
+
+    const s5Cleared = reconcileReaderScrollState(s4, {
+      documentKey: doc1,
+      routeKey: null,
+      routeJumpOffset: null,
+    });
+    expect(getActiveReaderScrollRequest(s5Cleared)).toBeNull();
+    expect(s5Cleared.lastRequestId).toBe(4);
+
+    const s6OtherDocPlain = reconcileReaderScrollState(s4, {
+      documentKey: doc2,
+      routeKey: null,
+      routeJumpOffset: null,
+    });
+    expect(getActiveReaderScrollRequest(s6OtherDocPlain)).toBeNull();
+
+    const s7OtherDocRoute = reconcileReaderScrollState(s6OtherDocPlain, {
+      documentKey: doc2,
+      routeKey: keyB,
+      routeJumpOffset: 42,
+    });
+    expect(getActiveReaderScrollRequest(s7OtherDocRoute)).toEqual({
+      offset: 42,
+      requestId: 5,
+    });
+
+    const s8SignedOut = clearReaderScrollRequests(s7OtherDocRoute);
+    expect(getActiveReaderScrollRequest(s8SignedOut)).toBeNull();
+    expect(s8SignedOut.lastRequestId).toBe(5);
+    const s9SignedBackIn = reconcileReaderScrollState(s8SignedOut, {
+      documentKey: doc1,
+      routeKey: keyA,
+      routeJumpOffset: 10,
+    });
+    expect(getActiveReaderScrollRequest(s9SignedBackIn)).toEqual({
+      offset: 10,
+      requestId: 6,
+    });
   });
 });
