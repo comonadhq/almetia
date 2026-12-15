@@ -43,8 +43,11 @@ const MEDIA_RETRY_UUID = "33333333-3333-4333-8333-333333333333";
 
 const VALID_PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
-  0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02,
-  0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+  0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+  0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44,
+  0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0x0f, 0x04, 0x00, 0x09, 0xfb, 0x03, 0xfd,
+  0xfb, 0x5e, 0x6b, 0x2b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
 ]);
 
 afterEach(() => {
@@ -346,7 +349,7 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
         },
       ],
       async () => validUri,
-      70,
+      Math.ceil((validUri.length * 3) / 4),
     );
     expect(bounded.size).toBe(1);
     expect(bounded.has("m-a")).toBe(true);
@@ -1658,7 +1661,7 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
         new Promise<string | null>((resolve) => {
           pendingResolvers.push(resolve);
         }),
-      70,
+      Math.ceil((validUri.length * 3) / 4),
     );
     await Promise.resolve();
     expect(pendingResolvers.length).toBeLessThanOrEqual(2);
@@ -1967,6 +1970,124 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       applyUpdateFn({ fontSize: 23, horizontalMargin: 32 });
     }
     expect(Math.abs(currentScrollY - yBeforeReflow)).toBeLessThan(50);
+    dom.window.close();
+  });
+
+  test("[criterion:READ-4] rejects corrupt PNG IDAT payloads and swaps corrupt zlib PNGs to a retry control", async () => {
+    const corruptFfPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+      0x0b, 0x49, 0x44, 0x41, 0x54, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0x9a, 0x7c, 0x76, 0xc2, 0x00, 0x00, 0x00, 0x00,
+      0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    expect(encodeBoundedMediaDataUri(corruptFfPng)).toBeNull();
+
+    const headerOnlyPng = VALID_PNG_BYTES.slice(0, 33);
+    expect(encodeBoundedMediaDataUri(headerOnlyPng)).toBeNull();
+
+    const corruptDeflatePng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+      0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x01, 0x02, 0x00, 0xfd, 0xff,
+      0x00, 0x00, 0x00, 0x01, 0xb2, 0x6e, 0x0b, 0x70, 0x00, 0x00, 0x00, 0x00,
+      0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    const corruptUri = `data:image/png;base64,${Buffer.from(corruptDeflatePng).toString("base64")}`;
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const projection = projectMarkdownToReaderText(
+      `![Corrupt](almetia-media:${MEDIA_BLOCK_UUID})\n\n![Intact](almetia-media:${MEDIA_RETRY_UUID})`,
+    );
+    const slotCorrupt = projection.media[0];
+    const slotIntact = projection.media[1];
+    expect(slotCorrupt).toBeDefined();
+    expect(slotIntact).toBeDefined();
+    if (slotCorrupt === undefined || slotIntact === undefined) return;
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-corrupt-png",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: slotCorrupt.id,
+          mediaId: MEDIA_BLOCK_UUID,
+          anchorOffset: slotCorrupt.anchorOffset,
+          alt: slotCorrupt.alt,
+          placement: slotCorrupt.placement,
+          localPath: "file:///cache/corrupt.png",
+          width: 1,
+          height: 1,
+          state: "cached",
+        },
+        {
+          id: slotIntact.id,
+          mediaId: MEDIA_RETRY_UUID,
+          anchorOffset: slotIntact.anchorOffset,
+          alt: slotIntact.alt,
+          placement: slotIntact.placement,
+          localPath: "file:///cache/intact.png",
+          width: 1,
+          height: 1,
+          state: "cached",
+        },
+      ],
+      mediaDataUris: new Map([
+        [MEDIA_BLOCK_UUID, corruptUri],
+        [MEDIA_RETRY_UUID, validUri],
+      ]),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      beforeParse(window) {
+        Object.defineProperty(window, "ReactNativeWebView", {
+          value: { postMessage: () => {} },
+          configurable: true,
+        });
+        Object.defineProperty(window, "DecompressionStream", {
+          value: globalThis.DecompressionStream,
+          configurable: true,
+        });
+        Object.defineProperty(window, "Response", {
+          value: globalThis.Response,
+          configurable: true,
+        });
+        Object.defineProperty(window, "Blob", {
+          value: globalThis.Blob,
+          configurable: true,
+        });
+      },
+    });
+    await waitFor(() => {
+      const retryCorrupt = dom.window.document.querySelector(
+        `[data-retry-media-id="${MEDIA_BLOCK_UUID}"]`,
+      );
+      expect(retryCorrupt).not.toBeNull();
+    });
+    expect(
+      dom.window.document.querySelector(
+        `[data-media-id="${MEDIA_RETRY_UUID}"] img`,
+      ),
+    ).not.toBeNull();
+    expect(
+      dom.window.document.querySelector(
+        `[data-retry-media-id="${MEDIA_RETRY_UUID}"]`,
+      ),
+    ).toBeNull();
     dom.window.close();
   });
 });

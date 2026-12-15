@@ -189,6 +189,183 @@ export function shouldAllowReaderWebViewNavigation(rawUrl: string): boolean {
   return normalized === "about:blank" || normalized === "about:srcdoc";
 }
 
+const PNG_CRC32_TABLE: readonly number[] = (() => {
+  const table: number[] = [];
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table.push(c >>> 0);
+  }
+  return table;
+})();
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  const b0 = bytes[offset] ?? 0;
+  const b1 = bytes[offset + 1] ?? 0;
+  const b2 = bytes[offset + 2] ?? 0;
+  const b3 = bytes[offset + 3] ?? 0;
+  return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  const b0 = bytes[offset] ?? 0;
+  const b1 = bytes[offset + 1] ?? 0;
+  const b2 = bytes[offset + 2] ?? 0;
+  const b3 = bytes[offset + 3] ?? 0;
+  return ((b3 << 24) | (b2 << 16) | (b1 << 8) | b0) >>> 0;
+}
+
+function computePngCrc32(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i += 1) {
+    const byte = bytes[i] ?? 0;
+    const entry = PNG_CRC32_TABLE[(crc ^ byte) & 0xff] ?? 0;
+    crc = entry ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function isValidPngColorAndBitDepth(
+  colorType: number,
+  bitDepth: number,
+): boolean {
+  switch (colorType) {
+    case 0:
+      return (
+        bitDepth === 1 ||
+        bitDepth === 2 ||
+        bitDepth === 4 ||
+        bitDepth === 8 ||
+        bitDepth === 16
+      );
+    case 2:
+    case 4:
+    case 6:
+      return bitDepth === 8 || bitDepth === 16;
+    case 3:
+      return (
+        bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8
+      );
+    default:
+      return false;
+  }
+}
+
+function isValidPngStructure(bytes: Uint8Array): boolean {
+  if (
+    bytes.byteLength < 57 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return false;
+  }
+  let offset = 8;
+  let sawIhdr = false;
+  let sawIend = false;
+  let totalIdatBytes = 0;
+  const idatPrefix: number[] = [];
+
+  while (offset + 12 <= bytes.byteLength) {
+    const length = readUint32BE(bytes, offset);
+    if (length > 0x7fffffff || offset + 12 + length > bytes.byteLength) {
+      return false;
+    }
+    const typeStart = offset + 4;
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    for (let i = 0; i < 4; i += 1) {
+      const ch = bytes[typeStart + i] ?? 0;
+      const isAlpha = (ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a);
+      if (!isAlpha) {
+        return false;
+      }
+    }
+    const storedCrc = readUint32BE(bytes, dataEnd);
+    const computedCrc = computePngCrc32(bytes, typeStart, dataEnd);
+    if (storedCrc !== computedCrc) {
+      return false;
+    }
+    const t0 = bytes[typeStart] ?? 0;
+    const t1 = bytes[typeStart + 1] ?? 0;
+    const t2 = bytes[typeStart + 2] ?? 0;
+    const t3 = bytes[typeStart + 3] ?? 0;
+    const isIhdr = t0 === 0x49 && t1 === 0x48 && t2 === 0x44 && t3 === 0x52;
+    const isIdat = t0 === 0x49 && t1 === 0x44 && t2 === 0x41 && t3 === 0x54;
+    const isIend = t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44;
+
+    if (!sawIhdr) {
+      if (!isIhdr || length !== 13) {
+        return false;
+      }
+      const width = readUint32BE(bytes, dataStart);
+      const height = readUint32BE(bytes, dataStart + 4);
+      const bitDepth = bytes[dataStart + 8] ?? 0;
+      const colorType = bytes[dataStart + 9] ?? 0;
+      const compression = bytes[dataStart + 10] ?? 0;
+      const filter = bytes[dataStart + 11] ?? 0;
+      const interlace = bytes[dataStart + 12] ?? 0;
+      if (
+        width === 0 ||
+        height === 0 ||
+        width > 0x7fffffff ||
+        height > 0x7fffffff ||
+        !isValidPngColorAndBitDepth(colorType, bitDepth) ||
+        compression !== 0 ||
+        filter !== 0 ||
+        (interlace !== 0 && interlace !== 1)
+      ) {
+        return false;
+      }
+      sawIhdr = true;
+    } else if (isIdat) {
+      totalIdatBytes += length;
+      for (let i = 0; i < length && idatPrefix.length < 8; i += 1) {
+        idatPrefix.push(bytes[dataStart + i] ?? 0);
+      }
+    } else if (isIend) {
+      if (length !== 0) {
+        return false;
+      }
+      sawIend = true;
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  if (!sawIhdr || !sawIend || totalIdatBytes < 6 || idatPrefix.length < 3) {
+    return false;
+  }
+  const cmf = idatPrefix[0] ?? 0;
+  const flg = idatPrefix[1] ?? 0;
+  if ((cmf & 0x0f) !== 8 || cmf >>> 4 > 7) {
+    return false;
+  }
+  if (((cmf << 8) | flg) % 31 !== 0) {
+    return false;
+  }
+  const deflateStart = (flg & 0x20) !== 0 ? 6 : 2;
+  if (totalIdatBytes < deflateStart + 5) {
+    return false;
+  }
+  const deflateHeader = idatPrefix[deflateStart];
+  if (deflateHeader === undefined || ((deflateHeader >>> 1) & 0x03) === 3) {
+    return false;
+  }
+  return true;
+}
+
 export function detectSafeWebViewImageMime(
   bytes: Uint8Array,
 ):
@@ -202,36 +379,35 @@ export function detectSafeWebViewImageMime(
     return null;
   }
   if (
-    bytes.byteLength >= 33 &&
     bytes[0] === 0x89 &&
     bytes[1] === 0x50 &&
     bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a &&
-    bytes[12] === 0x49 &&
-    bytes[13] === 0x48 &&
-    bytes[14] === 0x44 &&
-    bytes[15] === 0x52
+    bytes[3] === 0x47
   ) {
-    return "image/png";
+    return isValidPngStructure(bytes) ? "image/png" : null;
   }
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "image/jpeg";
+    for (let i = bytes.byteLength - 2; i >= 2; i -= 1) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) {
+        return "image/jpeg";
+      }
+    }
+    return null;
   }
   if (
+    bytes.byteLength >= 14 &&
     bytes[0] === 0x47 &&
     bytes[1] === 0x49 &&
     bytes[2] === 0x46 &&
     bytes[3] === 0x38 &&
     (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
+    bytes[5] === 0x61 &&
+    bytes[bytes.byteLength - 1] === 0x3b
   ) {
     return "image/gif";
   }
   if (
+    bytes.byteLength >= 20 &&
     bytes[0] === 0x52 &&
     bytes[1] === 0x49 &&
     bytes[2] === 0x46 &&
@@ -239,7 +415,8 @@ export function detectSafeWebViewImageMime(
     bytes[8] === 0x57 &&
     bytes[9] === 0x45 &&
     bytes[10] === 0x42 &&
-    bytes[11] === 0x50
+    bytes[11] === 0x50 &&
+    readUint32LE(bytes, 4) + 8 <= bytes.byteLength
   ) {
     return "image/webp";
   }
@@ -1437,11 +1614,132 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     slot.appendChild(btn);
   }
 
-  function watchMediaImages() {
-    if (!prose) return;
-    var imgs = prose.querySelectorAll("[data-reader-media-slot] img");
+  var B64_LOOKUP = (function() {
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var table = new Int16Array(128);
+    table.fill(-1);
+    for (var i = 0; i < chars.length; i += 1) {
+      table[chars.charCodeAt(i)] = i;
+    }
+    return table;
+  })();
+
+  function decodeBase64Bytes(b64) {
+    var clean = b64.replace(/\\s+/g, "");
+    if (clean.length === 0 || clean.length % 4 !== 0) return null;
+    var pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+    var out = new Uint8Array((clean.length / 4) * 3 - pad);
+    var outIdx = 0;
+    for (var i = 0; i < clean.length; i += 4) {
+      var c0 = clean.charCodeAt(i);
+      var c1 = clean.charCodeAt(i + 1);
+      var c2 = clean.charCodeAt(i + 2);
+      var c3 = clean.charCodeAt(i + 3);
+      var v0 = c0 < 128 ? B64_LOOKUP[c0] : -1;
+      var v1 = c1 < 128 ? B64_LOOKUP[c1] : -1;
+      var v2 = c2 === 61 ? 0 : c2 < 128 ? B64_LOOKUP[c2] : -1;
+      var v3 = c3 === 61 ? 0 : c3 < 128 ? B64_LOOKUP[c3] : -1;
+      if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
+      var triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+      if (outIdx < out.length) out[outIdx++] = (triple >>> 16) & 0xff;
+      if (outIdx < out.length) out[outIdx++] = (triple >>> 8) & 0xff;
+      if (outIdx < out.length) out[outIdx++] = triple & 0xff;
+    }
+    return out;
+  }
+
+  function verifyPngDataUriIntegrity(targetImg) {
+    if (typeof DecompressionStream !== "function" || typeof Response !== "function" || typeof Blob !== "function") {
+      return;
+    }
+    var src = targetImg.getAttribute("src") || "";
+    var prefix = "data:image/png;base64,";
+    if (src.indexOf(prefix) !== 0) return;
+    var bytes = decodeBase64Bytes(src.slice(prefix.length));
+    if (!bytes || bytes.length < 57) {
+      renderBrokenMediaFallback(targetImg);
+      return;
+    }
+    var offset = 8;
+    var width = 0;
+    var height = 0;
+    var bitDepth = 0;
+    var colorType = 0;
+    var interlace = 0;
+    var idatChunks = [];
+    var totalIdat = 0;
+    var sawIhdr = false;
+    var sawIend = false;
+    while (offset + 12 <= bytes.length) {
+      var len = ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+      if (offset + 12 + len > bytes.length) {
+        renderBrokenMediaFallback(targetImg);
+        return;
+      }
+      var tag = String.fromCharCode(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]);
+      var dataStart = offset + 8;
+      if (tag === "IHDR" && len === 13) {
+        width = ((bytes[dataStart] << 24) | (bytes[dataStart + 1] << 16) | (bytes[dataStart + 2] << 8) | bytes[dataStart + 3]) >>> 0;
+        height = ((bytes[dataStart + 4] << 24) | (bytes[dataStart + 5] << 16) | (bytes[dataStart + 6] << 8) | bytes[dataStart + 7]) >>> 0;
+        bitDepth = bytes[dataStart + 8];
+        colorType = bytes[dataStart + 9];
+        interlace = bytes[dataStart + 12];
+        sawIhdr = true;
+      } else if (tag === "IDAT") {
+        idatChunks.push(bytes.subarray(dataStart, dataStart + len));
+        totalIdat += len;
+      } else if (tag === "IEND") {
+        sawIend = len === 0;
+        break;
+      }
+      offset = dataStart + len + 4;
+    }
+    if (!sawIhdr || !sawIend || totalIdat < 6 || width === 0 || height === 0) {
+      renderBrokenMediaFallback(targetImg);
+      return;
+    }
+    var channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
+    if (channels === 0) {
+      renderBrokenMediaFallback(targetImg);
+      return;
+    }
+    var merged = new Uint8Array(totalIdat);
+    var cursor = 0;
+    for (var j = 0; j < idatChunks.length; j += 1) {
+      merged.set(idatChunks[j], cursor);
+      cursor += idatChunks[j].length;
+    }
+    var expectedScanlineBytes = height * (1 + Math.ceil((width * channels * bitDepth) / 8));
+    try {
+      var stream = new Blob([merged]).stream().pipeThrough(new DecompressionStream("deflate"));
+      new Response(stream).arrayBuffer().then(function(buf) {
+        if (!targetImg.isConnected) return;
+        var validLength = interlace === 0 ? buf.byteLength === expectedScanlineBytes : buf.byteLength > 0;
+        if (!validLength) {
+          renderBrokenMediaFallback(targetImg);
+        }
+      }).catch(function() {
+        if (targetImg.isConnected) {
+          renderBrokenMediaFallback(targetImg);
+        }
+      });
+    } catch (_err) {
+      if (targetImg.isConnected) {
+        renderBrokenMediaFallback(targetImg);
+      }
+    }
+  }
+
+  function watchMediaImages(rootEl) {
+    var scope = rootEl || prose;
+    if (!scope) return;
+    var imgs = scope.querySelectorAll("[data-reader-media-slot] img, img");
+    var seen = [];
     for (var i = 0; i < imgs.length; i += 1) {
       var img = imgs[i];
+      if (!img.closest || !img.closest("[data-reader-media-slot]")) continue;
+      if (seen.indexOf(img) !== -1) continue;
+      seen.push(img);
       if (typeof img.decode === "function") {
         (function(targetImg) {
           targetImg.decode().catch(function() {
@@ -1451,6 +1749,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
           });
         })(img);
       }
+      verifyPngDataUriIntegrity(img);
     }
   }
 
