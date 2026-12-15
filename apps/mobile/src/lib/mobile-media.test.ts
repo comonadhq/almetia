@@ -12059,4 +12059,193 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] cleanup never deletes a repaired file after another SQLite connection adopts it or removes its pending delete entry", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r22-atomic-guard-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+
+      const validBytes = new Uint8Array([137, 80, 78, 71, 45, 46, 47, 48]);
+      const corruptBytes = new Uint8Array([137, 80, 78, 71, 15, 16, 17, 18]);
+      const validHash = sha256BytesHex(validBytes);
+      const cachePath = `file:///cache/${SPACE_A}/${validHash}.png`;
+      const targetPath = `file:///document/${SPACE_A}/${validHash}.png`;
+      const files = new Map<string, Uint8Array>([
+        [cachePath, new Uint8Array(validBytes)],
+      ]);
+
+      const DOC_A = "11111111-1111-4111-8111-111111119501";
+      const DOC_B = "11111111-1111-4111-8111-111111119502";
+      const MEDIA_GUARD = "22222222-2222-4222-8222-222222229501";
+      const nowIso = "2026-12-15T02:40:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 4,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_A,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc A guard",
+            author: null,
+            canonicalUrl: "https://example.com/r22-a",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+          {
+            id: DOC_B,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc B adopt",
+            author: null,
+            canonicalUrl: "https://example.com/r22-b",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339501",
+            documentId: DOC_A,
+            spaceId: SPACE_A,
+            markdownContent: `Doc A\n\n![Img](almetia-media:${MEDIA_GUARD})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r22-a",
+            capturedAt: nowIso,
+            syncSeq: 3,
+            deletedAt: null,
+          },
+          {
+            id: "33333333-3333-4333-8333-333333339502",
+            documentId: DOC_B,
+            spaceId: SPACE_A,
+            markdownContent: `Doc B\n\n![Img](almetia-media:${MEDIA_GUARD})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r22-b",
+            capturedAt: nowIso,
+            syncSeq: 4,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_A,
+          mediaId: MEDIA_GUARD,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T02:40:01.000Z" },
+      );
+
+      let corruptedTargetAfterSwitch = false;
+      let adoptedDuringCleanup = false;
+      const storeAProxy: LocalSpaceStore = {
+        ...storeA,
+        updateDocumentMediaPath(input, options) {
+          const result = storeA.updateDocumentMediaPath(input, options);
+          if (
+            result &&
+            input.storageRoot === "document" &&
+            !corruptedTargetAfterSwitch
+          ) {
+            corruptedTargetAfterSwitch = true;
+            files.set(targetPath, new Uint8Array(corruptBytes));
+          } else if (
+            result &&
+            input.storageRoot === "cache" &&
+            corruptedTargetAfterSwitch &&
+            !adoptedDuringCleanup
+          ) {
+            adoptedDuringCleanup = true;
+            const seq = storeB.getPendingMediaDeleteEntrySeq(targetPath);
+            if (seq !== null) {
+              storeB.acknowledgeMediaDeletes([
+                { localPath: targetPath, expectedEntrySeq: seq },
+              ]);
+            }
+            files.set(targetPath, new Uint8Array(validBytes));
+          }
+          return result;
+        },
+      };
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Offline");
+        },
+        atomicCopyStaging: true,
+        copyFileVerified: async (sourcePath, destPath, opts) => {
+          const bytes = files.get(sourcePath);
+          if (bytes === undefined) throw new Error("ENOENT");
+          if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+            throw new Error("Hash mismatch");
+          }
+          files.set(destPath, new Uint8Array(bytes));
+          return { byteSize: bytes.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await migratePinnedDocumentMedia({
+        documentId: DOC_A,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => storeAProxy,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(corruptedTargetAfterSwitch).toBe(true);
+      expect(adoptedDuringCleanup).toBe(true);
+      expect(result.kind).toBe("storage_error");
+      expect(files.has(targetPath)).toBe(true);
+      expect(files.get(targetPath)).toEqual(validBytes);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

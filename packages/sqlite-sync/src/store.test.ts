@@ -5791,6 +5791,16 @@ describe("Keep offline", () => {
     const firstSeq = byMedia[0]?.entry_seq ?? 0;
     expect(firstSeq).toBeGreaterThan(0);
     expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBe(firstSeq);
+    expect(store.getMediaPathDeleteGuardState("/cache/map")).toEqual({
+      kind: "pending",
+      entrySeq: firstSeq,
+    });
+    expect(store.getMediaPathDeleteGuardState("/document/map")).toEqual({
+      kind: "live",
+    });
+    expect(store.getMediaPathDeleteGuardState("/cache/unknown")).toEqual({
+      kind: "untracked",
+    });
     store.upsertDocumentMediaCache(
       {
         ...media,

@@ -742,6 +742,11 @@ const LocalHighlightPresenceRowSchema = z.object({
   deleted_at: z.string().nullable(),
 });
 
+export type MediaPathDeleteGuardState =
+  | { readonly kind: "live" }
+  | { readonly kind: "pending"; readonly entrySeq: number }
+  | { readonly kind: "untracked" };
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -844,6 +849,9 @@ export interface LocalSpaceStore {
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
   readonly getPendingMediaDeleteEntrySeq: (localPath: string) => number | null;
+  readonly getMediaPathDeleteGuardState: (
+    localPath: string,
+  ) => MediaPathDeleteGuardState;
   readonly listPendingMediaDeletesForMedia: (
     spaceId: string,
     mediaId: string,
@@ -2438,6 +2446,11 @@ export function createLocalSpaceStore(
     entry_seq: z.number().int().nonnegative(),
   });
 
+  const MediaPathDeleteGuardRowSchema = z.object({
+    is_live: z.number().int(),
+    entry_seq: z.number().int().nonnegative().nullable(),
+  });
+
   function getPendingMediaDeleteEntrySeq(localPath: string): number | null {
     const [row] = driver.all(
       `select entry_seq
@@ -2449,6 +2462,25 @@ export function createLocalSpaceStore(
     return row === undefined
       ? null
       : PendingMediaDeleteEntrySeqRowSchema.parse(row).entry_seq;
+  }
+
+  function getMediaPathDeleteGuardState(
+    localPath: string,
+  ): MediaPathDeleteGuardState {
+    const [row] = driver.all(
+      `select
+         exists (select 1 from (${liveMedia}) m where m.local_path = ?) as is_live,
+         (select p.entry_seq from pending_media_deletes p where p.local_path = ? limit 1) as entry_seq`,
+      [localPath, localPath],
+    );
+    const parsed = MediaPathDeleteGuardRowSchema.parse(row);
+    if (parsed.is_live !== 0) {
+      return { kind: "live" };
+    }
+    if (parsed.entry_seq !== null) {
+      return { kind: "pending", entrySeq: parsed.entry_seq };
+    }
+    return { kind: "untracked" };
   }
 
   function listPendingMediaDeletesForMedia(
@@ -4387,6 +4419,7 @@ export function createLocalSpaceStore(
     listPendingMediaDeletes,
     listPendingMediaDeleteEntries,
     getPendingMediaDeleteEntrySeq,
+    getMediaPathDeleteGuardState,
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     listHighlights(documentId) {
