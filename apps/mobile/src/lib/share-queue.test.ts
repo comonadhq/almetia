@@ -1359,6 +1359,8 @@ print("reader-scroll-restore: 5 scenarios passed")
     expect(readerTextView).toContain("resolveTapAction(");
     expect(readerTextView).toContain("hadActiveSelectionAtTapStart");
     expect(readerTextView).toContain("heightChanged");
+    expect(readerTextView).toContain("ensureFullTextLayoutHeight()");
+    expect(readerTextView).toContain("allowsNonContiguousLayout = false");
     expect(readerTextView).not.toContain("if !media.isEmpty && bounds.width");
     expect(readerModule).toContain('"onHighlightTap"');
     expect(readerModule).toContain('"onBackgroundTap"');
@@ -1517,7 +1519,10 @@ print("reader-s2-swift: passed")
       const compile = spawnSync(
         "xcrun",
         ["swiftc", restoreStatePath, harnessPath, "-o", binPath],
-        { encoding: "utf8", timeout: 30_000 },
+        {
+          encoding: "utf8",
+          timeout: 30_000,
+        },
       );
       expect(compile.status).toBe(0);
       const run = spawnSync(binPath, [], { encoding: "utf8", timeout: 15_000 });
@@ -1527,6 +1532,158 @@ print("reader-s2-swift: passed")
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:READ-7] iOS UIKit AlmetiaReaderTextView lays out full container before deep offset jumps", () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const sdkProbe = spawnSync(
+      "xcrun",
+      ["--sdk", "macosx", "--show-sdk-path"],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    const sdkPath = sdkProbe.stdout.trim();
+    if (sdkProbe.status !== 0 || sdkPath.length === 0) {
+      return;
+    }
+    const iosSupportFrameworks = path.join(
+      sdkPath,
+      "System/iOSSupport/System/Library/Frameworks",
+    );
+    if (!fs.existsSync(iosSupportFrameworks)) {
+      return;
+    }
+    const target = `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-ios17.0-macabi`;
+    const iosDir = path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-reader-text/ios",
+    );
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "almetia-uikit-jump-"),
+    );
+    try {
+      const stubPath = path.join(tmpDir, "ExpoModulesCore.swift");
+      const mainPath = path.join(tmpDir, "main.swift");
+      const dylibPath = path.join(tmpDir, "libExpoModulesCore.dylib");
+      const binPath = path.join(tmpDir, "uikit-jump-test");
+      fs.writeFileSync(
+        stubPath,
+        `
+import UIKit
+public class AppContext {}
+open class ExpoView: UIView {
+  public required init(appContext: AppContext? = nil) {
+    super.init(frame: .zero)
+  }
+  @available(*, unavailable)
+  public required init?(coder: NSCoder) { fatalError() }
+}
+public final class EventDispatcher {
+  public var events: [[String: Any]] = []
+  public init() {}
+  public func callAsFunction(_ payload: [String: Any]) {
+    events.append(payload)
+  }
+}
+`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        mainPath,
+        `
+import ExpoModulesCore
+import UIKit
+
+@main
+struct ProbeMain {
+  static func main() {
+    let view = AlmetiaReaderTextView(appContext: nil)
+    let text = String(repeating: "paragraph 🚀 hello world words. ", count: 1600)
+    view.setScrollRequest(["requestId": 1, "offset": 12400])
+    view.setPlainText(text)
+    view.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    view.layoutSubviews()
+    guard let last = view.onScrollJumpSettled.events.last else {
+      fputs("FAIL: missing jump_settled event\\n", stderr)
+      exit(1)
+    }
+    let progress = (last["progress"] as? Double) ?? -1.0
+    let scrollable = (last["scrollable"] as? Bool) ?? false
+    let expected = 12400.0 / Double((text as NSString).length)
+    if !scrollable || abs(progress - expected) > 0.03 {
+      fputs("FAIL: settled progress \\(progress) expected \\(expected)\\n", stderr)
+      exit(1)
+    }
+    print("uikit-deep-jump: passed")
+  }
+}
+`,
+        "utf8",
+      );
+      const compileStub = spawnSync(
+        "xcrun",
+        [
+          "swiftc",
+          "-target",
+          target,
+          "-sdk",
+          sdkPath,
+          "-F",
+          iosSupportFrameworks,
+          "-I",
+          path.join(sdkPath, "System/iOSSupport/usr/include"),
+          "-parse-as-library",
+          "-emit-module",
+          "-emit-library",
+          "-module-name",
+          "ExpoModulesCore",
+          "-o",
+          dylibPath,
+          stubPath,
+        ],
+        { encoding: "utf8", timeout: 45_000 },
+      );
+      expect(compileStub.status).toBe(0);
+      const compileMain = spawnSync(
+        "xcrun",
+        [
+          "swiftc",
+          "-target",
+          target,
+          "-sdk",
+          sdkPath,
+          "-F",
+          iosSupportFrameworks,
+          "-I",
+          tmpDir,
+          "-L",
+          tmpDir,
+          "-lExpoModulesCore",
+          "-Xlinker",
+          "-rpath",
+          "-Xlinker",
+          tmpDir,
+          "-parse-as-library",
+          "-o",
+          binPath,
+          mainPath,
+          path.join(iosDir, "ReaderAttachmentOffsetMapper.swift"),
+          path.join(iosDir, "ReaderScrollRestoreState.swift"),
+          path.join(iosDir, "AlmetiaReaderTextView.swift"),
+        ],
+        { encoding: "utf8", timeout: 45_000 },
+      );
+      expect(compileMain.status).toBe(0);
+      const run = spawnSync(binPath, [], { encoding: "utf8", timeout: 15_000 });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("uikit-deep-jump: passed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("drains queued iOS passages with unparseable punycode sourceUrl by omitting attributedUrl while still quarantining non-http schemes", async () => {
     const driver = await openAutoSqlite(":memory:");

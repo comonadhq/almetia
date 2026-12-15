@@ -52,6 +52,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     view.adjustsFontForContentSizeCategory = true
     view.textContainer.lineFragmentPadding = 0
     view.textContainerInset = UIEdgeInsets(top: 16, left: 20, bottom: 120, right: 20)
+    view.layoutManager.allowsNonContiguousLayout = false
     view.accessibilityIdentifier = "almetia-reader-native-text"
     return view
   }()
@@ -250,7 +251,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return
     }
     isRenderingText = true
-    textView.layoutIfNeeded()
+    let contentHeight = ensureFullTextLayoutHeight()
     let plainLength = (plainText as NSString).length
     if let targetOffset = scrollRestore.computePendingTargetPlainOffset(
       boundsHeight: Double(textView.bounds.height),
@@ -261,7 +262,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     } else if let targetY = scrollRestore.computePendingTargetY(
       boundsHeight: Double(textView.bounds.height),
       attributedLength: textView.attributedText.length,
-      contentHeight: Double(textView.contentSize.height)
+      contentHeight: Double(contentHeight)
     ) {
       textView.setContentOffset(CGPoint(x: 0.0, y: CGFloat(targetY)), animated: false)
       lastObservedScrollOffsetY = CGFloat(targetY)
@@ -376,11 +377,11 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return
     }
     isRenderingText = true
-    textView.layoutIfNeeded()
+    let contentHeight = ensureFullTextLayoutHeight()
     let plainLength = (plainText as NSString).length
     if let progress = request.progress {
       let clamped = max(0.0, min(1.0, progress))
-      let scrollableHeight = max(0.0, textView.contentSize.height - textView.bounds.height)
+      let scrollableHeight = max(0.0, contentHeight - textView.bounds.height)
       if clamped <= 0.0001 {
         textView.setContentOffset(CGPoint(x: 0.0, y: 0.0), animated: false)
         lastObservedScrollOffsetY = 0.0
@@ -398,9 +399,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     } else if let offset = request.offset {
       scrollToPlainOffsetTop(offset)
     }
+    let settledContentHeight = ensureFullTextLayoutHeight()
     let settled = scrollRestore.recordProgrammaticJumpSettled(
       contentOffsetY: Double(textView.contentOffset.y),
-      contentHeight: Double(textView.contentSize.height),
+      contentHeight: Double(settledContentHeight),
       boundsHeight: Double(textView.bounds.height),
       topVisiblePlainOffset: captureTopVisiblePlainOffset(),
       plainTextLength: plainLength
@@ -489,10 +491,31 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     return attachmentMapper.nativeOffsetToPlain(min(nativeIndex, nativeLength))
   }
 
+  private func ensureFullTextLayoutHeight() -> CGFloat {
+    textView.layoutIfNeeded()
+    let container = textView.textContainer
+    let expectedWidth = max(
+      1.0,
+      textView.bounds.width - textView.textContainerInset.left - textView.textContainerInset.right
+    )
+    if abs(container.size.width - expectedWidth) > 0.5 || container.size.height < 1_000_000.0 {
+      container.size = CGSize(width: expectedWidth, height: .greatestFiniteMagnitude)
+    }
+    textView.layoutManager.ensureLayout(for: container)
+    let usedRect = textView.layoutManager.usedRect(for: container)
+    let laidOutHeight = textView.attributedText.length > 0
+      ? ceil(usedRect.height + textView.textContainerInset.top + textView.textContainerInset.bottom)
+      : 0.0
+    if abs(textView.contentSize.height - laidOutHeight) > 0.5 {
+      textView.contentSize = CGSize(width: textView.bounds.width, height: laidOutHeight)
+    }
+    return laidOutHeight
+  }
+
   private func scrollToPlainOffsetTop(_ plainOffset: Int) {
     let nativeLength = textView.attributedText.length
     guard nativeLength > 0 else { return }
-    textView.layoutIfNeeded()
+    let contentHeight = ensureFullTextLayoutHeight()
     let mapped = attachmentMapper.plainOffsetToNative(plainOffset)
     let safeChar = max(0, min(mapped, nativeLength - 1))
     let glyphRange = textView.layoutManager.glyphRange(
@@ -500,7 +523,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       actualCharacterRange: nil
     )
     let rect = textView.layoutManager.boundingRect(forGlyphRange: glyphRange, in: textView.textContainer)
-    let maxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
+    let maxOffsetY = max(0.0, contentHeight - textView.bounds.height)
     let targetY = max(0.0, min(maxOffsetY, rect.origin.y + textView.textContainerInset.top))
     textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
     lastObservedScrollOffsetY = targetY
