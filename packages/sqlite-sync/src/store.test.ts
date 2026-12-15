@@ -5843,6 +5843,23 @@ describe("Keep offline", () => {
     expect(
       store.listPendingMediaDeletesForMedia("other-space", media.mediaId),
     ).toEqual([]);
+
+    const missingQueued = store.markDocumentMediaMissingOnDisk(
+      "b",
+      [media.mediaId],
+      "2026-04-12T00:00:05.000Z",
+    );
+    expect(missingQueued).toHaveLength(1);
+    expect(missingQueued[0]?.localPath).toBe("/document/map-b");
+    expect(store.getPendingMediaDeleteEntrySeq("/document/map-b")).toBe(
+      missingQueued[0]?.entrySeq ?? null,
+    );
+    const missingEntries = store.listPendingMediaDeletesForMedia(
+      spaceId,
+      media.mediaId,
+    );
+    expect(missingEntries).toHaveLength(1);
+    expect(missingEntries[0]?.storage_root).toBe("document");
     store.close();
   });
 });

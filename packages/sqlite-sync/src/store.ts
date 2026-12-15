@@ -837,7 +837,10 @@ export interface LocalSpaceStore {
         }
     )[],
     nowIso?: string | undefined,
-  ) => void;
+  ) => readonly {
+    readonly localPath: string;
+    readonly entrySeq: number;
+  }[];
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
   readonly getPendingMediaDeleteEntrySeq: (localPath: string) => number | null;
@@ -4262,10 +4265,60 @@ export function createLocalSpaceStore(
               },
         )
         .filter((entry) => entry.mediaId.length > 0);
-      if (entries.length === 0) return;
+      if (entries.length === 0) return [];
       const evictedAt = nowIso ?? new Date().toISOString();
+      const MissingMediaRowSchema = z.object({
+        document_id: z.string(),
+        media_id: z.string(),
+        space_id: z.string(),
+        local_path: z.string().nullable(),
+        storage_root: z.string(),
+        mime_type: z.string(),
+        byte_size: z.number().int().nonnegative(),
+        width: z.number().int().positive().nullable(),
+        height: z.number().int().positive().nullable(),
+      });
+      const queuedDeletes: {
+        readonly localPath: string;
+        readonly entrySeq: number;
+      }[] = [];
       driver.transaction(() => {
         for (const entry of entries) {
+          const matchingRows = (
+            entry.expectedLocalPath !== undefined
+              ? driver.all(
+                  `select document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height
+                   from document_media_cache
+                   where document_id = ?
+                     and lower(media_id) = ?
+                     and local_path = ?
+                     and (? is null or revision = ?)`,
+                  [
+                    documentId,
+                    entry.mediaId,
+                    entry.expectedLocalPath,
+                    entry.expectedRevision ?? null,
+                    entry.expectedRevision ?? null,
+                  ],
+                )
+              : driver.all(
+                  `select document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height
+                   from document_media_cache
+                   where document_id = ?
+                     and lower(media_id) = ?
+                     and local_path is not null
+                     and (? is null or revision = ?)`,
+                  [
+                    documentId,
+                    entry.mediaId,
+                    entry.expectedRevision ?? null,
+                    entry.expectedRevision ?? null,
+                  ],
+                )
+          ).map((row) => MissingMediaRowSchema.parse(row));
+          if (matchingRows.length === 0) {
+            continue;
+          }
           if (entry.expectedLocalPath !== undefined) {
             driver.run(
               `update document_media_cache
@@ -4306,8 +4359,30 @@ export function createLocalSpaceStore(
               ],
             );
           }
+          for (const row of matchingRows) {
+            if (row.local_path === null) continue;
+            const entrySeq = queueUnreferencedMediaInTx(
+              row.local_path,
+              evictedAt,
+              {
+                spaceId: row.space_id,
+                documentId: row.document_id,
+                mediaId: row.media_id,
+                storageRoot:
+                  row.storage_root === "document" ? "document" : "cache",
+                mimeType: row.mime_type,
+                byteSize: row.byte_size,
+                width: row.width,
+                height: row.height,
+              },
+            );
+            if (entrySeq !== null) {
+              queuedDeletes.push({ localPath: row.local_path, entrySeq });
+            }
+          }
         }
       });
+      return queuedDeletes;
     },
     listPendingMediaDeletes,
     listPendingMediaDeleteEntries,

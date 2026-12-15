@@ -1416,4 +1416,175 @@ describe("@almetia/mobile Expo media file backend", () => {
     ]);
     store.close();
   });
+
+  test("[criterion:CACHE-4] preserves and restores a pinned durable image when Expo File.exists returns false during offline Reader recount", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111184";
+    const userId = "user-recount-false-exists";
+    const docId = "22222222-2222-4222-8222-222222222284";
+    const mediaId = "33333333-3333-4333-8333-333333333384";
+    const nowIso = "2026-12-15T02:25:00.000Z";
+    const validBytes = new Uint8Array([137, 80, 78, 71, 71, 72, 73, 74]);
+    const validHash = sha256BytesHex(validBytes);
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const durablePath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Recount false exists doc",
+          author: null,
+          canonicalUrl: "https://example.com/recount-false-exists",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444484",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-recount-false-exists",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    files.set(cachePath, new Uint8Array(validBytes));
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docId,
+        mediaId,
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+        width: 100,
+        height: 100,
+      },
+      { nowIso },
+    );
+    const migrated = await migratePinnedDocumentMedia({
+      documentId: docId,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(migrated.kind).toBe("ok");
+    store.pinDocumentOffline(docId, spaceId, nowIso);
+    expect(await backend.fileExists(cachePath)).toBe(false);
+    expect(await backend.fileExists(durablePath)).toBe(true);
+
+    const mediaSlots = [
+      {
+        id: "slot-1",
+        mediaId,
+        alt: "Pic",
+        anchorOffset: 0,
+        blockId: null,
+        afterBlockIndex: 0,
+        placement: "block" as const,
+      },
+    ];
+
+    falseExistsSkipCountByPath.set(durablePath, 2);
+    falseExistsRemainingByPath.set(durablePath, 1);
+
+    const firstOpen = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docId,
+      mediaSlots,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(firstOpen.kind).toBe("ok");
+    if (firstOpen.kind === "ok") {
+      expect(firstOpen.cachedCount).toBe(1);
+      expect(firstOpen.failedCount).toBe(0);
+    }
+
+    falseExistsSkipCountByPath.set(durablePath, 0);
+    falseExistsRemainingByPath.set(durablePath, 10);
+    const deniedOpen = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docId,
+      mediaSlots,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(deniedOpen.kind).toBe("auth_required");
+
+    falseExistsRemainingByPath.clear();
+    const startupAfterDenial = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+    expect(startupAfterDenial.deletedPaths).not.toContain(durablePath);
+    expect(startupAfterDenial.sweptPaths).not.toContain(durablePath);
+    expect(await backend.fileExists(durablePath)).toBe(true);
+    expect([...((await backend.readFileBytes?.(durablePath)) ?? [])]).toEqual([
+      ...validBytes,
+    ]);
+
+    const recoveredOpen = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docId,
+      mediaSlots,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(recoveredOpen.kind).toBe("ok");
+    if (recoveredOpen.kind === "ok") {
+      expect(recoveredOpen.cachedCount).toBe(1);
+      expect(recoveredOpen.failedCount).toBe(0);
+    }
+    expect(store.listDocumentMedia(docId)[0]?.local_path).toBe(durablePath);
+    expect(store.listDocumentMedia(docId)[0]?.storage_root).toBe("document");
+    store.close();
+  });
 });
