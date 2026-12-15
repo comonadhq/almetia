@@ -512,14 +512,14 @@ function overlayFor(
     if (id !== null && deleted.has(id)) return false;
     if (belongs(hit, id) === false) return false;
     const change = id === null ? undefined : triage.get(id);
-    if (
-      change === undefined &&
-      ("citation" in hit ||
-        ("score" in hit && triage.size === 0 && membershipChanges.size === 0))
-    )
-      return true;
+    if (change === undefined && "citation" in hit) return true;
     const doc = id === null ? null : store.getDocumentById(id);
-    if (id !== null && doc === null && "isLocalDraft" in hit) return false;
+    if (
+      id !== null &&
+      doc === null &&
+      ("isLocalDraft" in hit || "score" in hit)
+    )
+      return false;
     const reading = change?.reading ?? doc?.reading_status;
     const brain = change?.brain ?? doc?.brain_status ?? "evergreen";
     if (
@@ -798,8 +798,9 @@ export function createMobileSearchController(deps: SearchDependencies) {
       let id = resume?.page.pageChainId ?? ++pageChainId;
       let count = (resume?.page.hits.length ?? 0) + input.limit;
       let source = resume?.page.source ?? (offline ? "fts5" : "library.search");
-      let candidates = [...(resume?.candidates ?? [])];
-      let broadenedCandidates = [...(resume?.broadenedCandidates ?? [])];
+      let candidates = source === "fts5" ? [] : [...(resume?.candidates ?? [])];
+      let broadenedCandidates =
+        source === "fts5" ? [] : [...(resume?.broadenedCandidates ?? [])];
       const seen = new Set(resume?.seen);
       let cursor = resume?.cursor ?? null;
       let supplementalLoaded = resume?.supplementalLoaded ?? false;
@@ -925,17 +926,18 @@ export function createMobileSearchController(deps: SearchDependencies) {
             supplementalLoaded = true;
           }
         } else {
+          const batchLimit = Math.max(input.limit, count - hits.length);
           const local = overlay.broaden
             ? { query: input.query, types: input.types, includeDiscarded: true }
             : input;
           const rows = store.searchLocalLibrary({
             ...local,
             spaceId,
-            limit: input.limit + 1,
+            limit: batchLimit + 1,
             offset: candidates.length,
           });
-          candidates.push(...rows.slice(0, input.limit));
-          more = rows.length > input.limit;
+          candidates.push(...rows.slice(0, batchLimit));
+          more = rows.length > batchLimit;
         }
         hits = mergeWithBroadened(overlay);
       }

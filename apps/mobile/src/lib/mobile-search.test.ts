@@ -1482,3 +1482,191 @@ test("[criterion:SEARCH-5] excludes archived or out-of-project broadened hits wh
   expect(onlineProject.hits).toEqual([]);
   store.close();
 });
+
+test("[criterion:SEARCH-2] [criterion:SEARCH-5] FTS5 continuations match fresh results after triage or project overlay ops are rejected or queued between pages", async () => {
+  const triageProjectId = "50000000-0000-4000-8000-00000000009e";
+  const triageDocs = [
+    "20000000-0000-4000-8000-0000000000a1",
+    "20000000-0000-4000-8000-0000000000a2",
+    "20000000-0000-4000-8000-0000000000a3",
+    "20000000-0000-4000-8000-0000000000a4",
+  ] as const;
+  const projectDocs = [
+    "20000000-0000-4000-8000-0000000000b1",
+    "20000000-0000-4000-8000-0000000000b2",
+    "20000000-0000-4000-8000-0000000000b3",
+    "20000000-0000-4000-8000-0000000000b4",
+  ] as const;
+
+  for (const offline of [true, false]) {
+    const { store, controller } = await fixture(async () => {
+      throw new TypeError("offline");
+    });
+    store.applyDelta({
+      ...delta,
+      documents: [
+        ...triageDocs.map((id, index) => {
+          const readingStatus: "archived" | "later" =
+            index === 0 ? "archived" : "later";
+          return {
+            ...book,
+            id,
+            title: "Quasar shared body",
+            readingStatus,
+          };
+        }),
+        ...projectDocs.map((id) => ({
+          ...book,
+          id,
+          title: "Pulsar shared body",
+          readingStatus: "later" as const,
+        })),
+      ],
+      projects: [
+        {
+          ...revision,
+          id: triageProjectId,
+          name: "Pulsar Project",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+        },
+      ],
+      projectItems: projectDocs.slice(1).map((documentId, index) => ({
+        ...revision,
+        id: `60000000-0000-4000-8000-0000000000b${index + 2}`,
+        projectId: triageProjectId,
+        documentId,
+        highlightId: null,
+        noteId: null,
+        addedBy: "owner" as const,
+      })),
+    });
+
+    const triageOpId = `r10-triage-${offline}`;
+    store.enqueueSyncOp(
+      {
+        kind: "document.triage",
+        documentId: triageDocs[0],
+        readingStatus: "later",
+        clientOpId: triageOpId,
+      },
+      { spaceId },
+    );
+    const triageReq = {
+      ...request,
+      offline,
+      query: "Quasar",
+      readingStatuses: ["later" as const],
+      limit: 1,
+    };
+    const triagePage1 = await page(controller, triageReq);
+    expect(triagePage1.source).toBe("fts5");
+    expect(triagePage1.hits.map((hit) => hit.id)).toEqual([triageDocs[0]]);
+    expect(triagePage1.next).not.toBeNull();
+
+    store.markFailed(triageOpId, "rejected by server");
+    const triagePage2Res = await controller.search(
+      triageReq,
+      triagePage1.next ?? undefined,
+    );
+    expect(triagePage2Res.ok).toBe(true);
+    if (triagePage2Res.ok) {
+      expect(triagePage2Res.value.source).toBe("fts5");
+      expect(triagePage2Res.value.hits.map((hit) => hit.id)).toEqual([
+        triageDocs[1],
+        triageDocs[2],
+      ]);
+      expect(triagePage2Res.value.next).not.toBeNull();
+      const triagePage3Res = await controller.search(
+        triageReq,
+        triagePage2Res.value.next ?? undefined,
+      );
+      expect(triagePage3Res.ok).toBe(true);
+      if (triagePage3Res.ok) {
+        expect(triagePage3Res.value.hits.map((hit) => hit.id)).toEqual([
+          triageDocs[1],
+          triageDocs[2],
+          triageDocs[3],
+        ]);
+        expect(triagePage3Res.value.next).toBeNull();
+      }
+    }
+
+    const narrowedPage1 = await page(controller, triageReq);
+    expect(narrowedPage1.hits.map((hit) => hit.id)).toEqual([triageDocs[1]]);
+    store.enqueueSyncOp(
+      {
+        kind: "document.triage",
+        documentId: triageDocs[0],
+        readingStatus: "later",
+        clientOpId: `r10-triage-requeue-${offline}`,
+      },
+      { spaceId },
+    );
+    const broadenedPage2Res = await controller.search(
+      triageReq,
+      narrowedPage1.next ?? undefined,
+    );
+    expect(broadenedPage2Res.ok).toBe(true);
+    if (broadenedPage2Res.ok) {
+      expect(broadenedPage2Res.value.hits.map((hit) => hit.id)).toEqual([
+        triageDocs[0],
+        triageDocs[1],
+      ]);
+    }
+    store.markFailed(`r10-triage-requeue-${offline}`, "cleanup");
+
+    const projectOpId = `r10-project-${offline}`;
+    store.enqueueSyncOp(
+      {
+        kind: "project.items.add",
+        projectId: triageProjectId,
+        items: [{ kind: "document", documentId: projectDocs[0] }],
+        clientOpId: projectOpId,
+      },
+      { spaceId },
+    );
+    const projectReq = {
+      ...request,
+      offline,
+      query: "Pulsar",
+      readingStatuses: ["later" as const],
+      projectIds: [triageProjectId],
+      limit: 1,
+    };
+    const projectPage1 = await page(controller, projectReq);
+    expect(projectPage1.source).toBe("fts5");
+    expect(projectPage1.hits.map((hit) => hit.id)).toEqual([projectDocs[0]]);
+    expect(projectPage1.next).not.toBeNull();
+
+    store.markFailed(projectOpId, "rejected by server");
+    const projectPage2Res = await controller.search(
+      projectReq,
+      projectPage1.next ?? undefined,
+    );
+    expect(projectPage2Res.ok).toBe(true);
+    if (projectPage2Res.ok) {
+      expect(projectPage2Res.value.source).toBe("fts5");
+      expect(projectPage2Res.value.hits.map((hit) => hit.id)).toEqual([
+        projectDocs[1],
+        projectDocs[2],
+      ]);
+      expect(projectPage2Res.value.next).not.toBeNull();
+      const projectPage3Res = await controller.search(
+        projectReq,
+        projectPage2Res.value.next ?? undefined,
+      );
+      expect(projectPage3Res.ok).toBe(true);
+      if (projectPage3Res.ok) {
+        expect(projectPage3Res.value.hits.map((hit) => hit.id)).toEqual([
+          projectDocs[1],
+          projectDocs[2],
+          projectDocs[3],
+        ]);
+        expect(projectPage3Res.value.next).toBeNull();
+      }
+    }
+    store.close();
+  }
+});
