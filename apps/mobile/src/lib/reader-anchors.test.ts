@@ -893,4 +893,35 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(commits[3]?.progress).toBe(0.85);
     commits[3]?.resolve();
   });
+
+  test("[criterion:READ-2] routes synchronous storage exceptions through write failure recovery so later saves never stall", () => {
+    let attempts = 0;
+    const saved: number[] = [];
+    const controller = createDocumentBoundProgressController({
+      delayMs: 400,
+      onCommit: ({ progress, resolve }) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("SQLITE_BUSY");
+        }
+        saved.push(progress);
+        resolve();
+      },
+    });
+
+    controller.openDocument("doc-busy", 0.8, true);
+    controller.setSavedHere(0.2);
+    expect(attempts).toBe(1);
+    expect(controller.getState().inFlightTarget).toBeNull();
+    expect(controller.getState().savedProgress).toBe(0.8);
+    expect(controller.getLastExplicitError()).toBe(true);
+
+    controller.setSavedHere(0.3);
+    expect(attempts).toBe(2);
+    expect(saved).toEqual([0.3]);
+    expect(controller.getState().inFlightTarget).toBeNull();
+    expect(controller.getState().pendingTarget).toBeNull();
+    expect(controller.getState().savedProgress).toBe(0.3);
+    expect(controller.getLastExplicitError()).toBe(false);
+  });
 });

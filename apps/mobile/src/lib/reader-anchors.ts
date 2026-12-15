@@ -1091,45 +1091,61 @@ export function createDocumentBoundProgressController(options: {
       notify();
     }
     let settled = false;
-    options.onCommit({
-      documentId: targetDocId,
-      progress: targetProgress,
-      source,
-      resolve: () => {
-        if (settled) return;
-        settled = true;
-        if (targetGen !== generation || activeDocumentId !== targetDocId) {
-          drainDetachedForGen(targetGen, targetDocId, targetProgress);
-          return;
-        }
-        detachedPendingByGen.delete(targetGen);
-        const transition = reduceDualProgress(state, {
-          kind: "write_succeeded",
-          target: targetProgress,
+    const handleResolve = (): void => {
+      if (settled) return;
+      settled = true;
+      if (targetGen !== generation || activeDocumentId !== targetDocId) {
+        drainDetachedForGen(targetGen, targetDocId, targetProgress);
+        return;
+      }
+      detachedPendingByGen.delete(targetGen);
+      const transition = reduceDualProgress(state, {
+        kind: "write_succeeded",
+        target: targetProgress,
+      });
+      state = transition.state;
+      lastExplicitError = false;
+      notify();
+      scheduleFromTransition(transition, targetDocId, targetGen);
+    };
+    const handleReject = (): void => {
+      if (settled) return;
+      settled = true;
+      if (targetGen !== generation || activeDocumentId !== targetDocId) {
+        drainDetachedForGen(targetGen, targetDocId, targetProgress);
+        return;
+      }
+      detachedPendingByGen.delete(targetGen);
+      const transition = reduceDualProgress(state, {
+        kind: "write_failed",
+        target: targetProgress,
+      });
+      state = transition.state;
+      lastExplicitError = transition.notifyExplicitError;
+      notify();
+      scheduleFromTransition(transition, targetDocId, targetGen);
+    };
+    try {
+      const maybePromise: unknown = options.onCommit({
+        documentId: targetDocId,
+        progress: targetProgress,
+        source,
+        resolve: handleResolve,
+        reject: handleReject,
+      });
+      if (
+        typeof maybePromise === "object" &&
+        maybePromise !== null &&
+        "then" in maybePromise &&
+        typeof maybePromise.then === "function"
+      ) {
+        void Promise.resolve(maybePromise).catch(() => {
+          handleReject();
         });
-        state = transition.state;
-        lastExplicitError = false;
-        notify();
-        scheduleFromTransition(transition, targetDocId, targetGen);
-      },
-      reject: () => {
-        if (settled) return;
-        settled = true;
-        if (targetGen !== generation || activeDocumentId !== targetDocId) {
-          drainDetachedForGen(targetGen, targetDocId, targetProgress);
-          return;
-        }
-        detachedPendingByGen.delete(targetGen);
-        const transition = reduceDualProgress(state, {
-          kind: "write_failed",
-          target: targetProgress,
-        });
-        state = transition.state;
-        lastExplicitError = transition.notifyExplicitError;
-        notify();
-        scheduleFromTransition(transition, targetDocId, targetGen);
-      },
-    });
+      }
+    } catch {
+      handleReject();
+    }
   };
 
   const scheduleFromTransition = (

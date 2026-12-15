@@ -254,20 +254,24 @@ export default function MobileDocumentReaderScreen() {
           reject();
           return;
         }
-        const store = getMobileSpaceStore();
-        const queued = queueReadingProgress(store, {
-          documentId: targetDocId,
-          readingProgress: nextProgress,
-          sessionUserId: activeUserId,
-          authorizeSpace: () =>
-            resolveAuthorizedMobileSpaceId({
-              sessionUserId: activeUserId,
-              getStore: () => store,
-            }),
-        });
-        if (queued.ok) {
-          resolve();
-        } else {
+        try {
+          const store = getMobileSpaceStore();
+          const queued = queueReadingProgress(store, {
+            documentId: targetDocId,
+            readingProgress: nextProgress,
+            sessionUserId: activeUserId,
+            authorizeSpace: () =>
+              resolveAuthorizedMobileSpaceId({
+                sessionUserId: activeUserId,
+                getStore: () => store,
+              }),
+          });
+          if (queued.ok) {
+            resolve();
+          } else {
+            reject();
+          }
+        } catch {
           reject();
         }
       },
