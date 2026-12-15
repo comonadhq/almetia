@@ -28,6 +28,14 @@
       "obligation": "UX-1"
     },
     {
+      "path": "packages/sqlite-sync/src/driver.ts",
+      "obligation": "CACHE-4"
+    },
+    {
+      "path": "packages/sqlite-sync/src/expo-driver.ts",
+      "obligation": "CACHE-4"
+    },
+    {
       "path": "packages/sqlite-sync/src/schema.ts",
       "obligation": "SEARCH-4"
     },
