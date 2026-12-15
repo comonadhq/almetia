@@ -2272,8 +2272,119 @@ export async function migratePinnedDocumentMedia(
         failureReason = "Media cache reference no longer exists.";
         continue;
       }
-      targetPathCommitted = afterSwitchRow.local_path === targetPath;
-      migratedCount += 1;
+      if (afterSwitchRow.local_path === targetPath) {
+        targetPathCommitted = true;
+        migratedCount += 1;
+        continue;
+      }
+      if (await isAlreadyDurableOnDisk(row.media_id)) {
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        const liveDurableRow = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find(
+            (item) =>
+              item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+          );
+        targetPathCommitted = liveDurableRow?.local_path === targetPath;
+        migratedCount += 1;
+        continue;
+      }
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      const targetStillVerified = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: targetPath,
+        mimeType: row.mime_type,
+        byteSize: verifiedSize,
+      });
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      if (targetStillVerified) {
+        options.getStore().updateDocumentMediaPath({
+          documentId: options.documentId,
+          mediaId: row.media_id,
+          localPath: targetPath,
+          storageRoot: "document",
+          byteSize: verifiedSize,
+          expectedLocalPath: afterSwitchRow.local_path,
+          expectedRevision: afterSwitchRow.revision,
+          nowIso,
+        });
+        if (await isAlreadyDurableOnDisk(row.media_id)) {
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          const finalRow = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (item) =>
+                item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+            );
+          targetPathCommitted = finalRow?.local_path === targetPath;
+          migratedCount += 1;
+          continue;
+        }
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+      }
+      const sourceStillValidFallback = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: sourcePath,
+        mimeType: row.mime_type,
+        byteSize: expectedSize,
+      });
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      const revertedAfterSwitch = sourceStillValidFallback
+        ? options.getStore().updateDocumentMediaPath({
+            documentId: options.documentId,
+            mediaId: row.media_id,
+            localPath: sourcePath,
+            storageRoot: "cache",
+            byteSize: expectedSize,
+            expectedLocalPath: afterSwitchRow.local_path,
+            expectedRevision: afterSwitchRow.revision,
+            allowDowngrade: true,
+            nowIso,
+          })
+        : false;
+      if (!revertedAfterSwitch) {
+        options.getStore().markDocumentMediaMissingOnDisk(
+          options.documentId,
+          [
+            {
+              mediaId: row.media_id,
+              expectedLocalPath: afterSwitchRow.local_path,
+              expectedRevision: afterSwitchRow.revision,
+            },
+          ],
+          nowIso,
+        );
+      }
+      if (afterSwitchRow.local_path !== sourcePath) {
+        try {
+          await cleanupUnreferencedMediaCopyInSpace({
+            getStore: options.getStore,
+            fileBackend: options.fileBackend,
+            spaceId: options.spaceId,
+            sessionUserId: options.sessionUserId,
+            path: afterSwitchRow.local_path,
+          });
+        } catch {}
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+      }
+      failedMediaIds.push(row.media_id);
+      failureReason = "Concurrent durable media target vanished before commit.";
     } catch (error) {
       if (await isAlreadyDurableOnDisk(row.media_id)) {
         continue;
