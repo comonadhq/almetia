@@ -4776,36 +4776,44 @@ export function createLocalSpaceStore(
     },
     pinDocumentOfflineIfMediaDurable(documentId, spaceId, nowIso) {
       return driver.transaction(() => {
-        const [liveDocument] = driver.all(
-          `select 1 as found
-           from documents
-           where id = ? and space_id = ? and deleted_at is null
-           limit 1`,
-          [documentId, spaceId],
-        );
-        if (liveDocument === undefined) {
-          return false;
-        }
-        const [unmigrated] = driver.all(
-          `select 1 as found
-           from document_media_cache
-           where document_id = ?
-             and evicted_at is null
-             and local_path is not null
-             and storage_root <> 'document'
-           limit 1`,
-          [documentId],
-        );
-        if (unmigrated !== undefined) {
-          return false;
-        }
         driver.run(
-          `insert into pinned_offline_documents(document_id,space_id,pinned_at)
-           select id,space_id,? from documents where id=? and space_id=? and deleted_at is null
+          `insert into pinned_offline_documents(document_id, space_id, pinned_at)
+           select d.id, d.space_id, ?
+           from documents d
+           where d.id = ?
+             and d.space_id = ?
+             and d.deleted_at is null
+             and not exists (
+               select 1
+               from document_media_cache m
+               where m.document_id = d.id
+                 and m.evicted_at is null
+                 and m.local_path is not null
+                 and m.storage_root <> 'document'
+             )
            on conflict(document_id) do nothing`,
           [nowIso ?? new Date().toISOString(), documentId, spaceId],
         );
-        return isDocumentPinnedOffline(documentId);
+        const [verifiedPin] = driver.all(
+          `select 1 as found
+           from pinned_offline_documents p
+           join documents d on d.id = p.document_id
+           where p.document_id = ?
+             and p.space_id = ?
+             and d.space_id = ?
+             and d.deleted_at is null
+             and not exists (
+               select 1
+               from document_media_cache m
+               where m.document_id = d.id
+                 and m.evicted_at is null
+                 and m.local_path is not null
+                 and m.storage_root <> 'document'
+             )
+           limit 1`,
+          [documentId, spaceId, spaceId],
+        );
+        return verifiedPin !== undefined;
       });
     },
     unpinDocumentOffline(documentId, nowIso) {

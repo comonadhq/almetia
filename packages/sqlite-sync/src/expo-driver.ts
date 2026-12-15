@@ -340,14 +340,17 @@ export function wrapExpoSqlite(db: ExpoSqliteLike): SqliteDriver {
       return db.getAllSync(sqlText, ...params);
     },
     transaction<T>(fn: () => T): T {
-      let captured: { readonly value: T } | undefined;
-      db.withTransactionSync(() => {
-        captured = { value: fn() };
-      });
-      if (captured === undefined) {
-        throw new Error("SQLite transaction did not run");
+      db.execSync("BEGIN IMMEDIATE");
+      try {
+        const result = fn();
+        db.execSync("COMMIT");
+        return result;
+      } catch (error) {
+        try {
+          db.execSync("ROLLBACK");
+        } catch {}
+        throw error;
       }
-      return captured.value;
     },
     close() {
       db.closeSync?.();

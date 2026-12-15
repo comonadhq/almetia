@@ -16538,4 +16538,228 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] Expo and deferred-transaction pin APIs never throw SQLITE_BUSY_SNAPSHOT when another connection tombstones the Document before pin insert", async () => {
+    for (const mode of ["expo", "deferred_driver"] as const) {
+      const tmpDir = mkdtempSync(
+        join(tmpdir(), `almetia-r27-f4-pin-tombstone-${mode}-`),
+      );
+      const dbPath = join(tmpDir, "space.sqlite");
+      const rawA = new Database(dbPath);
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const DOC_R27_4 = "11111111-1111-4111-8111-111111119928";
+      const nowIso = "2026-12-15T09:10:00.000Z";
+      let armed = false;
+      let tombstonedMidTx = false;
+      let tombstoneVersion = 2;
+      const tombstoneDocFromB = () => {
+        if (!armed || tombstonedMidTx) return;
+        tombstonedMidTx = true;
+        const version = tombstoneVersion;
+        try {
+          storeB.applyDelta({
+            cursorXid: version,
+            cursorSeq: version + 1,
+            hasMore: false,
+            documents: [
+              {
+                id: DOC_R27_4,
+                spaceId: SPACE_A,
+                kind: "web",
+                title: "Doc Tombstoned Mid Tx",
+                author: null,
+                canonicalUrl: "https://example.com/r27-f4",
+                readingStatus: "later",
+                brainStatus: "none",
+                fetchStatus: "ready",
+                readingProgress: 0,
+                syncSeq: version,
+                updatedAt: "2026-12-15T09:10:01.000Z",
+                deletedAt: "2026-12-15T09:10:01.000Z",
+              },
+            ],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [],
+            projectItems: [],
+          });
+        } catch {}
+      };
+
+      const expoDriver = wrapExpoSqlite({
+        execSync(sqlText: string) {
+          rawA.exec(sqlText);
+        },
+        runSync(sqlText: string, ...params: readonly SqliteParam[]) {
+          if (sqlText.includes("insert into pinned_offline_documents")) {
+            tombstoneDocFromB();
+          }
+          return rawA.query(sqlText).run(...params);
+        },
+        getAllSync(sqlText: string, ...params: readonly SqliteParam[]) {
+          const rows = rawA
+            .query(sqlText)
+            .all(...params)
+            .filter(
+              (row): row is Record<string, unknown> =>
+                typeof row === "object" && row !== null,
+            );
+          if (
+            sqlText.includes("from documents") &&
+            sqlText.includes("deleted_at is null")
+          ) {
+            tombstoneDocFromB();
+          }
+          return rows;
+        },
+        withTransactionSync(fn: () => void) {
+          rawA.exec("BEGIN");
+          try {
+            fn();
+            rawA.exec("COMMIT");
+          } catch (error) {
+            try {
+              rawA.exec("ROLLBACK");
+            } catch {}
+            throw error;
+          }
+        },
+        closeSync() {
+          rawA.close();
+        },
+      });
+
+      const storeA = createLocalSpaceStore(
+        mode === "expo"
+          ? expoDriver
+          : {
+              ...expoDriver,
+              transaction<T>(fn: () => T): T {
+                rawA.exec("BEGIN");
+                try {
+                  const value = fn();
+                  rawA.exec("COMMIT");
+                  return value;
+                } catch (error) {
+                  try {
+                    rawA.exec("ROLLBACK");
+                  } catch {}
+                  throw error;
+                }
+              },
+            },
+      );
+
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_R27_4,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc Tombstoned Mid Tx",
+              author: null,
+              canonicalUrl: "https://example.com/r27-f4",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+
+        armed = true;
+        const pinned = storeA.pinDocumentOfflineIfMediaDurable(
+          DOC_R27_4,
+          SPACE_A,
+          nowIso,
+        );
+        armed = false;
+        expect(tombstonedMidTx).toBe(true);
+        if (mode === "expo") {
+          expect(pinned).toBe(true);
+          expect(storeA.listPinnedOfflineDocumentIds(SPACE_A)).toEqual([
+            DOC_R27_4,
+          ]);
+        } else {
+          expect(pinned).toBe(false);
+          expect(storeA.listPinnedOfflineDocumentIds(SPACE_A)).toEqual([]);
+        }
+
+        tombstonedMidTx = false;
+        storeB.applyDelta({
+          cursorXid: 3,
+          cursorSeq: 4,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_R27_4,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc Tombstoned Mid Tx",
+              author: null,
+              canonicalUrl: "https://example.com/r27-f4",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 3,
+              updatedAt: "2026-12-15T09:10:02.000Z",
+              deletedAt: null,
+            },
+          ],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+        storeA.unpinDocumentOffline(DOC_R27_4, "2026-12-15T09:10:02.500Z");
+
+        const { backend } = createMemoryMediaFs();
+        tombstoneVersion = 4;
+        armed = true;
+        const res = await applyReading({
+          kind: "pin_offline",
+          documentId: DOC_R27_4,
+          sessionUserId: USER_ID,
+          getStore: () => storeA,
+          fileBackend: backend,
+          nowIso: "2026-12-15T09:10:03.000Z",
+        });
+        armed = false;
+        expect(tombstonedMidTx).toBe(true);
+        if (mode === "expo") {
+          expect(res.ok).toBe(true);
+        } else {
+          expect(res.ok).toBe(false);
+          if (!res.ok) {
+            expect(res.error.kind).toBe("Conflict");
+          }
+          expect(storeA.listPinnedOfflineDocumentIds(SPACE_A)).toEqual([]);
+        }
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });
