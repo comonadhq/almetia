@@ -9161,4 +9161,167 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-1] [criterion:CACHE-2] multi-image cache check recounts live rows so clearing image 1 during image 2 byte read never returns cachedCount 2", async () => {
+    for (const mode of ["offline", "online_unavailable"] as const) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r14-f3-${mode}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        const markdown = `![Img 1](almetia-media:${MEDIA_1})\n\n![Img 2](almetia-media:${MEDIA_2})`;
+        storeA.applyDelta({
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_OLD,
+              spaceId: SPACE_A,
+              title: "Two Images",
+              author: null,
+              canonicalUrl: `https://example.com/r14-f3-${mode}`,
+              kind: "article",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "80000000-0000-4000-8000-000000000803",
+              spaceId: SPACE_A,
+              documentId: DOC_OLD,
+              markdownContent: markdown,
+              contentHash: `snap-r14-f3-${mode}`,
+              extractedWith: "readability",
+              syncSeq: 1,
+              capturedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+        });
+
+        const bytes1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 1, 1, 1]);
+        const hash1 = createHash("sha256").update(bytes1).digest("hex");
+        const bytes2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 2, 2, 2, 2]);
+        const hash2 = createHash("sha256").update(bytes2).digest("hex");
+        const cachePath1 = `file:///cache/almetia-media/${SPACE_A}/${hash1}.png`;
+        const cachePath2 = `file:///cache/almetia-media/${SPACE_A}/${hash2}.png`;
+
+        const files = new Map<string, Uint8Array>([
+          [cachePath1, new Uint8Array(bytes1)],
+          [cachePath2, new Uint8Array(bytes2)],
+        ]);
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_OLD,
+            mediaId: MEDIA_1,
+            spaceId: SPACE_A,
+            localPath: cachePath1,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: bytes1.byteLength,
+          },
+          { nowIso: NOW_ISO },
+        );
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_OLD,
+            mediaId: MEDIA_2,
+            spaceId: SPACE_A,
+            localPath: cachePath2,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: bytes2.byteLength,
+          },
+          { nowIso: NOW_ISO },
+        );
+
+        const row1Before = storeA
+          .listDocumentMedia(DOC_OLD)
+          .find((entry) => entry.media_id === MEDIA_1);
+        expect(row1Before).toBeDefined();
+
+        let clearedFirstDuringSecondRead = false;
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            const snapshot =
+              existing === undefined ? null : new Uint8Array(existing);
+            if (!clearedFirstDuringSecondRead && path === cachePath2) {
+              clearedFirstDuringSecondRead = true;
+              if (row1Before !== undefined) {
+                storeB.markDocumentMediaMissingOnDisk(
+                  DOC_OLD,
+                  [
+                    {
+                      mediaId: MEDIA_1,
+                      expectedLocalPath: cachePath1,
+                      expectedRevision: row1Before.revision,
+                    },
+                  ],
+                  NOW_ISO,
+                );
+              }
+              files.delete(cachePath1);
+            }
+            return snapshot;
+          },
+          downloadToPath: async () => {},
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const result = await ensureDocumentMediaCached({
+          apiBaseUrl: "https://api.example.test",
+          authToken: mode === "offline" ? "" : "token",
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          mediaSlots: projectMarkdownToReaderText(markdown).media,
+          getStore: () => storeA,
+          fileBackend: backend,
+          nowIso: NOW_ISO,
+          fetchFn: async () =>
+            new Response(JSON.stringify({ items: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+        });
+
+        expect(clearedFirstDuringSecondRead).toBe(true);
+        if (mode === "offline") {
+          expect(result.kind).toBe("auth_required");
+        } else {
+          expect(result.kind).toBe("ok");
+          if (result.kind === "ok") {
+            expect(result.cachedCount).toBe(1);
+            expect(result.failedCount).toBe(1);
+          }
+        }
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

@@ -612,7 +612,6 @@ export async function ensureDocumentMediaCached(
     readonly expectedRevision: number;
     readonly row: LocalDocumentMediaRow;
   }[] = [];
-  let cachedCount = 0;
   const isLiveMediaPathInStore = (
     mediaId: string,
     expectedPath: string,
@@ -690,9 +689,7 @@ export async function ensureDocumentMediaCached(
           liveAfterVerify.evicted_at === null &&
           liveAfterVerify.local_path !== null
         ) {
-          if (liveAfterVerify.local_path === row.local_path) {
-            cachedCount += 1;
-          } else {
+          if (liveAfterVerify.local_path !== row.local_path) {
             const switchedOk = await isVerifiedLocalMediaFile({
               fileBackend: options.fileBackend,
               localPath: liveAfterVerify.local_path,
@@ -703,11 +700,9 @@ export async function ensureDocumentMediaCached(
               return { kind: "cancelled" };
             }
             if (
-              switchedOk &&
-              isLiveMediaPathInStore(mediaId, liveAfterVerify.local_path)
+              !switchedOk ||
+              !isLiveMediaPathInStore(mediaId, liveAfterVerify.local_path)
             ) {
-              cachedCount += 1;
-            } else {
               missingIds.push(mediaId);
             }
           }
@@ -764,8 +759,9 @@ export async function ensureDocumentMediaCached(
           repairedOk &&
           isLiveMediaPathInStore(entry.mediaId, current.local_path)
         ) {
-          cachedCount += 1;
-        } else if (repairedOk) {
+          continue;
+        }
+        if (repairedOk) {
           clearedAny = true;
           clearedRowsByMediaId.set(entry.mediaId, current);
           missingIds.push(entry.mediaId);
@@ -801,11 +797,9 @@ export async function ensureDocumentMediaCached(
               return { kind: "cancelled" };
             }
             if (
-              recheckedOk &&
-              isLiveMediaPathInStore(entry.mediaId, afterRecheck.local_path)
+              !recheckedOk ||
+              !isLiveMediaPathInStore(entry.mediaId, afterRecheck.local_path)
             ) {
-              cachedCount += 1;
-            } else {
               clearedAny = true;
               clearedRowsByMediaId.set(entry.mediaId, afterRecheck);
               missingIds.push(entry.mediaId);
@@ -1252,9 +1246,7 @@ export async function ensureDocumentMediaCached(
       if (outcome === "cancelled") {
         return { kind: "cancelled" };
       }
-      if (outcome === "restored") {
-        cachedCount += 1;
-      } else {
+      if (outcome !== "restored") {
         unresolvedMissing.push(id);
       }
     }
@@ -1264,6 +1256,70 @@ export async function ensureDocumentMediaCached(
 
   if (!isContextStillValidSync()) {
     return { kind: "cancelled" };
+  }
+
+  const recountLiveCachedMedia = async (
+    checkValid: () => boolean,
+  ): Promise<
+    | { readonly kind: "cancelled" }
+    | {
+        readonly kind: "ok";
+        readonly liveCount: number;
+        readonly missingLiveIds: readonly string[];
+      }
+  > => {
+    if (!checkValid()) {
+      return { kind: "cancelled" };
+    }
+    const rowsById = new Map<string, LocalDocumentMediaRow>();
+    for (const row of options
+      .getStore()
+      .listDocumentMedia(options.documentId)) {
+      rowsById.set(row.media_id.toLowerCase(), row);
+    }
+    let liveCount = 0;
+    const missingLiveIds: string[] = [];
+    for (const mediaId of uniqueMediaIds) {
+      const row = rowsById.get(mediaId);
+      if (
+        row === undefined ||
+        row.evicted_at !== null ||
+        row.local_path === null
+      ) {
+        missingLiveIds.push(mediaId);
+        continue;
+      }
+      const exists = await options.fileBackend.fileExists(row.local_path);
+      if (!checkValid()) {
+        return { kind: "cancelled" };
+      }
+      if (exists && isLiveMediaPathInStore(mediaId, row.local_path)) {
+        liveCount += 1;
+      } else {
+        missingLiveIds.push(mediaId);
+      }
+    }
+    return { kind: "ok", liveCount, missingLiveIds };
+  };
+
+  if (missingIds.length === 0) {
+    const preDrainRecount = await recountLiveCachedMedia(
+      isContextStillValidSync,
+    );
+    if (preDrainRecount.kind === "cancelled") {
+      return { kind: "cancelled" };
+    }
+    if (preDrainRecount.missingLiveIds.length > 0) {
+      for (const id of preDrainRecount.missingLiveIds) {
+        const outcome = await tryRestoreVerifiedMedia(id);
+        if (outcome === "cancelled") {
+          return { kind: "cancelled" };
+        }
+        if (outcome !== "restored") {
+          missingIds.push(id);
+        }
+      }
+    }
   }
 
   if (missingIds.length === 0) {
@@ -1277,11 +1333,17 @@ export async function ensureDocumentMediaCached(
     if (!isContextStillValidSync()) {
       return { kind: "cancelled" };
     }
+    const postDrainRecount = await recountLiveCachedMedia(
+      isContextStillValidSync,
+    );
+    if (postDrainRecount.kind === "cancelled") {
+      return { kind: "cancelled" };
+    }
     return {
       kind: "ok",
-      cachedCount,
+      cachedCount: postDrainRecount.liveCount,
       downloadedCount: 0,
-      failedCount: 0,
+      failedCount: postDrainRecount.missingLiveIds.length,
       deletedPaths,
     };
   }
@@ -1300,7 +1362,6 @@ export async function ensureDocumentMediaCached(
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
   let downloadedCount = 0;
-  let failedCount = 0;
 
   try {
     return await runWithMobileSyncAbort(startEpoch, async (lifecycleSignal) => {
@@ -1399,11 +1460,6 @@ export async function ensureDocumentMediaCached(
               if (outcome === "cancelled") {
                 return { kind: "cancelled" };
               }
-              if (outcome === "restored") {
-                cachedCount += 1;
-              } else {
-                failedCount += 1;
-              }
             }
             continue;
           }
@@ -1415,11 +1471,6 @@ export async function ensureDocumentMediaCached(
               const outcome = await tryRestoreWithinRun(id);
               if (outcome === "cancelled") {
                 return { kind: "cancelled" };
-              }
-              if (outcome === "restored") {
-                cachedCount += 1;
-              } else {
-                failedCount += 1;
               }
             }
             continue;
@@ -1440,11 +1491,6 @@ export async function ensureDocumentMediaCached(
               if (outcome === "cancelled") {
                 return { kind: "cancelled" };
               }
-              if (outcome === "restored") {
-                cachedCount += 1;
-              } else {
-                failedCount += 1;
-              }
             }
             continue;
           }
@@ -1454,11 +1500,6 @@ export async function ensureDocumentMediaCached(
               const outcome = await tryRestoreWithinRun(id);
               if (outcome === "cancelled") {
                 return { kind: "cancelled" };
-              }
-              if (outcome === "restored") {
-                cachedCount += 1;
-              } else {
-                failedCount += 1;
               }
             }
             continue;
@@ -1777,18 +1818,12 @@ export async function ensureDocumentMediaCached(
               }
               if (mediaCached) {
                 downloadedCount += 1;
-                cachedCount += 1;
               } else {
                 const outcome = await tryRestoreWithinRun(
                   item.mediaId.toLowerCase(),
                 );
                 if (outcome === "cancelled") {
                   return { kind: "cancelled" };
-                }
-                if (outcome === "restored") {
-                  cachedCount += 1;
-                } else {
-                  failedCount += 1;
                 }
               }
             } catch {
@@ -1798,11 +1833,6 @@ export async function ensureDocumentMediaCached(
               if (outcome === "cancelled") {
                 return { kind: "cancelled" };
               }
-              if (outcome === "restored") {
-                cachedCount += 1;
-              } else {
-                failedCount += 1;
-              }
             }
           }
 
@@ -1811,11 +1841,6 @@ export async function ensureDocumentMediaCached(
               const outcome = await tryRestoreWithinRun(id);
               if (outcome === "cancelled") {
                 return { kind: "cancelled" };
-              }
-              if (outcome === "restored") {
-                cachedCount += 1;
-              } else {
-                failedCount += 1;
               }
             }
           }
@@ -1842,14 +1867,18 @@ export async function ensureDocumentMediaCached(
         if (!isRunDrainValid()) {
           return { kind: "cancelled" };
         }
+        const finalRecount = await recountLiveCachedMedia(isRunDrainValid);
+        if (finalRecount.kind === "cancelled") {
+          return { kind: "cancelled" };
+        }
         if (downloadedCount > 0 || deletedPaths.length > 0) {
           notifyMobileSpaceViewChange();
         }
         return {
           kind: "ok",
-          cachedCount,
+          cachedCount: finalRecount.liveCount,
           downloadedCount,
-          failedCount,
+          failedCount: finalRecount.missingLiveIds.length,
           deletedPaths,
         };
       } finally {
