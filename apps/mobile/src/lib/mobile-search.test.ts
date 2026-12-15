@@ -1,5 +1,8 @@
+import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   buildDocumentCitation,
@@ -11,7 +14,9 @@ import {
 import {
   createLocalSpaceStore,
   openAutoSqlite,
+  type SqliteParam,
   type SyncFetch,
+  wrapExpoSqlite,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
@@ -2359,5 +2364,119 @@ console.log(JSON.stringify(results));
     expect(variant.last?.scrollRequest).toBeNull();
     expect(variant.syncCalls).toBe(0);
     expect(variant.rememberedAnchor).toBeNull();
+  }
+});
+
+test("[criterion:SEARCH-1] [criterion:SEARCH-5] Expo SQLite driver supports online and offline search with a queued Document triage change inside readSnapshot", async () => {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), "almetia-r26-f1-expo-"));
+  const dbPath = path.join(tmpDir, "expo-search.sqlite");
+  const rawDb = new Database(dbPath);
+  const expoLike = {
+    execSync(sqlText: string) {
+      rawDb.exec(sqlText);
+    },
+    runSync(sqlText: string, ...params: readonly SqliteParam[]) {
+      return rawDb.query(sqlText).run(...params);
+    },
+    getAllSync(sqlText: string, ...params: readonly SqliteParam[]) {
+      return rawDb
+        .query(sqlText)
+        .all(...params)
+        .filter(
+          (row): row is Record<string, unknown> =>
+            typeof row === "object" && row !== null,
+        );
+    },
+    withTransactionSync(fn: () => void) {
+      rawDb.exec("BEGIN");
+      try {
+        fn();
+        rawDb.exec("COMMIT");
+      } catch (error) {
+        try {
+          rawDb.exec("ROLLBACK");
+        } catch {}
+        throw error;
+      }
+    },
+    closeSync() {
+      rawDb.close();
+    },
+  };
+  const store = createLocalSpaceStore(wrapExpoSqlite(expoLike));
+  const writerDb = new Database(dbPath);
+  try {
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, session.user.id);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [book],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-triage-expo-1",
+        kind: "document.triage",
+        documentId: book.id,
+        readingStatus: "later",
+        baseUpdatedAt: book.updatedAt,
+        baseSyncSeq: book.syncSeq,
+      },
+      { spaceId, createdAtIso: "2026-12-14T12:01:00Z" },
+    );
+
+    const controller = createMobileSearchController({
+      getStore: () => store,
+      apiBaseUrl: "https://api.example.test",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            query: "Atlas",
+            requestedMode: "hybrid",
+            effectiveMode: "hybrid",
+            nextCursor: null,
+            hits: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const onlineResult = await controller.search({
+      session,
+      query: "Atlas",
+      offline: false,
+    });
+    expect(onlineResult.ok).toBe(true);
+    if (onlineResult.ok) {
+      expect(onlineResult.value.hits.map((hit) => hit.id)).toEqual([book.id]);
+    }
+
+    writerDb.exec("BEGIN IMMEDIATE");
+    try {
+      const offlineResult = await controller.search({
+        session,
+        query: "Atlas",
+        offline: true,
+      });
+      expect(offlineResult.ok).toBe(true);
+      if (offlineResult.ok) {
+        expect(offlineResult.value.hits.map((hit) => hit.id)).toEqual([
+          book.id,
+        ]);
+      }
+    } finally {
+      writerDb.exec("ROLLBACK");
+    }
+  } finally {
+    writerDb.close();
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

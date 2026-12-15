@@ -1137,6 +1137,7 @@ export function createLocalSpaceStore(
   let internalTxAccessDepth = 0;
   let syncWriteTxDepth = 0;
   let readSnapshotDepth = 0;
+  let nestedTxSeq = 0;
   let mediaWriteLockTail: Promise<void> = Promise.resolve();
 
   function assertNotLockedForExternalWrite(): void {
@@ -1161,6 +1162,25 @@ export function createLocalSpaceStore(
     },
     transaction(fn) {
       assertNotLockedForExternalWrite();
+      if (syncWriteTxDepth > 0 || readSnapshotDepth > 0) {
+        nestedTxSeq += 1;
+        const savepoint = `almetia_nested_tx_${nestedTxSeq}`;
+        rawDriver.exec(`SAVEPOINT ${savepoint}`);
+        syncWriteTxDepth += 1;
+        try {
+          const result = fn();
+          rawDriver.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          return result;
+        } catch (error) {
+          try {
+            rawDriver.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+            rawDriver.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          } catch {}
+          throw error;
+        } finally {
+          syncWriteTxDepth -= 1;
+        }
+      }
       syncWriteTxDepth += 1;
       try {
         return rawDriver.transaction(fn);

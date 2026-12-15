@@ -178,7 +178,8 @@ export function matchLocalSearchTexts(
       search_text, tokenize = "unicode61 tokenchars '%_'"
     )`,
   );
-  return driver.transaction(() => {
+  driver.exec("SAVEPOINT library_search_probe");
+  try {
     driver.run("delete from temp.library_search_probe_fts");
     for (let index = 0; index < candidates.length; index += 1) {
       driver.run(
@@ -194,8 +195,15 @@ export function matchLocalSearchTexts(
       matched.add(z.number().int().parse(row.rowid) - 1);
     }
     driver.run("delete from temp.library_search_probe_fts");
+    driver.exec("RELEASE SAVEPOINT library_search_probe");
     return matched;
-  });
+  } catch (error) {
+    try {
+      driver.exec("ROLLBACK TO SAVEPOINT library_search_probe");
+      driver.exec("RELEASE SAVEPOINT library_search_probe");
+    } catch {}
+    throw error;
+  }
 }
 
 export function searchLocalLibrary(
