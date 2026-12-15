@@ -1339,13 +1339,56 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     }, 32);
   }
 
+  function captureTopVisibleMediaAnchor() {
+    if (!prose) return null;
+    var slots = prose.querySelectorAll("[data-reader-media-slot]");
+    for (var i = 0; i < slots.length; i += 1) {
+      var el = slots[i];
+      var rect = el.getBoundingClientRect();
+      if (rect.bottom <= TOP_ANCHOR_PX + 1) continue;
+      var slotId = el.getAttribute("data-slot-id") || "";
+      if (!slotId) continue;
+      var fraction =
+        rect.height > 1 && rect.top < TOP_ANCHOR_PX
+          ? Math.max(0, Math.min(1, (TOP_ANCHOR_PX - rect.top) / rect.height))
+          : 0;
+      return { slotId: slotId, fraction: fraction };
+    }
+    return null;
+  }
+
+  function restoreMediaAnchor(mediaAnchor, fallbackProgress) {
+    if (mediaAnchor && prose) {
+      var slots = prose.querySelectorAll("[data-reader-media-slot]");
+      for (var i = 0; i < slots.length; i += 1) {
+        var el = slots[i];
+        if (el.getAttribute("data-slot-id") === mediaAnchor.slotId) {
+          var rect = el.getBoundingClientRect();
+          var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          var targetY = (window.scrollY || 0) + rect.top + mediaAnchor.fraction * rect.height - TOP_ANCHOR_PX;
+          var clampedY = Math.max(0, Math.min(maxScroll, targetY));
+          window.scrollTo({ top: clampedY, behavior: "auto" });
+          lastScrollY = window.scrollY || 0;
+          return;
+        }
+      }
+    }
+    scrollToReadingProgress(fallbackProgress);
+  }
+
   function applyReflowWithAnchor(mutateFn) {
+    var prevProgress = computeViewportReadingProgress().progress;
     var anchor = captureTopVisibleOffset();
+    var mediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
     lastAnchoredOffset = anchor;
     reflowLock += 1;
     try {
       mutateFn();
-      scrollToUtf16Offset(anchor);
+      if (cfg.plainTextLength > 0) {
+        scrollToUtf16Offset(anchor);
+      } else {
+        restoreMediaAnchor(mediaAnchor, prevProgress);
+      }
       post({ type: "reflow_done", anchorOffset: anchor });
     } finally {
       releaseReflowSoon();

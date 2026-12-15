@@ -183,6 +183,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       bounds.height > 40.0 && lastLayoutHeight > 40.0 && abs(bounds.height - lastLayoutHeight) > 1.0
     if widthChanged {
       let anchor = captureTopVisiblePlainOffset()
+      let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
       scrollRestore.beginReflow(anchorPlainOffset: anchor)
       isRenderingText = true
       textView.frame = bounds
@@ -191,17 +192,26 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       renderAttributedText(resetScroll: false)
       if let restoredAnchor = scrollRestore.finishReflow() {
         isRenderingText = true
-        scrollToPlainOffsetTop(restoredAnchor)
+        if let ratio = fallbackFraction {
+          restoreVisualScrollFraction(ratio)
+        } else {
+          scrollToPlainOffsetTop(restoredAnchor)
+        }
         isRenderingText = false
       }
     } else if heightChanged {
       let anchor = captureTopVisiblePlainOffset()
+      let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
       scrollRestore.beginReflow(anchorPlainOffset: anchor)
       isRenderingText = true
       textView.frame = bounds
       lastLayoutHeight = bounds.height
       if let restoredAnchor = scrollRestore.finishReflow() {
-        scrollToPlainOffsetTop(restoredAnchor)
+        if let ratio = fallbackFraction {
+          restoreVisualScrollFraction(ratio)
+        } else {
+          scrollToPlainOffsetTop(restoredAnchor)
+        }
       }
       isRenderingText = false
     } else {
@@ -529,13 +539,32 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     lastObservedScrollOffsetY = targetY
   }
 
+  private func captureVisualScrollFraction() -> CGFloat? {
+    let maxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
+    guard maxOffsetY > 1.0 else { return nil }
+    return max(0.0, min(1.0, textView.contentOffset.y / maxOffsetY))
+  }
+
+  private func restoreVisualScrollFraction(_ ratio: CGFloat) {
+    let contentHeight = ensureFullTextLayoutHeight()
+    let maxOffsetY = max(0.0, contentHeight - textView.bounds.height)
+    let targetY = max(0.0, min(maxOffsetY, maxOffsetY * max(0.0, min(1.0, ratio))))
+    textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+    lastObservedScrollOffsetY = targetY
+  }
+
   private func renderWithReflowAnchorPreserved() {
     let anchor = captureTopVisiblePlainOffset()
+    let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     scrollRestore.beginReflow(anchorPlainOffset: anchor)
     renderAttributedText(resetScroll: false)
     if let restoredAnchor = scrollRestore.finishReflow() {
       isRenderingText = true
-      scrollToPlainOffsetTop(restoredAnchor)
+      if let ratio = fallbackFraction {
+        restoreVisualScrollFraction(ratio)
+      } else {
+        scrollToPlainOffsetTop(restoredAnchor)
+      }
       isRenderingText = false
     } else {
       applyPendingScrollRequestIfReady()

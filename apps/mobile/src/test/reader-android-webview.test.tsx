@@ -1828,4 +1828,145 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     });
     expect(shortResult).toEqual({ progress: 0, scrollable: false });
   });
+
+  test("[criterion:READ-7] image-only reflow preserves visual scroll position instead of jumping to trailing empty block", () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const mediaSlots = Array.from({ length: 8 }, (_, idx) => ({
+      id: `slot-${String(idx)}`,
+      mediaId: `11111111-1111-4111-8111-11111111110${String(idx)}`,
+      blockId: null,
+      afterBlockIndex: -1,
+      anchorOffset: 0,
+      alt: `Image ${String(idx + 1)}`,
+      placement: "block" as const,
+      markdownRange: { start: 0, end: 0 },
+    }));
+    const media = mediaSlots.map((slot) => ({
+      id: slot.id,
+      mediaId: slot.mediaId,
+      anchorOffset: 0,
+      alt: slot.alt,
+      placement: "block" as const,
+      localPath: `file:///cache/${slot.id}.png`,
+      width: 400,
+      height: 300,
+      state: "cached" as const,
+    }));
+    const mediaDataUris = new Map(
+      mediaSlots.map((slot) => [slot.mediaId, validUri]),
+    );
+    const emptyBlocks = [
+      {
+        id: "block-empty-tail",
+        kind: "paragraph" as const,
+        text: "",
+        startOffset: 0,
+        endOffset: 0,
+      },
+    ];
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-image-only-reflow",
+      plainText: "",
+      blocks: emptyBlocks,
+      mediaSlots,
+      media,
+      mediaDataUris,
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 335,
+      maxContentWidth: 680,
+    });
+
+    const { dom } = createJsdomForWebView(built.html);
+    let currentScrollY = 0;
+    const viewportHeight = 667;
+    const slotHeight = 310;
+    const totalContentHeight = slotHeight * 8 + 691;
+    Object.defineProperty(dom.window, "innerHeight", {
+      value: viewportHeight,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window.document.documentElement, "scrollHeight", {
+      get: () => totalContentHeight,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "scrollY", {
+      get: () => currentScrollY,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "scrollTo", {
+      value: (arg: unknown) => {
+        if (typeof arg === "number") {
+          currentScrollY = arg;
+          return;
+        }
+        const rec = toRecord(arg);
+        if (typeof rec?.top === "number") {
+          currentScrollY = rec.top;
+        }
+      },
+      configurable: true,
+    });
+
+    const figures = dom.window.document.querySelectorAll(
+      "[data-reader-media-slot]",
+    );
+    expect(figures.length).toBe(8);
+    figures.forEach((el, idx) => {
+      el.getBoundingClientRect = () => ({
+        top: idx * slotHeight - currentScrollY,
+        bottom: (idx + 1) * slotHeight - currentScrollY,
+        left: 0,
+        right: 335,
+        width: 335,
+        height: slotHeight,
+        x: 0,
+        y: idx * slotHeight - currentScrollY,
+        toJSON: () => ({}),
+      });
+    });
+    const tailBlock = dom.window.document.querySelector(
+      "[data-reader-block-id]",
+    );
+    expect(tailBlock).not.toBeNull();
+    if (tailBlock !== null) {
+      tailBlock.getBoundingClientRect = () => ({
+        top: 8 * slotHeight - currentScrollY,
+        bottom: 8 * slotHeight + 24 - currentScrollY,
+        left: 0,
+        right: 335,
+        width: 335,
+        height: 24,
+        x: 0,
+        y: 8 * slotHeight - currentScrollY,
+        toJSON: () => ({}),
+      });
+    }
+
+    const readerApi = toRecord(Reflect.get(dom.window, "__almetiaReader"));
+    const jumpToFn = readerApi?.jumpTo;
+    const applyUpdateFn = readerApi?.applyUpdate;
+    expect(typeof jumpToFn).toBe("function");
+    expect(typeof applyUpdateFn).toBe("function");
+
+    if (typeof jumpToFn === "function") {
+      jumpToFn({ requestId: 1, progress: 0.5 });
+    }
+    const yBeforeReflow = currentScrollY;
+    expect(yBeforeReflow).toBeGreaterThan(1000);
+    expect(yBeforeReflow).toBeLessThan(1500);
+
+    if (typeof applyUpdateFn === "function") {
+      applyUpdateFn({ fontSize: 23, horizontalMargin: 32 });
+    }
+    expect(Math.abs(currentScrollY - yBeforeReflow)).toBeLessThan(50);
+    dom.window.close();
+  });
 });
