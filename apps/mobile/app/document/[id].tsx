@@ -95,6 +95,12 @@ import type {
   NativeSelectionPayload,
 } from "../../modules/almetia-reader-text/src";
 
+interface BoundReaderSelection {
+  readonly documentId: string;
+  readonly snapshotId: string;
+  readonly payload: NativeSelectionPayload;
+}
+
 function areReaderPreferencesEqual(
   a: ReaderPreferences,
   b: ReaderPreferences,
@@ -182,9 +188,8 @@ export default function MobileDocumentReaderScreen() {
   const [scrollState, setScrollState] = useState<ReaderScrollState>(
     createInitialReaderScrollState,
   );
-  const [selection, setSelection] = useState<NativeSelectionPayload | null>(
-    null,
-  );
+  const [boundSelection, setBoundSelection] =
+    useState<BoundReaderSelection | null>(null);
   const [selectedColor, setSelectedColor] =
     useState<HighlightColorName>("amber");
   const [noteDraft, setNoteDraft] = useState("");
@@ -307,6 +312,8 @@ export default function MobileDocumentReaderScreen() {
         setInitialProgress(next.document.reading_progress);
         setChromeVisible(true);
         setFocusedHighlightId(null);
+        setBoundSelection(null);
+        setNoteDraft("");
       }
     } else if (!next.authorized) {
       progressControllerRef.current?.cancelPending();
@@ -315,7 +322,8 @@ export default function MobileDocumentReaderScreen() {
       setDualProgress(createInitialDualProgressState(0, true));
       setProgressExplicitError(false);
       setScrollState(clearReaderScrollRequests);
-      setSelection(null);
+      setBoundSelection(null);
+      setNoteDraft("");
       setStatusNotice(null);
       setFocusedHighlightId(null);
     }
@@ -784,16 +792,46 @@ export default function MobileDocumentReaderScreen() {
     view.snapshot,
   ]);
 
+  const activeDocumentId = view.document?.id ?? documentId ?? "";
+  const activeSnapshotId = view.snapshot?.id ?? "";
+  const selection =
+    boundSelection !== null &&
+    activeDocumentId.length > 0 &&
+    activeSnapshotId.length > 0 &&
+    boundSelection.documentId === activeDocumentId &&
+    boundSelection.snapshotId === activeSnapshotId
+      ? boundSelection.payload
+      : null;
+
+  useEffect(() => {
+    setBoundSelection(null);
+    setNoteDraft("");
+    setFocusedHighlightId(null);
+  }, [activeDocumentId, activeSnapshotId]);
+
   const handleSaveSelection = useCallback(
     (
       target: NativeSelectionPayload,
       color: HighlightColorName,
       note: string,
+      expectedSource?: {
+        readonly documentId: string;
+        readonly snapshotId: string;
+      },
     ) => {
       if (
         documentId === null ||
+        view.document === null ||
+        view.document.id !== documentId ||
         projection === null ||
         view.snapshot === null
+      ) {
+        return;
+      }
+      if (
+        expectedSource !== undefined &&
+        (expectedSource.documentId !== documentId ||
+          expectedSource.snapshotId !== view.snapshot.id)
       ) {
         return;
       }
@@ -825,11 +863,11 @@ export default function MobileDocumentReaderScreen() {
         return;
       }
       reloadView();
-      setSelection(null);
+      setBoundSelection(null);
       setNoteDraft("");
       setStatusNotice("Anchored Highlight queued for sync.");
     },
-    [documentId, projection, reloadView, view.snapshot],
+    [documentId, projection, reloadView, view.document, view.snapshot],
   );
 
   const hasOpenDrawer = showPrefs || showFind || showToc || showHighlights;
@@ -914,7 +952,10 @@ export default function MobileDocumentReaderScreen() {
     [documentId],
   );
 
-  const readerDocumentKey = view.document?.id ?? documentId ?? "";
+  const readerDocumentKey =
+    activeDocumentId.length > 0 && activeSnapshotId.length > 0
+      ? `${activeDocumentId}:${activeSnapshotId}`
+      : activeDocumentId;
   const routeJumpOffset = useMemo(
     () =>
       resolveInitialReaderJumpOffset({
@@ -1396,16 +1437,25 @@ export default function MobileDocumentReaderScreen() {
           palette={palette}
           onSelectionChange={(nextSelection) => {
             if (
+              activeDocumentId.length > 0 &&
+              activeSnapshotId.length > 0 &&
               nextSelection.endOffset > nextSelection.startOffset &&
               nextSelection.exact.trim().length > 0
             ) {
-              setSelection(nextSelection);
+              setBoundSelection({
+                documentId: activeDocumentId,
+                snapshotId: activeSnapshotId,
+                payload: nextSelection,
+              });
             } else {
-              setSelection(null);
+              setBoundSelection(null);
             }
           }}
           onHighlightAction={(actionSelection) => {
-            handleSaveSelection(actionSelection, selectedColor, "");
+            handleSaveSelection(actionSelection, selectedColor, "", {
+              documentId: activeDocumentId,
+              snapshotId: activeSnapshotId,
+            });
           }}
           onScrollProgress={handleScrollProgress}
           onScrollJumpSettled={handleScrollJumpSettled}
@@ -1507,7 +1557,10 @@ export default function MobileDocumentReaderScreen() {
             <Pressable
               accessibilityLabel="Save Highlight"
               onPress={() =>
-                handleSaveSelection(selection, selectedColor, noteDraft)
+                handleSaveSelection(selection, selectedColor, noteDraft, {
+                  documentId: activeDocumentId,
+                  snapshotId: activeSnapshotId,
+                })
               }
               style={[
                 styles.saveHighlightButton,
@@ -1524,7 +1577,7 @@ export default function MobileDocumentReaderScreen() {
           <MobileMarkdownEditor
             value={noteDraft}
             onChange={setNoteDraft}
-            documentKey={`reader-hl:${documentId ?? "none"}:${selection.startOffset}:${selection.endOffset}`}
+            documentKey={`reader-hl:${activeDocumentId || "none"}:${activeSnapshotId || "none"}:${selection.startOffset}:${selection.endOffset}`}
             placeholder="Optional Highlight note..."
             variant="compact"
             minHeight={88}

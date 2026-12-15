@@ -540,7 +540,9 @@ function readWebViewInfo() {
       ? src.html
       : "";
   const nonce = html.match(/script-src 'nonce-([^']+)'/)?.[1] ?? "";
-  return { wv, nonce };
+  const docKeyMatch = html.match(/"documentKey":"([^"]*)"/);
+  const documentKey = docKeyMatch?.[1] ?? "";
+  return { wv, nonce, documentKey };
 }
 
 await waitFor(() => {
@@ -550,7 +552,7 @@ await waitFor(() => {
   }
 });
 
-const { wv, nonce } = readWebViewInfo();
+const { wv, nonce, documentKey } = readWebViewInfo();
 const routeJumpScript = wv.injectedScripts.find((s) => s.includes("jumpTo")) ?? "";
 const routeReqIdMatch = routeJumpScript.match(/"requestId":(\\d+)/);
 const routeReqId = routeReqIdMatch ? Number.parseInt(routeReqIdMatch[1] ?? "0", 10) : 0;
@@ -561,7 +563,7 @@ act(() => {
     JSON.stringify({
       type: "jump_settled",
       nonce,
-      documentKey: DOC_ID,
+      documentKey,
       requestId: routeReqId,
       progress: 0.78,
       scrollable: true,
@@ -608,7 +610,7 @@ act(() => {
     JSON.stringify({
       type: "jump_settled",
       nonce,
-      documentKey: DOC_ID,
+      documentKey,
       requestId: tocReqId,
       progress: 0.89,
       scrollable: true,
@@ -649,7 +651,7 @@ act(() => {
     JSON.stringify({
       type: "scroll_progress",
       nonce,
-      documentKey: DOC_ID,
+      documentKey,
       progress: 0.44,
       direction: "backward",
       scrollable: true,
@@ -659,7 +661,7 @@ act(() => {
     JSON.stringify({
       type: "jump_settled",
       nonce,
-      documentKey: DOC_ID,
+      documentKey,
       requestId: thirdReqId,
       progress: 0.05,
       scrollable: true,
@@ -687,5 +689,326 @@ console.log("reader-jump-settled: ok");
       );
     }
     expect(run.stdout).toContain("reader-jump-settled: ok");
+  });
+
+  test("[criterion:READ-5] clears selection and remounts ReaderSurface when Document or active Snapshot changes even with identical text", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  getActiveMockWebView,
+  render,
+  screen,
+  setTestPlatformOs,
+  waitFor,
+} from "./src/test/native";
+
+const DOC_A = "11111111-1111-4111-8111-111111111111";
+const DOC_B = "11111111-1111-4111-8111-111111111112";
+const SNAP_A1 = "22222222-2222-4222-8222-222222222221";
+const SNAP_A2 = "22222222-2222-4222-8222-222222222222";
+const SNAP_B1 = "22222222-2222-4222-8222-222222222223";
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+
+let routeParams: { id: string } = { id: DOC_A };
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useLocalSearchParams: () => routeParams,
+  useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+setTestPlatformOs("android");
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.setReaderPreferences(DEFAULT_READER_PREFERENCES);
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+
+const { notifyMobileSpaceViewChange } = await import("./src/lib/mobile-space-view");
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+const sharedMarkdown = "First paragraph with identical opening text.";
+
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 2,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_A,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Doc A",
+      author: "Author",
+      canonicalUrl: "https://example.com/a",
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0,
+      activeSnapshotId: SNAP_A1,
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: DOC_B,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Doc B",
+      author: "Author",
+      canonicalUrl: "https://example.com/b",
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0,
+      activeSnapshotId: SNAP_B1,
+      syncSeq: 2,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_A1,
+      spaceId: SPACE_ID,
+      documentId: DOC_A,
+      markdownContent: sharedMarkdown,
+      extractedWith: "defuddle",
+      contentHash: "hash-a1",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: SNAP_B1,
+      spaceId: SPACE_ID,
+      documentId: DOC_B,
+      markdownContent: sharedMarkdown,
+      extractedWith: "defuddle",
+      contentHash: "hash-b1",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 2,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+
+function readWebViewMeta() {
+  const wv = getActiveMockWebView();
+  if (wv === null) throw new Error("Expected active WebView");
+  const src = wv.props.source;
+  const html =
+    typeof src === "object" && src !== null && "html" in src && typeof src.html === "string"
+      ? src.html
+      : "";
+  const nonce = html.match(/script-src 'nonce-([^']+)'/)?.[1] ?? "";
+  const docKeyMatch = html.match(/"documentKey":"([^"]*)"/);
+  const documentKey = docKeyMatch?.[1] ?? "";
+  return { wv, nonce, documentKey, html };
+}
+
+const { rerender } = render(React.createElement(DocumentReaderScreen));
+await waitFor(() => {
+  readWebViewMeta();
+});
+
+const metaA1 = readWebViewMeta();
+act(() => {
+  metaA1.wv.sendMessage(
+    JSON.stringify({
+      type: "selection",
+      nonce: metaA1.nonce,
+      documentKey: metaA1.documentKey,
+      startOffset: 0,
+      endOffset: 5,
+      exact: "First",
+    }),
+  );
+});
+await waitFor(() => {
+  if (screen.queryByLabelText("Save Highlight") === null) {
+    throw new Error("Expected Save Highlight button for Doc A selection");
+  }
+});
+
+routeParams = { id: DOC_B };
+rerender(React.createElement(DocumentReaderScreen));
+
+await waitFor(() => {
+  if (screen.queryByLabelText("Save Highlight") !== null) {
+    throw new Error("Selection from Doc A survived route switch to Doc B");
+  }
+});
+
+routeParams = { id: DOC_A };
+rerender(React.createElement(DocumentReaderScreen));
+await waitFor(() => {
+  const m = readWebViewMeta();
+  if (!m.documentKey.includes(DOC_A)) {
+    throw new Error("Expected Doc A active");
+  }
+});
+
+const metaA1Again = readWebViewMeta();
+act(() => {
+  metaA1Again.wv.sendMessage(
+    JSON.stringify({
+      type: "selection",
+      nonce: metaA1Again.nonce,
+      documentKey: metaA1Again.documentKey,
+      startOffset: 0,
+      endOffset: 5,
+      exact: "First",
+    }),
+  );
+});
+await waitFor(() => {
+  if (screen.queryByLabelText("Save Highlight") === null) {
+    throw new Error("Expected Save Highlight button on Doc A");
+  }
+});
+
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 3,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_A,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Doc A",
+      author: "Author",
+      canonicalUrl: "https://example.com/a",
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0,
+      activeSnapshotId: SNAP_A2,
+      syncSeq: 3,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_A2,
+      spaceId: SPACE_ID,
+      documentId: DOC_A,
+      markdownContent: sharedMarkdown,
+      extractedWith: "defuddle",
+      contentHash: "hash-a2",
+      capturedAt: "2026-01-02T00:00:00.000Z",
+      syncSeq: 3,
+      deletedAt: null,
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+act(() => {
+  notifyMobileSpaceViewChange();
+});
+
+await waitFor(() => {
+  if (screen.queryByLabelText("Save Highlight") !== null) {
+    throw new Error("Selection survived active Snapshot replacement with identical text");
+  }
+  const metaA2 = readWebViewMeta();
+  if (metaA2.nonce === metaA1Again.nonce || !metaA2.documentKey.includes(SNAP_A2)) {
+    throw new Error("ReaderSurface did not rebind to new Snapshot ID");
+  }
+});
+
+cleanup();
+store.close();
+console.log("reader-selection-snapshot-bind: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("reader-selection-snapshot-bind: ok");
   });
 });
