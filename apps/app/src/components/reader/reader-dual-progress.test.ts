@@ -880,4 +880,69 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
     });
     expect(converted).toBe(expectedUtf16);
   });
+
+  test("reserves completed progress 1 until trailing standalone media below the last prose block is passed", () => {
+    const projection = projectMarkdownToReaderText(
+      "Opening note.\n\nClosing note before trailing gallery.",
+    );
+    const contentTop = 0;
+    const viewportHeight = 800;
+    const contentHeight = 3_200;
+    const anchorTopY = 140;
+    let scrollY = 500;
+
+    const prose = document.createElement("div");
+    const tops = [40, 220];
+    const heights = [120, 140];
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", block.id);
+      const docTop = tops[i] ?? 0;
+      const height = heights[i] ?? 100;
+      el.getBoundingClientRect = () => makeRect(docTop - scrollY, height);
+      prose.appendChild(el);
+    }
+
+    const midGalleryProgress = computePassageScrollProgress({
+      contentEl: prose,
+      projection,
+      scrollTop: scrollY,
+      scrollY,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(midGalleryProgress).not.toBeNull();
+    expect(midGalleryProgress ?? 1).toBeLessThan(1);
+
+    const restoredScrollY = computePassageTargetScrollY({
+      contentEl: prose,
+      projection,
+      progress: midGalleryProgress ?? 0,
+      progressUnit: "utf16",
+      scrollY: 0,
+      contentTop,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(restoredScrollY).not.toBeNull();
+    expect(restoredScrollY ?? contentHeight).toBeLessThan(
+      contentHeight - viewportHeight,
+    );
+
+    scrollY = contentHeight - viewportHeight;
+    const bottomProgress = computePassageScrollProgress({
+      contentEl: prose,
+      projection,
+      scrollTop: scrollY,
+      scrollY,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(bottomProgress).toBe(1);
+  });
 });

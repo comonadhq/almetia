@@ -150,7 +150,10 @@ export function resolveFallbackProgressFromScrollY(params: {
           Math.min(1, block.startOffset / params.plainTextLength),
         );
         return {
-          progress: Math.round(ratio * 1_000_000) / 1_000_000,
+          progress: Math.min(
+            0.999998,
+            Math.round(ratio * 1_000_000) / 1_000_000,
+          ),
           scrollable: true,
         };
       }
@@ -162,15 +165,15 @@ export function resolveFallbackProgressFromScrollY(params: {
       const offset = block.startOffset + Math.round(withinBlockRatio * span);
       const ratio = Math.max(0, Math.min(1, offset / params.plainTextLength));
       return {
-        progress: Math.round(ratio * 1_000_000) / 1_000_000,
+        progress: Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000),
         scrollable: true,
       };
     }
-    return { progress: 1, scrollable: true };
+    return { progress: 0.999998, scrollable: true };
   }
   const ratio = Math.max(0, Math.min(1, safeY / maxScroll));
   return {
-    progress: Math.round(ratio * 1_000_000) / 1_000_000,
+    progress: Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000),
     scrollable: true,
   };
 }

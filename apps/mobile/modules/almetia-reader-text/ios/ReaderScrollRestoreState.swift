@@ -224,18 +224,21 @@ public struct ReaderScrollRestoreState: Equatable {
     let scrollableHeight = max(0.0, contentHeight - boundsHeight)
     let scrollable = scrollableHeight > 1.0
     let rawProgress: Double
+    var isBottomEndpoint = false
     if !scrollable {
       rawProgress = 0.0
     } else if contentOffsetY <= 1.0 {
       rawProgress = 0.0
     } else if contentOffsetY >= scrollableHeight - 2.0 {
       rawProgress = 1.0
+      isBottomEndpoint = true
     } else if plainTextLength > 0, let topOffset = topVisiblePlainOffset {
       rawProgress = max(0.0, min(1.0, Double(topOffset) / Double(plainTextLength)))
     } else {
       rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
     }
-    let rounded = (rawProgress * 1000000.0).rounded() / 1000000.0
+    let roundedRaw = (rawProgress * 1000000.0).rounded() / 1000000.0
+    let rounded = isBottomEndpoint ? roundedRaw : min(0.999998, roundedRaw)
     lastReportedProgress = rounded
     return SettledScrollProgress(progress: rounded, scrollable: scrollable)
   }
@@ -266,16 +269,19 @@ public struct ReaderScrollRestoreState: Equatable {
       return nil
     }
     let rawProgress: Double
+    var isBottomEndpoint = false
     if contentOffsetY <= 1.0 {
       rawProgress = 0.0
     } else if contentOffsetY >= scrollableHeight - 2.0 {
       rawProgress = 1.0
+      isBottomEndpoint = true
     } else if plainTextLength > 0, let topOffset = topVisiblePlainOffset {
       rawProgress = max(0.0, min(1.0, Double(topOffset) / Double(plainTextLength)))
     } else {
       rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
     }
-    let rounded = (rawProgress * 1000000.0).rounded() / 1000000.0
+    let roundedRaw = (rawProgress * 1000000.0).rounded() / 1000000.0
+    let rounded = isBottomEndpoint ? roundedRaw : min(0.999998, roundedRaw)
     if
       lastReportedProgress < 0 ||
       abs(rounded - lastReportedProgress) >= 0.002 ||

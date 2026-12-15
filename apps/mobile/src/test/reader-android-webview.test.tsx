@@ -3482,4 +3482,136 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
 
     dom.window.close();
   });
+
+  test("[criterion:READ-2] reserves completed progress 1 until trailing media is passed on React Native fallback and Android WebView", () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const mediaId = "77777777-7777-4777-8777-777777777777";
+    const projection = projectMarkdownToReaderText(
+      `Opening note.\n\nClosing note.\n\n![](almetia-media:${mediaId})`,
+    );
+    const block0 = projection.blocks[0];
+    const block1 = projection.blocks[1];
+    if (block0 === undefined || block1 === undefined) {
+      throw new Error("Expected two prose blocks");
+    }
+
+    const fallbackLayouts = new Map([
+      [block0.id, { y: 0, height: 120 }],
+      [block1.id, { y: 140, height: 140 }],
+    ]);
+    const midFallback = resolveFallbackProgressFromScrollY({
+      scrollY: 500,
+      plainTextLength: projection.plainText.length,
+      blocks: projection.blocks,
+      blockLayouts: fallbackLayouts,
+      contentHeight: 3_200,
+      viewportHeight: 800,
+      lineHeight: 28,
+    });
+    expect(midFallback.scrollable).toBe(true);
+    expect(midFallback.progress).toBeLessThan(1);
+
+    const endFallback = resolveFallbackProgressFromScrollY({
+      scrollY: 2_400,
+      plainTextLength: projection.plainText.length,
+      blocks: projection.blocks,
+      blockLayouts: fallbackLayouts,
+      contentHeight: 3_200,
+      viewportHeight: 800,
+      lineHeight: 28,
+    });
+    expect(endFallback).toEqual({ progress: 1, scrollable: true });
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-trailing-media-endpoint",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: projection.media.map((slot) => ({
+        id: slot.id,
+        mediaId: slot.mediaId,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: "file:///cache/trailing.png",
+        width: 400,
+        height: 1200,
+        state: "cached" as const,
+      })),
+      mediaDataUris: new Map([[mediaId, validUri]]),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 375,
+      maxContentWidth: 680,
+    });
+    let currentScrollY = 0;
+    const messages: Record<string, unknown>[] = [];
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      beforeParse(window) {
+        Object.defineProperty(window, "innerHeight", {
+          value: 800,
+          configurable: true,
+        });
+        Object.defineProperty(window, "scrollY", {
+          get: () => currentScrollY,
+          configurable: true,
+        });
+        Object.defineProperty(window.HTMLElement.prototype, "scrollHeight", {
+          get: () => 3_200,
+          configurable: true,
+        });
+        Object.defineProperty(window, "ReactNativeWebView", {
+          value: {
+            postMessage: (raw: string) => {
+              const parsed = JSON.parse(raw);
+              if (typeof parsed === "object" && parsed !== null) {
+                messages.push(parsed);
+              }
+            },
+          },
+          configurable: true,
+        });
+      },
+    });
+    const domBlocks = dom.window.document.querySelectorAll(
+      "[data-reader-block-id]",
+    );
+    domBlocks.forEach((el, idx) => {
+      const top = idx === 0 ? 40 : 200;
+      Object.defineProperty(el, "getBoundingClientRect", {
+        value: () => ({
+          top: top - currentScrollY,
+          bottom: top + 120 - currentScrollY,
+          left: 0,
+          right: 340,
+          width: 340,
+          height: 120,
+          x: 0,
+          y: top - currentScrollY,
+          toJSON: () => ({}),
+        }),
+        configurable: true,
+      });
+    });
+
+    currentScrollY = 500;
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    const midWebMsg = messages.find((m) => m.type === "scroll_progress");
+    expect(midWebMsg).toBeDefined();
+    expect(Number(midWebMsg?.progress ?? 1)).toBeLessThan(1);
+
+    messages.length = 0;
+    currentScrollY = 2_400;
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    const endWebMsg = messages.find((m) => m.type === "scroll_progress");
+    expect(endWebMsg?.progress).toBe(1);
+    dom.window.close();
+  });
 });

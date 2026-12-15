@@ -751,7 +751,7 @@ export function computePassageScrollProgress(input: {
     1,
     Math.max(0, topOffset / input.projection.plainText.length),
   );
-  return Math.round(ratio * 1_000_000) / 1_000_000;
+  return Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000);
 }
 
 export function computePassageTargetScrollY(input: {
@@ -897,7 +897,7 @@ export function measurePassageProgressAtTargetScrollY(input: {
     1,
     Math.max(0, topOffset / input.projection.plainText.length),
   );
-  return Math.round(ratio * 1_000_000) / 1_000_000;
+  return Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000);
 }
 
 export interface VisibleBlockAnchor {

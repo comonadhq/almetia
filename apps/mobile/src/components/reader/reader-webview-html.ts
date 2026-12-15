@@ -1466,7 +1466,10 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     } else {
       raw = clamped;
     }
-    return { progress: Math.round(raw * 1000000) / 1000000, scrollable: true };
+    return {
+      progress: Math.min(0.999998, Math.round(raw * 1000000) / 1000000),
+      scrollable: true
+    };
   }
 
   function scrollToUtf16Offset(targetOffset) {
@@ -1531,7 +1534,10 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     } else {
       raw = Math.max(0, Math.min(1, curY / maxScroll));
     }
-    return { progress: Math.round(raw * 1000000) / 1000000, scrollable: true };
+    return {
+      progress: Math.min(0.999998, Math.round(raw * 1000000) / 1000000),
+      scrollable: true
+    };
   }
 
   function scrollToReadingProgress(targetProgress, progressUnit) {

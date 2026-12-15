@@ -1547,6 +1547,28 @@ let settledSmallDelta = bookPrecision.recordUserScroll(
 )
 assertEq(settledSmallDelta, 0.49953, "emits exact resting progress when scroll settles within 0.002")
 
+var trailingMedia = ReaderScrollRestoreState()
+_ = trailingMedia.setDocumentKey("doc-trailing-media")
+_ = trailingMedia.computePendingTargetY(boundsHeight: 800, attributedLength: 60, contentHeight: 3200)
+let midTrailing = trailingMedia.recordUserScroll(
+  contentOffsetY: 500,
+  contentHeight: 3200,
+  boundsHeight: 800,
+  attributedLength: 60,
+  topVisiblePlainOffset: 60,
+  plainTextLength: 60
+)
+assertEq(midTrailing, 0.999998, "reserves 1.0 until trailing media reaches bottom")
+let endTrailing = trailingMedia.recordUserScroll(
+  contentOffsetY: 2400,
+  contentHeight: 3200,
+  boundsHeight: 800,
+  attributedLength: 60,
+  topVisiblePlainOffset: 60,
+  plainTextLength: 60
+)
+assertEq(endTrailing, 1.0, "reports 1.0 once bottom of trailing media is reached")
+
 var shortDoc = ReaderScrollRestoreState()
 _ = shortDoc.setDocumentKey("doc-short-bounce")
 _ = shortDoc.setInitialProgress(0.3)
@@ -1796,6 +1818,19 @@ struct ProbeMain {
     let beforeSlot5 = gallerySlot5Rect()
     let targetBeforeSlot5Y = beforeSlot5.minY + beforeSlot5.height * 0.5 + galleryTv.textContainerInset.top
     galleryTv.setContentOffset(CGPoint(x: 0, y: targetBeforeSlot5Y), animated: false)
+    galleryView.setFontSize(19.0)
+    galleryView.layoutSubviews()
+    let afterMissingFontSlot5 = gallerySlot5Rect()
+    let expectedMissingFontSlot5Y = min(
+      max(0.0, galleryTv.contentSize.height - galleryTv.bounds.height),
+      afterMissingFontSlot5.minY + afterMissingFontSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    )
+    if abs(galleryTv.contentOffset.y - expectedMissingFontSlot5Y) > 6.0 || !galleryView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: missing placeholder font reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedMissingFontSlot5Y)\\n", stderr)
+      exit(1)
+    }
+    galleryView.setFontSize(17.0)
+    galleryView.layoutSubviews()
     galleryView.setMedia(makeGalleryMedia(firstCached: true))
     galleryView.layoutSubviews()
     let afterSlot5 = gallerySlot5Rect()
@@ -1805,6 +1840,50 @@ struct ProbeMain {
     )
     if abs(galleryTv.contentOffset.y - expectedSlot5Y) > 6.0 {
       fputs("FAIL: mixed media slot reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedSlot5Y)\\n", stderr)
+      exit(1)
+    }
+    galleryView.setFontSize(19.0)
+    galleryView.layoutSubviews()
+    let afterFontSlot5 = gallerySlot5Rect()
+    let expectedFontSlot5Y = min(
+      max(0.0, galleryTv.contentSize.height - galleryTv.bounds.height),
+      afterFontSlot5.minY + afterFontSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    )
+    if abs(galleryTv.contentOffset.y - expectedFontSlot5Y) > 6.0 || !galleryView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: mixed media font reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedFontSlot5Y) events=\\(galleryView.onScrollProgress.events.count)\\n", stderr)
+      exit(1)
+    }
+
+    let trailingText = "Opening note before trailing figures."
+    let trailingAnchor = (trailingText as NSString).length
+    let trailingMedia: [[String: Any]] = (0..<11).map { i in
+      [
+        "id": "tslot-\\(i)",
+        "mediaId": "77777777-7777-4777-8777-\\(String(format: "%012d", i + 1))",
+        "anchorOffset": trailingAnchor,
+        "alt": "",
+        "placement": "block",
+        "localPath": "file://\\(pngPath)",
+        "width": 96.0,
+        "height": 128.0,
+        "state": "cached",
+      ]
+    }
+    let trailingReopen = AlmetiaReaderTextView(appContext: nil)
+    trailingReopen.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    trailingReopen.setDocumentKey("doc-uikit-trailing-media:snap-1")
+    trailingReopen.setInitialProgressUnit("utf16")
+    trailingReopen.setInitialProgress(0.999998)
+    trailingReopen.setPlainText(trailingText)
+    trailingReopen.setMedia(trailingMedia)
+    trailingReopen.layoutSubviews()
+    guard let trailingTv = trailingReopen.subviews.first as? UITextView else {
+      fputs("FAIL: missing trailing UITextView\\n", stderr)
+      exit(1)
+    }
+    let trailingMaxY = max(0.0, trailingTv.contentSize.height - trailingTv.bounds.height)
+    if trailingMaxY <= 200.0 || trailingTv.contentOffset.y > 100.0 {
+      fputs("FAIL: trailing media reopen jumped to y=\\(trailingTv.contentOffset.y) maxY=\\(trailingMaxY)\\n", stderr)
       exit(1)
     }
     print("uikit-deep-jump: passed")

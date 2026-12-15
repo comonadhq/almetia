@@ -298,12 +298,16 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let scrollable = scrollableHeight > 1.0
     let plainLength = (plainText as NSString).length
     let rawProgress: Double
+    let isBottomEndpoint: Bool
     if !scrollable {
       rawProgress = 0.0
+      isBottomEndpoint = false
     } else if legacyFraction <= 0.000001 {
       rawProgress = 0.0
+      isBottomEndpoint = false
     } else if legacyFraction >= 0.999999 {
       rawProgress = 1.0
+      isBottomEndpoint = true
     } else if plainLength > 0 {
       let targetY = scrollableHeight * CGFloat(legacyFraction)
       let visibleY = max(0.0, targetY - textView.textContainerInset.top)
@@ -316,10 +320,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
         min(nativeIndex, textView.attributedText.length)
       )
       rawProgress = max(0.0, min(1.0, Double(plainOffset) / Double(plainLength)))
+      isBottomEndpoint = false
     } else {
       rawProgress = max(0.0, min(1.0, legacyFraction))
+      isBottomEndpoint = false
     }
-    let rounded = (rawProgress * 1000000.0).rounded() / 1000000.0
+    let roundedRaw = (rawProgress * 1000000.0).rounded() / 1000000.0
+    let rounded = isBottomEndpoint ? roundedRaw : min(0.999998, roundedRaw)
     onInitialProgressSettled([
       "progress": rounded,
       "scrollable": scrollable,
@@ -663,7 +670,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let nativeLength = textView.attributedText.length
     guard nativeLength > 0 else { return }
     let contentHeight = ensureFullTextLayoutHeight()
-    let mapped = attachmentMapper.plainOffsetToNative(plainOffset)
+    let plainLength = (plainText as NSString).length
+    let safePlainOffset = plainLength > 0 ? max(0, min(plainOffset, plainLength - 1)) : 0
+    let mapped = attachmentMapper.plainOffsetToNative(safePlainOffset)
     let safeChar = max(0, min(mapped, nativeLength - 1))
     let glyphRange = textView.layoutManager.glyphRange(
       forCharacterRange: NSRange(location: safeChar, length: 1),
