@@ -6918,4 +6918,115 @@ console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("listDeletedProjectIds returns tombstoned Projects per Space and clears when restored or wiped", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    try {
+      store.initSchema();
+      const spaceA = "11111111-1111-4111-8111-111111111111";
+      const projectA = "22222222-2222-4222-8222-222222222221";
+      const projectB = "22222222-2222-4222-8222-222222222222";
+      store.setActiveSpaceId(spaceA);
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectA,
+            spaceId: spaceA,
+            name: "Alpha",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-15T12:00:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: projectB,
+            spaceId: spaceA,
+            name: "Beta",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-15T12:00:00.000Z",
+            deletedAt: "2026-12-15T12:01:00.000Z",
+          },
+        ],
+        projectItems: [],
+      });
+
+      expect(store.listDeletedProjectIds(spaceA)).toEqual([projectB]);
+      expect(store.listDeletedProjectIds("other-space")).toEqual([]);
+      expect(store.listDeletedProjectIds()).toEqual([projectB]);
+
+      store.applyDelta({
+        cursorXid: 2,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectB,
+            spaceId: spaceA,
+            name: "Beta Restored",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 2,
+            syncXid: 2,
+            updatedAt: "2026-12-15T12:02:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        projectItems: [],
+      });
+      expect(store.listDeletedProjectIds(spaceA)).toEqual([]);
+
+      store.applyDelta({
+        cursorXid: 3,
+        cursorSeq: 3,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectA,
+            spaceId: spaceA,
+            name: "Alpha",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: 3,
+            syncXid: 3,
+            updatedAt: "2026-12-15T12:03:00.000Z",
+            deletedAt: "2026-12-15T12:03:00.000Z",
+          },
+        ],
+        projectItems: [],
+      });
+      expect(store.listDeletedProjectIds(spaceA)).toEqual([projectA]);
+
+      store.wipe();
+      expect(store.listDeletedProjectIds()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
 });

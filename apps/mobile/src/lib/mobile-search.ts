@@ -364,7 +364,9 @@ function overlayFor(
     const anchors = new Map<string, HighlightAnchor>();
     const addedByHighlight = new Map<string, Set<string>>();
     const membershipChanges = new Set<string>();
-    const deletedProjects = new Set<string>();
+    const deletedProjects = new Set<string>(
+      store.listDeletedProjectIds(spaceId),
+    );
     for (const op of ops) {
       if (op.kind === "document.delete") deleted.add(op.documentId);
       if (op.kind === "document.triage") {
@@ -404,6 +406,9 @@ function overlayFor(
         }
       }
     }
+    const hasDeletedRequestedProject =
+      projectIds !== undefined &&
+      [...projectIds].some((id) => deletedProjects.has(id));
     const added = new Set<string>();
     if (projectIds !== undefined) {
       for (const [highlightId, hlProjectIds] of addedByHighlight) {
@@ -554,7 +559,7 @@ function overlayFor(
         (doc === null || membershipChanges.has(doc) === false)
       ) {
         return (
-          deletedProjects.size === 0 ||
+          hasDeletedRequestedProject === false ||
           hit.citation.projectIds.some(
             (id) => projectIds.has(id) && deletedProjects.has(id) === false,
           )

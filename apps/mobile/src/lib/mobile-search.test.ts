@@ -3054,3 +3054,219 @@ test("[criterion:SEARCH-5] excludes queued Standalone Highlights when their Proj
     store.close();
   }
 });
+
+test("[criterion:SEARCH-5] excludes queued Standalone Highlights and stale online hits for Projects tombstoned by sync delta while keeping unfiltered and live-Project matches", async () => {
+  const projectA = "20000000-0000-4000-8000-000000000071";
+  const projectB = "20000000-0000-4000-8000-000000000072";
+  const hlA = "30000000-0000-4000-8000-000000000071";
+  const remoteDocB = "40000000-0000-4000-8000-000000000072";
+
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  try {
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, session.user.id);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: projectA,
+          spaceId,
+          name: "Project Alpha",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: projectB,
+          spaceId,
+          name: "Project Beta",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+    });
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: hlA,
+        kind: "highlight.standalone.create",
+        text: "Iridescent passage captured offline",
+        projectId: projectA,
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:01:00.000Z" },
+    );
+
+    const controller = createMobileSearchController({
+      getStore: () => store,
+      apiBaseUrl: "https://api.example.test",
+      fetchFn: async (input) => {
+        const url = new URL(input);
+        const requestedProjects = url.searchParams.get("projectIds") ?? "";
+        const hits: LibrarySearchHit[] =
+          requestedProjects === projectB
+            ? [
+                {
+                  kind: "document",
+                  id: remoteDocB,
+                  title: "Iridescent Beta Essay",
+                  snippet: "Iridescent server match in Beta",
+                  snippetMasked: false,
+                  sources: ["fts"],
+                  score: 1,
+                  matchedIn: ["title"],
+                  appUrl: "https://other.example",
+                  citation: buildDocumentCitation(
+                    { documentId: remoteDocB, projectIds: [projectB] },
+                    new Set(),
+                  ),
+                },
+              ]
+            : [
+                {
+                  kind: "document",
+                  id: "40000000-0000-4000-8000-000000000071",
+                  title: "Stale Alpha Essay",
+                  snippet: "Iridescent stale match in Alpha",
+                  snippetMasked: false,
+                  sources: ["fts"],
+                  score: 1,
+                  matchedIn: ["title"],
+                  appUrl: "https://other.example",
+                  citation: buildDocumentCitation(
+                    {
+                      documentId: "40000000-0000-4000-8000-000000000071",
+                      projectIds: [projectA],
+                    },
+                    new Set(),
+                  ),
+                },
+              ];
+        return response(hits, null, "Iridescent");
+      },
+    });
+
+    const beforeSyncDelete = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+      projectIds: [projectA],
+    });
+    expect(beforeSyncDelete.ok).toBe(true);
+    if (beforeSyncDelete.ok) {
+      expect(beforeSyncDelete.value.hits.map((hit) => hit.id)).toEqual([hlA]);
+    }
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: projectA,
+          spaceId,
+          name: "Project Alpha",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 2,
+          syncXid: 2,
+          updatedAt: "2026-12-15T10:05:00.000Z",
+          deletedAt: "2026-12-15T10:05:00.000Z",
+        },
+      ],
+      projectItems: [],
+    });
+
+    const afterSyncDelete = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+      projectIds: [projectA],
+    });
+    expect(afterSyncDelete.ok).toBe(true);
+    if (afterSyncDelete.ok) {
+      expect(afterSyncDelete.value.hits).toEqual([]);
+    }
+
+    const unfilteredOffline = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+    });
+    expect(unfilteredOffline.ok).toBe(true);
+    if (unfilteredOffline.ok) {
+      expect(unfilteredOffline.value.hits.map((hit) => hit.id)).toEqual([hlA]);
+    }
+
+    const onlineDeletedProject = await controller.search({
+      session,
+      offline: false,
+      query: "Iridescent",
+      projectIds: [projectA],
+    });
+    expect(onlineDeletedProject.ok).toBe(true);
+    if (onlineDeletedProject.ok) {
+      expect(onlineDeletedProject.value.hits).toEqual([]);
+    }
+
+    const onlineLiveProject = await controller.search({
+      session,
+      offline: false,
+      query: "Iridescent",
+      projectIds: [projectB],
+    });
+    expect(onlineLiveProject.ok).toBe(true);
+    if (onlineLiveProject.ok) {
+      expect(onlineLiveProject.value.hits.map((hit) => hit.id)).toEqual([
+        remoteDocB,
+      ]);
+    }
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "50000000-0000-4000-8000-000000000073",
+        kind: "project.items.add",
+        projectId: projectB,
+        items: [{ kind: "highlight", highlightId: hlA }],
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:06:00.000Z" },
+    );
+
+    const dualAfterSyncDelete = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+      projectIds: [projectA, projectB],
+    });
+    expect(dualAfterSyncDelete.ok).toBe(true);
+    if (dualAfterSyncDelete.ok) {
+      expect(dualAfterSyncDelete.value.hits.map((hit) => hit.id)).toEqual([
+        hlA,
+      ]);
+    }
+  } finally {
+    store.close();
+  }
+});

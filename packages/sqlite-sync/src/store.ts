@@ -359,6 +359,7 @@ const TableInfoRowSchema = z.object({
   notnull: z.number().optional(),
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
+const IdRowSchema = z.object({ id: z.string() });
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
 const ReviewOutboxPayloadSchema = z.union([
   z.object({ cardId: z.string().min(1) }),
@@ -965,6 +966,7 @@ export interface LocalSpaceStore {
     input: EnqueueNoteDraftInput,
   ) => EnqueuedNoteDraft;
   readonly listProjects: () => readonly LocalProjectRow[];
+  readonly listDeletedProjectIds: (spaceId?: string) => readonly string[];
   readonly resolveCreatedProjectId: (
     spaceId: string,
     draftId: string,
@@ -5437,6 +5439,16 @@ export function createLocalSpaceStore(
            from projects where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalProjectRowSchema.parse(row));
+    },
+    listDeletedProjectIds(spaceId) {
+      const rows =
+        spaceId !== undefined
+          ? driver.all(
+              "select id from projects where space_id = ? and deleted_at is not null",
+              [spaceId],
+            )
+          : driver.all("select id from projects where deleted_at is not null");
+      return rows.map((row) => IdRowSchema.parse(row).id);
     },
     resolveCreatedProjectId(spaceId, draftId) {
       if (spaceId.length === 0 || draftId.length === 0) {
