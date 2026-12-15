@@ -887,16 +887,8 @@ export default function MobileDocumentReaderScreen() {
         progressControllerRef.current?.setScrollable(meta.scrollable);
       }
       progressControllerRef.current?.handleUserScroll(clamped, meta?.direction);
-      if (
-        meta?.direction === "forward" &&
-        meta.scrollable === true &&
-        !hasOpenDrawer &&
-        selection === null
-      ) {
-        setChromeVisible(false);
-      }
     },
-    [documentId, hasOpenDrawer, selection, view.authorized],
+    [documentId, view.authorized],
   );
 
   const handleBackgroundTap = useCallback(() => {
