@@ -223,6 +223,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     }
     applyPendingScrollRequestIfReady()
     applyPendingInitialProgressIfReady()
+    applyPendingLegacySavedProgressRebaseIfReady()
   }
 
   public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -240,6 +241,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     if !scrollRestore.setDocumentKey(value) { return }
     applyPendingScrollRequestIfReady()
     applyPendingInitialProgressIfReady()
+    applyPendingLegacySavedProgressRebaseIfReady()
   }
 
   func setPlainText(_ value: String) {
@@ -249,6 +251,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     renderAttributedText(resetScroll: true)
     applyPendingScrollRequestIfReady()
     applyPendingInitialProgressIfReady()
+    applyPendingLegacySavedProgressRebaseIfReady()
   }
 
   func setInitialProgress(_ value: Double?) {
@@ -261,6 +264,54 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     if scrollRestore.setInitialProgressUnit(value) {
       applyPendingInitialProgressIfReady()
     }
+  }
+
+  func setLegacySavedProgress(_ value: Double?) {
+    if scrollRestore.setLegacySavedProgress(value) {
+      applyPendingLegacySavedProgressRebaseIfReady()
+    }
+  }
+
+  private func applyPendingLegacySavedProgressRebaseIfReady() {
+    guard
+      let legacyFraction = scrollRestore.consumePendingLegacySavedProgress(
+        boundsHeight: Double(textView.bounds.height),
+        attributedLength: textView.attributedText.length
+      )
+    else {
+      return
+    }
+    let contentHeight = ensureFullTextLayoutHeight()
+    let scrollableHeight = max(0.0, contentHeight - textView.bounds.height)
+    let scrollable = scrollableHeight > 1.0
+    let plainLength = (plainText as NSString).length
+    let rawProgress: Double
+    if !scrollable {
+      rawProgress = 0.0
+    } else if legacyFraction <= 0.0001 {
+      rawProgress = 0.0
+    } else if legacyFraction >= 0.9999 {
+      rawProgress = 1.0
+    } else if plainLength > 0 {
+      let targetY = scrollableHeight * CGFloat(legacyFraction)
+      let visibleY = max(0.0, targetY - textView.textContainerInset.top)
+      let nativeIndex = textView.layoutManager.characterIndex(
+        for: CGPoint(x: 0.0, y: visibleY),
+        in: textView.textContainer,
+        fractionOfDistanceBetweenInsertionPoints: nil
+      )
+      let plainOffset = attachmentMapper.nativeOffsetToPlain(
+        min(nativeIndex, textView.attributedText.length)
+      )
+      rawProgress = max(0.0, min(1.0, Double(plainOffset) / Double(plainLength)))
+    } else {
+      rawProgress = max(0.0, min(1.0, legacyFraction))
+    }
+    let rounded = (rawProgress * 10000.0).rounded() / 10000.0
+    onInitialProgressSettled([
+      "progress": rounded,
+      "scrollable": scrollable,
+    ])
   }
 
   private func applyPendingInitialProgressIfReady() {
@@ -323,6 +374,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     renderAttributedText(resetScroll: false)
     applyPendingScrollRequestIfReady()
     applyPendingInitialProgressIfReady()
+    applyPendingLegacySavedProgressRebaseIfReady()
   }
 
   func setHighlights(_ rawHighlights: [[String: Any]]) {
@@ -388,6 +440,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     renderAttributedText(resetScroll: switchedEmptyTextDocument)
     applyPendingScrollRequestIfReady()
     applyPendingInitialProgressIfReady()
+    applyPendingLegacySavedProgressRebaseIfReady()
   }
 
   func setScrollRequest(_ raw: [String: Any]?) {

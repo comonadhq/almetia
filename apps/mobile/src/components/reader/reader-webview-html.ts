@@ -60,6 +60,7 @@ export interface ReaderSurfaceProps {
   readonly scrollRequest: NativeScrollJumpRequest | null;
   readonly initialProgress: number;
   readonly initialProgressUnit?: ReadingProgressUnit | undefined;
+  readonly legacySavedProgress?: number | undefined;
   readonly preferences: ReaderPreferences;
   readonly palette: GeistMobilePalette;
   readonly maxContentWidth?: number | undefined;
@@ -1080,6 +1081,7 @@ export interface BuildReaderWebViewHtmlInput extends BuildReaderProseHtmlInput {
   readonly nonce?: string | undefined;
   readonly initialProgress: number;
   readonly initialProgressUnit?: ReadingProgressUnit | undefined;
+  readonly legacySavedProgress?: number | undefined;
   readonly preferences: ReaderPreferences;
   readonly palette: GeistMobilePalette;
   readonly maxContentWidth?: number | undefined;
@@ -1119,6 +1121,10 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     documentKey: input.documentKey,
     initialProgress: Math.max(0, Math.min(1, input.initialProgress)),
     initialProgressUnit: input.initialProgressUnit ?? "utf16",
+    legacySavedProgress:
+      input.legacySavedProgress !== undefined && input.legacySavedProgress > 0
+        ? Math.max(0, Math.min(1, input.legacySavedProgress))
+        : 0,
     plainTextLength: input.plainText.length,
     proseHtmlSignature: hashProseSignature(proseHtml),
   });
@@ -1393,28 +1399,28 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     return null;
   }
 
-  function captureTopVisibleOffset() {
+  function captureTopVisibleOffsetAtAnchor(anchorY) {
     if (!prose) return lastAnchoredOffset;
     var blocks = prose.querySelectorAll("[data-reader-block-id]");
     for (var i = 0; i < blocks.length; i += 1) {
       var el = blocks[i];
       var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-      if (!rect || rect.bottom > TOP_ANCHOR_PX) {
+      if (!rect || rect.bottom > anchorY) {
         var start = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
         var end = parseInt(el.getAttribute("data-reader-block-end") || String(start), 10);
-        if (rect && rect.height > 1 && rect.top < TOP_ANCHOR_PX && end > start) {
+        if (rect && rect.height > 1 && rect.top < anchorY && end > start) {
           var localSpan = end - start;
           var firstTop = measureLocalOffsetClientTop(el, 0);
           var lastTop = measureLocalOffsetClientTop(el, localSpan);
           if (firstTop !== null && lastTop !== null && lastTop > firstTop) {
-            if (firstTop >= TOP_ANCHOR_PX - 1) return start;
-            if (lastTop < TOP_ANCHOR_PX - 1) return end;
+            if (firstTop >= anchorY - 1) return start;
+            if (lastTop < anchorY - 1) return end;
             var lo = 0;
             var hi = localSpan;
             while (lo < hi) {
               var mid = Math.floor((lo + hi) / 2);
               var midTop = measureLocalOffsetClientTop(el, mid);
-              if (midTop === null || midTop < TOP_ANCHOR_PX - 1) {
+              if (midTop === null || midTop < anchorY - 1) {
                 lo = mid + 1;
               } else {
                 hi = mid;
@@ -1422,13 +1428,42 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
             }
             return start + lo;
           }
-          var frac = Math.max(0, Math.min(1, (TOP_ANCHOR_PX - rect.top) / rect.height));
+          var frac = Math.max(0, Math.min(1, (anchorY - rect.top) / rect.height));
           return start + Math.floor(frac * localSpan);
         }
         return start;
       }
     }
     return lastAnchoredOffset;
+  }
+
+  function captureTopVisibleOffset() {
+    return captureTopVisibleOffsetAtAnchor(TOP_ANCHOR_PX);
+  }
+
+  function computeUtf16ProgressAtScrollFraction(scrollFraction) {
+    var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    var scrollable = maxScroll > 1;
+    if (!scrollable) {
+      return { progress: 0, scrollable: false };
+    }
+    var clamped = Math.max(0, Math.min(1, scrollFraction));
+    if (clamped <= 0.0001) {
+      return { progress: 0, scrollable: true };
+    }
+    if (clamped >= 0.9999) {
+      return { progress: 1, scrollable: true };
+    }
+    var raw;
+    if (cfg.plainTextLength > 0) {
+      var targetY = maxScroll * clamped;
+      var effectiveAnchorY = TOP_ANCHOR_PX + (targetY - (window.scrollY || 0));
+      var offset = captureTopVisibleOffsetAtAnchor(effectiveAnchorY);
+      raw = Math.max(0, Math.min(1, offset / cfg.plainTextLength));
+    } else {
+      raw = clamped;
+    }
+    return { progress: Math.round(raw * 10000) / 10000, scrollable: true };
   }
 
   function scrollToUtf16Offset(targetOffset) {
@@ -2041,6 +2076,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       } finally {
         releaseReflowSoon();
       }
+    } else if (!hasAppliedInitialRestore && cfg.legacySavedProgress > 0) {
+      initialSettled = computeUtf16ProgressAtScrollFraction(cfg.legacySavedProgress);
     }
     watchMediaImages();
     initialized = true;

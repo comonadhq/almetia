@@ -925,6 +925,10 @@ export default function MobileDocumentReaderScreen() {
       if (meta?.scrollable !== undefined) {
         progressControllerRef.current?.setScrollable(meta.scrollable);
       }
+      if (savedProgressUnitRef.current === "scroll" && initialProgress > 0) {
+        progressControllerRef.current?.handleProgrammaticJump(clamped);
+        return;
+      }
       const prevSaved = progressControllerRef.current?.getState().savedProgress;
       const transition = progressControllerRef.current?.handleUserScroll(
         clamped,
@@ -938,7 +942,7 @@ export default function MobileDocumentReaderScreen() {
         savedProgressUnitRef.current = "utf16";
       }
     },
-    [documentId, view.authorized],
+    [documentId, initialProgress, view.authorized],
   );
 
   const handleBackgroundTap = useCallback(() => {
@@ -1063,10 +1067,17 @@ export default function MobileDocumentReaderScreen() {
   const activeScrollRequestHasProgress =
     activeScrollRequest?.progress !== undefined;
   const activeScrollRequestProgressUnit = activeScrollRequest?.progressUnit;
+  const hasRouteScrollRequest = routeScrollRequest !== null;
   const effectiveInitialProgress =
     routeScrollRequest !== null ? 0 : initialProgress;
   const effectiveInitialProgressUnit: ReadingProgressUnit =
     routeScrollRequest !== null ? "utf16" : initialProgressUnit;
+  const legacySavedProgressForRoute =
+    routeScrollRequest !== null &&
+    initialProgress > 0 &&
+    initialProgressUnit === "scroll"
+      ? initialProgress
+      : undefined;
 
   useLayoutEffect(() => {
     activeSurfaceTokenRef.current = activeSurfaceToken;
@@ -1149,12 +1160,19 @@ export default function MobileDocumentReaderScreen() {
         progressControllerRef.current?.rebaseBaseline(
           settled.progress,
           settled.scrollable,
+          hasRouteScrollRequest,
         );
       } else {
         progressControllerRef.current?.setScrollable(settled.scrollable);
       }
     },
-    [activeSurfaceToken, documentId, surfaceSessionKey, view.authorized],
+    [
+      activeSurfaceToken,
+      documentId,
+      hasRouteScrollRequest,
+      surfaceSessionKey,
+      view.authorized,
+    ],
   );
 
   useEffect(() => {
@@ -1573,6 +1591,7 @@ export default function MobileDocumentReaderScreen() {
           scrollRequest={activeScrollRequest}
           initialProgress={effectiveInitialProgress}
           initialProgressUnit={effectiveInitialProgressUnit}
+          legacySavedProgress={legacySavedProgressForRoute}
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {

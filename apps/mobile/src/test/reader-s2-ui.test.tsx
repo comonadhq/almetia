@@ -2274,4 +2274,222 @@ console.log("closed-surface-token-guard: ok");
     }
     expect(run.stdout).toContain("closed-surface-token-guard: ok");
   }, 15_000);
+
+  test("[criterion:READ-2] rebases legacy scroll bookmark on Highlight route open so scrolling behind saved passage never overwrites it", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import { act, cleanup, render, screen, waitFor } from "./src/test/native";
+
+const DOC_A = "11111111-1111-4111-8111-111111111151";
+const SNAP_A = "22222222-2222-4222-8222-222222222251";
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+
+const longParagraphs = Array.from(
+  { length: 28 },
+  (_, idx) =>
+    "Long analysis section " +
+    String(idx + 1) +
+    " " +
+    "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+      10,
+    ),
+);
+const shortParagraphs = Array.from(
+  { length: 150 },
+  (_, idx) => "Short note " + String(idx + 1) + ".",
+);
+const markdown = [...longParagraphs, ...shortParagraphs].join("\\n\\n");
+const targetOffset = markdown.indexOf("Long analysis section 19");
+
+interface SurfaceCapture {
+  initialProgress: number;
+  legacySavedProgress?: number;
+  scrollRequest: { offset: number; requestId: number; progress?: number; progressUnit?: string } | null;
+  onScrollProgress: (progress: number, meta?: { direction?: "forward" | "backward"; scrollable?: boolean }) => void;
+  onScrollJumpSettled?: (payload: { requestId: number; progress: number; scrollable: boolean }) => void;
+  onInitialProgressSettled?: (payload: { progress: number; scrollable: boolean }) => void;
+}
+let latestSurface: SurfaceCapture | null = null;
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useLocalSearchParams: () => ({
+    id: DOC_A,
+    snapshotId: SNAP_A,
+    startOffset: String(targetOffset),
+    endOffset: String(targetOffset + 24),
+  }),
+  useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props: SurfaceCapture) => {
+    latestSurface = props;
+    return React.createElement("div", { "data-testid": "mock-legacy-route-surface" });
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.setReaderPreferences(DEFAULT_READER_PREFERENCES);
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 1,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_A,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Long-first Legacy Doc",
+      author: "Author",
+      canonicalUrl: null,
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0.5165,
+      readingProgressUnit: "scroll",
+      syncSeq: 1,
+      deletedAt: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_A,
+      spaceId: SPACE_ID,
+      documentId: DOC_A,
+      markdownContent: markdown,
+      extractedWith: "defuddle",
+      contentHash: "hash-legacy-route",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 1,
+      deletedAt: null,
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+render(React.createElement(DocumentReaderScreen));
+
+await waitFor(() => {
+  if (!latestSurface || latestSurface.scrollRequest === null) {
+    throw new Error("Expected route scrollRequest on mounted surface");
+  }
+});
+if (latestSurface?.initialProgress !== 0) {
+  throw new Error("Expected initialProgress 0 during Highlight route jump, got " + String(latestSurface?.initialProgress));
+}
+if (latestSurface?.legacySavedProgress !== 0.5165) {
+  throw new Error("Expected legacySavedProgress 0.5165 on Highlight route open, got " + String(latestSurface?.legacySavedProgress));
+}
+
+const routeReqId = latestSurface.scrollRequest.requestId;
+act(() => {
+  latestSurface?.onInitialProgressSettled?.({ progress: 0.6393, scrollable: true });
+  latestSurface?.onScrollJumpSettled?.({ requestId: routeReqId, progress: 0.5593, scrollable: true });
+});
+
+await waitFor(() => {
+  const html = document.body.textContent ?? "";
+  if (!html.includes("Return to 64%")) {
+    throw new Error("Expected Return to 64% after rebasing legacy saved progress, got: " + html);
+  }
+});
+
+act(() => {
+  latestSurface?.onScrollProgress(0.5728, { direction: "forward", scrollable: true });
+});
+await new Promise((resolve) => setTimeout(resolve, 550));
+const writesBehindSaved = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+if (writesBehindSaved.length !== 0) {
+  throw new Error("Scroll behind rebased legacy bookmark wrote to outbox: " + JSON.stringify(writesBehindSaved));
+}
+
+act(() => {
+  latestSurface?.onScrollProgress(0.68, { direction: "forward", scrollable: true });
+});
+await new Promise((resolve) => setTimeout(resolve, 550));
+const writesPastSaved = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+if (writesPastSaved.length !== 1) {
+  throw new Error("Expected 1 progress write after passing 64%, got " + String(writesPastSaved.length));
+}
+
+cleanup();
+store.close();
+console.log("legacy-highlight-route-rebase: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("legacy-highlight-route-rebase: ok");
+  }, 15_000);
 });

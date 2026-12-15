@@ -41,6 +41,7 @@ export type DualProgressAction =
       readonly kind: "rebase_baseline";
       readonly progress: number;
       readonly scrollable?: boolean;
+      readonly preserveCurrent?: boolean;
     }
   | { readonly kind: "write_started"; readonly target: number }
   | { readonly kind: "write_succeeded"; readonly target: number }
@@ -288,7 +289,8 @@ export function reduceDualProgress(
       return {
         state: {
           ...state,
-          currentProgress: next,
+          currentProgress:
+            action.preserveCurrent === true ? state.currentProgress : next,
           savedProgress: next,
           persistedProgress: next,
           scrollable: nextScrollable,

@@ -308,6 +308,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     scrollRequest,
     initialProgress,
     initialProgressUnit = "utf16",
+    legacySavedProgress,
     preferences,
     palette,
     maxContentWidth = DEFAULT_READER_MAX_CONTENT_WIDTH,
@@ -327,6 +328,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   const fallbackRestoredRef = useRef(false);
   const fallbackInitialProportionalDoneRef = useRef(false);
   const fallbackLegacyRebasePendingRef = useRef(false);
+  const fallbackLegacySavedRebasedRef = useRef(false);
   const fallbackViewportHeightRef = useRef(0);
   const fallbackContentHeightRef = useRef(0);
   const fallbackUserScrollingRef = useRef(false);
@@ -345,6 +347,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackRestoredRef.current = false;
     fallbackInitialProportionalDoneRef.current = false;
     fallbackLegacyRebasePendingRef.current = false;
+    fallbackLegacySavedRebasedRef.current = false;
     fallbackUserScrollingRef.current = false;
     fallbackLastScrollYRef.current = 0;
     fallbackContentHeightRef.current = 0;
@@ -358,6 +361,38 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     const contentHeight = fallbackContentHeightRef.current;
     if (viewportHeight <= 0 || contentHeight <= 0) {
       return;
+    }
+    if (
+      !fallbackLegacySavedRebasedRef.current &&
+      legacySavedProgress !== undefined &&
+      legacySavedProgress > 0
+    ) {
+      const legacyMaxScroll = Math.max(0, contentHeight - viewportHeight);
+      const legacyTargetY =
+        legacyMaxScroll * Math.max(0, Math.min(1, legacySavedProgress));
+      if (
+        isFallbackScrollYMeasured({
+          scrollY: legacyTargetY,
+          plainTextLength: plainText.length,
+          blocks,
+          blockLayouts: fallbackBlockLayoutsRef.current,
+          contentHeight,
+          viewportHeight,
+        })
+      ) {
+        fallbackLegacySavedRebasedRef.current = true;
+        onInitialProgressSettled?.(
+          resolveFallbackProgressFromScrollY({
+            scrollY: legacyTargetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: fallbackBlockLayoutsRef.current,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          }),
+        );
+      }
     }
     if (scrollRequest !== null) {
       if (
@@ -610,6 +645,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     blocks,
     initialProgress,
     initialProgressUnit,
+    legacySavedProgress,
     lineHeight,
     onInitialProgressSettled,
     onScrollJumpSettled,
@@ -726,6 +762,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           scrollRequest={scrollRequest}
           initialProgress={initialProgress}
           initialProgressUnit={initialProgressUnit}
+          legacySavedProgress={legacySavedProgress}
           fontSize={preferences.fontSize}
           lineHeightMultiple={preferences.lineHeightMultiple}
           fontFamily={preferences.fontFamily}

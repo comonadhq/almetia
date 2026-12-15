@@ -1013,6 +1013,7 @@ export interface DocumentBoundProgressController {
   readonly rebaseBaseline: (
     progress: number,
     scrollable?: boolean,
+    preserveCurrent?: boolean,
   ) => DualReadingProgressState;
   readonly handleUserScroll: (
     progress: number,
@@ -1260,11 +1261,12 @@ export function createDocumentBoundProgressController(options: {
       notify();
       return state;
     },
-    rebaseBaseline(progress, scrollable) {
+    rebaseBaseline(progress, scrollable, preserveCurrent) {
       const transition = reduceDualProgress(state, {
         kind: "rebase_baseline",
         progress: clampReadingProgress(progress),
         ...(scrollable !== undefined ? { scrollable } : {}),
+        ...(preserveCurrent !== undefined ? { preserveCurrent } : {}),
       });
       state = transition.state;
       notify();

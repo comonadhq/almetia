@@ -35,6 +35,8 @@ public struct ReaderScrollRestoreState: Equatable {
   public private(set) var documentKey: String? = nil
   public private(set) var initialProgress: Double = 0.0
   public private(set) var initialProgressUnit: String = "utf16"
+  public private(set) var legacySavedProgress: Double? = nil
+  public private(set) var pendingLegacySavedProgressRebase: Bool = false
   public private(set) var pendingInitialProgressRestore: Bool = true
   public private(set) var hasUserScrolled: Bool = false
   public private(set) var lastScrollRequestId: Int = -1
@@ -111,6 +113,30 @@ public struct ReaderScrollRestoreState: Equatable {
       return true
     }
     return false
+  }
+
+  public mutating func setLegacySavedProgress(_ value: Double?) -> Bool {
+    let next: Double? = value.flatMap { $0 > 0.0 ? max(0.0, min(1.0, $0)) : nil }
+    if next == legacySavedProgress { return false }
+    legacySavedProgress = next
+    pendingLegacySavedProgressRebase = next != nil
+    return pendingLegacySavedProgressRebase
+  }
+
+  public mutating func consumePendingLegacySavedProgress(
+    boundsHeight: Double,
+    attributedLength: Int
+  ) -> Double? {
+    guard
+      pendingLegacySavedProgressRebase,
+      let fraction = legacySavedProgress,
+      boundsHeight > 1.0,
+      attributedLength > 0
+    else {
+      return nil
+    }
+    pendingLegacySavedProgressRebase = false
+    return fraction
   }
 
   public mutating func computePendingTargetPlainOffset(
@@ -276,6 +302,7 @@ public struct ReaderScrollRestoreState: Equatable {
 
   private mutating func resetForDocumentSwitch() {
     pendingInitialProgressRestore = true
+    pendingLegacySavedProgressRebase = legacySavedProgress != nil
     hasUserScrolled = false
     lastScrollRequestId = -1
     lastReportedProgress = initialProgress

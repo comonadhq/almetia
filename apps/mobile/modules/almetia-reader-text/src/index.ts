@@ -89,6 +89,7 @@ export interface AlmetiaReaderTextViewProps {
   readonly scrollRequest?: NativeScrollJumpRequest | null | undefined;
   readonly initialProgress?: number | undefined;
   readonly initialProgressUnit?: "scroll" | "utf16" | undefined;
+  readonly legacySavedProgress?: number | undefined;
   readonly fontSize?: number | undefined;
   readonly lineHeightMultiple?: number | undefined;
   readonly fontFamily?: "sans" | "serif" | "mono" | undefined;

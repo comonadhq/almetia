@@ -83,6 +83,10 @@ public final class AlmetiaReaderTextModule: Module {
         view.setInitialProgressUnit(value)
       }
 
+      Prop("legacySavedProgress") { (view: AlmetiaReaderTextView, value: Double?) in
+        view.setLegacySavedProgress(value)
+      }
+
       Prop("fontSize") { (view: AlmetiaReaderTextView, value: Double) in
         view.setFontSize(value)
       }
