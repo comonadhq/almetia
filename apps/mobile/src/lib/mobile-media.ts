@@ -766,7 +766,11 @@ export async function ensureDocumentMediaCached(
     if (options.fileBackend.readFileBytes === undefined) {
       return "not_found";
     }
-    const triedRevisionByCandidateKey = new Map<string, number>();
+    const triedRevisionByRowKey = new Map<string, number>();
+    const toRowKey = (row: LocalDocumentMediaRow): string =>
+      `${row.document_id}\0${row.media_id.toLowerCase()}\0${row.storage_root}\0${row.local_path ?? ""}\0${row.byte_size}\0${row.mime_type}`;
+    const toPathKey = (row: LocalDocumentMediaRow): string =>
+      `${row.storage_root}\0${row.local_path ?? ""}\0${row.byte_size}\0${row.mime_type}`;
     for (let pass = 0; pass < 3; pass += 1) {
       if (!isContextStillValidSync()) {
         return "cancelled";
@@ -782,36 +786,62 @@ export async function ensureDocumentMediaCached(
       rawCandidates.push(
         ...passStore.listLiveMediaInSpace(options.spaceId, mediaId),
       );
-      const bestByKey = new Map<string, LocalDocumentMediaRow>();
       const orderedRawCandidates = [
         ...rawCandidates.filter((row) => row.storage_root === "document"),
         ...rawCandidates.filter((row) => row.storage_root !== "document"),
       ];
+      const rowsByPathKey = new Map<string, LocalDocumentMediaRow[]>();
+      const freshPathKeys = new Set<string>();
       for (const row of orderedRawCandidates) {
         if (row.local_path === null) continue;
-        const key = `${row.storage_root}\0${row.local_path}\0${row.byte_size}\0${row.mime_type}`;
-        const existingBest = bestByKey.get(key);
-        if (
-          existingBest === undefined ||
-          row.revision > existingBest.revision
-        ) {
-          bestByKey.set(key, row);
+        const pathKey = toPathKey(row);
+        const rowKey = toRowKey(row);
+        const prevRev = triedRevisionByRowKey.get(rowKey);
+        if (prevRev === undefined || row.revision > prevRev) {
+          freshPathKeys.add(pathKey);
+        }
+        const group = rowsByPathKey.get(pathKey);
+        if (group === undefined) {
+          rowsByPathKey.set(pathKey, [row]);
+        } else {
+          group.push(row);
         }
       }
-      const candidates: LocalDocumentMediaRow[] = [];
-      for (const [key, row] of bestByKey) {
-        const prevRev = triedRevisionByCandidateKey.get(key);
-        if (prevRev !== undefined && row.revision <= prevRev) continue;
-        triedRevisionByCandidateKey.set(key, row.revision);
-        candidates.push(row);
+      const candidates: {
+        readonly row: LocalDocumentMediaRow;
+        readonly rowKeys: readonly string[];
+      }[] = [];
+      for (const pathKey of freshPathKeys) {
+        const group = rowsByPathKey.get(pathKey);
+        const firstRow = group?.[0];
+        if (group === undefined || firstRow === undefined) continue;
+        let representative = firstRow;
+        const rowKeys: string[] = [];
+        for (const row of group) {
+          const rowKey = toRowKey(row);
+          rowKeys.push(rowKey);
+          const prevRev = triedRevisionByRowKey.get(rowKey);
+          if (prevRev === undefined || row.revision > prevRev) {
+            triedRevisionByRowKey.set(rowKey, row.revision);
+          }
+          if (row.revision > representative.revision) {
+            representative = row;
+          }
+        }
+        candidates.push({ row: representative, rowKeys });
       }
       let sawVanishedCandidate = false;
-      for (const candidate of candidates) {
+      for (const candidateEntry of candidates) {
+        const candidate = candidateEntry.row;
+        const resetCandidateRetry = () => {
+          for (const rowKey of candidateEntry.rowKeys) {
+            triedRevisionByRowKey.delete(rowKey);
+          }
+        };
         if (!isContextStillValidSync()) {
           return "cancelled";
         }
         if (candidate.local_path === null) continue;
-        const candidateKey = `${candidate.storage_root}\0${candidate.local_path}\0${candidate.byte_size}\0${candidate.mime_type}`;
         const { stem, extension } = parseCachedMediaFileName(
           candidate.local_path,
           candidate.mime_type,
@@ -949,7 +979,7 @@ export async function ensureDocumentMediaCached(
                   notifyMobileSpaceViewChange();
                 }
                 if (restoredPath !== candidate.local_path) {
-                  triedRevisionByCandidateKey.delete(candidateKey);
+                  resetCandidateRetry();
                 }
                 sawVanishedCandidate = true;
                 continue;
@@ -1007,7 +1037,7 @@ export async function ensureDocumentMediaCached(
             isDocumentPinRequestedOrPinned(commitStore, options.documentId) &&
             candidate.storage_root !== "document"
           ) {
-            triedRevisionByCandidateKey.delete(candidateKey);
+            resetCandidateRetry();
             sawVanishedCandidate = true;
             continue;
           }
@@ -1063,7 +1093,7 @@ export async function ensureDocumentMediaCached(
                 notifyMobileSpaceViewChange();
               }
               if (restoredPath !== candidate.local_path) {
-                triedRevisionByCandidateKey.delete(candidateKey);
+                resetCandidateRetry();
               }
               sawVanishedCandidate = true;
               continue;
@@ -1076,7 +1106,7 @@ export async function ensureDocumentMediaCached(
             candidate.storage_root !== "document" &&
             isDocumentPinRequestedOrPinned(commitStore, options.documentId)
           ) {
-            triedRevisionByCandidateKey.delete(candidateKey);
+            resetCandidateRetry();
             sawVanishedCandidate = true;
             continue;
           }
