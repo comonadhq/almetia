@@ -6620,4 +6620,90 @@ console.log(JSON.stringify({ eaccesAlive, ownerAlive }));`,
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("withMediaWriteLock keeps external outbox writes blocked during async dead-socket cleanup so failed sweeps cannot roll them back", async () => {
+    const tmpDir = mkdtempSync(join("/tmp", "almetia-r28-f2-lock-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const baseDriver = await openAutoSqlite(dbPath);
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    let enqueueErrorDuringCleanup: unknown = null;
+    let enqueueSucceededDuringCleanup = false;
+    let storeARef: ReturnType<typeof createLocalSpaceStore> | null = null;
+
+    const wrappedDriver: SqliteDriver = {
+      ...baseDriver,
+      ...(baseDriver.leaseLiveness !== undefined
+        ? {
+            leaseLiveness: {
+              ...baseDriver.leaseLiveness,
+              async cleanupDeadSocket(socketPath) {
+                await Promise.resolve();
+                try {
+                  storeARef?.enqueueOutbox(
+                    "op-during-cleanup",
+                    "save_url",
+                    { url: "https://example.com/r28-f2" },
+                    { spaceId: "10000000-0000-4000-8000-000000000098" },
+                  );
+                  enqueueSucceededDuringCleanup = true;
+                } catch (error) {
+                  enqueueErrorDuringCleanup = error;
+                }
+                await baseDriver.leaseLiveness?.cleanupDeadSocket(socketPath);
+              },
+            },
+          }
+        : {}),
+    };
+
+    const storeA = createLocalSpaceStore(wrappedDriver);
+    storeARef = storeA;
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(
+        "10000000-0000-4000-8000-000000000098",
+        "user-r28-f2",
+      );
+      storeA.acquireMediaWriteLease({
+        leaseId: "stale-dead-socket-lease",
+        localPath: "/document/r28-f2.png",
+        ownerPid: null,
+        ownerInstanceId: "dead-instance",
+        trackLiveness: true,
+      });
+      const deadSock = baseDriver.all(
+        "select liveness_socket from media_write_leases where lease_id = 'stale-dead-socket-lease'",
+      )[0]?.liveness_socket;
+      expect(typeof deadSock).toBe("string");
+      if (typeof deadSock === "string") {
+        baseDriver.leaseLiveness?.release(deadSock);
+      }
+
+      await expect(
+        storeA.withMediaWriteLock(async (tx) => {
+          await tx.listActiveMediaWriteLeasePaths();
+          throw new Error("EIO: simulated sweep failure");
+        }),
+      ).rejects.toThrow("EIO: simulated sweep failure");
+
+      expect(enqueueSucceededDuringCleanup).toBe(false);
+      expect(enqueueErrorDuringCleanup).toBeInstanceOf(Error);
+      expect(String(enqueueErrorDuringCleanup)).toContain("SQLITE_BUSY");
+      expect(storeB.listOutbox()).toEqual([]);
+
+      storeA.enqueueOutbox(
+        "op-after-lock",
+        "save_url",
+        { url: "https://example.com/r28-f2-after" },
+        { spaceId: "10000000-0000-4000-8000-000000000098" },
+      );
+      expect(storeB.listOutbox().map((item) => item.id)).toEqual([
+        "op-after-lock",
+      ]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

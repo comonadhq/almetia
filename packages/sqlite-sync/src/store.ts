@@ -2790,14 +2790,16 @@ export function createLocalSpaceStore(
           driver.run("delete from media_write_leases where lease_id = ?", [
             stale.lease_id,
           ]);
-          if (stale.liveness_socket !== null) {
-            await rawDriver.leaseLiveness?.cleanupDeadSocket(
-              stale.liveness_socket,
-            );
-          }
         }
       } finally {
         internalTxAccessDepth -= 1;
+      }
+      for (const stale of staleRows) {
+        if (stale.liveness_socket !== null) {
+          await rawDriver.leaseLiveness?.cleanupDeadSocket(
+            stale.liveness_socket,
+          );
+        }
       }
     }
     return [...activePaths];
