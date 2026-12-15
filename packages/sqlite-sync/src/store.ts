@@ -370,6 +370,10 @@ const HighlightRevisionStateRowSchema = z.object({
 const HighlightUpdatedAtRowSchema = LocalHighlightRowSchema.extend({
   updated_at: z.string(),
 });
+const CanonicalProjectItemRowSchema = z.object({
+  deleted_at: z.string().nullable(),
+  updated_at: z.string(),
+});
 const ACTIVE_MEDIA_SWEEP_META_KEY = "active_media_sweep_lock";
 const MEDIA_SWEEP_LOCK_HEARTBEAT_MS = 5_000;
 const MEDIA_SWEEP_LOCK_TTL_MS = 30_000;
@@ -755,7 +759,22 @@ export interface UpsertStandaloneHighlightParams {
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
+  readonly projectId?: string | null | undefined;
+  readonly projectAttachedAt?: string | undefined;
   readonly requireActiveSpaceMatch?: boolean | undefined;
+}
+
+interface PendingStandaloneHighlightEntry extends UpsertStandaloneHighlightParams {
+  readonly provisionalProjectIds: readonly string[];
+}
+
+const PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX = "provisional:highlight:";
+
+function provisionalHighlightProjectItemId(
+  projectId: string,
+  highlightId: string,
+): string {
+  return `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}${projectId}:${highlightId}`;
 }
 
 export interface AcknowledgeCreatedHighlightOutboxItemParams {
@@ -1467,7 +1486,7 @@ export function createLocalSpaceStore(
   const inFlightOutboxCounts = new Map<string, number>();
   const pendingStandaloneHighlights = new Map<
     string,
-    UpsertStandaloneHighlightParams
+    PendingStandaloneHighlightEntry
   >();
   let pendingStandaloneFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let storeClosed = false;
@@ -1496,8 +1515,62 @@ export function createLocalSpaceStore(
     }
   }
 
+  function mergeProvisionalProjectIds(
+    existing: readonly string[] | undefined,
+    projectId: string | null | undefined,
+  ): readonly string[] {
+    const ids = new Set<string>(existing ?? []);
+    if (
+      projectId !== undefined &&
+      projectId !== null &&
+      projectId.trim().length > 0
+    ) {
+      ids.add(projectId.trim());
+    }
+    return [...ids];
+  }
+
+  function isProjectEligibleForProvisionalHighlight(
+    spaceId: string,
+    projectId: string,
+    highlightId: string,
+    attachedAt: string,
+  ): boolean {
+    const [liveProject] = rawDriver.all(
+      "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",
+      [projectId, spaceId],
+    );
+    if (liveProject === undefined) {
+      return false;
+    }
+    const canonicalRows = rawDriver.all(
+      `select deleted_at, updated_at
+       from project_items
+       where space_id = ?
+         and project_id = ?
+         and highlight_id = ?
+         and id not like ?`,
+      [
+        spaceId,
+        projectId,
+        highlightId,
+        `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+      ],
+    );
+    for (const row of canonicalRows) {
+      const parsed = CanonicalProjectItemRowSchema.parse(row);
+      if (parsed.deleted_at === null) {
+        return false;
+      }
+      if (parsed.updated_at >= attachedAt) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function upsertStandaloneHighlightInTx(
-    params: UpsertStandaloneHighlightParams,
+    params: PendingStandaloneHighlightEntry,
   ): boolean {
     const activeSpaceId = getActiveSpaceId();
     if (params.requireActiveSpaceMatch === true) {
@@ -1561,18 +1634,83 @@ export function createLocalSpaceStore(
       ],
     );
     refreshSearchIndexInTx(driver, { highlightIds: [params.id] });
+    if (params.provisionalProjectIds.length > 0) {
+      const [liveHighlight] = driver.all(
+        "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+        [params.id, params.spaceId],
+      );
+      if (liveHighlight !== undefined) {
+        for (const projectId of params.provisionalProjectIds) {
+          if (
+            !isProjectEligibleForProvisionalHighlight(
+              params.spaceId,
+              projectId,
+              params.id,
+              params.projectAttachedAt ?? params.updatedAt,
+            )
+          ) {
+            continue;
+          }
+          driver.run(
+            `insert or ignore into project_items (
+               id, space_id, project_id, document_id, highlight_id, note_id,
+               sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)`,
+            [
+              provisionalHighlightProjectItemId(projectId, params.id),
+              params.spaceId,
+              projectId,
+              params.id,
+              params.updatedAt,
+            ],
+          );
+        }
+      }
+    }
+    return true;
+  }
+
+  function isPendingStandaloneHighlightSpaceEligible(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    const activeSpaceId = getActiveSpaceId();
+    if (params.requireActiveSpaceMatch === true) {
+      return activeSpaceId === params.spaceId;
+    }
+    return activeSpaceId === null || activeSpaceId === params.spaceId;
+  }
+
+  function isPendingStandaloneHighlightLiveOrAbsent(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    if (!isPendingStandaloneHighlightSpaceEligible(params)) {
+      return false;
+    }
+    const existingRows = rawDriver.all(
+      "select space_id, sync_xid, sync_seq, deleted_at from highlights where id = ? limit 1",
+      [params.id],
+    );
+    const existing = existingRows[0];
+    if (existing === undefined) {
+      return true;
+    }
+    const parsed = HighlightRevisionStateRowSchema.parse(existing);
+    if (parsed.space_id !== params.spaceId) {
+      return false;
+    }
+    if (parsed.deleted_at !== null) {
+      return (
+        params.syncXid > parsed.sync_xid ||
+        (params.syncXid === parsed.sync_xid && params.syncSeq > parsed.sync_seq)
+      );
+    }
     return true;
   }
 
   function isPendingStandaloneHighlightEligible(
     params: UpsertStandaloneHighlightParams,
   ): boolean {
-    const activeSpaceId = getActiveSpaceId();
-    if (params.requireActiveSpaceMatch === true) {
-      if (activeSpaceId !== params.spaceId) {
-        return false;
-      }
-    } else if (activeSpaceId !== null && activeSpaceId !== params.spaceId) {
+    if (!isPendingStandaloneHighlightSpaceEligible(params)) {
       return false;
     }
     const existingRows = rawDriver.all(
@@ -1597,6 +1735,25 @@ export function createLocalSpaceStore(
       }
     }
     return true;
+  }
+
+  function listEligibleProvisionalProjectIdsForEntry(
+    entry: PendingStandaloneHighlightEntry,
+  ): readonly string[] {
+    if (
+      entry.provisionalProjectIds.length === 0 ||
+      !isPendingStandaloneHighlightLiveOrAbsent(entry)
+    ) {
+      return [];
+    }
+    return entry.provisionalProjectIds.filter((projectId) =>
+      isProjectEligibleForProvisionalHighlight(
+        entry.spaceId,
+        projectId,
+        entry.id,
+        entry.projectAttachedAt ?? entry.updatedAt,
+      ),
+    );
   }
 
   function schedulePendingStandaloneFlush(): void {
@@ -4930,6 +5087,16 @@ export function createLocalSpaceStore(
           updatedAt: hl.updatedAt,
           deletedAt: hl.deletedAt,
         });
+        if (hl.deletedAt !== null) {
+          driver.run(
+            "delete from project_items where id like ? and space_id = ? and highlight_id = ?",
+            [
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+              hl.spaceId,
+              hl.id,
+            ],
+          );
+        }
       }
 
       for (const card of payload.recallCards) {
@@ -5137,10 +5304,32 @@ export function createLocalSpaceStore(
           updatedAt: project.updatedAt,
           deletedAt: project.deletedAt,
         });
+        if (project.deletedAt !== null) {
+          driver.run(
+            "delete from project_items where id like ? and space_id = ? and project_id = ?",
+            [
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+              project.spaceId,
+              project.id,
+            ],
+          );
+        }
       }
 
       for (const item of payload.projectItems) {
         observedSpaceId ??= item.spaceId;
+        if (item.highlightId !== null) {
+          driver.run(
+            "delete from project_items where id = ? and space_id = ?",
+            [
+              provisionalHighlightProjectItemId(
+                item.projectId,
+                item.highlightId,
+              ),
+              item.spaceId,
+            ],
+          );
+        }
         driver.run(
           `insert into project_items (
             id, space_id, project_id, document_id, highlight_id, note_id,
@@ -5507,33 +5696,47 @@ export function createLocalSpaceStore(
       if (pendingStandaloneHighlights.size === 0) {
         return searchLocalLibrary(driver, params);
       }
-      const eligiblePendingById = new Map<
-        string,
-        UpsertStandaloneHighlightParams
-      >();
+      const overriddenHighlightIds = new Set<string>();
+      const pendingCandidates: {
+        readonly entry: PendingStandaloneHighlightEntry;
+        readonly overridesRow: boolean;
+        readonly eligibleProjectIds: readonly string[];
+      }[] = [];
       for (const [id, entry] of pendingStandaloneHighlights) {
-        if (!isPendingStandaloneHighlightEligible(entry)) {
+        const overridesRow = isPendingStandaloneHighlightEligible(entry);
+        const eligibleProjectIds =
+          listEligibleProvisionalProjectIdsForEntry(entry);
+        if (!overridesRow && eligibleProjectIds.length === 0) {
           pendingStandaloneHighlights.delete(id);
           continue;
         }
-        if (entry.spaceId === params.spaceId) {
-          eligiblePendingById.set(entry.id, entry);
+        if (entry.spaceId !== params.spaceId) {
+          continue;
         }
+        if (overridesRow) {
+          overriddenHighlightIds.add(entry.id);
+        }
+        pendingCandidates.push({
+          entry,
+          overridesRow,
+          eligibleProjectIds,
+        });
       }
       if (pendingStandaloneHighlights.size === 0) {
         clearPendingStandaloneFlushTimer();
       }
-      if (eligiblePendingById.size === 0) {
+      if (pendingCandidates.length === 0) {
         return searchLocalLibrary(driver, params);
       }
       const requestedLimit = params.limit ?? 20;
       const requestedOffset = params.offset ?? 0;
       const baseHits = searchLocalLibrary(driver, {
         ...params,
-        limit: requestedOffset + requestedLimit + eligiblePendingById.size,
+        limit: requestedOffset + requestedLimit + overriddenHighlightIds.size,
         offset: 0,
       }).filter(
-        (hit) => !(hit.kind === "highlight" && eligiblePendingById.has(hit.id)),
+        (hit) =>
+          !(hit.kind === "highlight" && overriddenHighlightIds.has(hit.id)),
       );
       const typesAllowHighlight =
         params.types === undefined || params.types.includes("highlight");
@@ -5546,38 +5749,92 @@ export function createLocalSpaceStore(
           requestedOffset + requestedLimit,
         );
       }
-      const candidates: UpsertStandaloneHighlightParams[] = [];
+      const baseHighlightIds = new Set(
+        baseHits.filter((hit) => hit.kind === "highlight").map((hit) => hit.id),
+      );
+      const candidates: {
+        readonly id: string;
+        readonly title: string | null;
+        readonly text: string;
+      }[] = [];
       const candidateTexts: string[] = [];
-      for (const entry of eligiblePendingById.values()) {
+      for (const item of pendingCandidates) {
+        const { entry, overridesRow, eligibleProjectIds } = item;
+        if (!overridesRow && baseHighlightIds.has(entry.id)) {
+          continue;
+        }
         if (params.projectIds !== undefined) {
-          const [projectMatch] = rawDriver.all(
-            `select 1 as found
-             from project_items i
-             join projects p on p.id = i.project_id and p.space_id = i.space_id and p.deleted_at is null
-             where i.space_id = ?
-               and i.deleted_at is null
-               and i.highlight_id = ?
-               and i.project_id in (select value from json_each(?))
-             limit 1`,
-            [params.spaceId, entry.id, JSON.stringify(params.projectIds)],
+          const requestedProjects = new Set(params.projectIds);
+          const provisionalMatch = eligibleProjectIds.some((projectId) =>
+            requestedProjects.has(projectId),
           );
-          if (projectMatch === undefined) {
-            continue;
+          if (!provisionalMatch) {
+            const [persistedProjectMatch] = rawDriver.all(
+              `select 1 as found
+               from project_items i
+               join projects p on p.id = i.project_id and p.space_id = i.space_id and p.deleted_at is null
+               where i.space_id = ?
+                 and i.deleted_at is null
+                 and i.highlight_id = ?
+                 and i.project_id in (select value from json_each(?))
+               limit 1`,
+              [params.spaceId, entry.id, JSON.stringify(params.projectIds)],
+            );
+            if (persistedProjectMatch === undefined) {
+              continue;
+            }
           }
         }
-        candidates.push(entry);
-        candidateTexts.push(
-          [
-            entry.attributedTo,
-            entry.attributedWork,
-            entry.attributedUrl,
-            entry.attributedLocator,
-            entry.text,
-            entry.note,
+        if (!overridesRow) {
+          const [persistedRow] = rawDriver.all(
+            `select
+               id, document_id, text, note, color, provenance,
+               attributed_to, attributed_work, attributed_url,
+               attributed_locator, converted_from_document_id,
+               anchor_json, sync_seq
+             from highlights
+             where id = ? and space_id = ? and deleted_at is null
+             limit 1`,
+            [entry.id, params.spaceId],
+          );
+          if (persistedRow === undefined) {
+            continue;
+          }
+          const parsedRow = LocalHighlightRowSchema.parse(persistedRow);
+          const combined = [
+            parsedRow.attributed_to,
+            parsedRow.attributed_work,
+            parsedRow.attributed_url,
+            parsedRow.attributed_locator,
+            parsedRow.text,
+            parsedRow.note,
           ]
             .filter((part): part is string => part !== null && part.length > 0)
-            .join(" "),
-        );
+            .join(" ");
+          candidates.push({
+            id: parsedRow.id,
+            title: parsedRow.attributed_work,
+            text: parsedRow.text,
+          });
+          candidateTexts.push(combined);
+          continue;
+        }
+        const combined = [
+          entry.attributedTo,
+          entry.attributedWork,
+          entry.attributedUrl,
+          entry.attributedLocator,
+          entry.text,
+          entry.note,
+        ]
+          .filter((part): part is string => part !== null && part.length > 0)
+          .join(" ");
+        candidates.push({
+          id: entry.id,
+          title: entry.attributedWork,
+          text: entry.text,
+        });
+        candidateTexts.push(combined);
       }
       if (candidates.length === 0) {
         return baseHits.slice(
@@ -5592,14 +5849,14 @@ export function createLocalSpaceStore(
       );
       const pendingHits: LocalLibrarySearchHit[] = [];
       for (const index of matchedIndexes) {
-        const entry = candidates[index];
-        if (entry === undefined) continue;
-        const combinedText = candidateTexts[index] ?? entry.text;
+        const candidate = candidates[index];
+        if (candidate === undefined) continue;
+        const combinedText = candidateTexts[index] ?? candidate.text;
         pendingHits.push({
           kind: "highlight",
-          id: entry.id,
+          id: candidate.id,
           documentId: null,
-          title: entry.attributedWork,
+          title: candidate.title,
           snippet: buildSafeLocalSearchSnippet(combinedText, params.query),
           score: 0.001,
         });
@@ -5995,8 +6252,11 @@ export function createLocalSpaceStore(
         mergedById.set(row.id, row);
       }
       for (const [id, entry] of pendingStandaloneHighlights) {
-        if (!isPendingStandaloneHighlightEligible(entry)) {
-          pendingStandaloneHighlights.delete(id);
+        const overridesRow = isPendingStandaloneHighlightEligible(entry);
+        if (!overridesRow) {
+          if (listEligibleProvisionalProjectIdsForEntry(entry).length === 0) {
+            pendingStandaloneHighlights.delete(id);
+          }
           continue;
         }
         mergedById.set(entry.id, {
@@ -6529,6 +6789,7 @@ export function createLocalSpaceStore(
       return readAcknowledgedReviewCardIds();
     },
     listProjectItems(projectId) {
+      flushPendingStandaloneHighlights();
       const rows =
         projectId !== undefined
           ? driver.all(
@@ -6541,7 +6802,42 @@ export function createLocalSpaceStore(
               `select id, project_id, document_id, highlight_id, note_id, sync_seq
                from project_items where deleted_at is null order by updated_at desc`,
             );
-      return rows.map((row) => LocalProjectItemRowSchema.parse(row));
+      const parsedRows = rows.map((row) =>
+        LocalProjectItemRowSchema.parse(row),
+      );
+      if (pendingStandaloneHighlights.size === 0) {
+        return parsedRows;
+      }
+      const existingPairKeys = new Set<string>();
+      for (const row of parsedRows) {
+        if (row.highlight_id !== null) {
+          existingPairKeys.add(`${row.project_id}:${row.highlight_id}`);
+        }
+      }
+      const extras: LocalProjectItemRow[] = [];
+      for (const entry of pendingStandaloneHighlights.values()) {
+        for (const candidateProjectId of listEligibleProvisionalProjectIdsForEntry(
+          entry,
+        )) {
+          if (projectId !== undefined && candidateProjectId !== projectId) {
+            continue;
+          }
+          const pairKey = `${candidateProjectId}:${entry.id}`;
+          if (existingPairKeys.has(pairKey)) {
+            continue;
+          }
+          existingPairKeys.add(pairKey);
+          extras.push({
+            id: provisionalHighlightProjectItemId(candidateProjectId, entry.id),
+            project_id: candidateProjectId,
+            document_id: null,
+            highlight_id: entry.id,
+            note_id: null,
+            sync_seq: 0,
+          });
+        }
+      }
+      return extras.length === 0 ? parsedRows : [...extras, ...parsedRows];
     },
     listCaptureEvents(state) {
       const rows =
@@ -7032,9 +7328,19 @@ export function createLocalSpaceStore(
       if (params.id.trim().length === 0 || storeClosed) {
         return false;
       }
+      const prior = pendingStandaloneHighlights.get(params.id);
+      const entry: PendingStandaloneHighlightEntry = {
+        ...params,
+        provisionalProjectIds: mergeProvisionalProjectIds(
+          prior?.spaceId === params.spaceId
+            ? prior.provisionalProjectIds
+            : undefined,
+          params.projectId,
+        ),
+      };
       try {
         const applied = driver.transaction(() =>
-          upsertStandaloneHighlightInTx(params),
+          upsertStandaloneHighlightInTx(entry),
         );
         pendingStandaloneHighlights.delete(params.id);
         if (pendingStandaloneHighlights.size === 0) {
@@ -7045,14 +7351,16 @@ export function createLocalSpaceStore(
         if (isTransientBusyError(error)) {
           let eligible = false;
           try {
-            eligible = isPendingStandaloneHighlightEligible(params);
+            eligible =
+              isPendingStandaloneHighlightEligible(entry) ||
+              listEligibleProvisionalProjectIdsForEntry(entry).length > 0;
           } catch {
             eligible = false;
           }
           if (!eligible) {
             return false;
           }
-          pendingStandaloneHighlights.set(params.id, params);
+          pendingStandaloneHighlights.set(params.id, entry);
           schedulePendingStandaloneFlush();
           return true;
         }

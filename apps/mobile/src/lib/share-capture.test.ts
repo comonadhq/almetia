@@ -1382,3 +1382,338 @@ test("[criterion:CAP-5] buffered standalone highlight updates override stale per
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("[criterion:CAP-5] [criterion:SEARCH-4] hydrates provisional Project membership for online passage saves across contention, flush, canonical delta, and Inbox fallback", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r36-f2-project-member-"));
+  const dbPath = join(tmpDir, "space.sqlite");
+  const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  const rawWriter = new Database(dbPath);
+  rawWriter.exec("pragma journal_mode = WAL; pragma busy_timeout = 0;");
+  const writerStore = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  try {
+    const projectP = "77777777-7777-4777-8777-777777777701";
+    const projectQ = "77777777-7777-4777-8777-777777777702";
+    const highlightH = "88888888-8888-4888-8888-8888888888b1";
+    const highlightFallback = "88888888-8888-4888-8888-8888888888b2";
+    const canonicalItemId = "99999999-9999-4999-8999-9999999999b1";
+
+    store1.initSchema();
+    store1.setActiveSpaceOwner(spaceId, "owner-r36-f2");
+    markMobileSpaceVerified({
+      userId: "owner-r36-f2",
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store: store1,
+    });
+    store1.applyDelta({
+      cursorXid: 4,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: projectP,
+          spaceId,
+          name: "Navigation Project",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 1,
+          syncXid: 4,
+          updatedAt: "2026-12-15T10:30:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: projectQ,
+          spaceId,
+          name: "Other Project",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 2,
+          syncXid: 4,
+          updatedAt: "2026-12-15T10:30:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+
+    rawWriter.exec("BEGIN IMMEDIATE");
+    const saved = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Orion meridian sighting note.",
+        title: "Sighting Log",
+        note: "Assigned to project",
+        sourceUrl: null,
+        projectId: projectP,
+      },
+      idempotencyKey: "op-r36-f2-1",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-r36-f2",
+      spaceId,
+      nowIso: "2026-12-15T10:35:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-r36-f2-1",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: highlightH,
+                deduplicated: false,
+                resolvedToInbox: false,
+                serverRecord: {
+                  id: highlightH,
+                  documentId: null,
+                  text: "Orion meridian sighting note.",
+                  note: "Assigned to project",
+                  color: "amber",
+                  locationStart: null,
+                  provenance: "unverified",
+                  attributedTo: null,
+                  attributedWork: "Sighting Log",
+                  attributedUrl: null,
+                  attributedLocator: null,
+                  convertedFromDocumentId: null,
+                  anchor: null,
+                  createdAt: "2026-12-15T10:35:00.000Z",
+                },
+              },
+            ],
+            serverTime: "2026-12-15T10:35:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(saved.mode).toBe("uploaded");
+
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Orion",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightH]);
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Orion",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightH]);
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "Orion",
+        types: ["highlight"],
+        projectIds: [projectQ],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      store1.listProjectItems(projectP).map((item) => item.highlight_id),
+    ).toContain(highlightH);
+
+    rawWriter.exec("ROLLBACK");
+
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Orion",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightH]);
+    expect(
+      writerStore
+        .searchLocalLibrary({
+          spaceId,
+          query: "Orion",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightH]);
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "Orion",
+        types: ["highlight"],
+        projectIds: [projectQ],
+        limit: 10,
+      }),
+    ).toEqual([]);
+
+    store1.applyDelta({
+      cursorXid: 9,
+      cursorSeq: 11,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: highlightH,
+          spaceId,
+          documentId: null,
+          text: "Orion meridian sighting note.",
+          note: "Assigned to project",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Sighting Log",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-orion-1",
+          syncSeq: 10,
+          syncXid: 9,
+          updatedAt: "2026-12-15T10:36:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonicalItemId,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlightH,
+          noteId: null,
+          syncSeq: 11,
+          syncXid: 9,
+          updatedAt: "2026-12-15T10:36:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(store1.listProjectItems(projectP)).toHaveLength(1);
+    expect(store1.listProjectItems(projectP)[0]?.id).toBe(canonicalItemId);
+
+    const fallbackSaved = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Vega fallback sighting note.",
+        projectId: projectP,
+      },
+      idempotencyKey: "op-r36-f2-fallback",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-r36-f2",
+      spaceId,
+      nowIso: "2026-12-15T10:37:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-r36-f2-fallback",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: highlightFallback,
+                resolvedToInbox: true,
+              },
+            ],
+            serverTime: "2026-12-15T10:37:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(fallbackSaved.mode).toBe("uploaded");
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Vega",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightFallback]);
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "Vega",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+
+    store1.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 12,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonicalItemId,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlightH,
+          noteId: null,
+          syncSeq: 12,
+          syncXid: 10,
+          updatedAt: "2026-12-15T10:38:00.000Z",
+          deletedAt: "2026-12-15T10:38:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "Orion",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+  } finally {
+    try {
+      rawWriter.exec("ROLLBACK");
+    } catch {}
+    rawWriter.close();
+    writerStore.close();
+    store1.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

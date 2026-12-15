@@ -781,6 +781,13 @@ export async function saveSharedContent(
                   syncSeq: record?.syncSeq ?? 0,
                   syncXid: record?.syncXid ?? 0,
                   updatedAt: record?.updatedAt ?? record?.createdAt ?? nowIso,
+                  ...(syncOp.projectId !== undefined &&
+                  opResult.resolvedToInbox !== true
+                    ? {
+                        projectId: syncOp.projectId,
+                        projectAttachedAt: nowIso,
+                      }
+                    : {}),
                   requireActiveSpaceMatch: true,
                 });
                 if (hydrated) {
