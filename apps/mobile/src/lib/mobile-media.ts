@@ -54,8 +54,16 @@ const pendingCleanupActiveMediaPaths = new Map<
   CleanupUnreferencedMediaMode
 >();
 const pendingPinDocuments = new Map<string, number>();
+interface PendingMediaWriteLeaseRelease {
+  readonly store: LocalSpaceStore;
+  readonly unsubscribeClose: () => void;
+}
+
 const liveLocalMediaWriteLeaseIds = new Set<string>();
-const pendingMediaWriteLeaseReleases = new Map<string, LocalSpaceStore>();
+const pendingMediaWriteLeaseReleases = new Map<
+  string,
+  PendingMediaWriteLeaseRelease
+>();
 const MEDIA_WRITE_LEASE_HEARTBEAT_MS = 30_000;
 const MEDIA_WRITE_LEASE_RELEASE_RETRY_MS = 25;
 let pendingLeaseReleaseRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -77,15 +85,74 @@ function unrefTimerIfSupported(
   }
 }
 
+function isTransientSqliteBusyError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    const code = Reflect.get(error, "code");
+    if (
+      typeof code === "string" &&
+      (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"))
+    ) {
+      return true;
+    }
+    const errno = Reflect.get(error, "errno");
+    if (errno === 5 || errno === 6 || errno === 261 || errno === 517) {
+      return true;
+    }
+    const message = Reflect.get(error, "message");
+    if (typeof message === "string") {
+      const lower = message.toLowerCase();
+      return (
+        lower.includes("database is locked") ||
+        lower.includes("database is busy") ||
+        lower.includes("sqlite_busy") ||
+        lower.includes("sqlite_locked")
+      );
+    }
+  }
+  return false;
+}
+
+function removePendingMediaWriteLeaseRelease(leaseId: string): void {
+  const existing = pendingMediaWriteLeaseReleases.get(leaseId);
+  if (existing !== undefined) {
+    pendingMediaWriteLeaseReleases.delete(leaseId);
+    try {
+      existing.unsubscribeClose();
+    } catch {}
+  }
+  if (
+    pendingMediaWriteLeaseReleases.size === 0 &&
+    pendingLeaseReleaseRetryTimer !== null
+  ) {
+    clearTimeout(pendingLeaseReleaseRetryTimer);
+    pendingLeaseReleaseRetryTimer = null;
+  }
+}
+
 function flushPendingMediaWriteLeaseReleases(): void {
   if (pendingMediaWriteLeaseReleases.size === 0) {
+    if (pendingLeaseReleaseRetryTimer !== null) {
+      clearTimeout(pendingLeaseReleaseRetryTimer);
+      pendingLeaseReleaseRetryTimer = null;
+    }
     return;
   }
-  for (const [leaseId, leaseStore] of pendingMediaWriteLeaseReleases) {
+  for (const [leaseId, entry] of pendingMediaWriteLeaseReleases) {
+    if (entry.store.isClosed?.() === true) {
+      removePendingMediaWriteLeaseRelease(leaseId);
+      continue;
+    }
     try {
-      leaseStore.releaseMediaWriteLease(leaseId);
-      pendingMediaWriteLeaseReleases.delete(leaseId);
-    } catch {}
+      entry.store.releaseMediaWriteLease(leaseId);
+      removePendingMediaWriteLeaseRelease(leaseId);
+    } catch (error) {
+      if (
+        entry.store.isClosed?.() === true ||
+        !isTransientSqliteBusyError(error)
+      ) {
+        removePendingMediaWriteLeaseRelease(leaseId);
+      }
+    }
   }
   if (
     pendingMediaWriteLeaseReleases.size > 0 &&
@@ -103,7 +170,23 @@ function schedulePendingMediaWriteLeaseRelease(
   leaseId: string,
   leaseStore: LocalSpaceStore,
 ): void {
-  pendingMediaWriteLeaseReleases.set(leaseId, leaseStore);
+  if (leaseStore.isClosed?.() === true) {
+    removePendingMediaWriteLeaseRelease(leaseId);
+    return;
+  }
+  removePendingMediaWriteLeaseRelease(leaseId);
+  const unsubscribeClose =
+    leaseStore.onClose?.(() => {
+      removePendingMediaWriteLeaseRelease(leaseId);
+    }) ?? (() => {});
+  if (leaseStore.isClosed?.() === true) {
+    unsubscribeClose();
+    return;
+  }
+  pendingMediaWriteLeaseReleases.set(leaseId, {
+    store: leaseStore,
+    unsubscribeClose,
+  });
   if (pendingLeaseReleaseRetryTimer === null) {
     pendingLeaseReleaseRetryTimer = setTimeout(() => {
       pendingLeaseReleaseRetryTimer = null;
@@ -144,6 +227,20 @@ function acquireActiveMediaWriteHandle(
   flushPendingMediaWriteLeaseReleases();
   let leaseId: string | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let unsubscribeHeartbeatClose: (() => void) | null = null;
+  const stopHeartbeat = (): void => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (unsubscribeHeartbeatClose !== null) {
+      const unsubscribe = unsubscribeHeartbeatClose;
+      unsubscribeHeartbeatClose = null;
+      try {
+        unsubscribe();
+      } catch {}
+    }
+  };
   if (store !== undefined) {
     const candidateLeaseId = createMediaWriteLeaseId();
     store.acquireMediaWriteLease({
@@ -155,18 +252,24 @@ function acquireActiveMediaWriteHandle(
     leaseId = candidateLeaseId;
     liveLocalMediaWriteLeaseIds.add(candidateLeaseId);
     heartbeatTimer = setInterval(() => {
+      if (store.isClosed?.() === true) {
+        stopHeartbeat();
+        return;
+      }
       try {
         store.touchMediaWriteLease(candidateLeaseId);
-      } catch {}
+      } catch (error) {
+        if (store.isClosed?.() === true || !isTransientSqliteBusyError(error)) {
+          stopHeartbeat();
+        }
+      }
     }, MEDIA_WRITE_LEASE_HEARTBEAT_MS);
     unrefTimerIfSupported(heartbeatTimer);
+    unsubscribeHeartbeatClose =
+      store.onClose?.(() => {
+        stopHeartbeat();
+      }) ?? null;
   }
-  const stopHeartbeat = (): void => {
-    if (heartbeatTimer !== null) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-  };
   activeMediaWritePaths.set(path, (activeMediaWritePaths.get(path) ?? 0) + 1);
   let sqlLeaseReleased = leaseId === null;
   let released = false;
@@ -176,7 +279,7 @@ function acquireActiveMediaWriteHandle(
       stopHeartbeat();
       if (leaseId !== null) {
         liveLocalMediaWriteLeaseIds.delete(leaseId);
-        pendingMediaWriteLeaseReleases.delete(leaseId);
+        removePendingMediaWriteLeaseRelease(leaseId);
       }
       sqlLeaseReleased = true;
     },
@@ -190,9 +293,14 @@ function acquireActiveMediaWriteHandle(
           sqlLeaseReleased = true;
           try {
             store.releaseMediaWriteLease(leaseId);
-            pendingMediaWriteLeaseReleases.delete(leaseId);
-          } catch {
-            schedulePendingMediaWriteLeaseRelease(leaseId, store);
+            removePendingMediaWriteLeaseRelease(leaseId);
+          } catch (error) {
+            if (
+              store.isClosed?.() !== true &&
+              isTransientSqliteBusyError(error)
+            ) {
+              schedulePendingMediaWriteLeaseRelease(leaseId, store);
+            }
           }
         }
       }

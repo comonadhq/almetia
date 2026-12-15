@@ -16874,4 +16874,52 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] pending media lease release retries cancel immediately when the owner store closes", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r27-f6-close-cancel-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const lockerDb = new Database(dbPath);
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const docDir = join(tmpDir, "document", SPACE_A);
+      mkdirSync(docDir, { recursive: true });
+      const stagingPath = join(docDir, "staging-r27-f6.png.tmp-1");
+      writeFileSync(stagingPath, new Uint8Array([1, 2, 3, 4]));
+
+      let releaseCalls = 0;
+      const storeASpy: LocalSpaceStore = {
+        ...storeA,
+        releaseMediaWriteLease(leaseId) {
+          releaseCalls += 1;
+          return storeA.releaseMediaWriteLease(leaseId);
+        },
+      };
+
+      const releaseStaging = acquireActiveMediaWritePath(
+        stagingPath,
+        storeASpy,
+      );
+      lockerDb.exec("BEGIN IMMEDIATE");
+      try {
+        releaseStaging();
+      } finally {
+        lockerDb.exec("COMMIT");
+      }
+      expect(releaseCalls).toBe(1);
+
+      storeA.wipe();
+      storeA.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(releaseCalls).toBe(1);
+    } finally {
+      lockerDb.close();
+      try {
+        storeA.close();
+      } catch {}
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

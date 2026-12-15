@@ -1058,6 +1058,8 @@ export interface LocalSpaceStore {
   readonly countPendingOutbox: (spaceId?: string) => number;
   readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
+  readonly isClosed?: () => boolean;
+  readonly onClose?: (listener: () => void) => () => void;
   readonly close: () => void;
 }
 
@@ -1223,6 +1225,8 @@ export function createLocalSpaceStore(
   }
 
   const inFlightOutboxCounts = new Map<string, number>();
+  let storeClosed = false;
+  const closeListeners = new Set<() => void>();
   const snapshotCacheCapBytes = Math.max(
     1,
     options?.snapshotCacheCapBytes ?? DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
@@ -6272,7 +6276,30 @@ export function createLocalSpaceStore(
       pinnedDocumentId = null;
     },
     getStats,
+    isClosed() {
+      return storeClosed;
+    },
+    onClose(listener) {
+      if (storeClosed) {
+        try {
+          listener();
+        } catch {}
+        return () => {};
+      }
+      closeListeners.add(listener);
+      return () => {
+        closeListeners.delete(listener);
+      };
+    },
     close() {
+      storeClosed = true;
+      const listeners = [...closeListeners];
+      closeListeners.clear();
+      for (const listener of listeners) {
+        try {
+          listener();
+        } catch {}
+      }
       inFlightOutboxCounts.clear();
       for (const leaseId of localLeaseSockets.keys()) {
         releaseLocalLeaseSocket(leaseId);
