@@ -18184,4 +18184,232 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] [criterion:CACHE-5] Expo runtimes without process.getBuiltinModule block concurrent media writes and pins on a second connection during startup sweep", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r34-f1-expo-sweep-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const openExpoWithoutBuiltin = (): {
+      readonly store: LocalSpaceStore;
+      readonly closeRaw: () => void;
+    } => {
+      const raw = new Database(dbPath);
+      const expoLike: ExpoSqliteLike = {
+        execSync(sqlText) {
+          raw.exec(sqlText);
+        },
+        runSync(sqlText, ...params) {
+          return raw.query(sqlText).run(...params);
+        },
+        getAllSync(sqlText, ...params) {
+          return raw
+            .query(sqlText)
+            .all(...params)
+            .filter(
+              (row): row is Record<string, unknown> =>
+                typeof row === "object" && row !== null,
+            );
+        },
+        withTransactionSync(fn) {
+          raw.transaction(fn).immediate();
+        },
+        closeSync() {
+          raw.close();
+        },
+      };
+      const originalGetBuiltin = Reflect.get(process, "getBuiltinModule");
+      Reflect.set(process, "getBuiltinModule", undefined);
+      try {
+        const driver = wrapExpoSqlite(expoLike);
+        expect(driver.mediaSweepLock).toBeUndefined();
+        return {
+          store: createLocalSpaceStore(driver),
+          closeRaw: () => raw.close(),
+        };
+      } finally {
+        Reflect.set(process, "getBuiltinModule", originalGetBuiltin);
+      }
+    };
+
+    const { store: store1 } = openExpoWithoutBuiltin();
+    const { store: store2 } = openExpoWithoutBuiltin();
+    try {
+      store1.initSchema();
+      const nowIso = "2026-12-15T12:40:00.000Z";
+      const existingPath = join(tmpDir, "existing.png");
+      const newPinPath = join(tmpDir, "newly-pinned.png");
+      const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]);
+      writeFileSync(existingPath, imageBytes);
+      store1.setActiveSpaceOwner(SPACE_A, USER_ID);
+      store1.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            title: "Doc One",
+            author: null,
+            canonicalUrl: "https://example.com/r34-f1-a",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+          {
+            id: DOC_NEW,
+            spaceId: SPACE_A,
+            title: "Doc Two",
+            author: null,
+            canonicalUrl: "https://example.com/r34-f1-b",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "55555555-5555-4555-8555-555555555610",
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r34-f1-a",
+            extractedWith: "defuddle",
+            capturedAt: nowIso,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+          {
+            id: "55555555-5555-4555-8555-555555555611",
+            spaceId: SPACE_A,
+            documentId: DOC_NEW,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r34-f1-b",
+            extractedWith: "defuddle",
+            capturedAt: nowIso,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      store1.upsertDocumentMediaCache({
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: existingPath,
+        storageRoot: "document",
+        mimeType: "image/png",
+        byteSize: imageBytes.byteLength,
+      });
+
+      const sweepGate: { entered?: () => void; release?: () => void } = {};
+      const sweepEntered = new Promise<void>((resolve) => {
+        sweepGate.entered = resolve;
+      });
+      const sweepPending = new Promise<void>((resolve) => {
+        sweepGate.release = resolve;
+      });
+      const backend: MobileMediaFileBackend = {
+        ensureSpaceMediaDir: async () => {},
+        mediaFilePath: () => newPinPath,
+        fileExists: async (path) => existsSync(path),
+        readFileBytes: async (path) =>
+          existsSync(path) ? new Uint8Array(readFileSync(path)) : null,
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          if (existsSync(path)) unlinkSync(path);
+        },
+        purgeAllMedia: async () => {},
+        sweepLeftoverMedia: async (livePaths) => {
+          sweepGate.entered?.();
+          await sweepPending;
+          const removed: string[] = [];
+          for (const candidate of [existingPath, newPinPath]) {
+            if (existsSync(candidate) && !livePaths.has(candidate)) {
+              unlinkSync(candidate);
+              removed.push(candidate);
+            }
+          }
+          return removed;
+        },
+      };
+
+      const recovery = recoverMediaStorageOnStartup({
+        getStore: () => store1,
+        fileBackend: backend,
+      });
+      await sweepEntered;
+
+      expect(() =>
+        store2.acquireMediaWriteLease({
+          leaseId: "expo-second-conn-lease",
+          localPath: newPinPath,
+        }),
+      ).toThrow(/SQLITE_BUSY/);
+      expect(() =>
+        store2.upsertDocumentMediaCache({
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: newPinPath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: imageBytes.byteLength,
+        }),
+      ).toThrow(/SQLITE_BUSY/);
+      expect(() =>
+        store2.pinDocumentOfflineIfMediaDurable(DOC_NEW, SPACE_A, nowIso),
+      ).toThrow(/SQLITE_BUSY/);
+
+      store2.enqueueOutbox(
+        "r34-f1-outbox-during-expo-sweep",
+        "save_url",
+        { url: "https://example.com/r34-f1-outbox" },
+        { spaceId: SPACE_A, createdAtIso: nowIso },
+      );
+      expect(
+        store1.listOutbox({ spaceId: SPACE_A }).map((item) => item.id),
+      ).toContain("r34-f1-outbox-during-expo-sweep");
+
+      sweepGate.release?.();
+      await recovery;
+
+      writeFileSync(newPinPath, imageBytes);
+      store2.upsertDocumentMediaCache({
+        documentId: DOC_NEW,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: newPinPath,
+        storageRoot: "document",
+        mimeType: "image/png",
+        byteSize: imageBytes.byteLength,
+      });
+      expect(
+        store2.pinDocumentOfflineIfMediaDurable(DOC_NEW, SPACE_A, nowIso),
+      ).toBe(true);
+      expect(existsSync(newPinPath)).toBe(true);
+    } finally {
+      store2.close();
+      store1.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

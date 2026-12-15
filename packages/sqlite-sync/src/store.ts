@@ -360,6 +360,50 @@ const TableInfoRowSchema = z.object({
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const IdRowSchema = z.object({ id: z.string() });
+const ACTIVE_MEDIA_SWEEP_META_KEY = "active_media_sweep_lock";
+const MEDIA_SWEEP_LOCK_HEARTBEAT_MS = 5_000;
+const MEDIA_SWEEP_LOCK_TTL_MS = 30_000;
+const LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID = `sweep-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const activeMediaSweepIdsInProcess = new Set<string>();
+let mediaSweepLockSeq = 0;
+
+const ActiveMediaSweepMetaSchema = z.object({
+  sweepId: z.string().min(1),
+  ownerInstanceId: z.string().min(1),
+  ownerPid: z.number().int().positive().nullable(),
+  hasNativeSweepLock: z.boolean(),
+  updatedAt: z.string().min(1),
+});
+
+function isProcessPidAliveSync(pid: number): boolean | null {
+  if (typeof process === "undefined" || typeof process.kill !== "function") {
+    return null;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null) {
+      const code = Reflect.get(error, "code");
+      if (code === "ESRCH") {
+        return false;
+      }
+      if (code === "EPERM") {
+        return true;
+      }
+    }
+    return null;
+  }
+}
+
+function unrefSweepTimerIfSupported(handle: unknown): void {
+  if (typeof handle === "object" && handle !== null) {
+    const unref = Reflect.get(handle, "unref");
+    if (typeof unref === "function") {
+      unref.call(handle);
+    }
+  }
+}
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
 const ReviewOutboxPayloadSchema = z.union([
   z.object({ cardId: z.string().min(1) }),
@@ -1178,6 +1222,78 @@ export function createLocalSpaceStore(
     }
   }
 
+  function readActiveMediaSweepMetaInTx(): z.infer<
+    typeof ActiveMediaSweepMetaSchema
+  > | null {
+    const rows = rawDriver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [ACTIVE_MEDIA_SWEEP_META_KEY],
+    );
+    const first = rows[0];
+    if (first === undefined) {
+      return null;
+    }
+    try {
+      const rawValue = MetaRowSchema.parse(first).value;
+      const parsed = ActiveMediaSweepMetaSchema.safeParse(JSON.parse(rawValue));
+      if (parsed.success) {
+        return parsed.data;
+      }
+    } catch {}
+    rawDriver.run("delete from sync_meta where key = ?", [
+      ACTIVE_MEDIA_SWEEP_META_KEY,
+    ]);
+    return null;
+  }
+
+  function assertNoExternalMediaSweepMetaInTx(ignoreSweepId?: string): void {
+    const meta = readActiveMediaSweepMetaInTx();
+    if (meta === null) {
+      return;
+    }
+    if (ignoreSweepId !== undefined && meta.sweepId === ignoreSweepId) {
+      return;
+    }
+    if (
+      meta.ownerInstanceId === LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID &&
+      !activeMediaSweepIdsInProcess.has(meta.sweepId)
+    ) {
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    if (meta.hasNativeSweepLock && rawDriver.mediaSweepLock !== undefined) {
+      rawDriver.mediaSweepLock.assertNotHeld();
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    if (
+      meta.ownerPid !== null &&
+      isProcessPidAliveSync(meta.ownerPid) === false
+    ) {
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    const updatedAtMs = Date.parse(meta.updatedAt);
+    if (
+      !Number.isFinite(updatedAtMs) ||
+      Date.now() - updatedAtMs > MEDIA_SWEEP_LOCK_TTL_MS
+    ) {
+      rawDriver.run("delete from sync_meta where key = ?", [
+        ACTIVE_MEDIA_SWEEP_META_KEY,
+      ]);
+      return;
+    }
+    throw new Error(
+      "SQLITE_BUSY: database is locked by an active media sweep lock",
+    );
+  }
+
   function assertNotMediaSweepLocked(): void {
     if (internalTxAccessDepth > 0) {
       return;
@@ -1188,6 +1304,7 @@ export function createLocalSpaceStore(
       );
     }
     rawDriver.mediaSweepLock?.assertNotHeld();
+    assertNoExternalMediaSweepMetaInTx();
   }
 
   function isTransientBusyError(error: unknown): boolean {
@@ -3129,6 +3246,7 @@ export function createLocalSpaceStore(
           }
         };
         try {
+          assertNoExternalMediaSweepMetaInTx();
           const tx: LocalMediaWriteLockTx = {
             getActiveSpaceId,
             getVerifiedUserId,
@@ -3232,27 +3350,130 @@ export function createLocalSpaceStore(
       }
       rawDriver.mediaSweepLock?.acquireExclusive();
       mediaSweepLockActive = true;
+      mediaSweepLockSeq += 1;
+      const sweepId = `${LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID}:${mediaSweepLockSeq}`;
+      const ownerPid =
+        typeof process !== "undefined" &&
+        typeof process.pid === "number" &&
+        process.pid > 0
+          ? process.pid
+          : null;
+      const hasNativeSweepLock = rawDriver.mediaSweepLock !== undefined;
+      let sweepMetaWritten = false;
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+      let removeCloseListener: (() => void) | null = null;
+      const stopHeartbeat = (): void => {
+        if (heartbeatTimer !== null) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+        if (removeCloseListener !== null) {
+          const unsubscribe = removeCloseListener;
+          removeCloseListener = null;
+          unsubscribe();
+        }
+      };
       try {
-        const rawSnapshot = await runShortMainDbTransactionWithRetry(() => ({
-          activeSpaceId: getActiveSpaceId(),
-          allLiveMediaPaths: listAllLiveMediaPaths(),
-          pendingMediaDeletes: listPendingMediaDeletes(),
-          pendingMediaDeleteEntries: listPendingMediaDeleteEntries(),
-          leaseRows: readMediaWriteLeaseRows(),
-        }));
+        const snapshotOutcome = await runShortMainDbTransactionWithRetry(() => {
+          try {
+            assertNoExternalMediaSweepMetaInTx();
+          } catch (error) {
+            if (isTransientBusyError(error)) {
+              return { kind: "held_by_other" as const };
+            }
+            throw error;
+          }
+          const payload = JSON.stringify({
+            sweepId,
+            ownerInstanceId: LOCAL_MEDIA_SWEEP_OWNER_INSTANCE_ID,
+            ownerPid,
+            hasNativeSweepLock,
+            updatedAt: new Date().toISOString(),
+          });
+          writeMeta(ACTIVE_MEDIA_SWEEP_META_KEY, payload);
+          return {
+            kind: "acquired" as const,
+            snapshot: {
+              activeSpaceId: getActiveSpaceId(),
+              allLiveMediaPaths: listAllLiveMediaPaths(),
+              pendingMediaDeletes: listPendingMediaDeletes(),
+              pendingMediaDeleteEntries: listPendingMediaDeleteEntries(),
+              leaseRows: readMediaWriteLeaseRows(),
+            },
+          };
+        });
+        if (snapshotOutcome.kind === "held_by_other") {
+          throw new Error(
+            "SQLITE_BUSY: database is locked by an active media sweep lock",
+          );
+        }
+        sweepMetaWritten = true;
+        activeMediaSweepIdsInProcess.add(sweepId);
+        heartbeatTimer = setInterval(() => {
+          if (storeClosed) {
+            stopHeartbeat();
+            return;
+          }
+          try {
+            internalTxAccessDepth += 1;
+            try {
+              driver.transaction(() => {
+                const current = readActiveMediaSweepMetaInTx();
+                if (current === null || current.sweepId !== sweepId) {
+                  stopHeartbeat();
+                  return;
+                }
+                writeMeta(
+                  ACTIVE_MEDIA_SWEEP_META_KEY,
+                  JSON.stringify({
+                    ...current,
+                    updatedAt: new Date().toISOString(),
+                  }),
+                );
+              });
+            } finally {
+              internalTxAccessDepth -= 1;
+            }
+          } catch {}
+        }, MEDIA_SWEEP_LOCK_HEARTBEAT_MS);
+        unrefSweepTimerIfSupported(heartbeatTimer);
+        const onStoreClose = (): void => {
+          stopHeartbeat();
+          activeMediaSweepIdsInProcess.delete(sweepId);
+        };
+        closeListeners.add(onStoreClose);
+        removeCloseListener = () => {
+          closeListeners.delete(onStoreClose);
+        };
+
         const activeMediaWriteLeasePaths = await evaluateActiveMediaWriteLeases(
-          rawSnapshot.leaseRows,
+          snapshotOutcome.snapshot.leaseRows,
           options?.leaseCheckOptions,
           "standalone_tx",
         );
         return await fn({
-          activeSpaceId: rawSnapshot.activeSpaceId,
-          allLiveMediaPaths: rawSnapshot.allLiveMediaPaths,
-          pendingMediaDeletes: rawSnapshot.pendingMediaDeletes,
-          pendingMediaDeleteEntries: rawSnapshot.pendingMediaDeleteEntries,
+          activeSpaceId: snapshotOutcome.snapshot.activeSpaceId,
+          allLiveMediaPaths: snapshotOutcome.snapshot.allLiveMediaPaths,
+          pendingMediaDeletes: snapshotOutcome.snapshot.pendingMediaDeletes,
+          pendingMediaDeleteEntries:
+            snapshotOutcome.snapshot.pendingMediaDeleteEntries,
           activeMediaWriteLeasePaths,
         });
       } finally {
+        stopHeartbeat();
+        activeMediaSweepIdsInProcess.delete(sweepId);
+        if (sweepMetaWritten && !storeClosed) {
+          try {
+            await runShortMainDbTransactionWithRetry(() => {
+              const current = readActiveMediaSweepMetaInTx();
+              if (current !== null && current.sweepId === sweepId) {
+                rawDriver.run("delete from sync_meta where key = ?", [
+                  ACTIVE_MEDIA_SWEEP_META_KEY,
+                ]);
+              }
+            });
+          } catch {}
+        }
         mediaSweepLockActive = false;
         try {
           rawDriver.mediaSweepLock?.releaseExclusive();
