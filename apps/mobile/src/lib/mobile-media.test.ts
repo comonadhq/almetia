@@ -15399,4 +15399,166 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] pin_offline succeeds when another connection commits a valid durable or cache repair during evicted source read", async () => {
+    for (const repairRoot of ["document", "cache"] as const) {
+      const tmpDir = mkdtempSync(
+        join(tmpdir(), `almetia-r25-f4-${repairRoot}-`),
+      );
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        const oldBytes = new Uint8Array([137, 80, 78, 71, 21, 22, 23, 24]);
+        const altBytes = new Uint8Array([137, 80, 78, 71, 25, 26, 27, 28]);
+        const oldHash = sha256BytesHex(oldBytes);
+        const altHash = sha256BytesHex(altBytes);
+        const oldDurablePath = `file:///document/${SPACE_A}/${oldHash}.png`;
+        const altPath = `file:///${repairRoot}/${SPACE_A}/${altHash}.png`;
+        const expectedFinalPath = `file:///document/${SPACE_A}/${altHash}.png`;
+        const DOC_PIN = "11111111-1111-4111-8111-111111119806";
+        const MEDIA_PIN = "22222222-2222-4222-8222-222222229804";
+        const nowIso = "2026-12-15T07:30:00.000Z";
+
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_PIN,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc Pin Repair",
+              author: null,
+              canonicalUrl: "https://example.com/r25-f4",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "33333333-3333-4333-8333-333333339806",
+              documentId: DOC_PIN,
+              spaceId: SPACE_A,
+              markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_PIN})`,
+              extractedWith: "defuddle",
+              contentHash: "snap-r25-f4",
+              capturedAt: nowIso,
+              syncSeq: 2,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_PIN,
+            mediaId: MEDIA_PIN,
+            spaceId: SPACE_A,
+            localPath: oldDurablePath,
+            storageRoot: "document",
+            mimeType: "image/png",
+            byteSize: oldBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T07:30:01.000Z" },
+        );
+        storeA.markDocumentMediaMissingOnDisk(
+          DOC_PIN,
+          [MEDIA_PIN],
+          "2026-12-15T07:30:02.000Z",
+        );
+
+        const files = new Map<string, Uint8Array>([
+          [oldDurablePath, new Uint8Array(oldBytes)],
+        ]);
+        let injectedConcurrentRepair = false;
+
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${extension}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            if (path === oldDurablePath && !injectedConcurrentRepair) {
+              injectedConcurrentRepair = true;
+              files.set(altPath, new Uint8Array(altBytes));
+              storeB.upsertDocumentMediaCache(
+                {
+                  documentId: DOC_PIN,
+                  mediaId: MEDIA_PIN,
+                  spaceId: SPACE_A,
+                  localPath: altPath,
+                  storageRoot: repairRoot,
+                  mimeType: "image/png",
+                  byteSize: altBytes.byteLength,
+                  width: 10,
+                  height: 10,
+                },
+                { nowIso: "2026-12-15T07:30:03.000Z", pinDocument: true },
+              );
+              files.delete(oldDurablePath);
+              return null;
+            }
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {},
+          atomicCopyStaging: true,
+          copyFileVerified: async (src, dest) => {
+            const bytes = files.get(src);
+            if (bytes === undefined) throw new Error("ENOENT");
+            files.set(dest, new Uint8Array(bytes));
+            return { byteSize: bytes.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const pinRes = await applyReading({
+          kind: "pin_offline",
+          documentId: DOC_PIN,
+          sessionUserId: USER_ID,
+          getStore: () => storeA,
+          fileBackend: backend,
+          nowIso,
+        });
+
+        expect(injectedConcurrentRepair).toBe(true);
+        expect(pinRes.ok).toBe(true);
+        if (pinRes.ok) {
+          expect(pinRes.value.offlineReady).toBe(true);
+        }
+        expect(storeA.isDocumentPinnedOffline(DOC_PIN)).toBe(true);
+        const finalRow = storeA.listDocumentMedia(DOC_PIN)[0];
+        expect(finalRow?.local_path).toBe(expectedFinalPath);
+        expect(finalRow?.storage_root).toBe("document");
+        expect(finalRow?.evicted_at).toBeNull();
+        expect(files.get(expectedFinalPath)).toEqual(altBytes);
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

@@ -3533,9 +3533,32 @@ export async function migratePinnedDocumentMedia(
         }
       }
     }
-    if (attemptedRestore && !recoveredEvicted) {
-      failedMediaIds.push(evictedRow.media_id);
-      failureReason = "Evicted durable media vanished during recovery.";
+    if (!recoveredEvicted) {
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      const latestRow = options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (entry) =>
+            entry.media_id.toLowerCase() === evictedRow.media_id.toLowerCase(),
+        );
+      if (
+        latestRow !== undefined &&
+        latestRow.evicted_at === null &&
+        latestRow.local_path !== null
+      ) {
+        if (latestRow.storage_root !== "document") {
+          candidates.push(latestRow);
+        } else {
+          durableRows.push(latestRow);
+        }
+        recoveredEvicted = true;
+      } else if (attemptedRestore) {
+        failedMediaIds.push(evictedRow.media_id);
+        failureReason = "Evicted durable media vanished during recovery.";
+      }
     }
   }
 
