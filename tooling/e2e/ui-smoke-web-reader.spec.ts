@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { toProgressPercent } from "@almetia/schemas";
 import { expect } from "@playwright/test";
 import {
   applyTheme,
@@ -665,6 +666,23 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         window.scrollTo({ top, behavior: "auto" });
       });
       await expect(setHereButton).toBeVisible();
+      const topBlockIndexBeforeReload = await page.evaluate(() => {
+        const dockEl = document.querySelector(
+          '[data-slot="reader-sticky-dock"]',
+        );
+        const dockBottom =
+          dockEl instanceof HTMLElement
+            ? Math.ceil(dockEl.getBoundingClientRect().bottom)
+            : 12;
+        const blocks = Array.from(
+          document.querySelectorAll(
+            '[data-slot="reader-prose"] [data-reader-block-id]',
+          ),
+        );
+        return blocks.findIndex(
+          (node) => node.getBoundingClientRect().bottom > dockBottom + 1,
+        );
+      });
       const explicitSavePromise = page.waitForResponse(
         (res) =>
           res.url().includes("/trpc/documents.updateProgress") &&
@@ -673,14 +691,38 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       );
       await setHereButton.click();
       await explicitSavePromise;
-      expect(progressWrites.at(-1) ?? 1).toBeLessThan(0.3);
+      const savedExplicit = progressWrites.at(-1) ?? 1;
+      expect(savedExplicit).toBeGreaterThan(0.1);
+      expect(savedExplicit).toBeLessThan(0.3);
+      const expectedPercent = toProgressPercent(savedExplicit);
 
       await page.reload({ waitUntil: "networkidle" });
       await expect(dock).toBeVisible();
-      const progressText = await page
-        .getByRole("progressbar", { name: "Reading progress" })
-        .getAttribute("aria-valuetext");
-      expect(progressText).toContain("20%");
+      await expect(
+        page.getByRole("progressbar", { name: "Reading progress" }),
+      ).toHaveAttribute("aria-valuetext", new RegExp(`${expectedPercent}%`));
+      if (topBlockIndexBeforeReload >= 0) {
+        const topBlockIndexAfterReload = await page.evaluate(() => {
+          const dockEl = document.querySelector(
+            '[data-slot="reader-sticky-dock"]',
+          );
+          const dockBottom =
+            dockEl instanceof HTMLElement
+              ? Math.ceil(dockEl.getBoundingClientRect().bottom)
+              : 12;
+          const blocks = Array.from(
+            document.querySelectorAll(
+              '[data-slot="reader-prose"] [data-reader-block-id]',
+            ),
+          );
+          return blocks.findIndex(
+            (node) => node.getBoundingClientRect().bottom > dockBottom + 1,
+          );
+        });
+        expect(
+          Math.abs(topBlockIndexAfterReload - topBlockIndexBeforeReload),
+        ).toBeLessThanOrEqual(2);
+      }
 
       await page.setViewportSize({ width: 375, height: 812 });
       let failedMobileWrites = 0;
