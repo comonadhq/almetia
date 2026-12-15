@@ -2090,4 +2090,179 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     ).toBeNull();
     dom.window.close();
   });
+
+  test("[criterion:READ-4] recreates failed cached image nodes on retry even when prose HTML and signature are unchanged", async () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const projection = projectMarkdownToReaderText(
+      `Alpha passage.\n\n![Photo](almetia-media:${MEDIA_BLOCK_UUID})`,
+    );
+    const slot = projection.media[0];
+    expect(slot).toBeDefined();
+    if (slot === undefined) return;
+    const mediaProps = [
+      {
+        id: slot.id,
+        mediaId: MEDIA_BLOCK_UUID,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: "file:///cache/photo.png",
+        width: 400,
+        height: 300,
+        state: "cached" as const,
+      },
+    ];
+    const mediaDataUris = new Map([[MEDIA_BLOCK_UUID, validUri]]);
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-retry-same-sig",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: mediaProps,
+      mediaDataUris,
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    const { dom, messages } = createJsdomForWebView(built.html);
+    const initialImg = dom.window.document.querySelector(
+      `[data-media-id="${MEDIA_BLOCK_UUID}"] img`,
+    );
+    expect(initialImg).not.toBeNull();
+    initialImg?.dispatchEvent(new dom.window.Event("error"));
+    expect(
+      dom.window.document.querySelectorAll(
+        `[data-media-id="${MEDIA_BLOCK_UUID}"] img`,
+      ).length,
+    ).toBe(0);
+
+    const retryBtn = dom.window.document.querySelector<HTMLButtonElement>(
+      `[data-retry-media-id="${MEDIA_BLOCK_UUID}"]`,
+    );
+    expect(retryBtn).not.toBeNull();
+    messages.length = 0;
+    retryBtn?.click();
+    expect(messages.some((m) => m.type === "retry_media")).toBe(true);
+
+    const firstText = dom.window.document.querySelector(
+      "[data-reader-block-id]",
+    )?.firstChild;
+    if (firstText !== null && firstText !== undefined) {
+      const range = dom.window.document.createRange();
+      range.setStart(firstText, 0);
+      range.setEnd(firstText, 5);
+      const sel = dom.window.document.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+
+    const { buildReaderProseHtml, buildReaderWebViewUpdateScript } =
+      await import("../components/reader/reader-webview-html");
+    const rebuilt = buildReaderProseHtml({
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: mediaProps,
+      mediaDataUris,
+      highlights: [],
+      matches: [],
+      containerWidth: 340,
+    });
+    const updateScript = buildReaderWebViewUpdateScript({
+      fontSize: DEFAULT_READER_PREFERENCES.fontSize,
+      lineHeightMultiple: DEFAULT_READER_PREFERENCES.lineHeightMultiple,
+      fontFamily: DEFAULT_READER_PREFERENCES.fontFamily,
+      horizontalMargin: 20,
+      maxContentWidth: 680,
+      textColor: GEIST_MOBILE_PALETTES.light.text,
+      mutedColor: GEIST_MOBILE_PALETTES.light.textMuted,
+      backgroundColor: GEIST_MOBILE_PALETTES.light.background,
+      surfaceColor: GEIST_MOBILE_PALETTES.light.surface,
+      borderColor: GEIST_MOBILE_PALETTES.light.border,
+      accentColor: GEIST_MOBILE_PALETTES.light.accent,
+      proseHtml: rebuilt.proseHtml,
+      slotDimensionCss: rebuilt.slotDimensionCss,
+    });
+    dom.window.eval(updateScript);
+
+    expect(
+      dom.window.document.querySelectorAll(
+        `[data-media-id="${MEDIA_BLOCK_UUID}"] img`,
+      ).length,
+    ).toBe(1);
+    expect(
+      dom.window.document.querySelector(
+        `[data-retry-media-id="${MEDIA_BLOCK_UUID}"]`,
+      ),
+    ).toBeNull();
+    expect(dom.window.document.getSelection()?.toString()).toBe("Alpha");
+    dom.window.close();
+
+    setTestPlatformOs("android");
+    let readCalls = 0;
+    const retryCallbacks: string[] = [];
+    render(
+      <ReaderSurface
+        documentKey="doc-retry-surface:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        media={mediaProps}
+        mediaSlots={projection.media}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        readMediaAsDataUri={async () => {
+          readCalls += 1;
+          return validUri;
+        }}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onRetryMedia={(mediaId) => {
+          retryCallbacks.push(mediaId);
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(readCalls).toBe(1);
+    });
+    const webView = getActiveMockWebView();
+    expect(webView).not.toBeNull();
+    const src = toRecord(webView?.props.source);
+    const html = typeof src?.html === "string" ? src.html : "";
+    const nonce = html.match(/script-src 'nonce-([^']+)'/)?.[1] ?? "";
+    expect(nonce.length).toBeGreaterThan(0);
+
+    const injectedBefore = webView?.injectedScripts.length ?? 0;
+    act(() => {
+      webView?.sendMessage(
+        JSON.stringify({
+          type: "retry_media",
+          documentKey: "doc-retry-surface:snap-1",
+          nonce,
+          mediaId: MEDIA_BLOCK_UUID,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(readCalls).toBe(2);
+      expect(webView?.injectedScripts.length ?? 0).toBeGreaterThan(
+        injectedBefore,
+      );
+    });
+    expect(retryCallbacks).toEqual([MEDIA_BLOCK_UUID]);
+  });
 });

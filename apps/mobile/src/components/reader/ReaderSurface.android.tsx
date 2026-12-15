@@ -124,6 +124,8 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
   const [mediaDataUris, setMediaDataUris] = useState<
     ReadonlyMap<string, string>
   >(() => new Map());
+  const [mediaRetrySeq, setMediaRetrySeq] = useState(0);
+  const [mediaRetryAppliedSeq, setMediaRetryAppliedSeq] = useState(0);
 
   const [bootDocument] = useState(() =>
     buildReaderWebViewHtml({
@@ -174,12 +176,15 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
     }).then((nextMap) => {
       if (!controller.signal.aborted) {
         setMediaDataUris(nextMap);
+        if (mediaRetrySeq > 0) {
+          setMediaRetryAppliedSeq((prev) => prev + 1);
+        }
       }
     });
     return () => {
       controller.abort();
     };
-  }, [media, mediaCacheKey, readMediaAsDataUri]);
+  }, [media, mediaCacheKey, mediaRetrySeq, readMediaAsDataUri]);
 
   const latestUpdateScript = useMemo(() => {
     const { proseHtml, slotDimensionCss } = buildReaderProseHtml({
@@ -234,6 +239,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
   const scrollRequestRef = useRef(scrollRequest);
 
   useEffect(() => {
+    void mediaRetryAppliedSeq;
     latestUpdateScriptRef.current = latestUpdateScript;
     if (!hasMountedUpdateRef.current) {
       hasMountedUpdateRef.current = true;
@@ -241,7 +247,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
     }
     hasPendingUpdateAfterBootRef.current = true;
     webViewRef.current?.injectJavaScript(latestUpdateScript);
-  }, [latestUpdateScript]);
+  }, [latestUpdateScript, mediaRetryAppliedSeq]);
 
   useEffect(() => {
     scrollRequestRef.current = scrollRequest;
@@ -297,6 +303,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
           });
           return;
         case "retry_media":
+          setMediaRetrySeq((prev) => prev + 1);
           onRetryMedia?.(parsed.mediaId);
           return;
         case "highlight_tap":

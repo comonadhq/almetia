@@ -1774,6 +1774,48 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     }
   }
 
+  var pendingRetryMediaIds = Object.create(null);
+
+  function hasPendingRetryMedia() {
+    for (var key in pendingRetryMediaIds) {
+      if (pendingRetryMediaIds[key]) return true;
+    }
+    return false;
+  }
+
+  function replacePendingRetryMediaSlots(nextProseHtml) {
+    if (!prose || !hasPendingRetryMedia()) return false;
+    var temp = document.createElement("div");
+    temp.innerHTML = nextProseHtml;
+    var replacedAny = false;
+    for (var mediaId in pendingRetryMediaIds) {
+      if (!pendingRetryMediaIds[mediaId]) continue;
+      var liveSlots = [];
+      var allLive = prose.querySelectorAll("[data-reader-media-slot]");
+      for (var i = 0; i < allLive.length; i += 1) {
+        if (allLive[i].getAttribute("data-media-id") === mediaId) {
+          liveSlots.push(allLive[i]);
+        }
+      }
+      var freshSlots = [];
+      var allFresh = temp.querySelectorAll("[data-reader-media-slot]");
+      for (var j = 0; j < allFresh.length; j += 1) {
+        if (allFresh[j].getAttribute("data-media-id") === mediaId) {
+          freshSlots.push(allFresh[j]);
+        }
+      }
+      var count = Math.min(liveSlots.length, freshSlots.length);
+      for (var k = 0; k < count; k += 1) {
+        var freshNode = freshSlots[k];
+        liveSlots[k].replaceWith(freshNode);
+        watchMediaImages(freshNode);
+        replacedAny = true;
+      }
+      delete pendingRetryMediaIds[mediaId];
+    }
+    return replacedAny;
+  }
+
   window.__almetiaReader = {
     applyUpdate: function(payload) {
       if (!payload || typeof payload !== "object") return;
@@ -1828,8 +1870,11 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
             prose.innerHTML = payload.proseHtml;
             lastRawProseHtml = payload.proseHtml;
             lastProseHtmlSignature = incomingSig;
+            pendingRetryMediaIds = Object.create(null);
             proseHtmlChanged = true;
             watchMediaImages();
+          } else if (hasPendingRetryMedia()) {
+            replacePendingRetryMediaSlots(payload.proseHtml);
           }
         }
       });
@@ -1903,6 +1948,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         var mediaId = retryEl.getAttribute("data-retry-media-id");
         if (mediaId) {
           event.stopPropagation();
+          pendingRetryMediaIds[mediaId] = true;
           post({ type: "retry_media", mediaId: mediaId });
           return;
         }
