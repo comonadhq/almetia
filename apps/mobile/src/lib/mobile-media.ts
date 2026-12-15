@@ -84,6 +84,7 @@ async function cleanupUnreferencedMediaCopyInSpace(params: {
   readonly spaceId: string;
   readonly sessionUserId: string;
   readonly path: string;
+  readonly allowedPendingEntrySeq?: number | null | undefined;
 }): Promise<void> {
   if (isActiveMediaWritePath(params.path)) {
     return;
@@ -96,7 +97,36 @@ async function cleanupUnreferencedMediaCopyInSpace(params: {
   ) {
     return;
   }
-  await deleteMediaPathQuietly(params.fileBackend, params.path);
+  const pendingEntrySeq = cleanupStore.getPendingMediaDeleteEntrySeq(
+    params.path,
+  );
+  if (
+    pendingEntrySeq !== null &&
+    (params.allowedPendingEntrySeq === undefined ||
+      params.allowedPendingEntrySeq === null ||
+      pendingEntrySeq !== params.allowedPendingEntrySeq)
+  ) {
+    return;
+  }
+  try {
+    await params.fileBackend.deleteFileIfExists(params.path);
+  } catch {
+    return;
+  }
+  if (pendingEntrySeq !== null) {
+    const postDeleteStore = params.getStore();
+    if (
+      postDeleteStore.getActiveSpaceId() === params.spaceId &&
+      postDeleteStore.getVerifiedUserId() === params.sessionUserId
+    ) {
+      postDeleteStore.acknowledgeMediaDeletes([
+        {
+          localPath: params.path,
+          expectedEntrySeq: pendingEntrySeq,
+        },
+      ]);
+    }
+  }
 }
 
 function listActiveMediaWritePaths(): readonly string[] {
@@ -2077,8 +2107,14 @@ export async function ensureDocumentMediaCached(
                   targetPath: downloadPath,
                   expectedContentHash: item.contentHash,
                   expectedByteSize: item.byteSize,
-                  isLiveReferenced: () =>
-                    options.getStore().hasLiveMediaPathReference(downloadPath),
+                  isLiveReferenced: () => {
+                    const liveStore = options.getStore();
+                    return (
+                      liveStore.hasLiveMediaPathReference(downloadPath) ||
+                      liveStore.getPendingMediaDeleteEntrySeq(downloadPath) !==
+                        null
+                    );
+                  },
                 });
                 downloadCompleted = true;
                 if (!(await checkValid())) {
@@ -3132,6 +3168,7 @@ export async function migratePinnedDocumentMedia(
     const targetPathHandle = acquireActiveMediaWriteHandle(targetPath);
     let copyCompleted = false;
     let targetPathCommitted = false;
+    let allowedCleanupPendingEntrySeq: number | null = null;
     try {
       const sourceSize =
         options.fileBackend.getFileSize !== undefined
@@ -3327,6 +3364,11 @@ export async function migratePinnedDocumentMedia(
               allowDowngrade: true,
               nowIso,
             });
+            if (revertedToSource && targetStatusAfterSwitch === "corrupt") {
+              allowedCleanupPendingEntrySeq = options
+                .getStore()
+                .getPendingMediaDeleteEntrySeq(targetPath);
+            }
           } else {
             options.getStore().markDocumentMediaMissingOnDisk(
               options.documentId,
@@ -3509,6 +3551,7 @@ export async function migratePinnedDocumentMedia(
             spaceId: options.spaceId,
             sessionUserId: options.sessionUserId,
             path: targetPath,
+            allowedPendingEntrySeq: allowedCleanupPendingEntrySeq,
           });
         } catch {}
       }
