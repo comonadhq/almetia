@@ -5507,13 +5507,34 @@ export function createLocalSpaceStore(
       if (pendingStandaloneHighlights.size === 0) {
         return searchLocalLibrary(driver, params);
       }
+      const eligiblePendingById = new Map<
+        string,
+        UpsertStandaloneHighlightParams
+      >();
+      for (const [id, entry] of pendingStandaloneHighlights) {
+        if (!isPendingStandaloneHighlightEligible(entry)) {
+          pendingStandaloneHighlights.delete(id);
+          continue;
+        }
+        if (entry.spaceId === params.spaceId) {
+          eligiblePendingById.set(entry.id, entry);
+        }
+      }
+      if (pendingStandaloneHighlights.size === 0) {
+        clearPendingStandaloneFlushTimer();
+      }
+      if (eligiblePendingById.size === 0) {
+        return searchLocalLibrary(driver, params);
+      }
       const requestedLimit = params.limit ?? 20;
       const requestedOffset = params.offset ?? 0;
       const baseHits = searchLocalLibrary(driver, {
         ...params,
-        limit: requestedOffset + requestedLimit,
+        limit: requestedOffset + requestedLimit + eligiblePendingById.size,
         offset: 0,
-      });
+      }).filter(
+        (hit) => !(hit.kind === "highlight" && eligiblePendingById.has(hit.id)),
+      );
       const typesAllowHighlight =
         params.types === undefined || params.types.includes("highlight");
       const brainAllowEvergreen =
@@ -5525,17 +5546,9 @@ export function createLocalSpaceStore(
           requestedOffset + requestedLimit,
         );
       }
-      const existingIds = new Set(baseHits.map((hit) => hit.id));
       const candidates: UpsertStandaloneHighlightParams[] = [];
       const candidateTexts: string[] = [];
-      for (const [id, entry] of pendingStandaloneHighlights) {
-        if (!isPendingStandaloneHighlightEligible(entry)) {
-          pendingStandaloneHighlights.delete(id);
-          continue;
-        }
-        if (entry.spaceId !== params.spaceId || existingIds.has(entry.id)) {
-          continue;
-        }
+      for (const entry of eligiblePendingById.values()) {
         if (params.projectIds !== undefined) {
           const [projectMatch] = rawDriver.all(
             `select 1 as found
@@ -5555,17 +5568,16 @@ export function createLocalSpaceStore(
         candidates.push(entry);
         candidateTexts.push(
           [
-            entry.attributedTo ?? "",
-            entry.attributedWork ?? "",
-            entry.attributedUrl ?? "",
-            entry.attributedLocator ?? "",
+            entry.attributedTo,
+            entry.attributedWork,
+            entry.attributedUrl,
+            entry.attributedLocator,
             entry.text,
-            entry.note ?? "",
-          ].join(" "),
+            entry.note,
+          ]
+            .filter((part): part is string => part !== null && part.length > 0)
+            .join(" "),
         );
-      }
-      if (pendingStandaloneHighlights.size === 0) {
-        clearPendingStandaloneFlushTimer();
       }
       if (candidates.length === 0) {
         return baseHits.slice(
@@ -5985,9 +5997,6 @@ export function createLocalSpaceStore(
       for (const [id, entry] of pendingStandaloneHighlights) {
         if (!isPendingStandaloneHighlightEligible(entry)) {
           pendingStandaloneHighlights.delete(id);
-          continue;
-        }
-        if (mergedById.has(entry.id)) {
           continue;
         }
         mergedById.set(entry.id, {

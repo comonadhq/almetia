@@ -1167,3 +1167,218 @@ test("[criterion:CAP-5] persists applied online passage saves across SQLite writ
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("[criterion:CAP-5] buffered standalone highlight updates override stale persisted notes in Highlights and FTS5 while writer holds lock", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r36-f1-override-"));
+  const dbPath = join(tmpDir, "space.sqlite");
+  const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  const rawWriter = new Database(dbPath);
+  rawWriter.exec("pragma journal_mode = WAL; pragma busy_timeout = 0;");
+  try {
+    store1.initSchema();
+    store1.setActiveSpaceOwner(spaceId, "owner-r36-f1");
+    markMobileSpaceVerified({
+      userId: "owner-r36-f1",
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store: store1,
+    });
+    store1.applyDelta({
+      cursorXid: 4,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+
+    const highlightId = "88888888-8888-4888-8888-8888888888a1";
+    const passageText = "Orion < 7 & 9 > 5";
+
+    const first = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: passageText,
+        title: "Star Atlas",
+        note: "oldcompass",
+        sourceUrl: null,
+        projectId: null,
+      },
+      idempotencyKey: "op-r36-f1-1",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-r36-f1",
+      spaceId,
+      nowIso: "2026-12-15T10:35:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-r36-f1-1",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: highlightId,
+                deduplicated: false,
+                serverRecord: {
+                  id: highlightId,
+                  documentId: null,
+                  text: passageText,
+                  note: "oldcompass",
+                  color: "amber",
+                  locationStart: null,
+                  provenance: "unverified",
+                  attributedTo: null,
+                  attributedWork: "Star Atlas",
+                  attributedUrl: null,
+                  attributedLocator: null,
+                  convertedFromDocumentId: null,
+                  anchor: null,
+                  createdAt: "2026-12-15T10:35:00.000Z",
+                },
+              },
+            ],
+            serverTime: "2026-12-15T10:35:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(first.mode).toBe("uploaded");
+
+    rawWriter.exec("BEGIN IMMEDIATE");
+    const second = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: passageText,
+        title: "Star Atlas",
+        note: "newcompass",
+        sourceUrl: null,
+        projectId: null,
+      },
+      idempotencyKey: "op-r36-f1-2",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-r36-f1",
+      spaceId,
+      nowIso: "2026-12-15T10:36:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-r36-f1-2",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: highlightId,
+                deduplicated: true,
+                serverRecord: {
+                  id: highlightId,
+                  documentId: null,
+                  text: passageText,
+                  note: "newcompass",
+                  color: "amber",
+                  locationStart: null,
+                  provenance: "unverified",
+                  attributedTo: null,
+                  attributedWork: "Star Atlas",
+                  attributedUrl: null,
+                  attributedLocator: null,
+                  convertedFromDocumentId: null,
+                  anchor: null,
+                  createdAt: "2026-12-15T10:36:00.000Z",
+                },
+              },
+            ],
+            serverTime: "2026-12-15T10:36:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(second.mode).toBe("uploaded");
+
+    const viewLocked = readVerifiedMobileHighlightsView({
+      sessionUserId: "owner-r36-f1",
+      getStore: () => store1,
+      filter: "standalone",
+    });
+    expect(viewLocked.items.find((item) => item.id === highlightId)?.note).toBe(
+      "newcompass",
+    );
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "oldcompass",
+        types: ["highlight"],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "newcompass",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightId]);
+    const orionLocked = store1.searchLocalLibrary({
+      spaceId,
+      query: "Orion",
+      types: ["highlight"],
+      limit: 10,
+    });
+    expect(orionLocked.map((hit) => hit.id)).toEqual([highlightId]);
+    expect(orionLocked[0]?.snippet).toContain("newcompass");
+    expect(orionLocked[0]?.snippet).not.toContain("oldcompass");
+    expect(orionLocked[0]?.snippet).toContain("&lt;");
+    expect(orionLocked[0]?.snippet).toContain("&gt;");
+
+    rawWriter.exec("ROLLBACK");
+
+    const viewReleased = readVerifiedMobileHighlightsView({
+      sessionUserId: "owner-r36-f1",
+      getStore: () => store1,
+      filter: "standalone",
+    });
+    expect(
+      viewReleased.items.find((item) => item.id === highlightId)?.note,
+    ).toBe("newcompass");
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "oldcompass",
+        types: ["highlight"],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "newcompass",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlightId]);
+    expect(store1.getSyncCursor()).toEqual({ xid: 4, seq: 2 });
+  } finally {
+    try {
+      rawWriter.exec("ROLLBACK");
+    } catch {}
+    rawWriter.close();
+    store1.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
