@@ -9,7 +9,11 @@ import {
   openAutoSqlite,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
-import { saveMobileNoteDraft } from "./mobile-notes";
+import {
+  readVerifiedNoteDetail,
+  readVerifiedNotesView,
+  saveMobileNoteDraft,
+} from "./mobile-notes";
 import {
   filterAvailableProjectDocuments,
   formatBrainStatusLabel,
@@ -32,8 +36,13 @@ import {
   readVerifiedMobileTodayView,
   reloadVerifiedMobileProjectDetailView,
 } from "./mobile-parity";
+import { readVerifiedMobileReviewSession } from "./mobile-review";
 import { createMobileSearchController } from "./mobile-search";
-import { resetMobileSpaceVerificationState } from "./mobile-space-view";
+import {
+  readVerifiedDocumentReaderView,
+  readVerifiedOfflineCacheSnapshot,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
 
 const USER_ID = "user-b13-parity";
 const SPACE_ID = "10000000-0000-4000-8000-000000000001";
@@ -1041,6 +1050,417 @@ console.log(JSON.stringify({ onDocumentsFilter, afterFilterToggle, withQueryActi
         getStore: () => storeA,
       });
       expect(afterAck.items.map((doc) => doc.id)).toEqual([]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:BROWSE-1] [criterion:CACHE-5] verified views never return authorized empty data when another connection wipes SQLite after scope resolution", async () => {
+    const viewNames = [
+      "browse",
+      "inbox",
+      "reader",
+      "notes",
+      "noteDetail",
+      "highlights",
+      "projects",
+      "projectDetail",
+      "settings",
+      "today",
+      "review",
+      "search",
+    ] as const;
+
+    for (const viewName of viewNames) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r26-f5-${viewName}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 6,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_INBOX_ID,
+              spaceId: SPACE_ID,
+              kind: "web",
+              title: "Populated Doc",
+              author: null,
+              canonicalUrl: "https://example.com/r26-f5",
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "60000000-0000-4000-8000-000000000001",
+              documentId: DOC_INBOX_ID,
+              spaceId: SPACE_ID,
+              markdownContent: "Populated snapshot content",
+              extractedWith: "defuddle",
+              contentHash: "snap-r26-f5",
+              capturedAt: NOW_ISO,
+              syncSeq: 2,
+              deletedAt: null,
+            },
+          ],
+          highlights: [
+            {
+              id: HL_STANDALONE_ID,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Populated quote",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: "Book",
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hl-r26-f5",
+              syncSeq: 3,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [
+            {
+              id: NOTE_ID,
+              spaceId: SPACE_ID,
+              title: "Populated Note",
+              slug: "populated-note",
+              bodyMarkdown: "Note body",
+              syncSeq: 4,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          projects: [
+            {
+              id: PROJECT_ID,
+              spaceId: SPACE_ID,
+              name: "Populated Project",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 5,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          projectItems: [],
+        });
+
+        let activeSpaceReads = 0;
+        let wipedDuringRead = false;
+        const racingStoreA: LocalSpaceStore = {
+          ...storeA,
+          getActiveSpaceId() {
+            const value = storeA.getActiveSpaceId();
+            activeSpaceReads += 1;
+            if (activeSpaceReads === 2 && !wipedDuringRead) {
+              wipedDuringRead = true;
+              storeB.wipe();
+            }
+            return value;
+          },
+        };
+
+        if (viewName === "browse") {
+          const snap = readVerifiedMobileLibraryView({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.items.map((doc) => doc.id)).toEqual([DOC_INBOX_ID]);
+          const next = readVerifiedMobileLibraryView({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "inbox") {
+          const snap = readVerifiedMobileInboxView({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.items.map((doc) => doc.id)).toEqual([DOC_INBOX_ID]);
+          const next = readVerifiedMobileInboxView({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "reader") {
+          const snap = readVerifiedDocumentReaderView({
+            documentId: DOC_INBOX_ID,
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.document?.id).toBe(DOC_INBOX_ID);
+          expect(snap.snapshot?.document_id).toBe(DOC_INBOX_ID);
+          const next = readVerifiedDocumentReaderView({
+            documentId: DOC_INBOX_ID,
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "notes") {
+          const snap = readVerifiedNotesView({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.notes.map((note) => note.id)).toEqual([NOTE_ID]);
+          const next = readVerifiedNotesView({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "noteDetail") {
+          const snap = readVerifiedNoteDetail({
+            routeId: NOTE_ID,
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.note?.id).toBe(NOTE_ID);
+          const next = readVerifiedNoteDetail({
+            routeId: NOTE_ID,
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "highlights") {
+          const snap = readVerifiedMobileHighlightsView({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.items.map((hl) => hl.id)).toEqual([HL_STANDALONE_ID]);
+          const next = readVerifiedMobileHighlightsView({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "projects") {
+          const snap = readVerifiedMobileProjectsView({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.projects.map((project) => project.id)).toEqual([
+            PROJECT_ID,
+          ]);
+          const next = readVerifiedMobileProjectsView({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "projectDetail") {
+          const snap = readVerifiedMobileProjectDetailView({
+            projectId: PROJECT_ID,
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.project?.id).toBe(PROJECT_ID);
+          const next = readVerifiedMobileProjectDetailView({
+            projectId: PROJECT_ID,
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "settings") {
+          const snap = readVerifiedOfflineCacheSnapshot({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.snapshotCount).toBe(1);
+          const next = readVerifiedOfflineCacheSnapshot({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "today") {
+          const snap = readVerifiedMobileTodayView({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.inboxCount).toBe(1);
+          const next = readVerifiedMobileTodayView({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else if (viewName === "review") {
+          const snap = readVerifiedMobileReviewSession({
+            sessionUserId: USER_ID,
+            getStore: () => racingStoreA,
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.authorized).toBe(true);
+          expect(snap.projects.map((project) => project.id)).toEqual([
+            PROJECT_ID,
+          ]);
+          const next = readVerifiedMobileReviewSession({
+            sessionUserId: USER_ID,
+            getStore: () => storeA,
+          });
+          expect(next.authorized).toBe(false);
+        } else {
+          const controller = createMobileSearchController({
+            getStore: () => racingStoreA,
+            apiBaseUrl: "https://api.example.test",
+          });
+          const snap = await controller.search({
+            session: {
+              access_token: "token-r26-f5",
+              user: { id: USER_ID },
+            },
+            offline: true,
+            query: "Populated",
+          });
+          expect(wipedDuringRead).toBe(true);
+          expect(snap.ok).toBe(true);
+          if (snap.ok) {
+            expect(snap.value.hits.some((hit) => hit.id === DOC_INBOX_ID)).toBe(
+              true,
+            );
+          }
+          const next = await controller.search({
+            session: {
+              access_token: "token-r26-f5",
+              user: { id: USER_ID },
+            },
+            offline: true,
+            query: "Populated",
+          });
+          expect(next.ok).toBe(false);
+          if (!next.ok) {
+            expect(next.error).toBe("unauthorized");
+          }
+        }
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("[criterion:CACHE-3] Settings offline cache snapshot never mixes zero pinned bytes with a concurrently pinned Document", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r26-f7-settings-snap-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_ID, USER_ID);
+      const oneMiB = "a".repeat(1024 * 1024);
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_INBOX_ID,
+            spaceId: SPACE_ID,
+            kind: "web",
+            title: "One MiB Doc",
+            author: null,
+            canonicalUrl: "https://example.com/r26-f7",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "60000000-0000-4000-8000-000000000002",
+            documentId: DOC_INBOX_ID,
+            spaceId: SPACE_ID,
+            markdownContent: oneMiB,
+            extractedWith: "defuddle",
+            contentHash: "snap-r26-f7",
+            capturedAt: NOW_ISO,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      let pinnedBetweenReads = false;
+      const racingStoreA: LocalSpaceStore = {
+        ...storeA,
+        getCacheBreakdown(spaceId) {
+          const breakdown = storeA.getCacheBreakdown(spaceId);
+          if (!pinnedBetweenReads) {
+            pinnedBetweenReads = true;
+            storeB.pinDocumentOffline(
+              DOC_INBOX_ID,
+              SPACE_ID,
+              "2026-12-09T12:05:00.000Z",
+            );
+          }
+          return breakdown;
+        },
+      };
+
+      const duringPin = readVerifiedOfflineCacheSnapshot({
+        sessionUserId: USER_ID,
+        getStore: () => racingStoreA,
+      });
+      expect(pinnedBetweenReads).toBe(true);
+      expect(duringPin.authorized).toBe(true);
+      expect(duringPin.breakdown.pinnedBytes).toBe(0);
+      expect(duringPin.breakdown.pinnedCount).toBe(0);
+      expect(duringPin.pinnedDocs).toEqual([]);
+
+      const afterPin = readVerifiedOfflineCacheSnapshot({
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+      });
+      expect(afterPin.authorized).toBe(true);
+      expect(afterPin.breakdown.pinnedBytes).toBe(1024 * 1024);
+      expect(afterPin.breakdown.pinnedCount).toBe(1);
+      expect(afterPin.pinnedDocs.map((doc) => doc.id)).toEqual([DOC_INBOX_ID]);
     } finally {
       storeB.close();
       storeA.close();

@@ -36,6 +36,7 @@ import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
+  withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
 import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
@@ -593,100 +594,121 @@ export function readVerifiedMobileTodayView(
     readonly seed?: number | undefined;
   },
 ): MobileTodayView {
-  const reviewSession = readVerifiedMobileReviewSession({
-    sessionUserId: params.sessionUserId,
-    getStore: params.getStore,
-    ...(params.nowIso !== undefined ? { nowIso: params.nowIso } : {}),
-    ...(params.seed !== undefined ? { seed: params.seed } : {}),
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
+  const emptyReviewSession = (): VerifiedMobileReviewSession => ({
+    authorized: false,
+    spaceId: null,
+    projectId: null,
+    projectPaused: false,
+    projects: [],
+    totalDueRecall: 0,
+    rediscover: [],
+    recall: [],
+    reflect: [],
+    items: [],
+    activeEnrolmentKeys: new Set(),
+    linkCandidates: [],
+    pendingReviewEventCount: 0,
   });
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null || !reviewSession.authorized) {
-    return {
-      authorized: false,
-      spaceId: null,
-      reviewCounts: {
-        recall: 0,
-        rediscover: 0,
-        reflect: 0,
-        dueTotal: 0,
-        totalDueRecall: 0,
-      },
-      reviewSession,
-      inboxCount: 0,
-      inboxItems: [],
-      continueReading: [],
-      recentHighlights: [],
-      activeProjects: [],
-      failedItems: [],
-    };
-  }
-  return store.readSnapshot(() => {
-    const docs = listOverlayDocuments(store, spaceId);
-    const docsById = new Map(docs.map((doc) => [doc.id, doc]));
-    const inboxAll = docs.filter((doc) => doc.reading_status === "inbox");
-    const continueReading = docs
-      .filter(
-        (doc) =>
-          doc.reading_status !== "discarded" &&
-          ((doc.reading_progress > 0 && doc.reading_progress < 0.9) ||
-            doc.reading_status === "later"),
-      )
-      .slice(0, 5);
-    const recentHighlights = listOverlayHighlights(
-      store,
-      spaceId,
-      docsById,
-    ).slice(0, 5);
-    const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
-    const activeProjects = projects
-      .filter((project) => project.status === "active")
-      .slice(0, 6);
+  const emptyTodayView = (
+    reviewSession: VerifiedMobileReviewSession = emptyReviewSession(),
+  ): MobileTodayView => ({
+    authorized: false,
+    spaceId: null,
+    reviewCounts: {
+      recall: 0,
+      rediscover: 0,
+      reflect: 0,
+      dueTotal: 0,
+      totalDueRecall: 0,
+    },
+    reviewSession,
+    inboxCount: 0,
+    inboxItems: [],
+    continueReading: [],
+    recentHighlights: [],
+    activeProjects: [],
+    failedItems: [],
+  });
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => emptyTodayView(),
+    (store, spaceId) => {
+      const reviewSession = readVerifiedMobileReviewSession({
+        sessionUserId: params.sessionUserId,
+        getStore: () => store,
+        ...(params.nowIso !== undefined ? { nowIso: params.nowIso } : {}),
+        ...(params.seed !== undefined ? { seed: params.seed } : {}),
+        ...(params.verification !== undefined
+          ? { verification: params.verification }
+          : {}),
+        ...(params.currentSyncEpoch !== undefined
+          ? { currentSyncEpoch: params.currentSyncEpoch }
+          : {}),
+      });
+      if (!reviewSession.authorized) {
+        return emptyTodayView(reviewSession);
+      }
+      const docs = listOverlayDocuments(store, spaceId);
+      const docsById = new Map(docs.map((doc) => [doc.id, doc]));
+      const inboxAll = docs.filter((doc) => doc.reading_status === "inbox");
+      const continueReading = docs
+        .filter(
+          (doc) =>
+            doc.reading_status !== "discarded" &&
+            ((doc.reading_progress > 0 && doc.reading_progress < 0.9) ||
+              doc.reading_status === "later"),
+        )
+        .slice(0, 5);
+      const recentHighlights = listOverlayHighlights(
+        store,
+        spaceId,
+        docsById,
+      ).slice(0, 5);
+      const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
+      const activeProjects = projects
+        .filter((project) => project.status === "active")
+        .slice(0, 6);
 
-    return {
-      authorized: true,
-      spaceId,
-      reviewCounts: {
-        recall: reviewSession.recall.length,
-        rediscover: reviewSession.rediscover.length,
-        reflect: reviewSession.reflect.length,
-        dueTotal: reviewSession.items.length,
-        totalDueRecall: reviewSession.totalDueRecall,
-      },
-      reviewSession,
-      inboxCount: inboxAll.length,
-      inboxItems: inboxAll.slice(0, 5),
-      continueReading,
-      recentHighlights,
-      activeProjects,
-      failedItems: listFailedOutboxEntries(store, spaceId),
-    };
-  });
+      return {
+        authorized: true,
+        spaceId,
+        reviewCounts: {
+          recall: reviewSession.recall.length,
+          rediscover: reviewSession.rediscover.length,
+          reflect: reviewSession.reflect.length,
+          dueTotal: reviewSession.items.length,
+          totalDueRecall: reviewSession.totalDueRecall,
+        },
+        reviewSession,
+        inboxCount: inboxAll.length,
+        inboxItems: inboxAll.slice(0, 5),
+        continueReading,
+        recentHighlights,
+        activeProjects,
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    },
+  );
 }
 
 export function readVerifiedMobileInboxView(
   params: MobileAuthScopeParams,
 ): MobileInboxView {
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null) {
-    return { authorized: false, spaceId: null, items: [], failedItems: [] };
-  }
-  return store.readSnapshot(() => {
-    const docs = listOverlayDocuments(store, spaceId).filter(
-      (doc) => doc.reading_status === "inbox",
-    );
-    return {
-      authorized: true,
-      spaceId,
-      items: docs,
-      failedItems: listFailedOutboxEntries(store, spaceId),
-    };
-  });
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({ authorized: false, spaceId: null, items: [], failedItems: [] }),
+    (store, spaceId) => {
+      const docs = listOverlayDocuments(store, spaceId).filter(
+        (doc) => doc.reading_status === "inbox",
+      );
+      return {
+        authorized: true,
+        spaceId,
+        items: docs,
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    },
+  );
 }
 
 export function readVerifiedMobileLibraryView(
@@ -696,50 +718,50 @@ export function readVerifiedMobileLibraryView(
     readonly query?: string | undefined;
   },
 ): MobileLibraryView {
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null) {
-    return {
+  const readingFilter = params.readingFilter ?? "all";
+  const brainFilter = params.brainFilter ?? "all";
+  const normalizedQuery = (params.query ?? "").trim().toLowerCase();
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({
       authorized: false,
       spaceId: null,
       items: [],
       totalCount: 0,
       failedItems: [],
-    };
-  }
-  const readingFilter = params.readingFilter ?? "all";
-  const brainFilter = params.brainFilter ?? "all";
-  const normalizedQuery = (params.query ?? "").trim().toLowerCase();
-  return store.readSnapshot(() => {
-    const docs = listOverlayDocuments(store, spaceId);
-    const nonDiscardedCount = docs.filter(
-      (doc) => doc.reading_status !== "discarded",
-    ).length;
-    const filtered = docs.filter((doc) => {
-      if (readingFilter === "all") {
-        if (doc.reading_status === "discarded") return false;
-      } else if (doc.reading_status !== readingFilter) {
-        return false;
-      }
-      if (brainFilter === "unsorted") {
-        if (doc.brain_status !== "none") return false;
-      } else if (brainFilter !== "all" && doc.brain_status !== brainFilter) {
-        return false;
-      }
-      if (normalizedQuery.length > 0) {
-        const hay =
-          `${doc.title} ${doc.author ?? ""} ${doc.canonical_url ?? ""}`.toLowerCase();
-        if (!hay.includes(normalizedQuery)) return false;
-      }
-      return true;
-    });
-    return {
-      authorized: true,
-      spaceId,
-      items: filtered,
-      totalCount: nonDiscardedCount,
-      failedItems: listFailedOutboxEntries(store, spaceId),
-    };
-  });
+    }),
+    (store, spaceId) => {
+      const docs = listOverlayDocuments(store, spaceId);
+      const nonDiscardedCount = docs.filter(
+        (doc) => doc.reading_status !== "discarded",
+      ).length;
+      const filtered = docs.filter((doc) => {
+        if (readingFilter === "all") {
+          if (doc.reading_status === "discarded") return false;
+        } else if (doc.reading_status !== readingFilter) {
+          return false;
+        }
+        if (brainFilter === "unsorted") {
+          if (doc.brain_status !== "none") return false;
+        } else if (brainFilter !== "all" && doc.brain_status !== brainFilter) {
+          return false;
+        }
+        if (normalizedQuery.length > 0) {
+          const hay =
+            `${doc.title} ${doc.author ?? ""} ${doc.canonical_url ?? ""}`.toLowerCase();
+          if (!hay.includes(normalizedQuery)) return false;
+        }
+        return true;
+      });
+      return {
+        authorized: true,
+        spaceId,
+        items: filtered,
+        totalCount: nonDiscardedCount,
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    },
+  );
 }
 
 export function readVerifiedMobileHighlightsView(
@@ -748,34 +770,34 @@ export function readVerifiedMobileHighlightsView(
     readonly query?: string | undefined;
   },
 ): MobileHighlightsView {
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null) {
-    return { authorized: false, spaceId: null, items: [], failedItems: [] };
-  }
   const filter = params.filter ?? "all";
   const normalizedQuery = (params.query ?? "").trim().toLowerCase();
-  return store.readSnapshot(() => {
-    const docs = listOverlayDocuments(store, spaceId);
-    const docsById = new Map(docs.map((doc) => [doc.id, doc]));
-    const items = listOverlayHighlights(store, spaceId, docsById).filter(
-      (item) => {
-        if (filter === "standalone" && !item.isStandalone) return false;
-        if (filter === "document" && item.isStandalone) return false;
-        if (normalizedQuery.length > 0) {
-          const hay =
-            `${item.text} ${item.note ?? ""} ${item.sourceTitle}`.toLowerCase();
-          if (!hay.includes(normalizedQuery)) return false;
-        }
-        return true;
-      },
-    );
-    return {
-      authorized: true,
-      spaceId,
-      items,
-      failedItems: listFailedOutboxEntries(store, spaceId),
-    };
-  });
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({ authorized: false, spaceId: null, items: [], failedItems: [] }),
+    (store, spaceId) => {
+      const docs = listOverlayDocuments(store, spaceId);
+      const docsById = new Map(docs.map((doc) => [doc.id, doc]));
+      const items = listOverlayHighlights(store, spaceId, docsById).filter(
+        (item) => {
+          if (filter === "standalone" && !item.isStandalone) return false;
+          if (filter === "document" && item.isStandalone) return false;
+          if (normalizedQuery.length > 0) {
+            const hay =
+              `${item.text} ${item.note ?? ""} ${item.sourceTitle}`.toLowerCase();
+            if (!hay.includes(normalizedQuery)) return false;
+          }
+          return true;
+        },
+      );
+      return {
+        authorized: true,
+        spaceId,
+        items,
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    },
+  );
 }
 
 export function orderMobileHighlightsForTarget(
@@ -893,27 +915,27 @@ export async function hydrateMissingMobileHighlight(
 export function readVerifiedMobileProjectsView(
   params: MobileAuthScopeParams,
 ): MobileProjectsView {
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null) {
-    return { authorized: false, spaceId: null, projects: [], failedItems: [] };
-  }
-  return store.readSnapshot(() => {
-    const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
-    return {
-      authorized: true,
-      spaceId,
-      projects,
-      failedItems: listFailedOutboxEntries(store, spaceId),
-    };
-  });
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({ authorized: false, spaceId: null, projects: [], failedItems: [] }),
+    (store, spaceId) => {
+      const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
+      return {
+        authorized: true,
+        spaceId,
+        projects,
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    },
+  );
 }
 
 export function readVerifiedMobileProjectDetailView(
   params: MobileAuthScopeParams & { readonly projectId: string },
 ): MobileProjectDetailView {
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null) {
-    return {
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({
       authorized: false,
       spaceId: null,
       project: null,
@@ -922,58 +944,59 @@ export function readVerifiedMobileProjectDetailView(
       notes: [],
       availableDocuments: [],
       failedItems: [],
-    };
-  }
-  return store.readSnapshot(() => {
-    const { projects, memberships } = listOverlayProjectsWithMemberships(
-      store,
-      spaceId,
-    );
-    const project =
-      projects.find((entry) => entry.id === params.projectId) ?? null;
-    if (project === null) {
+    }),
+    (store, spaceId) => {
+      const { projects, memberships } = listOverlayProjectsWithMemberships(
+        store,
+        spaceId,
+      );
+      const project =
+        projects.find((entry) => entry.id === params.projectId) ?? null;
+      if (project === null) {
+        return {
+          authorized: true,
+          spaceId,
+          project: null,
+          documents: [],
+          highlights: [],
+          notes: [],
+          availableDocuments: [],
+          failedItems: listFailedOutboxEntries(store, spaceId),
+        };
+      }
+      const membership = memberships.get(project.id);
+      const allDocs = listOverlayDocuments(store, spaceId);
+      const docsById = new Map(allDocs.map((doc) => [doc.id, doc]));
+      const documents = allDocs.filter((doc) =>
+        membership?.documentIds.has(doc.id),
+      );
+      const availableDocuments = allDocs.filter(
+        (doc) =>
+          doc.reading_status !== "discarded" &&
+          !membership?.documentIds.has(doc.id),
+      );
+      const allHighlights = listOverlayHighlights(store, spaceId, docsById);
+      const highlights = allHighlights.filter(
+        (hl) =>
+          membership?.highlightIds.has(hl.id) ||
+          (hl.documentId !== null &&
+            membership?.documentIds.has(hl.documentId)),
+      );
+      const notes = store
+        .listNotes()
+        .filter((note) => membership?.noteIds.has(note.id));
       return {
         authorized: true,
         spaceId,
-        project: null,
-        documents: [],
-        highlights: [],
-        notes: [],
-        availableDocuments: [],
+        project,
+        documents,
+        highlights,
+        notes,
+        availableDocuments,
         failedItems: listFailedOutboxEntries(store, spaceId),
       };
-    }
-    const membership = memberships.get(project.id);
-    const allDocs = listOverlayDocuments(store, spaceId);
-    const docsById = new Map(allDocs.map((doc) => [doc.id, doc]));
-    const documents = allDocs.filter((doc) =>
-      membership?.documentIds.has(doc.id),
-    );
-    const availableDocuments = allDocs.filter(
-      (doc) =>
-        doc.reading_status !== "discarded" &&
-        !membership?.documentIds.has(doc.id),
-    );
-    const allHighlights = listOverlayHighlights(store, spaceId, docsById);
-    const highlights = allHighlights.filter(
-      (hl) =>
-        membership?.highlightIds.has(hl.id) ||
-        (hl.documentId !== null && membership?.documentIds.has(hl.documentId)),
-    );
-    const notes = store
-      .listNotes()
-      .filter((note) => membership?.noteIds.has(note.id));
-    return {
-      authorized: true,
-      spaceId,
-      project,
-      documents,
-      highlights,
-      notes,
-      availableDocuments,
-      failedItems: listFailedOutboxEntries(store, spaceId),
-    };
-  });
+    },
+  );
 }
 
 export function reloadVerifiedMobileProjectDetailView(
@@ -987,85 +1010,99 @@ export function reloadVerifiedMobileProjectDetailView(
   readonly replacedRoute: boolean;
   readonly detail: MobileProjectDetailView;
 } {
-  let cached: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cached ??= params.getStore();
-    return cached;
-  };
-  const scopeParams: MobileAuthScopeParams = {
-    sessionUserId: params.sessionUserId,
-    ...(params.previousUserId !== undefined
-      ? { previousUserId: params.previousUserId }
-      : {}),
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
-  };
-  const current = readVerifiedMobileProjectDetailView({
-    ...scopeParams,
-    projectId: params.projectId,
+  const emptyDetail = (): MobileProjectDetailView => ({
+    authorized: false,
+    spaceId: null,
+    project: null,
+    documents: [],
+    highlights: [],
+    notes: [],
+    availableDocuments: [],
+    failedItems: [],
   });
-  if (
-    !current.authorized ||
-    current.spaceId === null ||
-    current.project !== null
-  ) {
-    return {
+  const resolved = withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({
       projectId: params.projectId,
       replacedRoute: false,
-      detail: current,
-    };
-  }
-
-  const store = getStoreOnce();
-  const mappedId = store.resolveCreatedProjectId(
-    current.spaceId,
-    params.projectId,
-  );
-  const candidateIds: string[] = [];
-  if (mappedId !== null && mappedId !== params.projectId) {
-    candidateIds.push(mappedId);
-  }
-  if (
-    candidateIds.length === 0 &&
-    params.trackedDraftName !== undefined &&
-    params.trackedDraftName !== null &&
-    params.trackedDraftName.trim().length > 0 &&
-    store.getOutboxItem(params.projectId) === null
-  ) {
-    const normalizedName = params.trackedDraftName.trim().toLowerCase();
-    const matched = store
-      .listProjects()
-      .find((entry) => entry.name.trim().toLowerCase() === normalizedName);
-    if (matched !== undefined && matched.id !== params.projectId) {
-      candidateIds.push(matched.id);
-    }
-  }
-
-  for (const nextProjectId of candidateIds) {
-    const remapped = readVerifiedMobileProjectDetailView({
-      ...scopeParams,
-      projectId: nextProjectId,
-    });
-    if (remapped.project !== null) {
-      params.onReplaceRoute?.(nextProjectId);
-      return {
-        projectId: nextProjectId,
-        replacedRoute: true,
-        detail: remapped,
+      detail: emptyDetail(),
+    }),
+    (store, spaceId) => {
+      const scopeParams: MobileAuthScopeParams = {
+        sessionUserId: params.sessionUserId,
+        ...(params.previousUserId !== undefined
+          ? { previousUserId: params.previousUserId }
+          : {}),
+        getStore: () => store,
+        ...(params.verification !== undefined
+          ? { verification: params.verification }
+          : {}),
+        ...(params.currentSyncEpoch !== undefined
+          ? { currentSyncEpoch: params.currentSyncEpoch }
+          : {}),
       };
-    }
-  }
+      const current = readVerifiedMobileProjectDetailView({
+        ...scopeParams,
+        projectId: params.projectId,
+      });
+      if (
+        !current.authorized ||
+        current.spaceId === null ||
+        current.project !== null
+      ) {
+        return {
+          projectId: params.projectId,
+          replacedRoute: false,
+          detail: current,
+        };
+      }
 
-  return {
-    projectId: params.projectId,
-    replacedRoute: false,
-    detail: current,
-  };
+      const mappedId = store.resolveCreatedProjectId(spaceId, params.projectId);
+      const candidateIds: string[] = [];
+      if (mappedId !== null && mappedId !== params.projectId) {
+        candidateIds.push(mappedId);
+      }
+      if (
+        candidateIds.length === 0 &&
+        params.trackedDraftName !== undefined &&
+        params.trackedDraftName !== null &&
+        params.trackedDraftName.trim().length > 0 &&
+        store.getOutboxItem(params.projectId) === null
+      ) {
+        const normalizedName = params.trackedDraftName.trim().toLowerCase();
+        const matched = store
+          .listProjects()
+          .find((entry) => entry.name.trim().toLowerCase() === normalizedName);
+        if (matched !== undefined && matched.id !== params.projectId) {
+          candidateIds.push(matched.id);
+        }
+      }
+
+      for (const nextProjectId of candidateIds) {
+        const remapped = readVerifiedMobileProjectDetailView({
+          ...scopeParams,
+          projectId: nextProjectId,
+        });
+        if (remapped.project !== null) {
+          return {
+            projectId: nextProjectId,
+            replacedRoute: true,
+            detail: remapped,
+          };
+        }
+      }
+
+      return {
+        projectId: params.projectId,
+        replacedRoute: false,
+        detail: current,
+      };
+    },
+  );
+  if (resolved.replacedRoute) {
+    params.onReplaceRoute?.(resolved.projectId);
+  }
+  return resolved;
 }
 
 function matchesSearchNeedle(
@@ -1101,29 +1138,33 @@ export function readVerifiedMobileProjectSearch(
     readonly projectIds?: ReadonlySet<string> | undefined;
   },
 ) {
-  const { spaceId, store } = resolveScopeStore(params);
-  if (spaceId === null || store === null) return null;
-  const { projects, memberships } = listOverlayProjectsWithMemberships(
-    store,
-    spaceId,
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => null,
+    (store, spaceId) => {
+      const { projects, memberships } = listOverlayProjectsWithMemberships(
+        store,
+        spaceId,
+      );
+      const needle = params.query.trim().toLowerCase();
+      const selected = projects.filter(
+        (project) => params.projectIds?.has(project.id) ?? true,
+      );
+      return {
+        projects: selected.filter(
+          (project) =>
+            /[\p{L}\p{N}]/u.test(needle) &&
+            matchesSearchNeedle(needle, [
+              project.name,
+              project.descriptionMarkdown,
+            ]),
+        ),
+        memberships: selected.flatMap(
+          (project) => memberships.get(project.id) ?? [],
+        ),
+      };
+    },
   );
-  const needle = params.query.trim().toLowerCase();
-  const selected = projects.filter(
-    (project) => params.projectIds?.has(project.id) ?? true,
-  );
-  return {
-    projects: selected.filter(
-      (project) =>
-        /[\p{L}\p{N}]/u.test(needle) &&
-        matchesSearchNeedle(needle, [
-          project.name,
-          project.descriptionMarkdown,
-        ]),
-    ),
-    memberships: selected.flatMap(
-      (project) => memberships.get(project.id) ?? [],
-    ),
-  };
 }
 
 export function queueMobileDocumentTriage(

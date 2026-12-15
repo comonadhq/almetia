@@ -3841,29 +3841,31 @@ export function createLocalSpaceStore(
   }
 
   function getSnapshotCacheStats(): SnapshotCacheStats {
-    const mediaBytes = readTotalMediaBytes();
-    const totalBytes = readTotalSnapshotBytes();
-    const snapCountRow = driver.all(
-      "select count(*) as count from document_snapshots where deleted_at is null",
-    )[0];
-    const evictedCountRow = driver.all(
-      "select count(*) as count from evicted_snapshots",
-    )[0];
-    return {
-      totalBytes,
-      mediaBytes,
-      maxBytes: snapshotCacheCapBytes,
-      snapshotCount:
-        snapCountRow === undefined
-          ? 0
-          : CountRowSchema.parse(snapCountRow).count,
-      evictedCount:
-        evictedCountRow === undefined
-          ? 0
-          : CountRowSchema.parse(evictedCountRow).count,
-      autoCachePaused: isSnapshotAutoCachePaused(),
-      pinnedDocumentId,
-    };
+    return readSnapshot(() => {
+      const mediaBytes = readTotalMediaBytes();
+      const totalBytes = readTotalSnapshotBytes();
+      const snapCountRow = driver.all(
+        "select count(*) as count from document_snapshots where deleted_at is null",
+      )[0];
+      const evictedCountRow = driver.all(
+        "select count(*) as count from evicted_snapshots",
+      )[0];
+      return {
+        totalBytes,
+        mediaBytes,
+        maxBytes: snapshotCacheCapBytes,
+        snapshotCount:
+          snapCountRow === undefined
+            ? 0
+            : CountRowSchema.parse(snapCountRow).count,
+        evictedCount:
+          evictedCountRow === undefined
+            ? 0
+            : CountRowSchema.parse(evictedCountRow).count,
+        autoCachePaused: isSnapshotAutoCachePaused(),
+        pinnedDocumentId,
+      };
+    });
   }
 
   function applyDelta(rawPayload: SyncDeltaPayload): SyncCursorState {
@@ -4815,16 +4817,18 @@ export function createLocalSpaceStore(
     isDocumentPinnedOffline,
     listPinnedOfflineDocumentIds,
     getCacheBreakdown(spaceId) {
-      const totalBytes = readTotalSnapshotBytes(spaceId);
-      const pinnedBytes = readTotalSnapshotBytes(spaceId, true);
-      return {
-        totalBytes,
-        pinnedBytes,
-        unpinnedBytes: totalBytes - pinnedBytes,
-        pinnedCount: listPinnedOfflineDocumentIds(spaceId).length,
-        autoCachePaused: isSnapshotAutoCachePaused(),
-        capBytes: snapshotCacheCapBytes,
-      };
+      return readSnapshot(() => {
+        const totalBytes = readTotalSnapshotBytes(spaceId);
+        const pinnedBytes = readTotalSnapshotBytes(spaceId, true);
+        return {
+          totalBytes,
+          pinnedBytes,
+          unpinnedBytes: totalBytes - pinnedBytes,
+          pinnedCount: listPinnedOfflineDocumentIds(spaceId).length,
+          autoCachePaused: isSnapshotAutoCachePaused(),
+          capBytes: snapshotCacheCapBytes,
+        };
+      });
     },
     getSnapshotCacheStats,
     touchDocumentSnapshot,
@@ -5057,56 +5061,58 @@ export function createLocalSpaceStore(
       if (limit <= 0) {
         return [];
       }
-      const suppressedCardIds = readSuppressedReviewCardIds();
-      const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
-      const rows = driver
-        .all(
-          `select
-             rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
-             rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
-             rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.muted, rc.created_at,
-             coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
-           from recall_cards rc
-           left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
-           left join documents d on d.id = h.document_id and d.deleted_at is null
-           left join notes n on n.id = rc.note_id and n.deleted_at is null
-           where rc.deleted_at is null
-             and rc.mode in ('cloze', 'qa')
-             and rc.muted = 0
-             and rc.due_at <= ?
-             and not (
-               d.id is not null
-               and d.brain_status = 'none'
-               and d.reading_status <> 'archived'
-             )
-             and exists (
-               select 1 from learning_enrolments le
-               where le.deleted_at is null
-                 and le.status = 'active'
-                 and (
-                   (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
-                   or (rc.note_id is not null and le.note_id = rc.note_id)
-                 )
-             )
-           order by rc.due_at asc, rc.id asc`,
-          [nowIso],
-        )
-        .map((row) => LocalRecallCardRowSchema.parse(row));
-      const eligible = rows.filter((row) => {
-        if (suppressedCardIds.has(row.id)) return false;
-        const subjectKey =
-          row.highlight_id !== null
-            ? `highlight:${row.highlight_id}`
-            : row.note_id !== null
-              ? `note:${row.note_id}`
-              : null;
-        if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
-          return false;
-        }
-        return true;
+      return readSnapshot(() => {
+        const suppressedCardIds = readSuppressedReviewCardIds();
+        const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
+        const rows = driver
+          .all(
+            `select
+               rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
+               rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
+               rc.scheduled_days, rc.reps, rc.lapses, rc.state,
+               rc.last_review_at, rc.muted, rc.created_at,
+               coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
+             from recall_cards rc
+             left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
+             left join documents d on d.id = h.document_id and d.deleted_at is null
+             left join notes n on n.id = rc.note_id and n.deleted_at is null
+             where rc.deleted_at is null
+               and rc.mode in ('cloze', 'qa')
+               and rc.muted = 0
+               and rc.due_at <= ?
+               and not (
+                 d.id is not null
+                 and d.brain_status = 'none'
+                 and d.reading_status <> 'archived'
+               )
+               and exists (
+                 select 1 from learning_enrolments le
+                 where le.deleted_at is null
+                   and le.status = 'active'
+                   and (
+                     (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
+                     or (rc.note_id is not null and le.note_id = rc.note_id)
+                   )
+               )
+             order by rc.due_at asc, rc.id asc`,
+            [nowIso],
+          )
+          .map((row) => LocalRecallCardRowSchema.parse(row));
+        const eligible = rows.filter((row) => {
+          if (suppressedCardIds.has(row.id)) return false;
+          const subjectKey =
+            row.highlight_id !== null
+              ? `highlight:${row.highlight_id}`
+              : row.note_id !== null
+                ? `note:${row.note_id}`
+                : null;
+          if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
+            return false;
+          }
+          return true;
+        });
+        return eligible.slice(0, limit);
       });
-      return eligible.slice(0, limit);
     },
     listRecallCards() {
       return driver

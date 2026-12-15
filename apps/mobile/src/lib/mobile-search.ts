@@ -321,9 +321,16 @@ function overlayFor(
   spaceId: string,
   sessionUserId: string,
   input: LibrarySearchInput,
+  currentSyncEpoch?: number,
 ) {
   return store.readSnapshot(() => {
-    const scope = { sessionUserId, getStore: () => store };
+    const scope = {
+      sessionUserId,
+      getStore: () => store,
+      ...(currentSyncEpoch !== undefined ? { currentSyncEpoch } : {}),
+    };
+    const authorizedSpaceId = resolveAuthorizedMobileSpaceId(scope);
+    if (authorizedSpaceId !== spaceId) return null;
     const projectIds = input.projectIds && new Set(input.projectIds);
     const projects = readVerifiedMobileProjectSearch({
       ...scope,
@@ -332,6 +339,7 @@ function overlayFor(
     });
     if (projects === null) return null;
     const { memberships } = projects;
+    const docsById = new Map(store.listDocuments().map((doc) => [doc.id, doc]));
     const outboxItems = store.listOutbox({ spaceId, status: "queued" });
     const ops: SyncPushOp[] = [];
     for (const item of outboxItems) {
@@ -400,7 +408,9 @@ function overlayFor(
       membershipChanges.size > 0 ||
       triage.size > 0
     ) {
-      for (const h of readVerifiedMobileHighlightsView(scope).items) {
+      const highlightsView = readVerifiedMobileHighlightsView(scope);
+      if (!highlightsView.authorized) return null;
+      for (const h of highlightsView.items) {
         if (
           h.pendingSync === false &&
           membershipChanges.has(h.id) === false &&
@@ -437,7 +447,9 @@ function overlayFor(
       ops.some((op) => op.kind === "note.upsert") ||
       membershipChanges.size > 0
     ) {
-      for (const n of readVerifiedNotesView(scope).notes) {
+      const notesView = readVerifiedNotesView(scope);
+      if (!notesView.authorized) return null;
+      for (const n of notesView.notes) {
         if (n.pendingSync === false && membershipChanges.has(n.id) === false)
           continue;
         if (n.pendingSync) replaced.add(n.id);
@@ -457,7 +469,7 @@ function overlayFor(
       }
     }
     for (const id of new Set([...triage.keys(), ...membershipChanges])) {
-      const doc = store.getDocumentById(id);
+      const doc = docsById.get(id) ?? null;
       if (doc !== null) {
         const snapshot = store.getLatestSnapshot(id);
         const bodyText =
@@ -537,7 +549,7 @@ function overlayFor(
       if (belongs(hit, id) === false) return false;
       const change = id === null ? undefined : triage.get(id);
       if (change === undefined && "citation" in hit) return true;
-      const doc = id === null ? null : store.getDocumentById(id);
+      const doc = id === null ? null : (docsById.get(id) ?? null);
       if (
         id !== null &&
         doc === null &&
@@ -581,10 +593,7 @@ function overlayFor(
               needsDualBroaden = true;
               break;
             }
-          } else if (
-            store.getDocumentById(id) === null &&
-            store.getNoteById(id) === null
-          ) {
+          } else if (!docsById.has(id) && store.getNoteById(id) === null) {
             needsDualBroaden = true;
             break;
           }
@@ -650,7 +659,7 @@ function overlayFor(
         if (entry.broadenStatus) {
           const hasPendingStatus = docId !== null && triage.has(docId);
           if (!hasPendingStatus) {
-            const doc = docId === null ? null : store.getDocumentById(docId);
+            const doc = docId === null ? null : (docsById.get(docId) ?? null);
             if (doc === null) return false;
             if (
               input.readingStatuses.some(
@@ -809,18 +818,6 @@ export function createMobileSearchController(deps: SearchDependencies) {
           currentSyncEpoch: epoch,
         });
       }
-      const spaceId = authorizedSpace();
-      if (spaceId === null) return { ok: false, error: "unauthorized" };
-      const key = JSON.stringify([
-        spaceId,
-        session.user.id,
-        session.access_token,
-        epoch,
-        input,
-      ]);
-      if (previous !== undefined && previous.key !== key)
-        return { ok: false, error: "stale" };
-      const stale = () => seq !== sequence || spaceId !== authorizedSpace();
       const resume = previous?.offline === offline ? previous : undefined;
       let id = resume?.page.pageChainId ?? ++pageChainId;
       let count = (resume?.page.hits.length ?? 0) + input.limit;
@@ -832,8 +829,6 @@ export function createMobileSearchController(deps: SearchDependencies) {
       let cursor = resume?.cursor ?? null;
       let supplementalLoaded = resume?.supplementalLoaded ?? false;
       let more = resume === undefined || cursor !== null || source === "fts5";
-      let overlay = overlayFor(store, spaceId, session.user.id, input);
-      if (overlay === null) return { ok: false, error: "unauthorized" };
       const mergeWithBroadened = (
         currentOverlay: NonNullable<ReturnType<typeof overlayFor>>,
       ) =>
@@ -845,6 +840,96 @@ export function createMobileSearchController(deps: SearchDependencies) {
                 .filter((entry) => currentOverlay.admitBroadened(entry))
                 .map((entry) => entry.hit),
             ]);
+      const initial = store.readSnapshot(() => {
+        const resolvedSpaceId = authorizedSpace();
+        if (resolvedSpaceId === null) {
+          return { kind: "error", error: "unauthorized" } as const;
+        }
+        const resolvedKey = JSON.stringify([
+          resolvedSpaceId,
+          session.user.id,
+          session.access_token,
+          epoch,
+          input,
+        ]);
+        if (previous !== undefined && previous.key !== resolvedKey) {
+          return { kind: "error", error: "stale" } as const;
+        }
+        const initialOverlay = overlayFor(
+          store,
+          resolvedSpaceId,
+          session.user.id,
+          input,
+          epoch,
+        );
+        if (initialOverlay === null) {
+          return { kind: "error", error: "unauthorized" } as const;
+        }
+        if (source === "fts5") {
+          let ftsHits = mergeWithBroadened(initialOverlay);
+          while (more && (ftsHits.length < count || candidates.length === 0)) {
+            const batchLimit = Math.max(input.limit, count - ftsHits.length);
+            const local = initialOverlay.broaden
+              ? {
+                  query: input.query,
+                  types: input.types,
+                  includeDiscarded: true,
+                }
+              : input;
+            const rows = store.searchLocalLibrary({
+              ...local,
+              spaceId: resolvedSpaceId,
+              limit: batchLimit + 1,
+              offset: candidates.length,
+            });
+            candidates.push(...rows.slice(0, batchLimit));
+            more = rows.length > batchLimit;
+            ftsHits = mergeWithBroadened(initialOverlay);
+          }
+          return {
+            kind: "fts5",
+            key: resolvedKey,
+            page: {
+              source,
+              projects: initialOverlay.projects,
+              hasPendingWrites: initialOverlay.hasPendingWrites,
+              pageChainId: id,
+              hits: ftsHits
+                .slice(0, count)
+                .map((hit) => presentHit(hit, store, resolvedSpaceId, epoch)),
+              next:
+                more || ftsHits.length > count
+                  ? { pageChainId: id, count }
+                  : null,
+            },
+          } as const;
+        }
+        return {
+          kind: "online",
+          spaceId: resolvedSpaceId,
+          key: resolvedKey,
+          overlay: initialOverlay,
+        } as const;
+      });
+      if (initial.kind === "error") {
+        return { ok: false, error: initial.error };
+      }
+      if (initial.kind === "fts5") {
+        chain = {
+          key: initial.key,
+          page: initial.page,
+          candidates,
+          broadenedCandidates,
+          cursor,
+          seen,
+          offline,
+          supplementalLoaded,
+        };
+        return { ok: true, value: initial.page };
+      }
+      const { spaceId, key } = initial;
+      const stale = () => seq !== sequence || spaceId !== authorizedSpace();
+      let overlay = initial.overlay;
       let hits = mergeWithBroadened(overlay);
       while (
         source === "library.search" &&
@@ -860,8 +945,15 @@ export function createMobileSearchController(deps: SearchDependencies) {
         if (stale()) return { ok: false, error: "stale" };
         if (result.ok === false && result.error !== "transport")
           return { ok: false, error: result.error };
-        overlay = overlayFor(store, spaceId, session.user.id, input);
-        if (overlay === null) return { ok: false, error: "stale" };
+        const refreshedOverlay = overlayFor(
+          store,
+          spaceId,
+          session.user.id,
+          input,
+          epoch,
+        );
+        if (refreshedOverlay === null) return { ok: false, error: "stale" };
+        overlay = refreshedOverlay;
         if (result.ok === false) {
           source = "fts5";
           id = ++pageChainId;
@@ -939,8 +1031,15 @@ export function createMobileSearchController(deps: SearchDependencies) {
               break;
             }
           }
-          overlay = overlayFor(store, spaceId, session.user.id, input);
-          if (overlay === null) return { ok: false, error: "stale" };
+          const postBroadenOverlay = overlayFor(
+            store,
+            spaceId,
+            session.user.id,
+            input,
+            epoch,
+          );
+          if (postBroadenOverlay === null) return { ok: false, error: "stale" };
+          overlay = postBroadenOverlay;
           if (!broadenedComplete) {
             source = "fts5";
             id = ++pageChainId;
@@ -960,7 +1059,14 @@ export function createMobileSearchController(deps: SearchDependencies) {
       }
       if (source === "fts5") {
         const ftsPage = store.readSnapshot(() => {
-          const ftsOverlay = overlayFor(store, spaceId, session.user.id, input);
+          if (stale()) return null;
+          const ftsOverlay = overlayFor(
+            store,
+            spaceId,
+            session.user.id,
+            input,
+            epoch,
+          );
           if (ftsOverlay === null) return null;
           overlay = ftsOverlay;
           hits = mergeWithBroadened(overlay);
@@ -1009,16 +1115,20 @@ export function createMobileSearchController(deps: SearchDependencies) {
         return { ok: true, value: ftsPage };
       }
       const finalOverlay = overlay;
-      const page = store.readSnapshot(() => ({
-        source,
-        projects: finalOverlay.projects,
-        hasPendingWrites: finalOverlay.hasPendingWrites,
-        pageChainId: id,
-        hits: hits
-          .slice(0, count)
-          .map((hit) => presentHit(hit, store, spaceId, epoch)),
-        next: more || hits.length > count ? { pageChainId: id, count } : null,
-      }));
+      const page = store.readSnapshot(() => {
+        if (stale()) return null;
+        return {
+          source,
+          projects: finalOverlay.projects,
+          hasPendingWrites: finalOverlay.hasPendingWrites,
+          pageChainId: id,
+          hits: hits
+            .slice(0, count)
+            .map((hit) => presentHit(hit, store, spaceId, epoch)),
+          next: more || hits.length > count ? { pageChainId: id, count } : null,
+        };
+      });
+      if (page === null) return { ok: false, error: "stale" };
       chain = {
         key,
         page,

@@ -24,6 +24,7 @@ import {
 import {
   type MobileSpaceVerificationState,
   resolveAuthorizedMobileSpaceId,
+  withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
 import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
@@ -262,36 +263,21 @@ export function readVerifiedNotesView(params: {
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): VerifiedNotesListView {
-  let cachedStore: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cachedStore ??= params.getStore();
-    return cachedStore;
-  };
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId: params.sessionUserId,
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
-  });
-  if (spaceId === null) {
-    return {
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    () => ({
       authorized: false,
       spaceId: null,
       notes: [],
       failedItems: [],
-    };
-  }
-  const store = getStoreOnce();
-  return store.readSnapshot(() => ({
-    authorized: true,
-    spaceId,
-    notes: buildMergedMobileNotes(store, spaceId),
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  }));
+    }),
+    (store, spaceId) => ({
+      authorized: true,
+      spaceId,
+      notes: buildMergedMobileNotes(store, spaceId),
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    }),
+  );
 }
 
 function readOutboxDraftDetailItem(
@@ -351,125 +337,104 @@ export function readVerifiedNoteDetail(params: {
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): VerifiedNoteDetailView {
-  if (params.routeId === null || params.routeId.length === 0) {
-    return {
-      authorized: false,
-      spaceId: null,
-      note: null,
-      outgoingLinks: [],
-      backlinks: [],
-      linkCandidates: [],
-    };
-  }
-  let cachedStore: LocalSpaceStore | undefined;
-  const getStoreOnce = (): LocalSpaceStore => {
-    cachedStore ??= params.getStore();
-    return cachedStore;
-  };
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId: params.sessionUserId,
-    getStore: getStoreOnce,
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-    ...(params.currentSyncEpoch !== undefined
-      ? { currentSyncEpoch: params.currentSyncEpoch }
-      : {}),
+  const emptyView = (): VerifiedNoteDetailView => ({
+    authorized: false,
+    spaceId: null,
+    note: null,
+    outgoingLinks: [],
+    backlinks: [],
+    linkCandidates: [],
   });
-  if (spaceId === null) {
-    return {
-      authorized: false,
-      spaceId: null,
-      note: null,
-      outgoingLinks: [],
-      backlinks: [],
-      linkCandidates: [],
-    };
+  if (params.routeId === null || params.routeId.length === 0) {
+    return emptyView();
   }
   const routeId = params.routeId;
-  const store = getStoreOnce();
-  return store.readSnapshot(() => {
-    const mergedNotes = buildMergedMobileNotes(store, spaceId);
-    const note =
-      mergedNotes.find(
-        (entry) =>
-          entry.id === routeId ||
-          (entry.noteId !== null && entry.noteId === routeId),
-      ) ?? readOutboxDraftDetailItem(store, spaceId, routeId);
+  return withAuthorizedMobileSpaceSnapshot(
+    params,
+    emptyView,
+    (store, spaceId) => {
+      const mergedNotes = buildMergedMobileNotes(store, spaceId);
+      const note =
+        mergedNotes.find(
+          (entry) =>
+            entry.id === routeId ||
+            (entry.noteId !== null && entry.noteId === routeId),
+        ) ?? readOutboxDraftDetailItem(store, spaceId, routeId);
 
-    const syncedById = new Map<string, LocalNoteRow>();
-    for (const row of store.listNotes()) {
-      syncedById.set(row.id, row);
-    }
+      const syncedById = new Map<string, LocalNoteRow>();
+      for (const row of store.listNotes()) {
+        syncedById.set(row.id, row);
+      }
 
-    const outgoingLinks =
-      note?.noteId !== null && note?.noteId !== undefined
-        ? store.listKnowledgeLinks({ fromType: "note", fromId: note.noteId })
-        : [];
+      const outgoingLinks =
+        note?.noteId !== null && note?.noteId !== undefined
+          ? store.listKnowledgeLinks({ fromType: "note", fromId: note.noteId })
+          : [];
 
-    const backlinks: MobileNoteBacklinkItem[] = [];
-    if (note?.noteId !== null && note?.noteId !== undefined) {
-      const incoming = store.listKnowledgeLinks({
-        toType: "note",
-        toId: note.noteId,
-      });
-      for (const link of incoming) {
-        if (link.from_type !== "note") continue;
-        const source = syncedById.get(link.from_id);
-        if (source === undefined) continue;
-        backlinks.push({
-          linkId: link.id,
-          relation: link.relation,
-          sourceNoteId: source.id,
-          sourceTitle: source.title,
-          sourceSlug: source.slug,
-          excerpt: extractBacklinkExcerpt(
-            source.body_markdown,
-            "note",
-            note.noteId,
-          ),
+      const backlinks: MobileNoteBacklinkItem[] = [];
+      if (note?.noteId !== null && note?.noteId !== undefined) {
+        const incoming = store.listKnowledgeLinks({
+          toType: "note",
+          toId: note.noteId,
+        });
+        for (const link of incoming) {
+          if (link.from_type !== "note") continue;
+          const source = syncedById.get(link.from_id);
+          if (source === undefined) continue;
+          backlinks.push({
+            linkId: link.id,
+            relation: link.relation,
+            sourceNoteId: source.id,
+            sourceTitle: source.title,
+            sourceSlug: source.slug,
+            excerpt: extractBacklinkExcerpt(
+              source.body_markdown,
+              "note",
+              note.noteId,
+            ),
+          });
+        }
+      }
+
+      const linkCandidates: MobileNoteLinkCandidate[] = [];
+      for (const doc of store.listDocuments()) {
+        linkCandidates.push({
+          entityType: "document",
+          entityId: doc.id,
+          label: doc.title,
+          subtitle: doc.author ?? doc.reading_status,
         });
       }
-    }
+      for (const hl of store.listHighlights()) {
+        const preview =
+          hl.text.length > 60 ? `${hl.text.slice(0, 57)}...` : hl.text;
+        linkCandidates.push({
+          entityType: "highlight",
+          entityId: hl.id,
+          label: preview,
+          subtitle: hl.attributed_work ?? "Highlight",
+        });
+      }
+      for (const candidateNote of store.listNotes()) {
+        if (candidateNote.id === note?.noteId) continue;
+        linkCandidates.push({
+          entityType: "note",
+          entityId: candidateNote.id,
+          label: candidateNote.title,
+          subtitle: `/${candidateNote.slug}`,
+        });
+      }
 
-    const linkCandidates: MobileNoteLinkCandidate[] = [];
-    for (const doc of store.listDocuments()) {
-      linkCandidates.push({
-        entityType: "document",
-        entityId: doc.id,
-        label: doc.title,
-        subtitle: doc.author ?? doc.reading_status,
-      });
-    }
-    for (const hl of store.listHighlights()) {
-      const preview =
-        hl.text.length > 60 ? `${hl.text.slice(0, 57)}...` : hl.text;
-      linkCandidates.push({
-        entityType: "highlight",
-        entityId: hl.id,
-        label: preview,
-        subtitle: hl.attributed_work ?? "Highlight",
-      });
-    }
-    for (const candidateNote of store.listNotes()) {
-      if (candidateNote.id === note?.noteId) continue;
-      linkCandidates.push({
-        entityType: "note",
-        entityId: candidateNote.id,
-        label: candidateNote.title,
-        subtitle: `/${candidateNote.slug}`,
-      });
-    }
-
-    return {
-      authorized: true,
-      spaceId,
-      note,
-      outgoingLinks,
-      backlinks,
-      linkCandidates,
-    };
-  });
+      return {
+        authorized: true,
+        spaceId,
+        note,
+        outgoingLinks,
+        backlinks,
+        linkCandidates,
+      };
+    },
+  );
 }
 
 function collectOccupiedMobileNoteSlugs(
