@@ -5,9 +5,11 @@ import {
 } from "@almetia/schemas";
 import {
   applyManualReaderScrollJump,
+  applyReader,
   buildReaderRouteScrollKey,
   buildSelectionSpikeProbes,
   clearReaderScrollRequests,
+  createDocumentBoundProgressController,
   createInitialReaderScrollState,
   createReadingProgressDebouncer,
   createScrollJumpRequest,
@@ -16,8 +18,12 @@ import {
   getActiveReaderScrollRequest,
   mapNativeSelection,
   mapWebViewDomSelection,
+  measureCrossDevicePassageDrift,
   reconcileReaderScrollState,
   resolveFocusedPinDocumentId,
+  resolveMobileHighlightAnchor,
+  resolveReader,
+  sanitizeOpenSourceUrl,
 } from "./reader-anchors";
 
 const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
@@ -418,5 +424,232 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       offset: 10,
       requestId: 6,
     });
+  });
+
+  test("[criterion:READ-2] [criterion:READ-7] [prop:reading-s2-progress] [control:reading-s2-doc-bound] binds debounced writes to source Document, preserves savedProgress on jumps, rewinds on Set here, recovers failed writes, and blocks writes during reflow", () => {
+    const timers: Array<{
+      readonly id: number;
+      cancelled: boolean;
+      readonly cb: () => void;
+    }> = [];
+    let nextTimerId = 1;
+    const commits: Array<{
+      readonly documentId: string;
+      readonly progress: number;
+      readonly source: "passive" | "explicit";
+      readonly resolve: () => void;
+      readonly reject: () => void;
+    }> = [];
+
+    const controller = createDocumentBoundProgressController({
+      delayMs: 450,
+      scheduleTimer: (cb) => {
+        const entry = { id: nextTimerId++, cancelled: false, cb };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+      onCommit: (payload) => {
+        commits.push(payload);
+      },
+    });
+
+    const docA = "11111111-1111-4111-8111-11111111111a";
+    const docB = "22222222-2222-4222-8222-22222222222b";
+
+    controller.openDocument(docA, 0.2, true);
+    controller.handleUserScroll(0.45, "forward");
+    expect(controller.getState().currentProgress).toBe(0.45);
+    expect(controller.getState().savedProgress).toBe(0.45);
+    expect(commits).toHaveLength(0);
+
+    controller.handleProgrammaticJump(0.8);
+    expect(controller.getState().currentProgress).toBe(0.8);
+    expect(controller.getState().savedProgress).toBe(0.45);
+
+    controller.handleUserScroll(0.3, "backward");
+    expect(controller.getState().currentProgress).toBe(0.3);
+    expect(controller.getState().savedProgress).toBe(0.45);
+
+    controller.openDocument(docB, 0.1, true);
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.documentId).toBe(docA);
+    expect(commits[0]?.progress).toBe(0.45);
+    expect(controller.getDocumentId()).toBe(docB);
+    expect(controller.getState().savedProgress).toBe(0.1);
+
+    commits[0]?.reject();
+    expect(controller.getState().savedProgress).toBe(0.1);
+    expect(controller.getState().currentProgress).toBe(0.1);
+
+    controller.runWithReflowLock(() => {
+      controller.handleUserScroll(0.75, "forward");
+    });
+    expect(controller.getState().savedProgress).toBe(0.1);
+    expect(commits).toHaveLength(1);
+
+    controller.handleUserScroll(0.6, "forward");
+    for (const timer of timers) {
+      if (!timer.cancelled) timer.cb();
+    }
+    expect(commits).toHaveLength(2);
+    expect(commits[1]?.documentId).toBe(docB);
+    expect(commits[1]?.progress).toBe(0.6);
+    commits[1]?.resolve();
+
+    const rewindResult = controller.setSavedHere(0.25);
+    expect(rewindResult.notifyExplicitError).toBe(false);
+    expect(commits).toHaveLength(3);
+    expect(commits[2]?.documentId).toBe(docB);
+    expect(commits[2]?.progress).toBe(0.25);
+    expect(commits[2]?.source).toBe("explicit");
+
+    commits[2]?.reject();
+    expect(controller.getState().savedProgress).toBe(0.6);
+    expect(controller.getLastExplicitError()).toBe(true);
+
+    controller.setSavedHere(0.25);
+    expect(commits).toHaveLength(4);
+    commits[3]?.resolve();
+    expect(controller.getState().savedProgress).toBe(0.25);
+    expect(controller.getState().persistedProgress).toBe(0.25);
+    expect(controller.getLastExplicitError()).toBe(false);
+  });
+
+  test("[criterion:READ-8] [prop:reading-s2-reanchor] [prop:reading-s2-reflow] [control:reading-s2-reanchor] validates Open Source URLs, enforces unambiguous re-anchoring, and composes resolveReader and applyReader", () => {
+    expect(sanitizeOpenSourceUrl("https://example.com/essay?p=1#top")).toBe(
+      "https://example.com/essay?p=1#top",
+    );
+    expect(sanitizeOpenSourceUrl("http://news.ycombinator.com")).toBe(
+      "http://news.ycombinator.com/",
+    );
+    expect(sanitizeOpenSourceUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeOpenSourceUrl("data:text/html,hi")).toBeNull();
+    expect(sanitizeOpenSourceUrl("file:///etc/passwd")).toBeNull();
+    expect(sanitizeOpenSourceUrl("https://user:pass@example.com/")).toBeNull();
+    expect(sanitizeOpenSourceUrl("   ")).toBeNull();
+
+    const text = "alpha repeated phrase beta\n\ngamma repeated phrase delta";
+    const tieAnchor = {
+      snapshotId: "11111111-1111-4111-8111-111111111111",
+      exact: "repeated phrase",
+      prefix: "rewritten ",
+      suffix: " rewritten",
+      startOffset: 6,
+      endOffset: 21,
+    };
+    expect(
+      resolveMobileHighlightAnchor(
+        text,
+        tieAnchor,
+        "22222222-2222-4222-8222-222222222222",
+      ),
+    ).toEqual({ status: "unanchored", exact: "repeated phrase" });
+
+    const invalidSource = resolveReader(
+      { kind: "open_source", url: "javascript:void(0)" },
+      { authorized: true },
+    );
+    expect(invalidSource).toEqual({ ok: false, error: "InvalidInput" });
+
+    const validSource = resolveReader(
+      { kind: "open_source", url: "https://almetia.com/docs" },
+      { authorized: true },
+    );
+    expect(validSource).toEqual({
+      ok: true,
+      value: { kind: "open_source", url: "https://almetia.com/docs" },
+    });
+
+    const effects: string[] = [];
+    const session0 = {
+      documentId: "11111111-1111-4111-8111-11111111111a",
+      preferences: {
+        fontFamily: "serif" as const,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMargin: "comfortable" as const,
+        theme: "light" as const,
+      },
+      progress: {
+        currentProgress: 0.2,
+        savedProgress: 0.2,
+        persistedProgress: 0.2,
+        scrollable: true,
+        inFlightTarget: null,
+        inFlightSource: null,
+        pendingTarget: null,
+        pendingSource: null,
+        endpointRetryPending: false,
+      },
+      reflowAnchorOffset: 0,
+      lastOpenedSourceUrl: null,
+    };
+    const reflowChange = resolveReader(
+      {
+        kind: "reflow_preserve",
+        documentId: session0.documentId,
+        anchorOffset: 340,
+      },
+      { authorized: true },
+    );
+    expect(reflowChange.ok).toBe(true);
+    if (reflowChange.ok) {
+      const applied = applyReader(reflowChange.value, session0, {
+        writePreferences: () => {
+          effects.push("writePrefs");
+          return { ok: true, value: undefined };
+        },
+        commitProgress: () => {
+          effects.push("commitProgress");
+          return { ok: true, value: undefined };
+        },
+        openExternalUrl: () => {
+          effects.push("openSource");
+          return { ok: true, value: undefined };
+        },
+      });
+      expect(applied.ok).toBe(true);
+      if (applied.ok) {
+        expect(applied.value.reflowAnchorOffset).toBe(340);
+        expect(applied.value.progress.savedProgress).toBe(0.2);
+      }
+      expect(effects).toEqual([]);
+    }
+  });
+
+  test("[criterion:READ-7] [control:reading-s2-cross-device-drift] measures cross-device passage preservation across iPhone SE and iPad Pro widths within 2 paragraphs", () => {
+    const blocks = Array.from({ length: 40 }, (_, idx) =>
+      idx % 10 === 0
+        ? `## Section ${String(idx / 10 + 1)}`
+        : idx % 3 === 0
+          ? `Short commonplace note ${String(idx + 1)}.`
+          : `Paragraph ${String(idx + 1)} examines how portable reading systems preserve UTF-16 passage positions and steady line widths across handheld phones and desktop tablets without losing the reader place.`,
+    );
+    const projection = projectMarkdownToReaderText(blocks.join("\n\n"));
+    const report = measureCrossDevicePassageDrift({
+      projection,
+      sourceDevice: {
+        widthPx: 375,
+        viewportHeightPx: 667,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      targetDevice: {
+        widthPx: 1024,
+        viewportHeightPx: 1366,
+        fontSize: 20,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 32,
+        maxContentWidthPx: 680,
+      },
+      sampleBlockIndices: [5, 15, 25, 34],
+    });
+    expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
+    expect(report.allPassagesVisibleInViewport).toBe(true);
+    expect(report.samples).toHaveLength(4);
   });
 });

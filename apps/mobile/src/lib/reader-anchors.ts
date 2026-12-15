@@ -1,14 +1,28 @@
 import {
   buildHighlightAnchor,
+  canMoveResumeHere,
+  clampReadingProgress,
   createHighlightResolutionIndex,
+  createInitialDualProgressState,
+  type DualProgressTransition,
+  type DualReadingProgressState,
   type HighlightAnchor,
   HighlightAnchorSchema,
+  isResumeDiverged,
   projectMarkdownToReaderText,
+  type ProgressWriteSource,
   type ReaderBlock,
   type ReaderProjection,
+  type ResolvedHighlightAnchor,
   type Result,
+  reduceDualProgress,
   resolveHighlightAnchor,
+  type ScrollDirection,
 } from "@almetia/schemas";
+import {
+  type LocalReaderPreferences,
+  LocalReaderPreferencesSchema,
+} from "@almetia/sqlite-sync";
 import {
   getMobileSyncEpoch,
   subscribeMobileSyncInvalidation,
@@ -825,6 +839,7 @@ export function resolveFallbackRouteHighlightAnchor(params: {
     fallbackAnchor,
     activeSnapshotId,
     resolutionIndex,
+    { requireUnambiguous: true },
   );
   if (resolved.status === "exact" || resolved.status === "reanchored") {
     return {
@@ -908,4 +923,694 @@ export function resolveInitialReaderJumpOffset(params: {
     return target.startOffset;
   }
   return null;
+}
+
+export function sanitizeOpenSourceUrl(
+  rawUrl: string | null | undefined,
+): string | null {
+  if (rawUrl === undefined || rawUrl === null) return null;
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return null;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (
+      parsed.hostname.length === 0 ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function resolveMobileHighlightAnchor(
+  plainText: string,
+  anchor: HighlightAnchor,
+  activeSnapshotId?: string | null,
+  resolutionIndex?: ReturnType<typeof createHighlightResolutionIndex>,
+): ResolvedHighlightAnchor {
+  return resolveHighlightAnchor(
+    plainText,
+    anchor,
+    activeSnapshotId,
+    resolutionIndex,
+    { requireUnambiguous: true },
+  );
+}
+
+export interface DocumentBoundProgressCommitPayload {
+  readonly documentId: string;
+  readonly progress: number;
+  readonly source: ProgressWriteSource;
+  readonly resolve: () => void;
+  readonly reject: () => void;
+}
+
+export interface DocumentBoundProgressController {
+  readonly getDocumentId: () => string | null;
+  readonly getState: () => DualReadingProgressState;
+  readonly getLastExplicitError: () => boolean;
+  readonly isDiverged: () => boolean;
+  readonly canSetSavedHere: () => boolean;
+  readonly openDocument: (
+    documentId: string | null,
+    initialProgress: number,
+    scrollable?: boolean,
+  ) => DualReadingProgressState;
+  readonly setScrollable: (
+    scrollable: boolean,
+    currentProgress?: number,
+  ) => DualReadingProgressState;
+  readonly handleUserScroll: (
+    progress: number,
+    direction?: ScrollDirection,
+  ) => DualProgressTransition;
+  readonly handleProgrammaticJump: (progress: number) => DualProgressTransition;
+  readonly setSavedHere: (progress?: number) => DualProgressTransition;
+  readonly flushPending: () => boolean;
+  readonly cancelPending: () => void;
+  readonly runWithReflowLock: <T>(fn: () => T) => T;
+  readonly isReflowLocked: () => boolean;
+}
+
+export function createDocumentBoundProgressController(options: {
+  readonly delayMs: number;
+  readonly onCommit: (payload: DocumentBoundProgressCommitPayload) => void;
+  readonly onStateChange?: (state: DualReadingProgressState) => void;
+  readonly scheduleTimer?: (
+    callback: () => void,
+    delayMs: number,
+  ) => () => void;
+}): DocumentBoundProgressController {
+  const scheduleTimer =
+    options.scheduleTimer ??
+    ((callback: () => void, delayMs: number) => {
+      const handle = setTimeout(callback, delayMs);
+      return () => {
+        clearTimeout(handle);
+      };
+    });
+
+  let activeDocumentId: string | null = null;
+  let generation = 0;
+  let state = createInitialDualProgressState(0, false);
+  let lastExplicitError = false;
+  let reflowLockDepth = 0;
+  let cancelTimer: (() => void) | null = null;
+
+  const notify = (): void => {
+    options.onStateChange?.(state);
+  };
+
+  const clearTimer = (): void => {
+    if (cancelTimer !== null) {
+      cancelTimer();
+      cancelTimer = null;
+    }
+  };
+
+  const dispatchCommitNow = (
+    targetDocId: string,
+    targetGen: number,
+    targetProgress: number,
+    source: ProgressWriteSource,
+  ): void => {
+    clearTimer();
+    if (targetGen === generation && activeDocumentId === targetDocId) {
+      const started = reduceDualProgress(state, {
+        kind: "write_started",
+        target: targetProgress,
+      });
+      state = started.state;
+      notify();
+    }
+    let settled = false;
+    options.onCommit({
+      documentId: targetDocId,
+      progress: targetProgress,
+      source,
+      resolve: () => {
+        if (settled) return;
+        settled = true;
+        if (targetGen !== generation || activeDocumentId !== targetDocId) {
+          return;
+        }
+        const transition = reduceDualProgress(state, {
+          kind: "write_succeeded",
+          target: targetProgress,
+        });
+        state = transition.state;
+        lastExplicitError = false;
+        notify();
+        scheduleFromTransition(transition, targetDocId, targetGen);
+      },
+      reject: () => {
+        if (settled) return;
+        settled = true;
+        if (targetGen !== generation || activeDocumentId !== targetDocId) {
+          return;
+        }
+        const transition = reduceDualProgress(state, {
+          kind: "write_failed",
+          target: targetProgress,
+        });
+        state = transition.state;
+        lastExplicitError = transition.notifyExplicitError;
+        notify();
+        scheduleFromTransition(transition, targetDocId, targetGen);
+      },
+    });
+  };
+
+  const scheduleFromTransition = (
+    transition: DualProgressTransition,
+    docId: string,
+    gen: number,
+  ): void => {
+    const pendingTarget = transition.state.pendingTarget;
+    const pendingSource = transition.state.pendingSource ?? "passive";
+    if (pendingTarget === null) {
+      return;
+    }
+    if (transition.flushMode === "immediate") {
+      dispatchCommitNow(docId, gen, pendingTarget, pendingSource);
+      return;
+    }
+    if (transition.flushMode === "debounced") {
+      clearTimer();
+      cancelTimer = scheduleTimer(() => {
+        cancelTimer = null;
+        if (gen !== generation || activeDocumentId !== docId) {
+          return;
+        }
+        if (state.inFlightTarget !== null || state.pendingTarget === null) {
+          return;
+        }
+        dispatchCommitNow(
+          docId,
+          gen,
+          state.pendingTarget,
+          state.pendingSource ?? "passive",
+        );
+      }, options.delayMs);
+    }
+  };
+
+  const flushPending = (): boolean => {
+    clearTimer();
+    if (
+      activeDocumentId === null ||
+      state.inFlightTarget !== null ||
+      state.pendingTarget === null
+    ) {
+      return false;
+    }
+    dispatchCommitNow(
+      activeDocumentId,
+      generation,
+      state.pendingTarget,
+      state.pendingSource ?? "passive",
+    );
+    return true;
+  };
+
+  return {
+    getDocumentId: () => activeDocumentId,
+    getState: () => state,
+    getLastExplicitError: () => lastExplicitError,
+    isDiverged: () => isResumeDiverged(state),
+    canSetSavedHere: () => canMoveResumeHere(state),
+    openDocument(documentId, initialProgress, scrollable = false) {
+      if (documentId === activeDocumentId && documentId !== null) {
+        return state;
+      }
+      flushPending();
+      clearTimer();
+      generation += 1;
+      activeDocumentId = documentId;
+      lastExplicitError = false;
+      state = createInitialDualProgressState(initialProgress, scrollable);
+      notify();
+      return state;
+    },
+    setScrollable(scrollable, currentProgress) {
+      const transition = reduceDualProgress(state, {
+        kind: "set_scrollable",
+        scrollable,
+        ...(currentProgress !== undefined ? { currentProgress } : {}),
+      });
+      state = transition.state;
+      notify();
+      return state;
+    },
+    handleUserScroll(progress, direction) {
+      if (activeDocumentId === null || reflowLockDepth > 0) {
+        return { state, flushMode: "none", notifyExplicitError: false };
+      }
+      const clamped = clampReadingProgress(progress);
+      const inferredDirection: ScrollDirection =
+        direction ?? (clamped < state.currentProgress ? "backward" : "forward");
+      const transition = reduceDualProgress(state, {
+        kind: "user_scroll",
+        progress: clamped,
+        direction: inferredDirection,
+      });
+      state = transition.state;
+      notify();
+      scheduleFromTransition(transition, activeDocumentId, generation);
+      return transition;
+    },
+    handleProgrammaticJump(progress) {
+      if (activeDocumentId === null) {
+        return { state, flushMode: "none", notifyExplicitError: false };
+      }
+      const transition = reduceDualProgress(state, {
+        kind: "programmatic_scroll",
+        progress: clampReadingProgress(progress),
+      });
+      state = transition.state;
+      notify();
+      return transition;
+    },
+    setSavedHere(progress) {
+      if (activeDocumentId === null) {
+        return { state, flushMode: "none", notifyExplicitError: false };
+      }
+      const target = clampReadingProgress(progress ?? state.currentProgress);
+      const transition = reduceDualProgress(state, {
+        kind: "explicit_resume",
+        progress: target,
+      });
+      state = transition.state;
+      lastExplicitError = false;
+      notify();
+      scheduleFromTransition(transition, activeDocumentId, generation);
+      return transition;
+    },
+    flushPending,
+    cancelPending() {
+      clearTimer();
+      generation += 1;
+      activeDocumentId = null;
+      lastExplicitError = false;
+      state = createInitialDualProgressState(0, false);
+      notify();
+    },
+    runWithReflowLock<T>(fn: () => T): T {
+      reflowLockDepth += 1;
+      try {
+        return fn();
+      } finally {
+        reflowLockDepth -= 1;
+      }
+    },
+    isReflowLocked: () => reflowLockDepth > 0,
+  };
+}
+
+export type ReaderResolveError =
+  "InvalidInput" | "Unauthorized" | "Unavailable";
+
+export type ReaderApplyError = "Conflict" | "StorageError" | "TransportError";
+
+export interface ReaderSession {
+  readonly documentId: string;
+  readonly preferences: LocalReaderPreferences;
+  readonly progress: DualReadingProgressState;
+  readonly reflowAnchorOffset: number;
+  readonly lastOpenedSourceUrl: string | null;
+}
+
+export type ReaderIntent =
+  | {
+      readonly kind: "update_preferences";
+      readonly current: LocalReaderPreferences;
+      readonly patch: Partial<LocalReaderPreferences>;
+    }
+  | {
+      readonly kind: "open_source";
+      readonly url: string | null | undefined;
+    }
+  | {
+      readonly kind: "user_scroll";
+      readonly documentId: string;
+      readonly progress: number;
+      readonly direction?: ScrollDirection | undefined;
+    }
+  | {
+      readonly kind: "programmatic_jump";
+      readonly documentId: string;
+      readonly progress: number;
+    }
+  | {
+      readonly kind: "set_saved_here";
+      readonly documentId: string;
+      readonly progress: number;
+    }
+  | {
+      readonly kind: "reflow_preserve";
+      readonly documentId: string;
+      readonly anchorOffset: number;
+    };
+
+export type ReaderChange =
+  | {
+      readonly kind: "preferences_updated";
+      readonly preferences: LocalReaderPreferences;
+    }
+  | {
+      readonly kind: "open_source";
+      readonly url: string;
+    }
+  | {
+      readonly kind: "progress_action";
+      readonly documentId: string;
+      readonly action:
+        | {
+            readonly kind: "user_scroll";
+            readonly progress: number;
+            readonly direction?: ScrollDirection;
+          }
+        | { readonly kind: "programmatic_scroll"; readonly progress: number }
+        | { readonly kind: "explicit_resume"; readonly progress: number };
+    }
+  | {
+      readonly kind: "reflow_preserve";
+      readonly documentId: string;
+      readonly anchorOffset: number;
+    };
+
+export function resolveReader(
+  intent: ReaderIntent,
+  deps: { readonly authorized: boolean },
+): Result<ReaderChange, ReaderResolveError> {
+  if (!deps.authorized) {
+    return { ok: false, error: "Unauthorized" };
+  }
+  switch (intent.kind) {
+    case "update_preferences": {
+      const merged = LocalReaderPreferencesSchema.safeParse({
+        ...intent.current,
+        ...intent.patch,
+      });
+      if (!merged.success) {
+        return { ok: false, error: "InvalidInput" };
+      }
+      return {
+        ok: true,
+        value: { kind: "preferences_updated", preferences: merged.data },
+      };
+    }
+    case "open_source": {
+      const safeUrl = sanitizeOpenSourceUrl(intent.url);
+      if (safeUrl === null) {
+        return { ok: false, error: "InvalidInput" };
+      }
+      return { ok: true, value: { kind: "open_source", url: safeUrl } };
+    }
+    case "user_scroll": {
+      if (intent.documentId.length === 0 || !Number.isFinite(intent.progress)) {
+        return { ok: false, error: "InvalidInput" };
+      }
+      return {
+        ok: true,
+        value: {
+          kind: "progress_action",
+          documentId: intent.documentId,
+          action: {
+            kind: "user_scroll",
+            progress: clampReadingProgress(intent.progress),
+            ...(intent.direction !== undefined
+              ? { direction: intent.direction }
+              : {}),
+          },
+        },
+      };
+    }
+    case "programmatic_jump": {
+      if (intent.documentId.length === 0 || !Number.isFinite(intent.progress)) {
+        return { ok: false, error: "InvalidInput" };
+      }
+      return {
+        ok: true,
+        value: {
+          kind: "progress_action",
+          documentId: intent.documentId,
+          action: {
+            kind: "programmatic_scroll",
+            progress: clampReadingProgress(intent.progress),
+          },
+        },
+      };
+    }
+    case "set_saved_here": {
+      if (intent.documentId.length === 0 || !Number.isFinite(intent.progress)) {
+        return { ok: false, error: "InvalidInput" };
+      }
+      return {
+        ok: true,
+        value: {
+          kind: "progress_action",
+          documentId: intent.documentId,
+          action: {
+            kind: "explicit_resume",
+            progress: clampReadingProgress(intent.progress),
+          },
+        },
+      };
+    }
+    case "reflow_preserve": {
+      if (
+        intent.documentId.length === 0 ||
+        !Number.isSafeInteger(intent.anchorOffset) ||
+        intent.anchorOffset < 0
+      ) {
+        return { ok: false, error: "InvalidInput" };
+      }
+      return {
+        ok: true,
+        value: {
+          kind: "reflow_preserve",
+          documentId: intent.documentId,
+          anchorOffset: intent.anchorOffset,
+        },
+      };
+    }
+    default: {
+      const unhandled: never = intent;
+      return unhandled;
+    }
+  }
+}
+
+export function applyReader(
+  change: ReaderChange,
+  session: ReaderSession,
+  deps: {
+    readonly writePreferences: (
+      preferences: LocalReaderPreferences,
+    ) => Result<void, "StorageError">;
+    readonly commitProgress: (params: {
+      readonly documentId: string;
+      readonly progress: number;
+      readonly source: ProgressWriteSource;
+    }) => Result<void, ReaderApplyError>;
+    readonly openExternalUrl: (url: string) => Result<void, "TransportError">;
+  },
+): Result<ReaderSession, ReaderApplyError> {
+  switch (change.kind) {
+    case "preferences_updated": {
+      const saved = deps.writePreferences(change.preferences);
+      if (!saved.ok) return saved;
+      return {
+        ok: true,
+        value: { ...session, preferences: change.preferences },
+      };
+    }
+    case "open_source": {
+      const opened = deps.openExternalUrl(change.url);
+      if (!opened.ok) return opened;
+      return {
+        ok: true,
+        value: { ...session, lastOpenedSourceUrl: change.url },
+      };
+    }
+    case "progress_action": {
+      if (change.documentId !== session.documentId) {
+        return { ok: false, error: "Conflict" };
+      }
+      const transition = reduceDualProgress(session.progress, change.action);
+      if (
+        transition.flushMode !== "none" &&
+        transition.state.pendingTarget !== null
+      ) {
+        const committed = deps.commitProgress({
+          documentId: change.documentId,
+          progress: transition.state.pendingTarget,
+          source: transition.state.pendingSource ?? "passive",
+        });
+        if (!committed.ok) {
+          return { ok: false, error: committed.error };
+        }
+        const started = reduceDualProgress(transition.state, {
+          kind: "write_started",
+          target: transition.state.pendingTarget,
+        });
+        const succeeded = reduceDualProgress(started.state, {
+          kind: "write_succeeded",
+          target: transition.state.pendingTarget,
+        });
+        return {
+          ok: true,
+          value: { ...session, progress: succeeded.state },
+        };
+      }
+      return {
+        ok: true,
+        value: { ...session, progress: transition.state },
+      };
+    }
+    case "reflow_preserve": {
+      if (change.documentId !== session.documentId) {
+        return { ok: false, error: "Conflict" };
+      }
+      return {
+        ok: true,
+        value: { ...session, reflowAnchorOffset: change.anchorOffset },
+      };
+    }
+    default: {
+      const unhandled: never = change;
+      return unhandled;
+    }
+  }
+}
+
+export interface ReaderLayoutViewportSpec {
+  readonly widthPx: number;
+  readonly viewportHeightPx: number;
+  readonly fontSize: number;
+  readonly lineHeightMultiple: number;
+  readonly horizontalMarginPx: number;
+  readonly maxContentWidthPx?: number | undefined;
+}
+
+export interface CrossDeviceDriftSample {
+  readonly sourceBlockIndex: number;
+  readonly targetBlockIndex: number;
+  readonly paragraphDrift: number;
+  readonly fractionalProgress: number;
+  readonly passageVisibleInViewport: boolean;
+}
+
+export interface CrossDevicePassageDriftReport {
+  readonly samples: readonly CrossDeviceDriftSample[];
+  readonly maxParagraphDrift: number;
+  readonly allPassagesVisibleInViewport: boolean;
+}
+
+function estimateBlockTopPositions(
+  blocks: readonly ReaderBlock[],
+  spec: ReaderLayoutViewportSpec,
+): { readonly tops: readonly number[]; readonly contentHeight: number } {
+  const effectiveWidth =
+    spec.maxContentWidthPx !== undefined
+      ? Math.min(spec.widthPx, spec.maxContentWidthPx)
+      : spec.widthPx;
+  const usableWidth = Math.max(
+    120,
+    effectiveWidth - spec.horizontalMarginPx * 2,
+  );
+  const avgCharWidth = spec.fontSize * 0.54;
+  const charsPerLine = Math.max(12, Math.floor(usableWidth / avgCharWidth));
+  const lineHeight = spec.fontSize * spec.lineHeightMultiple;
+  const paragraphGap = spec.fontSize * 0.9;
+  const tops: number[] = [];
+  let y = 16;
+  for (const block of blocks) {
+    tops.push(y);
+    const lines = Math.max(1, Math.ceil(block.text.length / charsPerLine));
+    const scale = block.kind === "heading" ? 1.35 : 1;
+    y += lines * lineHeight * scale + paragraphGap;
+  }
+  return { tops, contentHeight: y + 32 };
+}
+
+export function measureCrossDevicePassageDrift(params: {
+  readonly projection: ReaderProjection;
+  readonly sourceDevice: ReaderLayoutViewportSpec;
+  readonly targetDevice: ReaderLayoutViewportSpec;
+  readonly sampleBlockIndices: readonly number[];
+}): CrossDevicePassageDriftReport {
+  const sourceLayout = estimateBlockTopPositions(
+    params.projection.blocks,
+    params.sourceDevice,
+  );
+  const targetLayout = estimateBlockTopPositions(
+    params.projection.blocks,
+    params.targetDevice,
+  );
+  const targetMaxScroll = Math.max(
+    1,
+    targetLayout.contentHeight - params.targetDevice.viewportHeightPx,
+  );
+
+  const samples: CrossDeviceDriftSample[] = [];
+  let maxParagraphDrift = 0;
+  let allPassagesVisibleInViewport = true;
+
+  for (const sourceBlockIndex of params.sampleBlockIndices) {
+    const sourceTop = sourceLayout.tops[sourceBlockIndex];
+    if (sourceTop === undefined) continue;
+    const progress = clampReadingProgress(
+      sourceTop / Math.max(1, sourceLayout.contentHeight),
+    );
+    const targetScrollY = progress * targetMaxScroll;
+    const targetFocusY =
+      targetScrollY + progress * params.targetDevice.viewportHeightPx;
+    let targetBlockIndex = 0;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < targetLayout.tops.length; i += 1) {
+      const top = targetLayout.tops[i];
+      if (top === undefined) continue;
+      const dist = Math.abs(top - targetFocusY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        targetBlockIndex = i;
+      }
+    }
+    const sourceBlockTargetTop = targetLayout.tops[sourceBlockIndex] ?? 0;
+    const passageVisibleInViewport =
+      sourceBlockTargetTop >= targetScrollY &&
+      sourceBlockTargetTop <=
+        targetScrollY + params.targetDevice.viewportHeightPx;
+    if (!passageVisibleInViewport) {
+      allPassagesVisibleInViewport = false;
+    }
+    const paragraphDrift = Math.abs(targetBlockIndex - sourceBlockIndex);
+    if (paragraphDrift > maxParagraphDrift) {
+      maxParagraphDrift = paragraphDrift;
+    }
+    samples.push({
+      sourceBlockIndex,
+      targetBlockIndex,
+      paragraphDrift,
+      fractionalProgress: progress,
+      passageVisibleInViewport,
+    });
+  }
+
+  return { samples, maxParagraphDrift, allPassagesVisibleInViewport };
 }

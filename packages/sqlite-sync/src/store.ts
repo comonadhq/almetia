@@ -361,6 +361,19 @@ const TableInfoRowSchema = z.object({
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const IdRowSchema = z.object({ id: z.string() });
+export const LocalReaderPreferencesSchema = z.strictObject({
+  fontFamily: z.enum(["serif", "sans", "mono"]),
+  fontSize: z.number().int().min(12).max(32),
+  lineHeightMultiple: z.number().finite().min(1.2).max(2.4),
+  horizontalMargin: z.enum(["compact", "comfortable", "wide"]),
+  theme: z.enum(["light", "sepia", "dark"]),
+});
+export type LocalReaderPreferences = z.infer<
+  typeof LocalReaderPreferencesSchema
+>;
+
+const READER_PREFERENCES_META_KEY = "reader_preferences";
+
 const HighlightRevisionStateRowSchema = z.object({
   space_id: z.string(),
   sync_xid: z.number(),
@@ -1200,6 +1213,11 @@ export interface LocalSpaceStore {
     },
   ) => void;
   readonly countPendingOutbox: (spaceId?: string) => number;
+  readonly getReaderPreferences: () => LocalReaderPreferences | null;
+  readonly setReaderPreferences: (
+    preferences: LocalReaderPreferences,
+  ) => LocalReaderPreferences;
+  readonly clearReaderPreferences: () => void;
   readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
   readonly isClosed?: () => boolean;
@@ -7793,6 +7811,36 @@ export function createLocalSpaceStore(
       const first = rows[0];
       if (first === undefined) return 0;
       return CountRowSchema.parse(first).count;
+    },
+    getReaderPreferences() {
+      const rows = driver.all(
+        "select value from sync_meta where key = ? limit 1",
+        [READER_PREFERENCES_META_KEY],
+      );
+      const first = rows[0];
+      if (first === undefined) return null;
+      const raw = MetaRowSchema.parse(first).value;
+      try {
+        const parsedJson: unknown = JSON.parse(raw);
+        const parsed = LocalReaderPreferencesSchema.safeParse(parsedJson);
+        return parsed.success ? parsed.data : null;
+      } catch {
+        return null;
+      }
+    },
+    setReaderPreferences(preferences) {
+      const validated = LocalReaderPreferencesSchema.parse(preferences);
+      driver.transaction(() => {
+        writeMeta(READER_PREFERENCES_META_KEY, JSON.stringify(validated));
+      });
+      return validated;
+    },
+    clearReaderPreferences() {
+      driver.transaction(() => {
+        driver.run("delete from sync_meta where key = ?", [
+          READER_PREFERENCES_META_KEY,
+        ]);
+      });
     },
     wipe() {
       driver.transaction(() => {

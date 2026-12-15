@@ -1,24 +1,30 @@
-import type { DocumentDownloadState } from "@almetia/sqlite-sync";
+import type {
+  DocumentDownloadState,
+  LocalReaderPreferences,
+} from "@almetia/sqlite-sync";
 import {
   GEIST_MOBILE_TOKENS,
   type MobileColorScheme,
 } from "../../theme/geist-tokens.generated";
 
-export type ReaderFontFamily = "serif" | "sans" | "mono";
-export type ReaderThemeMode = "light" | "sepia" | "dark";
+export type ReaderFontFamily = LocalReaderPreferences["fontFamily"];
+export type ReaderThemeMode = LocalReaderPreferences["theme"];
+export type ReaderMarginPreset = LocalReaderPreferences["horizontalMargin"];
 export type HighlightColorName = "amber" | "blue" | "green" | "pink";
 
-export interface ReaderPreferences {
-  readonly fontFamily: ReaderFontFamily;
-  readonly fontSize: number;
-  readonly lineHeightMultiple: number;
-  readonly theme: ReaderThemeMode;
-}
+export type ReaderPreferences = LocalReaderPreferences;
+
+export const READER_MARGIN_POINTS: Record<ReaderMarginPreset, number> = {
+  compact: 12,
+  comfortable: 20,
+  wide: 32,
+};
 
 export const DEFAULT_READER_PREFERENCES: ReaderPreferences = {
   fontFamily: "serif",
   fontSize: 17,
   lineHeightMultiple: 1.65,
+  horizontalMargin: "comfortable",
   theme: "light",
 };
 
