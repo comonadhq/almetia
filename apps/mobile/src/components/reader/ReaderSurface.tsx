@@ -43,31 +43,56 @@ interface FallbackBlockLayoutEntry extends FallbackBlockLayout {
 
 type FallbackReflowAnchor =
   | { readonly kind: "utf16"; readonly offset: number }
-  | { readonly kind: "fraction"; readonly fraction: number };
+  | {
+      readonly kind: "media";
+      readonly slotId: string;
+      readonly fraction: number;
+    }
+  | {
+      readonly kind: "fraction";
+      readonly fraction: number;
+      readonly scrollY?: number | undefined;
+      readonly contentHeight?: number | undefined;
+    };
 
 function resolveFallbackAnchorFromScrollY(params: {
   readonly scrollY: number;
   readonly plainTextLength: number;
   readonly blocks: readonly ReaderBlock[];
   readonly blockLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+  readonly mediaLayouts?: ReadonlyMap<string, FallbackBlockLayout> | undefined;
   readonly contentHeight: number;
   readonly viewportHeight: number;
   readonly lineHeight: number;
 }): FallbackReflowAnchor {
   const maxScroll = Math.max(0, params.contentHeight - params.viewportHeight);
   if (maxScroll <= 1) {
-    return params.plainTextLength > 0 && params.blocks.length > 0
-      ? { kind: "utf16", offset: 0 }
-      : { kind: "fraction", fraction: 0 };
+    return { kind: "fraction", fraction: 0 };
   }
   const safeY = Math.max(0, Math.min(maxScroll, params.scrollY));
   if (safeY <= 1) {
-    return params.plainTextLength > 0 && params.blocks.length > 0
-      ? { kind: "utf16", offset: 0 }
-      : { kind: "fraction", fraction: 0 };
+    return { kind: "fraction", fraction: 0 };
   }
   if (safeY >= maxScroll - 2) {
     return { kind: "fraction", fraction: 1 };
+  }
+  if (params.mediaLayouts !== undefined) {
+    for (const [slotId, layout] of params.mediaLayouts) {
+      if (
+        layout.height > 1 &&
+        layout.y <= safeY + 1 &&
+        layout.y + layout.height > safeY + 1
+      ) {
+        return {
+          kind: "media",
+          slotId,
+          fraction: Math.max(
+            0,
+            Math.min(1, (safeY - layout.y) / layout.height),
+          ),
+        };
+      }
+    }
   }
   if (
     params.plainTextLength > 0 &&
@@ -88,6 +113,14 @@ function resolveFallbackAnchorFromScrollY(params: {
       if (blockBottom <= safeY + 1) {
         continue;
       }
+      if (safeY < layout.y - 24) {
+        return {
+          kind: "fraction",
+          fraction: Math.max(0, Math.min(1, safeY / maxScroll)),
+          scrollY: safeY,
+          contentHeight: params.contentHeight,
+        };
+      }
       const span = Math.max(0, block.endOffset - block.startOffset);
       if (safeY <= layout.y || span === 0 || layout.height <= 1) {
         return { kind: "utf16", offset: block.startOffset };
@@ -102,11 +135,18 @@ function resolveFallbackAnchorFromScrollY(params: {
         offset: block.startOffset + Math.round(withinBlockRatio * span),
       };
     }
-    return { kind: "utf16", offset: params.plainTextLength };
+    return {
+      kind: "fraction",
+      fraction: Math.max(0, Math.min(1, safeY / maxScroll)),
+      scrollY: safeY,
+      contentHeight: params.contentHeight,
+    };
   }
   return {
     kind: "fraction",
     fraction: Math.max(0, Math.min(1, safeY / maxScroll)),
+    scrollY: safeY,
+    contentHeight: params.contentHeight,
   };
 }
 
@@ -315,11 +355,15 @@ function FallbackMediaCard({
   item,
   containerWidth,
   palette,
+  testID,
+  onLayout,
   onRetryMedia,
 }: {
   readonly item: NativeReaderMediaSlotProp;
   readonly containerWidth: number;
   readonly palette: GeistMobilePalette;
+  readonly testID?: string | undefined;
+  readonly onLayout?: ((layout: FallbackBlockLayout) => void) | undefined;
   readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
 }) {
   const [failedUri, setFailedUri] = useState<string | null>(null);
@@ -336,6 +380,17 @@ function FallbackMediaCard({
     const imageUri = item.localPath;
     return (
       <View
+        testID={testID}
+        onLayout={
+          onLayout !== undefined
+            ? (event) => {
+                onLayout({
+                  y: event.nativeEvent.layout.y,
+                  height: event.nativeEvent.layout.height,
+                });
+              }
+            : undefined
+        }
         style={[
           styles.mediaCard,
           {
@@ -362,6 +417,17 @@ function FallbackMediaCard({
 
   return (
     <View
+      testID={testID}
+      onLayout={
+        onLayout !== undefined
+          ? (event) => {
+              onLayout({
+                y: event.nativeEvent.layout.y,
+                height: event.nativeEvent.layout.height,
+              });
+            }
+          : undefined
+      }
       style={[
         styles.mediaPlaceholder,
         {
@@ -465,6 +531,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   const fallbackBlockLayoutsRef = useRef(
     new Map<string, FallbackBlockLayoutEntry>(),
   );
+  const fallbackMediaLayoutsRef = useRef(
+    new Map<string, FallbackBlockLayoutEntry>(),
+  );
   const fallbackHandledExactRequestIdRef = useRef<number | null>(null);
   const fallbackHandledProportionalRequestIdRef = useRef<number | null>(null);
   const fallbackPendingLegacyJumpSettleRef = useRef<{
@@ -494,6 +563,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackCurrentAnchorRef.current = null;
     fallbackPendingReflowRef.current = null;
     fallbackBlockLayoutsRef.current.clear();
+    fallbackMediaLayoutsRef.current.clear();
     fallbackHandledExactRequestIdRef.current = null;
     fallbackHandledProportionalRequestIdRef.current = null;
     fallbackPendingLegacyJumpSettleRef.current = null;
@@ -517,6 +587,17 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     [],
   );
 
+  const getMediaLayoutForEpoch = useCallback(
+    (slotId: string, minEpoch: number): FallbackBlockLayout | undefined => {
+      const entry = fallbackMediaLayoutsRef.current.get(slotId);
+      if (entry === undefined) {
+        return undefined;
+      }
+      return entry.epoch >= minEpoch ? entry : undefined;
+    },
+    [],
+  );
+
   const beginFallbackReflow = useCallback(
     (clearBlockLayouts: boolean, advanceEpoch: boolean) => {
       const prevViewportHeight = fallbackViewportHeightRef.current;
@@ -529,6 +610,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               plainTextLength: plainText.length,
               blocks,
               blockLayouts: fallbackBlockLayoutsRef.current,
+              mediaLayouts: fallbackMediaLayoutsRef.current,
               contentHeight: prevContentHeight,
               viewportHeight: prevViewportHeight,
               lineHeight,
@@ -538,6 +620,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       fallbackPendingUserScrollRef.current = null;
       if (clearBlockLayouts) {
         fallbackBlockLayoutsRef.current.clear();
+        fallbackMediaLayoutsRef.current.clear();
       }
       if (advanceEpoch || clearBlockLayouts) {
         fallbackLayoutEpochRef.current += 1;
@@ -633,6 +716,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         plainTextLength: plainText.length,
         blocks,
         blockLayouts: activeBlockLayouts,
+        mediaLayouts: fallbackMediaLayoutsRef.current,
         contentHeight: pendingUserScroll.contentHeight,
         viewportHeight: pendingUserScroll.viewportHeight,
         lineHeight,
@@ -664,7 +748,18 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         pendingReflow.targetEpoch,
       );
       let targetY: number | null = null;
-      if (
+      if (pendingReflow.anchor.kind === "media") {
+        const mediaLayout = getMediaLayoutForEpoch(
+          pendingReflow.anchor.slotId,
+          pendingReflow.targetEpoch,
+        );
+        if (mediaLayout === undefined) {
+          return;
+        }
+        const rawMediaY =
+          mediaLayout.y + pendingReflow.anchor.fraction * mediaLayout.height;
+        targetY = Math.max(0, Math.min(maxScroll, rawMediaY));
+      } else if (
         pendingReflow.anchor.kind === "utf16" &&
         plainText.length > 0 &&
         blocks.length > 0
@@ -685,16 +780,28 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       } else if (
         fallbackContentHeightEpochRef.current >= pendingReflow.targetEpoch
       ) {
-        const fraction =
-          pendingReflow.anchor.kind === "fraction"
-            ? pendingReflow.anchor.fraction
-            : plainText.length > 0
-              ? Math.max(
-                  0,
-                  Math.min(1, pendingReflow.anchor.offset / plainText.length),
-                )
-              : 0;
-        targetY = maxScroll * fraction;
+        if (
+          pendingReflow.anchor.kind === "fraction" &&
+          pendingReflow.anchor.scrollY !== undefined &&
+          pendingReflow.anchor.contentHeight !== undefined &&
+          Math.abs(contentHeight - pendingReflow.anchor.contentHeight) <= 1
+        ) {
+          targetY = Math.max(
+            0,
+            Math.min(maxScroll, pendingReflow.anchor.scrollY),
+          );
+        } else {
+          const fraction =
+            pendingReflow.anchor.kind === "fraction"
+              ? pendingReflow.anchor.fraction
+              : plainText.length > 0
+                ? Math.max(
+                    0,
+                    Math.min(1, pendingReflow.anchor.offset / plainText.length),
+                  )
+                : 0;
+          targetY = maxScroll * fraction;
+        }
       } else {
         return;
       }
@@ -814,6 +921,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 plainTextLength: plainText.length,
                 blocks,
                 blockLayouts: activeBlockLayouts,
+                mediaLayouts: fallbackMediaLayoutsRef.current,
                 contentHeight,
                 viewportHeight,
                 lineHeight,
@@ -921,6 +1029,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               plainTextLength: plainText.length,
               blocks,
               blockLayouts: activeBlockLayouts,
+              mediaLayouts: fallbackMediaLayoutsRef.current,
               contentHeight,
               viewportHeight,
               lineHeight,
@@ -1009,6 +1118,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               plainTextLength: plainText.length,
               blocks,
               blockLayouts: activeBlockLayouts,
+              mediaLayouts: fallbackMediaLayoutsRef.current,
               contentHeight,
               viewportHeight,
               lineHeight,
@@ -1032,6 +1142,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   }, [
     blocks,
     getBlockLayoutsForEpoch,
+    getMediaLayoutForEpoch,
     initialProgress,
     initialProgressUnit,
     legacySavedProgress,
@@ -1326,6 +1437,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           plainTextLength: plainText.length,
           blocks,
           blockLayouts: activeBlockLayouts,
+          mediaLayouts: fallbackMediaLayoutsRef.current,
           contentHeight: contentSize.height,
           viewportHeight: layoutMeasurement.height,
           lineHeight,
@@ -1352,6 +1464,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           item={item}
           containerWidth={contentWidth}
           palette={palette}
+          testID={`reader-media-${item.id}`}
+          onLayout={(layout) => {
+            fallbackMediaLayoutsRef.current.set(item.id, {
+              ...layout,
+              epoch: fallbackLayoutEpochRef.current,
+            });
+            applyFallbackScrollPosition();
+          }}
           onRetryMedia={onRetryMedia}
         />
       ))}
@@ -1419,6 +1539,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                   item={item}
                   containerWidth={contentWidth}
                   palette={palette}
+                  testID={`reader-media-${item.id}`}
+                  onLayout={(layout) => {
+                    fallbackMediaLayoutsRef.current.set(item.id, {
+                      ...layout,
+                      epoch: fallbackLayoutEpochRef.current,
+                    });
+                    applyFallbackScrollPosition();
+                  }}
                   onRetryMedia={onRetryMedia}
                 />
               ))}

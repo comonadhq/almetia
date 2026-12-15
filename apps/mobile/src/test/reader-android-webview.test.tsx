@@ -4320,4 +4320,283 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       ) / 1_000_000;
     expect(scrollEvents.at(-1)).toBe(expectedBlock25);
   });
+
+  test("[criterion:READ-7] preserves visible detached media position across React Native fallback reflow instead of skipping to the next prose block", () => {
+    setTestPlatformOs("ios");
+    const leadingMediaId = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";
+    const leadingProjection = projectMarkdownToReaderText(
+      `![](almetia-media:${leadingMediaId})\n\nOpening paragraph below leading image.\n\nSecond paragraph.`,
+    );
+    const leadingBlock0 = leadingProjection.blocks[0];
+    const leadingBlock1 = leadingProjection.blocks[1];
+    if (leadingBlock0 === undefined || leadingBlock1 === undefined) {
+      throw new Error("Expected two blocks after leading media");
+    }
+    const leadingMedia = leadingProjection.media.map((slot) => ({
+      id: slot.id,
+      mediaId: slot.mediaId,
+      anchorOffset: slot.anchorOffset,
+      alt: slot.alt,
+      placement: slot.placement,
+      localPath: `file:///cache/${slot.mediaId}.png`,
+      width: 340,
+      height: 560,
+      state: "cached" as const,
+    }));
+
+    const leadingScrollEvents: number[] = [];
+    const leadingView = render(
+      <ReaderSurface
+        documentKey="doc-fallback-leading-media-reflow:snap-1"
+        plainText={leadingProjection.plainText}
+        blocks={leadingProjection.blocks}
+        mediaSlots={leadingProjection.media}
+        media={leadingMedia}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          leadingScrollEvents.push(progress);
+        }}
+      />,
+    );
+
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, 2_000);
+      triggerMockViewLayout(`reader-block-${leadingBlock0.id}`, {
+        y: 600,
+        height: 120,
+      });
+      triggerMockViewLayout(`reader-block-${leadingBlock1.id}`, {
+        y: 740,
+        height: 120,
+      });
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 200,
+        contentHeight: 2_000,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    const callsBeforeLeadingReflow = getRecordedScrollCalls().length;
+    const eventsBeforeLeadingReflow = leadingScrollEvents.length;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 602 });
+      triggerMockScrollViewContentSize(375, 2_002);
+    });
+    const leadingReflowCalls = getRecordedScrollCalls().slice(
+      callsBeforeLeadingReflow,
+    );
+    expect(leadingReflowCalls.length).toBeGreaterThanOrEqual(1);
+    expect(Math.abs((leadingReflowCalls.at(-1)?.y ?? 0) - 200)).toBeLessThan(2);
+    expect(leadingScrollEvents.length).toBe(eventsBeforeLeadingReflow);
+    leadingView.unmount();
+
+    resetMobileTestHarness();
+    setTestPlatformOs("ios");
+    const galleryFigs = Array.from(
+      { length: 6 },
+      (_, idx) =>
+        `![](almetia-media:bbbbbbbb-bbbb-4bbb-8bbb-${String(idx + 1).padStart(12, "0")})`,
+    );
+    const galleryProjection = projectMarkdownToReaderText(
+      ["Intro note.", ...galleryFigs, "Outro note."].join("\n\n"),
+    );
+    const gBlock0 = galleryProjection.blocks[0];
+    const gBlock1 = galleryProjection.blocks[1];
+    const slot3 = galleryProjection.media[3];
+    if (gBlock0 === undefined || gBlock1 === undefined || slot3 === undefined) {
+      throw new Error("Expected gallery blocks and slot 3");
+    }
+    const galleryMedia = galleryProjection.media.map((slot) => ({
+      id: slot.id,
+      mediaId: slot.mediaId,
+      anchorOffset: slot.anchorOffset,
+      alt: slot.alt,
+      placement: slot.placement,
+      localPath: `file:///cache/${slot.mediaId}.png`,
+      width: 340,
+      height: 300,
+      state: "cached" as const,
+    }));
+
+    const galleryEvents: number[] = [];
+    const galleryView = render(
+      <ReaderSurface
+        documentKey="doc-fallback-gallery-media-reflow:snap-1"
+        plainText={galleryProjection.plainText}
+        blocks={galleryProjection.blocks}
+        mediaSlots={galleryProjection.media}
+        media={galleryMedia}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          galleryEvents.push(progress);
+        }}
+      />,
+    );
+
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, 2_800);
+      triggerMockViewLayout(`reader-block-${gBlock0.id}`, {
+        y: 16,
+        height: 40,
+      });
+      galleryProjection.media.forEach((slot, idx) => {
+        triggerMockViewLayout(`reader-media-${slot.id}`, {
+          y: 72 + idx * 320,
+          height: 300,
+        });
+      });
+      triggerMockViewLayout(`reader-block-${gBlock1.id}`, {
+        y: 2_000,
+        height: 40,
+      });
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 72 + 3 * 320 + 150,
+        contentHeight: 2_800,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    const callsBeforeGalleryResize = getRecordedScrollCalls().length;
+    const eventsBeforeGalleryResize = galleryEvents.length;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 768, height: 900 });
+      triggerMockScrollViewContentSize(768, 4_200);
+      triggerMockViewLayout(`reader-block-${gBlock0.id}`, {
+        y: 16,
+        height: 32,
+      });
+      galleryProjection.media.forEach((slot, idx) => {
+        triggerMockViewLayout(`reader-media-${slot.id}`, {
+          y: 64 + idx * 440,
+          height: 420,
+        });
+      });
+      triggerMockViewLayout(`reader-block-${gBlock1.id}`, {
+        y: 2_740,
+        height: 32,
+      });
+    });
+
+    const galleryResizeCalls = getRecordedScrollCalls().slice(
+      callsBeforeGalleryResize,
+    );
+    expect(galleryResizeCalls.length).toBeGreaterThanOrEqual(1);
+    expect(galleryResizeCalls.at(-1)?.y).toBe(64 + 3 * 440 + 210);
+    expect(galleryEvents.length).toBe(eventsBeforeGalleryResize);
+    galleryView.unmount();
+
+    resetMobileTestHarness();
+    setTestPlatformOs("ios");
+    const midGalleryFigs = Array.from(
+      { length: 11 },
+      (_, idx) =>
+        `![](almetia-media:cccccccc-cccc-4ccc-8ccc-${String(idx + 1).padStart(12, "0")})`,
+    );
+    const trailingShortParas = Array.from(
+      { length: 50 },
+      (_, idx) => `Short trailing note ${String(idx + 1)}.`,
+    );
+    const heightGalleryProjection = projectMarkdownToReaderText(
+      [
+        "Top paragraph.",
+        ...midGalleryFigs,
+        "After gallery.",
+        ...trailingShortParas,
+      ].join("\n\n"),
+    );
+    const hgBlock0 = heightGalleryProjection.blocks[0];
+    const hgBlock1 = heightGalleryProjection.blocks[1];
+    if (hgBlock0 === undefined || hgBlock1 === undefined) {
+      throw new Error("Expected gallery surrounding blocks");
+    }
+    const hgMedia = heightGalleryProjection.media.map((slot) => ({
+      id: slot.id,
+      mediaId: slot.mediaId,
+      anchorOffset: slot.anchorOffset,
+      alt: slot.alt,
+      placement: slot.placement,
+      localPath: `file:///cache/${slot.mediaId}.png`,
+      width: 96,
+      height: 128,
+      state: "cached" as const,
+    }));
+    const hgEvents: number[] = [];
+    const hgView = render(
+      <ReaderSurface
+        documentKey="doc-fallback-gallery-height-change:snap-1"
+        plainText={heightGalleryProjection.plainText}
+        blocks={heightGalleryProjection.blocks}
+        mediaSlots={heightGalleryProjection.media}
+        media={hgMedia}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          hgEvents.push(progress);
+        }}
+      />,
+    );
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 667 });
+      triggerMockScrollViewContentSize(375, 4_500);
+      triggerMockViewLayout(`reader-block-${hgBlock0.id}`, {
+        y: 16,
+        height: 32,
+      });
+      triggerMockViewLayout(`reader-block-${hgBlock1.id}`, {
+        y: 2_050,
+        height: 32,
+      });
+      for (let i = 2; i < heightGalleryProjection.blocks.length; i += 1) {
+        const b = heightGalleryProjection.blocks[i];
+        if (b === undefined) continue;
+        triggerMockViewLayout(`reader-block-${b.id}`, {
+          y: 2_094 + (i - 2) * 44,
+          height: 32,
+        });
+      }
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 500,
+        contentHeight: 4_500,
+        viewportHeight: 667,
+        width: 375,
+      });
+    });
+    const callsBeforeHeight = getRecordedScrollCalls().length;
+    const eventsBeforeHeight = hgEvents.length;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+    });
+    const heightCalls = getRecordedScrollCalls().slice(callsBeforeHeight);
+    expect(heightCalls.length).toBeGreaterThanOrEqual(1);
+    expect(heightCalls.at(-1)?.y).toBe(500);
+    expect(hgEvents.length).toBe(eventsBeforeHeight);
+    hgView.unmount();
+  });
 });
