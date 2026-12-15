@@ -4090,41 +4090,43 @@ export async function recoverMediaStorageOnStartup(options: {
   let recoveredPendingPurge = false;
   const sweptPaths: string[] = [];
   if (pendingPurge) {
-    const activeSpaceId = store.getActiveSpaceId();
-    const currentSpacePendingPaths =
-      activeSpaceId === null
-        ? []
-        : store
-            .listPendingMediaDeleteEntries()
-            .filter(
-              (entry) =>
-                entry.space_id === activeSpaceId ||
-                (entry.space_id === null &&
-                  store.listAllLiveMediaPaths().length > 0),
-            )
-            .map((entry) => entry.local_path);
-    const livePaths = new Set([
-      ...store.listAllLiveMediaPaths(),
-      ...currentSpacePendingPaths,
-      ...listActiveMediaWritePaths(),
-    ]);
-    if (livePaths.size === 0) {
-      await options.fileBackend.purgeAllMedia();
-    } else if (options.fileBackend.purgeUnreferencedMedia !== undefined) {
-      sweptPaths.push(
-        ...(await options.fileBackend.purgeUnreferencedMedia(livePaths)),
-      );
-    } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
-      sweptPaths.push(
-        ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
-      );
-    } else {
-      throw new Error(
-        "Cannot safely recover pending media purge while live media paths exist.",
-      );
-    }
-    await options.fileBackend.clearPendingMediaPurge?.();
-    recoveredPendingPurge = true;
+    await store.withMediaWriteLock(async (tx) => {
+      const activeSpaceId = tx.getActiveSpaceId();
+      const allLiveMediaPaths = tx.listAllLiveMediaPaths();
+      const currentSpacePendingPaths =
+        activeSpaceId === null
+          ? []
+          : tx
+              .listPendingMediaDeleteEntries()
+              .filter(
+                (entry) =>
+                  entry.space_id === activeSpaceId ||
+                  (entry.space_id === null && allLiveMediaPaths.length > 0),
+              )
+              .map((entry) => entry.local_path);
+      const livePaths = new Set([
+        ...allLiveMediaPaths,
+        ...currentSpacePendingPaths,
+        ...listActiveMediaWritePaths(),
+      ]);
+      if (livePaths.size === 0) {
+        await options.fileBackend.purgeAllMedia();
+      } else if (options.fileBackend.purgeUnreferencedMedia !== undefined) {
+        sweptPaths.push(
+          ...(await options.fileBackend.purgeUnreferencedMedia(livePaths)),
+        );
+      } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
+        sweptPaths.push(
+          ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
+        );
+      } else {
+        throw new Error(
+          "Cannot safely recover pending media purge while live media paths exist.",
+        );
+      }
+      await options.fileBackend.clearPendingMediaPurge?.();
+      recoveredPendingPurge = true;
+    });
   }
   const deletedPaths = await drainPendingMediaDeletes(
     store,
@@ -4134,14 +4136,15 @@ export async function recoverMediaStorageOnStartup(options: {
     !recoveredPendingPurge &&
     options.fileBackend.sweepLeftoverMedia !== undefined
   ) {
-    const livePaths = new Set([
-      ...store.listAllLiveMediaPaths(),
-      ...store.listPendingMediaDeletes(),
-      ...listActiveMediaWritePaths(),
-    ]);
-    sweptPaths.push(
-      ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
-    );
+    const sweepLeftoverMedia = options.fileBackend.sweepLeftoverMedia;
+    await store.withMediaWriteLock(async (tx) => {
+      const livePaths = new Set([
+        ...tx.listAllLiveMediaPaths(),
+        ...tx.listPendingMediaDeletes(),
+        ...listActiveMediaWritePaths(),
+      ]);
+      sweptPaths.push(...(await sweepLeftoverMedia(livePaths)));
+    });
   }
   return {
     recoveredPendingPurge,
