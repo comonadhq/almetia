@@ -14204,4 +14204,143 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] evicted recovery returns storage_error when queued source vanishes before read or hits a transient first-read error", async () => {
+    const validBytes = new Uint8Array([137, 80, 78, 71, 81, 82, 83, 84]);
+    const validHash = sha256BytesHex(validBytes);
+    const durablePath = `file:///document/${SPACE_A}/${validHash}.png`;
+    const DOC_EV4 = "11111111-1111-4111-8111-111111119706";
+    const MEDIA_EV4 = "22222222-2222-4222-8222-222222229704";
+    const nowIso = "2026-12-15T06:30:00.000Z";
+
+    for (const mode of ["vanish_before_read", "first_read_eio"] as const) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r24-f4-${mode}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store.initSchema();
+        store.setActiveSpaceOwner(SPACE_A, USER_ID);
+        store.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_EV4,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc Ev4",
+              author: null,
+              canonicalUrl: `https://example.com/r24-f4-${mode}`,
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "33333333-3333-4333-8333-333333339706",
+              documentId: DOC_EV4,
+              spaceId: SPACE_A,
+              markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_EV4})`,
+              extractedWith: "defuddle",
+              contentHash: "snap-r24-f4",
+              capturedAt: nowIso,
+              syncSeq: 2,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+        store.upsertDocumentMediaCache(
+          {
+            documentId: DOC_EV4,
+            mediaId: MEDIA_EV4,
+            spaceId: SPACE_A,
+            localPath: durablePath,
+            storageRoot: "document",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T06:30:01.000Z" },
+        );
+        store.markDocumentMediaMissingOnDisk(
+          DOC_EV4,
+          [MEDIA_EV4],
+          "2026-12-15T06:30:02.000Z",
+        );
+
+        const files = new Map<string, Uint8Array>([
+          [durablePath, new Uint8Array(validBytes)],
+        ]);
+        let triggered = false;
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => {
+            const exists = files.has(path);
+            if (
+              mode === "vanish_before_read" &&
+              path === durablePath &&
+              !triggered
+            ) {
+              triggered = true;
+              files.delete(durablePath);
+            }
+            return exists;
+          },
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            if (
+              mode === "first_read_eio" &&
+              path === durablePath &&
+              !triggered
+            ) {
+              triggered = true;
+              throw new Error("EIO: transient read error");
+            }
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {},
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const result = await migratePinnedDocumentMedia({
+          documentId: DOC_EV4,
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          getStore: () => store,
+          fileBackend: backend,
+          nowIso,
+        });
+
+        expect(triggered).toBe(true);
+        expect(result.kind).toBe("storage_error");
+        expect(store.listDocumentMedia(DOC_EV4)[0]?.local_path).toBeNull();
+        if (mode === "first_read_eio") {
+          expect(files.has(durablePath)).toBe(true);
+        }
+      } finally {
+        store.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

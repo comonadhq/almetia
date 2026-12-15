@@ -309,15 +309,18 @@ async function verifyLocalMediaFileStatus(params: {
   readonly localPath: string;
   readonly mimeType: string;
   readonly byteSize: number;
+  readonly skipInitialExistsCheck?: boolean;
 }): Promise<LocalMediaFileVerificationStatus> {
-  let exists: boolean;
-  try {
-    exists = await params.fileBackend.fileExists(params.localPath);
-  } catch {
-    return "read_error";
-  }
-  if (!exists) {
-    return "missing";
+  if (params.skipInitialExistsCheck !== true) {
+    let exists: boolean;
+    try {
+      exists = await params.fileBackend.fileExists(params.localPath);
+    } catch {
+      return "read_error";
+    }
+    if (!exists) {
+      return "missing";
+    }
   }
   if (params.fileBackend.readFileBytes === undefined) {
     return "verified";
@@ -3056,19 +3059,36 @@ export async function migratePinnedDocumentMedia(
       }
       const sourceHandle = acquireActiveMediaWriteHandle(source.localPath);
       try {
-        const verified = await isVerifiedLocalMediaFile({
+        let sourceExists = false;
+        try {
+          sourceExists = await options.fileBackend.fileExists(source.localPath);
+        } catch {
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          attemptedRestore = true;
+          continue;
+        }
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        if (!sourceExists) {
+          continue;
+        }
+        attemptedRestore = true;
+        const sourceStatus = await verifyLocalMediaFileStatus({
           fileBackend: options.fileBackend,
           localPath: source.localPath,
           mimeType: source.mimeType,
           byteSize: source.byteSize,
+          skipInitialExistsCheck: true,
         });
         if (!isStillValid()) {
           return { kind: "cancelled" };
         }
-        if (!verified) {
+        if (sourceStatus !== "verified") {
           continue;
         }
-        attemptedRestore = true;
         let restoredOurSource = false;
         options.getStore().upsertDocumentMediaCache(
           {
