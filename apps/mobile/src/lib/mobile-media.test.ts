@@ -16922,4 +16922,149 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] pin_offline rechecks the current durable media row when a valid alternate path replaces and removes the old file during post-pin verification", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r28-f5-postpin-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const oldBytes = new Uint8Array([137, 80, 78, 71, 1, 3, 5, 7]);
+      const altBytes = new Uint8Array([137, 80, 78, 71, 2, 4, 6, 8]);
+      const oldHash = sha256BytesHex(oldBytes);
+      const altHash = sha256BytesHex(altBytes);
+      const oldDurablePath = `file:///document/${SPACE_A}/${oldHash}.png`;
+      const altDurablePath = `file:///document/${SPACE_A}/${altHash}.png`;
+      const DOC_R28_5 = "11111111-1111-4111-8111-111111119930";
+      const MEDIA_R28_5 = "22222222-2222-4222-8222-222222229930";
+      const nowIso = "2026-12-15T09:30:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_R28_5,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Post-Pin Repair",
+            author: null,
+            canonicalUrl: "https://example.com/r28-f5",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339930",
+            documentId: DOC_R28_5,
+            spaceId: SPACE_A,
+            markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_R28_5})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r28-f5",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_R28_5,
+          mediaId: MEDIA_R28_5,
+          spaceId: SPACE_A,
+          localPath: oldDurablePath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: oldBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T09:30:01.000Z" },
+      );
+
+      const files = new Map<string, Uint8Array>([
+        [oldDurablePath, oldBytes],
+        [altDurablePath, altBytes],
+      ]);
+      let swappedDuringPostPinRead = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          if (
+            path === oldDurablePath &&
+            !swappedDuringPostPinRead &&
+            storeA.isDocumentPinnedOffline(DOC_R28_5)
+          ) {
+            swappedDuringPostPinRead = true;
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_R28_5,
+                mediaId: MEDIA_R28_5,
+                spaceId: SPACE_A,
+                localPath: altDurablePath,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: altBytes.byteLength,
+                width: 10,
+                height: 10,
+              },
+              { nowIso: "2026-12-15T09:30:02.000Z" },
+            );
+            files.delete(oldDurablePath);
+            return null;
+          }
+          return files.get(path) ?? null;
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const res = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_R28_5,
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso: "2026-12-15T09:30:03.000Z",
+      });
+
+      expect(swappedDuringPostPinRead).toBe(true);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.value.offlineReady).toBe(true);
+        expect(res.value.pinnedDocumentIds).toEqual([DOC_R28_5]);
+      }
+      expect(storeA.listDocumentMedia(DOC_R28_5)[0]?.local_path).toBe(
+        altDurablePath,
+      );
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

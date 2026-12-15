@@ -1266,6 +1266,7 @@ export async function applyReading(
             break;
           }
           let allFilesValid = true;
+          let recheckNextPass = false;
           for (const entry of toVerify) {
             const ok = await isVerifiedLocalMediaFile({
               fileBackend: change.fileBackend,
@@ -1274,6 +1275,20 @@ export async function applyReading(
               byteSize: entry.byteSize,
             });
             if (!ok) {
+              const currentRow = store
+                .listDocumentMedia(change.documentId)
+                .find((row) => row.media_id.toLowerCase() === entry.id);
+              if (
+                currentRow !== undefined &&
+                currentRow.evicted_at === null &&
+                currentRow.local_path !== null &&
+                currentRow.storage_root === "document" &&
+                (currentRow.local_path !== entry.localPath ||
+                  currentRow.revision !== entry.revision)
+              ) {
+                recheckNextPass = true;
+                break;
+              }
               allFilesValid = false;
               break;
             }
@@ -1281,6 +1296,9 @@ export async function applyReading(
               localPath: entry.localPath,
               revision: entry.revision,
             });
+          }
+          if (recheckNextPass) {
+            continue;
           }
           if (!allFilesValid) {
             offlineReady = false;
