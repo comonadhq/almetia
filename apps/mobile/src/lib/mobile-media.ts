@@ -626,39 +626,12 @@ export async function ensureDocumentMediaCached(
     }
   }
 
-  const tryRestoreClearedMedia = async (mediaId: string): Promise<boolean> => {
-    const prior = clearedRowsByMediaId.get(mediaId);
-    if (
-      prior === undefined ||
-      prior.local_path === null ||
-      options.fileBackend.readFileBytes === undefined
-    ) {
-      return false;
-    }
-    const { stem } = parseCachedMediaFileName(
-      prior.local_path,
-      prior.mime_type,
-    );
-    if (!SHA256_HEX_RE.test(stem)) {
-      return false;
-    }
-    const verifiedOnDisk = await isVerifiedLocalMediaFile({
-      fileBackend: options.fileBackend,
-      localPath: prior.local_path,
-      mimeType: prior.mime_type,
-      byteSize: prior.byte_size,
-    });
-    if (!verifiedOnDisk) {
+  const tryRestoreVerifiedMedia = async (mediaId: string): Promise<boolean> => {
+    if (options.fileBackend.readFileBytes === undefined) {
       return false;
     }
     if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
       return false;
-    }
-    if (options.getCurrentSessionUserId !== undefined) {
-      const currentUser = await options.getCurrentSessionUserId();
-      if (currentUser !== options.sessionUserId) {
-        return false;
-      }
     }
     const liveStore = options.getStore();
     if (
@@ -667,40 +640,103 @@ export async function ensureDocumentMediaCached(
     ) {
       return false;
     }
-    if (
-      isDocumentPinRequestedOrPinned(liveStore, options.documentId) &&
-      prior.storage_root !== "document"
-    ) {
-      return false;
-    }
-    liveStore.upsertDocumentMediaCache(
-      {
-        documentId: options.documentId,
-        mediaId,
-        spaceId: options.spaceId,
-        localPath: prior.local_path,
-        storageRoot: prior.storage_root,
-        mimeType: prior.mime_type,
-        byteSize: prior.byte_size,
-        width: prior.width,
-        height: prior.height,
-      },
-      { nowIso, pinDocument: true },
+    const pinned = isDocumentPinRequestedOrPinned(
+      liveStore,
+      options.documentId,
     );
-    const restored = liveStore
-      .listDocumentMedia(options.documentId)
-      .find((row) => row.media_id.toLowerCase() === mediaId);
+    const candidates: LocalDocumentMediaRow[] = [];
+    const prior = clearedRowsByMediaId.get(mediaId);
+    if (prior !== undefined) {
+      candidates.push(prior);
+    }
+    const sibling = liveStore.findLiveMediaInSpace(options.spaceId, mediaId);
     if (
-      restored !== undefined &&
-      restored.evicted_at === null &&
-      restored.local_path !== null
+      sibling !== null &&
+      (prior === undefined ||
+        sibling.local_path !== prior.local_path ||
+        sibling.storage_root !== prior.storage_root)
     ) {
-      clearedRowsByMediaId.delete(mediaId);
-      notifyMobileSpaceViewChange();
-      return true;
+      candidates.push(sibling);
+    }
+    for (const candidate of candidates) {
+      if (candidate.local_path === null) continue;
+      if (pinned && candidate.storage_root !== "document") continue;
+      const { stem } = parseCachedMediaFileName(
+        candidate.local_path,
+        candidate.mime_type,
+      );
+      if (!SHA256_HEX_RE.test(stem)) continue;
+      const verifiedOnDisk = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: candidate.local_path,
+        mimeType: candidate.mime_type,
+        byteSize: candidate.byte_size,
+      });
+      if (!verifiedOnDisk) continue;
+      if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+        return false;
+      }
+      if (options.getCurrentSessionUserId !== undefined) {
+        const currentUser = await options.getCurrentSessionUserId();
+        if (currentUser !== options.sessionUserId) {
+          return false;
+        }
+      }
+      const postStore = options.getStore();
+      if (
+        postStore.getActiveSpaceId() !== options.spaceId ||
+        postStore.getVerifiedUserId() !== options.sessionUserId
+      ) {
+        return false;
+      }
+      if (
+        isDocumentPinRequestedOrPinned(postStore, options.documentId) &&
+        candidate.storage_root !== "document"
+      ) {
+        continue;
+      }
+      postStore.upsertDocumentMediaCache(
+        {
+          documentId: options.documentId,
+          mediaId,
+          spaceId: options.spaceId,
+          localPath: candidate.local_path,
+          storageRoot: candidate.storage_root,
+          mimeType: candidate.mime_type,
+          byteSize: candidate.byte_size,
+          width: candidate.width,
+          height: candidate.height,
+        },
+        { nowIso, pinDocument: true },
+      );
+      const restored = postStore
+        .listDocumentMedia(options.documentId)
+        .find((row) => row.media_id.toLowerCase() === mediaId);
+      if (
+        restored !== undefined &&
+        restored.evicted_at === null &&
+        restored.local_path !== null
+      ) {
+        clearedRowsByMediaId.delete(mediaId);
+        notifyMobileSpaceViewChange();
+        return true;
+      }
     }
     return false;
   };
+
+  if (missingIds.length > 0) {
+    const unresolvedMissing: string[] = [];
+    for (const id of missingIds) {
+      if (await tryRestoreVerifiedMedia(id)) {
+        cachedCount += 1;
+      } else {
+        unresolvedMissing.push(id);
+      }
+    }
+    missingIds.length = 0;
+    missingIds.push(...unresolvedMissing);
+  }
 
   if (missingIds.length === 0) {
     const deletedPaths = await drainPendingMediaDeletes(
@@ -719,7 +755,7 @@ export async function ensureDocumentMediaCached(
   if (options.authToken.trim().length === 0) {
     let remainingMissing = 0;
     for (const id of missingIds) {
-      if (await tryRestoreClearedMedia(id)) {
+      if (await tryRestoreVerifiedMedia(id)) {
         cachedCount += 1;
       } else {
         remainingMissing += 1;
@@ -794,24 +830,30 @@ export async function ensureDocumentMediaCached(
             offset,
             offset + MAX_MEDIA_RESOLVE_IDS,
           );
-          const resp = await raceMobileSyncWithAbort(
-            fetchFn(`${base}/v1/media/resolve`, {
-              method: "POST",
-              headers: {
-                authorization: `Bearer ${options.authToken}`,
-                "content-type": "application/json",
-              },
-              body: JSON.stringify({ mediaIds: batch }),
-              signal: merged.signal,
-            }),
-            merged.signal,
-          );
-          if (resp.status === 401 || resp.status === 403) {
-            return { kind: "auth_required" };
-          }
-          if (!resp.ok) {
+          let resp: Response;
+          try {
+            resp = await raceMobileSyncWithAbort(
+              fetchFn(`${base}/v1/media/resolve`, {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${options.authToken}`,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify({ mediaIds: batch }),
+                signal: merged.signal,
+              }),
+              merged.signal,
+            );
+          } catch (batchError) {
+            if (
+              batchError instanceof MobileSyncAbortedError ||
+              merged.signal.aborted ||
+              isMobileSyncInvalidated(startEpoch)
+            ) {
+              throw batchError;
+            }
             for (const id of batch) {
-              if ((await checkValid()) && (await tryRestoreClearedMedia(id))) {
+              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -819,14 +861,43 @@ export async function ensureDocumentMediaCached(
             }
             continue;
           }
-          const raw: unknown = await raceMobileSyncWithAbort(
-            resp.json(),
-            merged.signal,
-          );
+          if (resp.status === 401 || resp.status === 403) {
+            return { kind: "auth_required" };
+          }
+          if (!resp.ok) {
+            for (const id of batch) {
+              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+                cachedCount += 1;
+              } else {
+                failedCount += 1;
+              }
+            }
+            continue;
+          }
+          let raw: unknown;
+          try {
+            raw = await raceMobileSyncWithAbort(resp.json(), merged.signal);
+          } catch (parseError) {
+            if (
+              parseError instanceof MobileSyncAbortedError ||
+              merged.signal.aborted ||
+              isMobileSyncInvalidated(startEpoch)
+            ) {
+              throw parseError;
+            }
+            for (const id of batch) {
+              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+                cachedCount += 1;
+              } else {
+                failedCount += 1;
+              }
+            }
+            continue;
+          }
           const parsed = MediaResolveResultSchema.safeParse(raw);
           if (!parsed.success) {
             for (const id of batch) {
-              if ((await checkValid()) && (await tryRestoreClearedMedia(id))) {
+              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -1040,7 +1111,7 @@ export async function ensureDocumentMediaCached(
                 cachedCount += 1;
               } else if (
                 (await checkValid()) &&
-                (await tryRestoreClearedMedia(item.mediaId.toLowerCase()))
+                (await tryRestoreVerifiedMedia(item.mediaId.toLowerCase()))
               ) {
                 cachedCount += 1;
               } else {
@@ -1049,7 +1120,7 @@ export async function ensureDocumentMediaCached(
             } catch {
               if (
                 (await checkValid()) &&
-                (await tryRestoreClearedMedia(item.mediaId.toLowerCase()))
+                (await tryRestoreVerifiedMedia(item.mediaId.toLowerCase()))
               ) {
                 cachedCount += 1;
               } else {
@@ -1060,7 +1131,7 @@ export async function ensureDocumentMediaCached(
 
           for (const id of batch) {
             if (!resolvedIds.has(id)) {
-              if ((await checkValid()) && (await tryRestoreClearedMedia(id))) {
+              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
                 cachedCount += 1;
               } else {
                 failedCount += 1;

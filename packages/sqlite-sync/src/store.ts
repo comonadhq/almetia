@@ -800,6 +800,10 @@ export interface LocalSpaceStore {
     documentId: string,
   ) => readonly LocalDocumentMediaRow[];
   readonly getCachedMediaPathById: (mediaId: string) => string | null;
+  readonly findLiveMediaInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => LocalDocumentMediaRow | null;
   readonly hasLiveMediaPathReference: (localPath: string) => boolean;
   readonly markDocumentMediaMissingOnDisk: (
     documentId: string,
@@ -3909,6 +3913,27 @@ export function createLocalSpaceStore(
         return null;
       }
       return PendingMediaDeleteRowSchema.parse(first).local_path;
+    },
+    findLiveMediaInSpace(spaceId, mediaId) {
+      const normalized = mediaId.trim().toLowerCase();
+      if (normalized.length === 0) return null;
+      const rows = driver.all(
+        `select document_id, media_id, space_id, local_path, storage_root, mime_type,
+                byte_size, width, height, evicted_at, last_accessed_at, revision
+         from document_media_cache
+         where space_id = ?
+           and lower(media_id) = ?
+           and local_path is not null
+           and evicted_at is null
+         order by case when storage_root = 'document' then 0 else 1 end asc,
+                  last_accessed_at desc
+         limit 1`,
+        [spaceId, normalized],
+      );
+      const first = rows[0];
+      return first === undefined
+        ? null
+        : LocalDocumentMediaRowSchema.parse(first);
     },
     hasLiveMediaPathReference,
     updateDocumentMediaPath,

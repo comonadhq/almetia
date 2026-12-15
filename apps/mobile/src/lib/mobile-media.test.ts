@@ -4018,7 +4018,9 @@ try {
       const hash2 = sha256BytesHex(bytes2);
       const bytes3 = new Uint8Array([9, 11, 13, 15]);
       const hash3 = sha256BytesHex(bytes3);
+      const media3 = "50000000-0000-4000-8000-000000000003";
       const md1 = `Version 1.\n\n![Old](almetia-media:${MEDIA_1})`;
+      const md1New = `Version 1.\n\n![Old](almetia-media:${media3})`;
       const md2 = `Version 2.\n\n![New](almetia-media:${MEDIA_2})`;
       store.applyDelta({
         cursorXid: 1,
@@ -4088,7 +4090,7 @@ try {
           id: "40000000-0000-4000-8000-000000000962",
           spaceId: SPACE_A,
           documentId: DOC_NEW,
-          markdownContent: md1,
+          markdownContent: md1New,
           extractedWith: "defuddle",
           contentHash: "snap-race-v1-b",
           syncSeq: 4,
@@ -4224,9 +4226,9 @@ try {
             .object({ mediaIds: z.array(z.string()) })
             .parse(JSON.parse(String(init?.body ?? "{}")));
           const items = [];
-          if (body.mediaIds.includes(MEDIA_1)) {
+          if (body.mediaIds.includes(media3)) {
             items.push({
-              mediaId: MEDIA_1,
+              mediaId: media3,
               url: "https://media.example.com/3.png",
               mimeType: "image/png",
               byteSize: bytes3.byteLength,
@@ -4743,6 +4745,254 @@ try {
       if (pinResult.ok) {
         expect(pinResult.value.offlineReady).toBe(false);
       }
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] recovers shared durable media across network rejection, broken JSON, and offline retry when sibling Document repaired the file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r9-network-recover-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([21, 22, 23, 24]);
+      const corruptBytes = new Uint8Array([21, 22, 23, 99]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Pinned A R9",
+            author: null,
+            canonicalUrl: "https://example.com/r9-net-a",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          {
+            id: DOC_NEW,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Pinned B R9",
+            author: null,
+            canonicalUrl: "https://example.com/r9-net-b",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000931",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-r9-net-a",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000932",
+          spaceId: SPACE_A,
+          documentId: DOC_NEW,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-r9-net-b",
+          syncSeq: 4,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      storeA.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+      storeA.pinDocumentOffline(DOC_NEW, SPACE_A, NOW_ISO);
+
+      const files = new Map<string, Uint8Array>();
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+      const projection = projectMarkdownToReaderText(md);
+      const repairB = () => {
+        files.set(docPath, new Uint8Array(validBytes));
+        storeB.upsertDocumentMediaCache(
+          {
+            documentId: DOC_NEW,
+            mediaId: MEDIA_1,
+            spaceId: SPACE_A,
+            localPath: docPath,
+            storageRoot: "document",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+          },
+          { nowIso: NOW_ISO },
+        );
+      };
+
+      const seedCorrupt = () => {
+        files.set(docPath, new Uint8Array(corruptBytes));
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_OLD,
+            mediaId: MEDIA_1,
+            spaceId: SPACE_A,
+            localPath: docPath,
+            storageRoot: "document",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+          },
+          { nowIso: NOW_ISO },
+        );
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_NEW,
+            mediaId: MEDIA_1,
+            spaceId: SPACE_A,
+            localPath: docPath,
+            storageRoot: "document",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+          },
+          { nowIso: NOW_ISO },
+        );
+      };
+
+      seedCorrupt();
+      const networkErrResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeA,
+        fileBackend: backend,
+        fetchFn: async () => {
+          repairB();
+          throw new TypeError("Network request failed");
+        },
+        nowIso: NOW_ISO,
+      });
+      expect(networkErrResult.kind).toBe("ok");
+      if (networkErrResult.kind === "ok") {
+        expect(networkErrResult.failedCount).toBe(0);
+        expect(networkErrResult.cachedCount).toBe(1);
+      }
+      expect(storeB.listDocumentMedia(DOC_OLD)[0]?.local_path).toBe(docPath);
+
+      seedCorrupt();
+      const brokenJsonResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeA,
+        fileBackend: backend,
+        fetchFn: async () => {
+          repairB();
+          return new Response("{broken", {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+        nowIso: NOW_ISO,
+      });
+      expect(brokenJsonResult.kind).toBe("ok");
+      if (brokenJsonResult.kind === "ok") {
+        expect(brokenJsonResult.failedCount).toBe(0);
+        expect(brokenJsonResult.cachedCount).toBe(1);
+      }
+      expect(storeB.listDocumentMedia(DOC_OLD)[0]?.local_path).toBe(docPath);
+
+      storeA.markDocumentMediaMissingOnDisk(DOC_OLD, [MEDIA_1], NOW_ISO);
+      const offlineRetryResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      expect(offlineRetryResult.kind).toBe("ok");
+      if (offlineRetryResult.kind === "ok") {
+        expect(offlineRetryResult.failedCount).toBe(0);
+        expect(offlineRetryResult.cachedCount).toBe(1);
+      }
+      expect(
+        buildNativeReaderMediaProps(
+          projection.media,
+          storeA.listDocumentMedia(DOC_OLD),
+        )[0]?.state,
+      ).toBe("cached");
+      expect(
+        buildNativeReaderMediaProps(
+          projection.media,
+          storeB.listDocumentMedia(DOC_NEW),
+        )[0]?.state,
+      ).toBe("cached");
     } finally {
       storeB.close();
       storeA.close();
