@@ -197,6 +197,10 @@ export default function MobileDocumentReaderScreen() {
   const [scrollState, setScrollState] = useState<ReaderScrollState>(
     createInitialReaderScrollState,
   );
+  const [surfaceSession, setSurfaceSession] = useState<{
+    readonly key: string;
+    readonly token: number;
+  }>({ key: "", token: 0 });
   const [boundSelection, setBoundSelection] =
     useState<BoundReaderSelection | null>(null);
   const [selectedColor, setSelectedColor] =
@@ -838,6 +842,7 @@ export default function MobileDocumentReaderScreen() {
       expectedSource?: {
         readonly documentId: string;
         readonly snapshotId: string;
+        readonly surfaceToken?: number;
       },
     ) => {
       if (
@@ -858,7 +863,10 @@ export default function MobileDocumentReaderScreen() {
       if (
         expectedSource !== undefined &&
         (expectedSource.documentId !== activeDocumentIdRef.current ||
-          expectedSource.snapshotId !== activeSnapshotIdRef.current)
+          expectedSource.snapshotId !== activeSnapshotIdRef.current ||
+          (expectedSource.surfaceToken !== undefined &&
+            (expectedSource.surfaceToken === 0 ||
+              expectedSource.surfaceToken !== activeSurfaceTokenRef.current)))
       ) {
         return;
       }
@@ -900,6 +908,7 @@ export default function MobileDocumentReaderScreen() {
   const hasOpenDrawer = showPrefs || showFind || showToc || showHighlights;
 
   const activeScrollRequestIdRef = useRef<number | null>(null);
+  const activeSurfaceTokenRef = useRef<number>(0);
   const activeSurfaceKeyRef = useRef<string>("");
   const activeDocumentIdRef = useRef<string>("");
   const activeSnapshotIdRef = useRef<string>("");
@@ -993,6 +1002,22 @@ export default function MobileDocumentReaderScreen() {
     activeDocumentId.length > 0 && activeSnapshotId.length > 0
       ? `${activeDocumentId}:${activeSnapshotId}`
       : activeDocumentId;
+  const surfaceSessionKey =
+    readerDocumentKey.length > 0 && projection !== null
+      ? readerDocumentKey
+      : "";
+  const nextSurfaceSession =
+    surfaceSession.key === surfaceSessionKey
+      ? surfaceSession
+      : {
+          key: surfaceSessionKey,
+          token: surfaceSession.token + 1,
+        };
+  if (nextSurfaceSession !== surfaceSession) {
+    setSurfaceSession(nextSurfaceSession);
+  }
+  const activeSurfaceToken =
+    surfaceSessionKey.length > 0 ? nextSurfaceSession.token : 0;
   const routeJumpOffset = useMemo(
     () =>
       resolveInitialReaderJumpOffset({
@@ -1044,7 +1069,8 @@ export default function MobileDocumentReaderScreen() {
     routeScrollRequest !== null ? "utf16" : initialProgressUnit;
 
   useLayoutEffect(() => {
-    activeSurfaceKeyRef.current = readerDocumentKey;
+    activeSurfaceTokenRef.current = activeSurfaceToken;
+    activeSurfaceKeyRef.current = surfaceSessionKey;
     activeDocumentIdRef.current = activeDocumentId;
     activeSnapshotIdRef.current = activeSnapshotId;
     activeScrollRequestIdRef.current = activeScrollRequestId;
@@ -1052,15 +1078,29 @@ export default function MobileDocumentReaderScreen() {
     activeDocumentId,
     activeScrollRequestId,
     activeSnapshotId,
-    readerDocumentKey,
+    activeSurfaceToken,
+    surfaceSessionKey,
   ]);
+
+  useLayoutEffect(
+    () => () => {
+      activeSurfaceTokenRef.current = 0;
+      activeSurfaceKeyRef.current = "";
+      activeDocumentIdRef.current = "";
+      activeSnapshotIdRef.current = "";
+      activeScrollRequestIdRef.current = null;
+    },
+    [],
+  );
 
   const handleScrollJumpSettled = useCallback(
     (settled: NativeScrollJumpSettledPayload) => {
       if (
         documentId === null ||
         !view.authorized ||
-        activeSurfaceKeyRef.current !== readerDocumentKey ||
+        activeSurfaceToken === 0 ||
+        activeSurfaceTokenRef.current !== activeSurfaceToken ||
+        activeSurfaceKeyRef.current !== surfaceSessionKey ||
         activeScrollRequestId === null ||
         activeScrollRequestIdRef.current !== settled.requestId ||
         activeScrollRequestId !== settled.requestId ||
@@ -1086,8 +1126,9 @@ export default function MobileDocumentReaderScreen() {
       activeScrollRequestHasProgress,
       activeScrollRequestId,
       activeScrollRequestProgressUnit,
+      activeSurfaceToken,
       documentId,
-      readerDocumentKey,
+      surfaceSessionKey,
       view.authorized,
     ],
   );
@@ -1097,7 +1138,9 @@ export default function MobileDocumentReaderScreen() {
       if (
         documentId === null ||
         !view.authorized ||
-        activeSurfaceKeyRef.current !== readerDocumentKey
+        activeSurfaceToken === 0 ||
+        activeSurfaceTokenRef.current !== activeSurfaceToken ||
+        activeSurfaceKeyRef.current !== surfaceSessionKey
       ) {
         return;
       }
@@ -1111,7 +1154,7 @@ export default function MobileDocumentReaderScreen() {
         progressControllerRef.current?.setScrollable(settled.scrollable);
       }
     },
-    [documentId, readerDocumentKey, view.authorized],
+    [activeSurfaceToken, documentId, surfaceSessionKey, view.authorized],
   );
 
   useEffect(() => {
@@ -1533,7 +1576,13 @@ export default function MobileDocumentReaderScreen() {
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {
-            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
             if (
               activeDocumentId.length > 0 &&
               activeSnapshotId.length > 0 &&
@@ -1550,28 +1599,59 @@ export default function MobileDocumentReaderScreen() {
             }
           }}
           onHighlightAction={(actionSelection) => {
-            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
             handleSaveSelection(actionSelection, selectedColor, "", {
               documentId: activeDocumentId,
               snapshotId: activeSnapshotId,
+              surfaceToken: activeSurfaceToken,
             });
           }}
           onScrollProgress={(nextProgress, meta) => {
-            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
             handleScrollProgress(nextProgress, meta);
           }}
           onScrollJumpSettled={handleScrollJumpSettled}
           onInitialProgressSettled={handleInitialProgressSettled}
           onRetryMedia={(mediaId) => {
-            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
             handleRetryMedia(mediaId);
           }}
           onHighlightTap={(tap) => {
-            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
             handleHighlightTap(tap);
           }}
           onBackgroundTap={() => {
-            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
             handleBackgroundTap();
           }}
         />
