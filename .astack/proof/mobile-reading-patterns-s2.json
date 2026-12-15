@@ -36,6 +36,30 @@
       "obligation": "READ-8"
     },
     {
+      "path": "packages/schemas/src/sync.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.test.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "READ-1"
+    },
+    {
       "path": "apps/app/src/components/reader/reader-anchors.ts",
       "obligation": "READ-1"
     },
@@ -52,6 +76,10 @@
       "obligation": "READ-1"
     },
     {
+      "path": "apps/app/src/components/reader/reader-progress.test.tsx",
+      "obligation": "READ-1"
+    },
+    {
       "path": "apps/app/src/components/reader/reader-progress-rail.tsx",
       "obligation": "READ-1"
     },
@@ -60,12 +88,40 @@
       "obligation": "READ-1"
     },
     {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/schema.ts",
+      "obligation": "READ-7"
+    },
+    {
       "path": "packages/sqlite-sync/src/store.ts",
       "obligation": "READ-7"
     },
     {
       "path": "packages/sqlite-sync/src/store.test.ts",
       "obligation": "READ-7"
+    },
+    {
+      "path": "packages/sqlite-sync/src/sync-client.test.ts",
+      "obligation": "READ-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-sync.ts",
+      "obligation": "READ-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-space-view.ts",
+      "obligation": "READ-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity.ts",
+      "obligation": "READ-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity.test.ts",
+      "obligation": "READ-2"
     },
     {
       "path": "apps/mobile/src/components/reader/geist-theme.ts",
