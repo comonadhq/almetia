@@ -27,8 +27,8 @@ import {
 describe("shared dual reading progress [criterion:READ-1] [control:reading-s2-shared-dual]", () => {
   test("exports dual-progress reducer and helpers from @almetia/schemas with zero DOM dependencies", () => {
     expect(RESUME_DIVERGENCE_PERCENT_POINTS).toBe(5);
-    expect(PASSIVE_PERSIST_DELTA).toBe(0.01);
-    expect(EXPLICIT_PERSIST_EPSILON).toBe(0.0001);
+    expect(PASSIVE_PERSIST_DELTA).toBe(0.000001);
+    expect(EXPLICIT_PERSIST_EPSILON).toBe(0.000001);
     expect(clampReadingProgress(Number.NaN)).toBe(0);
     expect(clampReadingProgress(1.5)).toBe(1);
     expect(clampReadingProgress(-0.25)).toBe(0);
@@ -54,6 +54,23 @@ describe("shared dual reading progress [criterion:READ-1] [control:reading-s2-sh
     expect(rewind.state.savedProgress).toBe(0.1);
     expect(rewind.state.pendingSource).toBe("explicit");
     expect(isMeaningfulPersistDelta(0.1, 0.2, "explicit")).toBe(true);
+  });
+
+  test("persists sub-percent passive advances on book-length Documents so cross-device resume stays within D12", () => {
+    const initial = createInitialDualProgressState(0.499444, true);
+    const advanced = reduceDualProgress(initial, {
+      kind: "user_scroll",
+      progress: 0.499671,
+      direction: "forward",
+    });
+    expect(advanced.state.currentProgress).toBe(0.499671);
+    expect(advanced.state.savedProgress).toBe(0.499671);
+    expect(advanced.state.pendingTarget).toBe(0.499671);
+    expect(advanced.flushMode).toBe("debounced");
+    expect(isMeaningfulPersistDelta(0.499671, 0.499444, "passive")).toBe(true);
+    expect(isMeaningfulPersistDelta(0.499444, 0.499444, "passive")).toBe(false);
+    expect(isMeaningfulPersistDelta(0.499445, 0.499444, "passive")).toBe(true);
+    expect(isMeaningfulPersistDelta(0.499445, 0.499444, "explicit")).toBe(true);
   });
 
   test("[criterion:READ-8] [control:reading-s2-schema-reanchor] extracts ordered TOC headings and rejects ambiguous cross-Snapshot equal-score ties", () => {

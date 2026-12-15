@@ -1003,4 +1003,176 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     });
     expect(writes[0]?.readingProgressUnit).toBe("utf16");
   });
+
+  test("persists sub-percent passive forward scrolls on a book-length Document and restores the latest paragraph across viewports", async () => {
+    const longParagraph =
+      "Long book chapter prose explaining cross-device passage synchronization across viewports and typography settings. ".repeat(
+        10,
+      );
+    const shortReply = "Short note.";
+    const paragraphs = [
+      ...Array.from(
+        { length: 256 },
+        (_, i) => `Section ${String(i + 1)}. ${longParagraph}`,
+      ),
+      ...Array.from(
+        { length: 160 },
+        (_, i) => `Reply ${String(i + 1)}: ${shortReply}`,
+      ),
+      ...Array.from(
+        { length: 256 },
+        (_, i) => `Closing ${String(i + 1)}. ${longParagraph}`,
+      ),
+    ];
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+
+    const contentTop = 0;
+    const viewportHeight = 667;
+    const anchorTopY = 12;
+    let cursorY = 0;
+    const blockMetrics: {
+      readonly id: string;
+      readonly docTop: number;
+      readonly height: number;
+    }[] = [];
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const height = i >= 256 && i < 416 ? 32 : 340;
+      blockMetrics.push({ id: block.id, docTop: cursorY, height });
+      cursorY += height;
+    }
+    const contentHeight = cursorY;
+    const block277 = projection.blocks[277];
+    const block301 = projection.blocks[301];
+    const block277Metric = blockMetrics[277];
+    const block301Metric = blockMetrics[301];
+    if (
+      block277 === undefined ||
+      block301 === undefined ||
+      block277Metric === undefined ||
+      block301Metric === undefined
+    ) {
+      throw new Error("Expected blocks 277 and 301");
+    }
+
+    let currentScrollY = 0;
+    const writes: {
+      readonly readingProgress: number;
+      readonly readingProgressUnit?: string | undefined;
+    }[] = [];
+
+    const applyScrollY = (nextY: number) => {
+      currentScrollY = nextY;
+      setScrollMetrics({
+        scrollY: nextY,
+        scrollHeight: contentHeight,
+        innerHeight: viewportHeight,
+      });
+    };
+    applyScrollY(0);
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({
+            readingProgress: z.number(),
+            readingProgressUnit: z.enum(["scroll", "utf16"]).optional(),
+          })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: parsed.readingProgressUnit ?? "utf16",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-12-15T20:00:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    function BookProgressHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: 0,
+        initialProgressUnit: "utf16",
+        ready: true,
+        contentRef,
+        projection,
+        getAnchorTopY: () => anchorTopY,
+        debounceMs: 30,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="book-prose">
+            {projection.blocks.map((block) => (
+              <p key={block.id} data-reader-block-id={block.id}>
+                {block.text}
+              </p>
+            ))}
+          </div>
+          <output data-testid="book-saved">{sync.savedProgress}</output>
+        </div>
+      );
+    }
+
+    render(<BookProgressHarness />);
+    const proseEl = screen.getByTestId("book-prose");
+    proseEl.getBoundingClientRect = () => ({
+      top: contentTop - currentScrollY,
+      bottom: contentTop + contentHeight - currentScrollY,
+      height: contentHeight,
+      left: 0,
+      right: 375,
+      width: 375,
+      x: 0,
+      y: contentTop - currentScrollY,
+      toJSON: () => ({}),
+    });
+    const blockEls = proseEl.querySelectorAll("[data-reader-block-id]");
+    blockEls.forEach((node, idx) => {
+      const metric = blockMetrics[idx];
+      if (metric === undefined) return;
+      node.getBoundingClientRect = () => ({
+        top: metric.docTop - currentScrollY,
+        bottom: metric.docTop + metric.height - currentScrollY,
+        height: metric.height,
+        left: 0,
+        right: 375,
+        width: 375,
+        x: 0,
+        y: metric.docTop - currentScrollY,
+        toJSON: () => ({}),
+      });
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    applyScrollY(Math.round(block277Metric.docTop - anchorTopY));
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      expect(writes.length).toBe(1);
+    });
+    const firstWrite = writes[0];
+    expect(firstWrite?.readingProgressUnit).toBe("utf16");
+
+    applyScrollY(Math.round(block301Metric.docTop - anchorTopY));
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      expect(writes.length).toBe(2);
+    });
+    const secondWrite = writes[1];
+    expect(secondWrite?.readingProgressUnit).toBe("utf16");
+    expect(secondWrite?.readingProgress).toBeGreaterThan(
+      firstWrite?.readingProgress ?? 0,
+    );
+    expect(
+      (secondWrite?.readingProgress ?? 0) - (firstWrite?.readingProgress ?? 0),
+    ).toBeLessThan(0.01);
+  });
 });
