@@ -368,6 +368,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   );
   const fallbackHandledExactRequestIdRef = useRef<number | null>(null);
   const fallbackHandledProportionalRequestIdRef = useRef<number | null>(null);
+  const fallbackPendingLegacyJumpSettleRef = useRef<{
+    readonly requestId: number;
+    readonly targetY: number;
+  } | null>(null);
   const [fallbackWidth, setFallbackWidth] = useState(320);
   const lineHeight = Math.round(
     preferences.fontSize * preferences.lineHeightMultiple,
@@ -384,6 +388,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackBlockLayoutsRef.current.clear();
     fallbackHandledExactRequestIdRef.current = null;
     fallbackHandledProportionalRequestIdRef.current = null;
+    fallbackPendingLegacyJumpSettleRef.current = null;
   }, [documentKey, plainText]);
 
   const applyFallbackScrollPosition = useCallback(() => {
@@ -393,6 +398,19 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       return;
     }
     if (
+      fallbackPendingLegacyJumpSettleRef.current !== null &&
+      scrollRequest !== null &&
+      scrollRequest.requestId !==
+        fallbackPendingLegacyJumpSettleRef.current.requestId
+    ) {
+      fallbackPendingLegacyJumpSettleRef.current = null;
+    }
+    const isLegacyJumpRequest =
+      scrollRequest !== null &&
+      scrollRequest.progress !== undefined &&
+      scrollRequest.progressUnit === "scroll";
+    if (
+      !isLegacyJumpRequest &&
       !fallbackLegacySavedRebasedRef.current &&
       legacySavedProgress !== undefined &&
       legacySavedProgress > 0
@@ -428,6 +446,36 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       if (
         fallbackHandledExactRequestIdRef.current === scrollRequest.requestId
       ) {
+        const pendingLegacyJump = fallbackPendingLegacyJumpSettleRef.current;
+        if (
+          pendingLegacyJump !== null &&
+          pendingLegacyJump.requestId === scrollRequest.requestId &&
+          !fallbackUserScrollingRef.current &&
+          isFallbackScrollYMeasured({
+            scrollY: pendingLegacyJump.targetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: fallbackBlockLayoutsRef.current,
+            contentHeight,
+            viewportHeight,
+          })
+        ) {
+          fallbackPendingLegacyJumpSettleRef.current = null;
+          const settled = resolveFallbackProgressFromScrollY({
+            scrollY: pendingLegacyJump.targetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: fallbackBlockLayoutsRef.current,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          });
+          onScrollJumpSettled?.({
+            requestId: pendingLegacyJump.requestId,
+            progress: settled.progress,
+            scrollable: settled.scrollable,
+          });
+        }
         return;
       }
       if (scrollRequest.progress !== undefined) {
@@ -486,6 +534,27 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         } else {
           fallbackHandledProportionalRequestIdRef.current =
             scrollRequest.requestId;
+        }
+        if (scrollRequest.progressUnit === "scroll") {
+          fallbackLegacySavedRebasedRef.current = true;
+          fallbackUserScrollingRef.current = false;
+          if (
+            !isFallbackScrollYMeasured({
+              scrollY: targetY,
+              plainTextLength: plainText.length,
+              blocks,
+              blockLayouts: fallbackBlockLayoutsRef.current,
+              contentHeight,
+              viewportHeight,
+            })
+          ) {
+            fallbackPendingLegacyJumpSettleRef.current = {
+              requestId: scrollRequest.requestId,
+              targetY,
+            };
+            return;
+          }
+          fallbackPendingLegacyJumpSettleRef.current = null;
         }
         const settled =
           scrollRequest.progressUnit === "scroll"
@@ -866,6 +935,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackRestoredRef.current = true;
         fallbackInitialProportionalDoneRef.current = false;
         fallbackLegacyRebasePendingRef.current = false;
+        fallbackPendingLegacyJumpSettleRef.current = null;
       }}
       onScroll={(event) => {
         if (!fallbackRestoredRef.current || !fallbackUserScrollingRef.current) {

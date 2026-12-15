@@ -1129,7 +1129,10 @@ export default function MobileDocumentReaderScreen() {
           settled.progress,
           settled.scrollable,
         );
-      } else if (!activeScrollRequestHasProgress) {
+      } else if (
+        !activeScrollRequestHasProgress ||
+        activeScrollRequestProgressUnit === "scroll"
+      ) {
         progressControllerRef.current?.handleProgrammaticJump(settled.progress);
       }
     },
