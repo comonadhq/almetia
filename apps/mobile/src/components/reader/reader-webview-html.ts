@@ -1701,17 +1701,34 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     return out;
   }
 
-  function verifyPngDataUriIntegrity(targetImg) {
-    if (typeof DecompressionStream !== "function" || typeof Response !== "function" || typeof Blob !== "function") {
-      return;
+  var MAX_PNG_VERIFY_INFLATED_BYTES = 16 * 1024 * 1024;
+  var pngVerifyQueue = [];
+  var pngVerifyActive = false;
+
+  function cancelStreamReaderSafely(reader) {
+    try {
+      var canceled = reader.cancel();
+      if (canceled && typeof canceled.catch === "function") {
+        return canceled.catch(function() {});
+      }
+    } catch (_cancelErr) {
+    }
+    return Promise.resolve();
+  }
+
+  function runPngVerifyJob(targetImg) {
+    if (!targetImg || !targetImg.isConnected) {
+      return Promise.resolve();
     }
     var src = targetImg.getAttribute("src") || "";
     var prefix = "data:image/png;base64,";
-    if (src.indexOf(prefix) !== 0) return;
+    if (src.indexOf(prefix) !== 0) {
+      return Promise.resolve();
+    }
     var bytes = decodeBase64Bytes(src.slice(prefix.length));
     if (!bytes || bytes.length < 57) {
       renderBrokenMediaFallback(targetImg);
-      return;
+      return Promise.resolve();
     }
     var offset = 8;
     var width = 0;
@@ -1727,7 +1744,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       var len = ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
       if (offset + 12 + len > bytes.length) {
         renderBrokenMediaFallback(targetImg);
-        return;
+        return Promise.resolve();
       }
       var tag = String.fromCharCode(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]);
       var dataStart = offset + 8;
@@ -1747,14 +1764,23 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       }
       offset = dataStart + len + 4;
     }
-    if (!sawIhdr || !sawIend || totalIdat < 6 || width === 0 || height === 0) {
+    var validBitDepth = bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8 || bitDepth === 16;
+    if (!sawIhdr || !sawIend || totalIdat < 6 || width === 0 || height === 0 || !validBitDepth || (interlace !== 0 && interlace !== 1)) {
       renderBrokenMediaFallback(targetImg);
-      return;
+      return Promise.resolve();
     }
     var channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
     if (channels === 0) {
       renderBrokenMediaFallback(targetImg);
-      return;
+      return Promise.resolve();
+    }
+    var expectedScanlineBytes = height * (1 + Math.ceil((width * channels * bitDepth) / 8));
+    if (!Number.isFinite(expectedScanlineBytes) || expectedScanlineBytes <= 0) {
+      renderBrokenMediaFallback(targetImg);
+      return Promise.resolve();
+    }
+    if (expectedScanlineBytes > MAX_PNG_VERIFY_INFLATED_BYTES) {
+      return Promise.resolve();
     }
     var merged = new Uint8Array(totalIdat);
     var cursor = 0;
@@ -1762,25 +1788,79 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       merged.set(idatChunks[j], cursor);
       cursor += idatChunks[j].length;
     }
-    var expectedScanlineBytes = height * (1 + Math.ceil((width * channels * bitDepth) / 8));
+    var reader;
     try {
       var stream = new Blob([merged]).stream().pipeThrough(new DecompressionStream("deflate"));
-      new Response(stream).arrayBuffer().then(function(buf) {
-        if (!targetImg.isConnected) return;
-        var validLength = interlace === 0 ? buf.byteLength === expectedScanlineBytes : buf.byteLength > 0;
-        if (!validLength) {
-          renderBrokenMediaFallback(targetImg);
-        }
-      }).catch(function() {
-        if (targetImg.isConnected) {
-          renderBrokenMediaFallback(targetImg);
-        }
-      });
+      if (!stream || typeof stream.getReader !== "function") {
+        return Promise.resolve();
+      }
+      reader = stream.getReader();
     } catch (_err) {
       if (targetImg.isConnected) {
         renderBrokenMediaFallback(targetImg);
       }
+      return Promise.resolve();
     }
+    var totalBytes = 0;
+    var maxAllowedBytes = interlace === 0 ? expectedScanlineBytes : MAX_PNG_VERIFY_INFLATED_BYTES;
+
+    function pump() {
+      if (!targetImg.isConnected) {
+        return cancelStreamReaderSafely(reader);
+      }
+      return reader.read().then(function(step) {
+        if (step.done) {
+          if (!targetImg.isConnected) return;
+          var validLength = interlace === 0 ? totalBytes === expectedScanlineBytes : totalBytes > 0;
+          if (!validLength) {
+            renderBrokenMediaFallback(targetImg);
+          }
+          return;
+        }
+        if (step.value && typeof step.value.byteLength === "number") {
+          totalBytes += step.value.byteLength;
+        }
+        if (totalBytes > maxAllowedBytes) {
+          if (targetImg.isConnected) {
+            renderBrokenMediaFallback(targetImg);
+          }
+          return cancelStreamReaderSafely(reader);
+        }
+        return pump();
+      });
+    }
+
+    return pump().catch(function() {
+      if (targetImg.isConnected) {
+        renderBrokenMediaFallback(targetImg);
+      }
+      return cancelStreamReaderSafely(reader);
+    });
+  }
+
+  function drainPngVerifyQueue() {
+    if (pngVerifyActive) return;
+    while (pngVerifyQueue.length > 0) {
+      var nextImg = pngVerifyQueue.shift();
+      if (!nextImg || !nextImg.isConnected) continue;
+      pngVerifyActive = true;
+      var finish = function() {
+        pngVerifyActive = false;
+        drainPngVerifyQueue();
+      };
+      runPngVerifyJob(nextImg).then(finish, finish);
+      return;
+    }
+  }
+
+  function verifyPngDataUriIntegrity(targetImg) {
+    if (typeof DecompressionStream !== "function" || typeof Blob !== "function") {
+      return;
+    }
+    var src = targetImg.getAttribute("src") || "";
+    if (src.indexOf("data:image/png;base64,") !== 0) return;
+    pngVerifyQueue.push(targetImg);
+    drainPngVerifyQueue();
   }
 
   function watchMediaImages(rootEl) {

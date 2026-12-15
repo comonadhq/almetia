@@ -2745,4 +2745,206 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       },
     ]);
   });
+
+  test("[criterion:READ-4] streams PNG integrity verification with concurrency 1, caps inflated size, and rejects decompression bombs without Response.arrayBuffer", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const makePngChunk = (type: string, data: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(12 + data.length);
+      const view = new DataView(out.buffer);
+      view.setUint32(0, data.length, false);
+      for (let i = 0; i < 4; i += 1) {
+        out[4 + i] = type.charCodeAt(i);
+      }
+      out.set(data, 8);
+      return out;
+    };
+    const buildSyntheticPng = (
+      width: number,
+      height: number,
+      idatPayload: Uint8Array,
+    ): string => {
+      const sig = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      ]);
+      const ihdr = new Uint8Array(13);
+      const ihdrView = new DataView(ihdr.buffer);
+      ihdrView.setUint32(0, width, false);
+      ihdrView.setUint32(4, height, false);
+      ihdr[8] = 8;
+      ihdr[9] = 6;
+      ihdr[10] = 0;
+      ihdr[11] = 0;
+      ihdr[12] = 0;
+      const chunks = [
+        sig,
+        makePngChunk("IHDR", ihdr),
+        makePngChunk("IDAT", idatPayload),
+        makePngChunk("IEND", new Uint8Array(0)),
+      ];
+      const total = chunks.reduce((sum, c) => sum + c.length, 0);
+      const bytes = new Uint8Array(total);
+      let pos = 0;
+      for (const c of chunks) {
+        bytes.set(c, pos);
+        pos += c.length;
+      }
+      return `data:image/png;base64,${Buffer.from(bytes).toString("base64")}`;
+    };
+
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+    const hugePngUri = buildSyntheticPng(
+      6000,
+      4000,
+      new Uint8Array(deflateSync(new Uint8Array(16))),
+    );
+    const bombPngUri = buildSyntheticPng(
+      1,
+      1,
+      new Uint8Array(deflateSync(new Uint8Array(64 * 1024))),
+    );
+
+    const mediaIdA = "11111111-1111-4111-8111-111111111111";
+    const mediaIdB = "22222222-2222-4222-8222-222222222222";
+    const mediaIdHuge = "33333333-3333-4333-8333-333333333333";
+    const mediaIdBomb = "44444444-4444-4444-8444-444444444444";
+
+    const projection = projectMarkdownToReaderText(
+      [
+        `![A](almetia-media:${mediaIdA})`,
+        `![B](almetia-media:${mediaIdB})`,
+        `![Huge](almetia-media:${mediaIdHuge})`,
+        `![Bomb](almetia-media:${mediaIdBomb})`,
+      ].join("\n\n"),
+    );
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-png-stream-bound",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: projection.media.map((slot) => ({
+        id: slot.id,
+        mediaId: slot.mediaId,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: `file:///cache/${slot.mediaId}.png`,
+        width: slot.mediaId === mediaIdHuge ? 6000 : 1,
+        height: slot.mediaId === mediaIdHuge ? 4000 : 1,
+        state: "cached" as const,
+      })),
+      mediaDataUris: new Map([
+        [mediaIdA, validUri],
+        [mediaIdB, validUri],
+        [mediaIdHuge, hugePngUri],
+        [mediaIdBomb, bombPngUri],
+      ]),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    let activeStreams = 0;
+    let maxActiveStreams = 0;
+    let totalStreamsCreated = 0;
+    let responseCalls = 0;
+    let canceledStreams = 0;
+
+    class InstrumentedDecompressionStream {
+      readonly readable: ReadableStream<Uint8Array>;
+      readonly writable: WritableStream<BufferSource>;
+      constructor(format: "deflate") {
+        const inner = new globalThis.DecompressionStream(format);
+        totalStreamsCreated += 1;
+        activeStreams += 1;
+        maxActiveStreams = Math.max(maxActiveStreams, activeStreams);
+        let settled = false;
+        const release = () => {
+          if (!settled) {
+            settled = true;
+            activeStreams -= 1;
+          }
+        };
+        const innerReader = inner.readable.getReader();
+        this.writable = inner.writable;
+        this.readable = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const step = await innerReader.read();
+              if (step.done) {
+                release();
+                controller.close();
+                return;
+              }
+              controller.enqueue(step.value);
+            } catch (err) {
+              release();
+              controller.error(err);
+            }
+          },
+          async cancel(reason) {
+            canceledStreams += 1;
+            release();
+            await innerReader.cancel(reason);
+          },
+        });
+      }
+    }
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      beforeParse(window) {
+        Object.defineProperty(window, "ReactNativeWebView", {
+          value: { postMessage: () => {} },
+          configurable: true,
+        });
+        Object.defineProperty(window, "DecompressionStream", {
+          value: InstrumentedDecompressionStream,
+          configurable: true,
+        });
+        Object.defineProperty(window, "Response", {
+          value: class ForbiddenResponse {
+            constructor() {
+              responseCalls += 1;
+              throw new Error("Response.arrayBuffer must not be used");
+            }
+          },
+          configurable: true,
+        });
+        Object.defineProperty(window, "Blob", {
+          value: globalThis.Blob,
+          configurable: true,
+        });
+      },
+    });
+
+    await waitFor(() => {
+      expect(
+        dom.window.document.querySelector(
+          `[data-retry-media-id="${mediaIdBomb}"]`,
+        ),
+      ).not.toBeNull();
+      expect(activeStreams).toBe(0);
+    });
+
+    expect(responseCalls).toBe(0);
+    expect(maxActiveStreams).toBe(1);
+    expect(totalStreamsCreated).toBe(3);
+    expect(canceledStreams).toBeGreaterThanOrEqual(1);
+    expect(
+      dom.window.document.querySelector(`[data-media-id="${mediaIdA}"] img`),
+    ).not.toBeNull();
+    expect(
+      dom.window.document.querySelector(`[data-media-id="${mediaIdB}"] img`),
+    ).not.toBeNull();
+    expect(
+      dom.window.document.querySelector(`[data-media-id="${mediaIdHuge}"] img`),
+    ).not.toBeNull();
+    dom.window.close();
+  });
 });
