@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
@@ -29,6 +30,7 @@ import {
   type SecureStoreBackend,
 } from "./auth/sign-out";
 import {
+  acquireActiveMediaWritePath,
   buildNativeReaderMediaProps,
   computeAspectPlaceholderHeight,
   drainPendingMediaDeletes,
@@ -15559,6 +15561,360 @@ try {
         storeA.close();
         rmSync(tmpDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("[criterion:CACHE-4] [criterion:CACHE-5] startup recovery preserves a live migration copy even when its lease has a null PID and aged timestamp", async () => {
+    for (const mode of ["normal_sweep", "pending_purge"] as const) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r26-f2-${mode}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const rawDb = new Database(dbPath);
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        const validBytes = new Uint8Array([137, 80, 78, 71, 61, 63, 65, 67]);
+        const validHash = sha256BytesHex(validBytes);
+        const cacheDir = join(tmpDir, "cache", SPACE_A);
+        const docDir = join(tmpDir, "document", SPACE_A);
+        mkdirSync(cacheDir, { recursive: true });
+        mkdirSync(docDir, { recursive: true });
+        const cachePath = join(cacheDir, `${validHash}.png`);
+        const durablePath = join(docDir, `${validHash}.png`);
+        writeFileSync(cachePath, validBytes);
+
+        const DOC_AGING = "11111111-1111-4111-8111-111111119901";
+        const MEDIA_AGING = "22222222-2222-4222-8222-222222229901";
+        const nowIso = "2026-12-15T08:00:00.000Z";
+
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_AGING,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc Aging Lease",
+              author: null,
+              canonicalUrl: "https://example.com/r26-f2",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "33333333-3333-4333-8333-333333339901",
+              documentId: DOC_AGING,
+              spaceId: SPACE_A,
+              markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_AGING})`,
+              extractedWith: "defuddle",
+              contentHash: "snap-r26-f2",
+              capturedAt: nowIso,
+              syncSeq: 2,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_AGING,
+            mediaId: MEDIA_AGING,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T08:00:01.000Z" },
+        );
+
+        let signalCopyPaused = (): void => {};
+        const copyPaused = new Promise<void>((resolve) => {
+          signalCopyPaused = resolve;
+        });
+        let resumeCopy = (): void => {};
+        const copyGate = new Promise<void>((resolve) => {
+          resumeCopy = resolve;
+        });
+
+        const backendA: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            join(
+              tmpDir,
+              root === "document" ? "document" : "cache",
+              spaceId,
+              `${contentHash}.${extension}`,
+            ),
+          ensureSpaceMediaDir: async (spaceId, root = "cache") => {
+            mkdirSync(
+              join(tmpDir, root === "document" ? "document" : "cache", spaceId),
+              { recursive: true },
+            );
+          },
+          fileExists: async (path) => existsSync(path),
+          getFileSize: async (path) =>
+            existsSync(path) ? statSync(path).size : null,
+          readFileBytes: async (path) =>
+            existsSync(path) ? new Uint8Array(readFileSync(path)) : null,
+          downloadToPath: async () => {},
+          atomicCopyStaging: true,
+          copyFileVerified: async (src, dest) => {
+            const bytes = new Uint8Array(readFileSync(src));
+            mkdirSync(dirname(dest), { recursive: true });
+            writeFileSync(dest, bytes);
+            signalCopyPaused();
+            await copyGate;
+            return { byteSize: bytes.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            if (existsSync(path)) unlinkSync(path);
+          },
+          purgeAllMedia: async () => {},
+        };
+
+        const migrationA = migratePinnedDocumentMedia({
+          documentId: DOC_AGING,
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          getStore: () => storeA,
+          fileBackend: backendA,
+          nowIso,
+        });
+
+        await copyPaused;
+
+        const agedIso = new Date(Date.now() - 301_000).toISOString();
+        rawDb
+          .query(
+            "update media_write_leases set owner_pid = null, acquired_at = ? where local_path = ?",
+          )
+          .run(agedIso, durablePath);
+
+        const sqliteSyncModulePath = join(
+          import.meta.dir,
+          "..",
+          "..",
+          "..",
+          "..",
+          "packages",
+          "sqlite-sync",
+          "src",
+          "index.ts",
+        );
+        const mobileMediaModulePath = join(import.meta.dir, "mobile-media.ts");
+        const childScript = join(tmpDir, "startup-recover-r26-f2.ts");
+        writeFileSync(
+          childScript,
+          `import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { createLocalSpaceStore, openAutoSqlite } from ${JSON.stringify(sqliteSyncModulePath)};
+import { recoverMediaStorageOnStartup } from ${JSON.stringify(mobileMediaModulePath)};
+
+const tmpDir = ${JSON.stringify(tmpDir)};
+const dbPath = ${JSON.stringify(dbPath)};
+const pendingPurge = ${JSON.stringify(mode === "pending_purge")};
+const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+
+function listFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+try {
+  let marker = pendingPurge;
+  const sweep = async (livePaths: ReadonlySet<string>): Promise<readonly string[]> => {
+    const swept: string[] = [];
+    for (const root of ["cache", "document"]) {
+      for (const file of listFiles(join(tmpDir, root))) {
+        if (!livePaths.has(file)) {
+          unlinkSync(file);
+          swept.push(file);
+        }
+      }
+    }
+    return swept;
+  };
+  await recoverMediaStorageOnStartup({
+    getStore: () => store,
+    fileBackend: {
+      mediaFilePath: (spaceId: string, contentHash: string, extension: string, root = "cache") =>
+        join(tmpDir, root === "document" ? "document" : "cache", spaceId, \`\${contentHash}.\${extension}\`),
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path: string) => existsSync(path),
+      getFileSize: async (path: string) => (existsSync(path) ? statSync(path).size : null),
+      readFileBytes: async (path: string) => (existsSync(path) ? new Uint8Array(readFileSync(path)) : null),
+      downloadToPath: async () => {},
+      deleteFileIfExists: async (path: string) => {
+        if (existsSync(path)) unlinkSync(path);
+      },
+      purgeAllMedia: async () => {},
+      hasPendingMediaPurge: async () => marker,
+      clearPendingMediaPurge: async () => {
+        marker = false;
+      },
+      purgeUnreferencedMedia: sweep,
+      sweepLeftoverMedia: sweep,
+    },
+  });
+} finally {
+  store.close();
+}
+`,
+        );
+
+        const childProc = Bun.spawnSync(["bun", childScript], {
+          cwd: join(import.meta.dir, "..", ".."),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        if (childProc.exitCode !== 0) {
+          throw new Error(
+            `Startup recovery process failed: ${new TextDecoder().decode(childProc.stderr)}`,
+          );
+        }
+
+        expect(existsSync(durablePath)).toBe(true);
+        resumeCopy();
+        const resultA = await migrationA;
+        expect(resultA.kind).toBe("ok");
+        expect(existsSync(durablePath)).toBe(true);
+        expect(new Uint8Array(readFileSync(durablePath))).toEqual(validBytes);
+      } finally {
+        rawDb.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("[criterion:CACHE-4] startup recovery in another process sweeps an orphaned staging file whose lease release hit SQLITE_BUSY", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r26-f6-busy-release-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const lockerDb = new Database(dbPath);
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const docDir = join(tmpDir, "document", SPACE_A);
+      mkdirSync(docDir, { recursive: true });
+      const stagingPath = join(docDir, "staging-orphan.png.tmp-1");
+      writeFileSync(stagingPath, new Uint8Array([7, 8, 9]));
+
+      const releaseStaging = acquireActiveMediaWritePath(stagingPath, storeA);
+      lockerDb.exec("BEGIN IMMEDIATE");
+      try {
+        releaseStaging();
+      } finally {
+        lockerDb.exec("COMMIT");
+      }
+
+      const sqliteSyncModulePath = join(
+        import.meta.dir,
+        "..",
+        "..",
+        "..",
+        "..",
+        "packages",
+        "sqlite-sync",
+        "src",
+        "index.ts",
+      );
+      const mobileMediaModulePath = join(import.meta.dir, "mobile-media.ts");
+      const childScript = join(tmpDir, "startup-recover-r26-f6.ts");
+      writeFileSync(
+        childScript,
+        `import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { createLocalSpaceStore, openAutoSqlite } from ${JSON.stringify(sqliteSyncModulePath)};
+import { recoverMediaStorageOnStartup } from ${JSON.stringify(mobileMediaModulePath)};
+
+const tmpDir = ${JSON.stringify(tmpDir)};
+const dbPath = ${JSON.stringify(dbPath)};
+const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+
+function listFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+try {
+  await recoverMediaStorageOnStartup({
+    getStore: () => store,
+    fileBackend: {
+      mediaFilePath: (spaceId: string, contentHash: string, extension: string, root = "cache") =>
+        join(tmpDir, root === "document" ? "document" : "cache", spaceId, \`\${contentHash}.\${extension}\`),
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path: string) => existsSync(path),
+      getFileSize: async (path: string) => (existsSync(path) ? statSync(path).size : null),
+      readFileBytes: async (path: string) => (existsSync(path) ? new Uint8Array(readFileSync(path)) : null),
+      downloadToPath: async () => {},
+      deleteFileIfExists: async (path: string) => {
+        if (existsSync(path)) unlinkSync(path);
+      },
+      purgeAllMedia: async () => {},
+      sweepLeftoverMedia: async (livePaths: ReadonlySet<string>) => {
+        const swept: string[] = [];
+        for (const root of ["cache", "document"]) {
+          for (const file of listFiles(join(tmpDir, root))) {
+            if (!livePaths.has(file)) {
+              unlinkSync(file);
+              swept.push(file);
+            }
+          }
+        }
+        return swept;
+      },
+    },
+  });
+} finally {
+  store.close();
+}
+`,
+      );
+
+      const childProc = Bun.spawnSync(["bun", childScript], {
+        cwd: join(import.meta.dir, "..", ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (childProc.exitCode !== 0) {
+        throw new Error(
+          `Startup recovery process failed: ${new TextDecoder().decode(childProc.stderr)}`,
+        );
+      }
+
+      expect(existsSync(stagingPath)).toBe(false);
+    } finally {
+      lockerDb.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -6257,19 +6257,19 @@ describe("Keep offline", () => {
       };
 
       expect(
-        storeB.hasActiveMediaWriteLease(
+        await storeB.hasActiveMediaWriteLease(
           "/document/live-foreign.png",
           checkOpts,
         ),
       ).toBe(true);
       expect(
-        storeB.hasActiveMediaWriteLease("/document/live-foreign.png", {
+        await storeB.hasActiveMediaWriteLease("/document/live-foreign.png", {
           ...checkOpts,
           excludeLeaseIds: new Set(["live-foreign"]),
         }),
       ).toBe(false);
       expect(
-        storeB.hasActiveMediaWriteLease(
+        await storeB.hasActiveMediaWriteLease(
           "/document/dead-foreign.png",
           checkOpts,
         ),
@@ -6280,7 +6280,7 @@ describe("Keep offline", () => {
       );
       expect(livePathsUnderLock).toEqual(["/document/live-foreign.png"]);
       expect(
-        storeB.listActiveMediaWriteLeasePaths({
+        await storeB.listActiveMediaWriteLeasePaths({
           isPidAlive: () => true,
           nowIso: "2026-12-15T07:01:00.000Z",
         }),
@@ -6288,11 +6288,29 @@ describe("Keep offline", () => {
 
       storeA.releaseMediaWriteLease("live-foreign");
       expect(
-        storeB.hasActiveMediaWriteLease(
+        await storeB.hasActiveMediaWriteLease(
           "/document/live-foreign.png",
           checkOpts,
         ),
       ).toBe(false);
+
+      storeA.acquireMediaWriteLease({
+        leaseId: "renewed-null-pid",
+        localPath: "/document/renewed.png",
+        ownerPid: null,
+        ownerInstanceId: "rn-instance",
+        nowIso: "2026-12-15T07:00:00.000Z",
+      });
+      storeA.touchMediaWriteLease(
+        "renewed-null-pid",
+        "2026-12-15T07:19:00.000Z",
+      );
+      expect(
+        await storeB.hasActiveMediaWriteLease(
+          "/document/renewed.png",
+          checkOpts,
+        ),
+      ).toBe(true);
 
       storeA.acquireMediaWriteLease({
         leaseId: "to-wipe",
@@ -6301,7 +6319,9 @@ describe("Keep offline", () => {
         ownerInstanceId: "other-instance",
       });
       storeA.wipe();
-      expect(storeB.listActiveMediaWriteLeasePaths(checkOpts)).toEqual([]);
+      expect(await storeB.listActiveMediaWriteLeasePaths(checkOpts)).toEqual(
+        [],
+      );
     } finally {
       storeB.close();
       storeA.close();

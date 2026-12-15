@@ -104,6 +104,7 @@ export const localMediaWriteLeases = sqliteTable("media_write_leases", {
   ownerPid: integer("owner_pid"),
   ownerInstanceId: text("owner_instance_id").notNull().default(""),
   acquiredAt: text("acquired_at").notNull(),
+  livenessSocket: text("liveness_socket"),
 });
 
 export const LocalPendingMediaDeleteRowSchema = z.object({
@@ -667,7 +668,8 @@ create table if not exists media_write_leases (
   local_path text not null,
   owner_pid integer,
   owner_instance_id text not null default '',
-  acquired_at text not null
+  acquired_at text not null,
+  liveness_socket text
 );
 
 create index if not exists idx_media_write_leases_path

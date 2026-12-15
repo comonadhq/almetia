@@ -1,5 +1,12 @@
 export type SqliteParam = string | number | null;
 
+export interface SqliteLeaseLiveness {
+  readonly acquire: (leaseId: string) => string | null;
+  readonly release: (socketPath: string) => void;
+  readonly isAlive: (socketPath: string) => Promise<boolean>;
+  readonly cleanupDeadSocket: (socketPath: string) => void;
+}
+
 export interface SqliteDriver {
   readonly exec: (sqlText: string) => void;
   readonly run: (sqlText: string, params?: readonly SqliteParam[]) => void;
@@ -9,6 +16,7 @@ export interface SqliteDriver {
   ) => readonly Record<string, unknown>[];
   readonly transaction: <T>(fn: () => T) => T;
   readonly close: () => void;
+  readonly leaseLiveness?: SqliteLeaseLiveness | undefined;
 }
 
 export interface ExpoSqliteLike {
