@@ -3298,6 +3298,73 @@ export interface RecoverMediaStorageResult {
   readonly sweptPaths: readonly string[];
 }
 
+async function collectProtectedPendingMediaPaths(
+  store: LocalSpaceStore,
+  fileBackend: MobileMediaFileBackend,
+): Promise<readonly string[]> {
+  const protectedPaths: string[] = [];
+  for (const entry of store.listPendingMediaDeleteEntries()) {
+    if (
+      entry.space_id === null ||
+      entry.media_id === null ||
+      entry.mime_type === null ||
+      entry.byte_size === null ||
+      entry.byte_size <= 0
+    ) {
+      continue;
+    }
+    const snapshotRows = store.listMediaRowsWithLiveSnapshotInSpace(
+      entry.space_id,
+      entry.media_id,
+    );
+    const liveCopies = store.listLiveMediaInSpace(
+      entry.space_id,
+      entry.media_id,
+    );
+    const rowsByDoc = new Map<string, LocalDocumentMediaRow>();
+    for (const row of snapshotRows) {
+      rowsByDoc.set(row.document_id, row);
+    }
+    for (const row of liveCopies) {
+      rowsByDoc.set(row.document_id, row);
+    }
+    let needsRecovery = false;
+    let hasVerifiedLiveCopy = false;
+    for (const row of rowsByDoc.values()) {
+      if (row.evicted_at !== null || row.local_path === null) {
+        needsRecovery = true;
+        continue;
+      }
+      if (row.local_path === entry.local_path) {
+        continue;
+      }
+      const liveVerified = await isVerifiedLocalMediaFile({
+        fileBackend,
+        localPath: row.local_path,
+        mimeType: row.mime_type,
+        byteSize: row.byte_size,
+      });
+      if (liveVerified) {
+        hasVerifiedLiveCopy = true;
+      } else {
+        needsRecovery = true;
+      }
+    }
+    if (needsRecovery && !hasVerifiedLiveCopy) {
+      const pendingVerified = await isVerifiedLocalMediaFile({
+        fileBackend,
+        localPath: entry.local_path,
+        mimeType: entry.mime_type,
+        byteSize: entry.byte_size,
+      });
+      if (pendingVerified) {
+        protectedPaths.push(entry.local_path);
+      }
+    }
+  }
+  return protectedPaths;
+}
+
 export async function recoverMediaStorageOnStartup(options: {
   readonly getStore: () => LocalSpaceStore;
   readonly fileBackend: MobileMediaFileBackend;
@@ -3310,8 +3377,13 @@ export async function recoverMediaStorageOnStartup(options: {
   let recoveredPendingPurge = false;
   const sweptPaths: string[] = [];
   if (pendingPurge) {
+    const protectedPendingPaths = await collectProtectedPendingMediaPaths(
+      store,
+      options.fileBackend,
+    );
     const livePaths = new Set([
       ...store.listAllLiveMediaPaths(),
+      ...protectedPendingPaths,
       ...listActiveMediaWritePaths(),
     ]);
     if (livePaths.size === 0) {
