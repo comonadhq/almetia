@@ -8381,4 +8381,142 @@ try {
       store.close();
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] failed post-switch migration restores the valid cache source and never deletes it from pending_media_deletes", async () => {
+    for (const mode of ["vanish", "corrupt"] as const) {
+      const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+      try {
+        store.initSchema();
+        store.setActiveSpaceOwner(SPACE_A, USER_ID);
+        store.applyDelta({
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_OLD,
+              spaceId: SPACE_A,
+              title: "Pinned Article",
+              author: null,
+              canonicalUrl: `https://example.com/r13-f1-${mode}`,
+              kind: "article",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "80000000-0000-4000-8000-000000000303",
+              spaceId: SPACE_A,
+              documentId: DOC_OLD,
+              markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+              contentHash: `snap-r13-f1-${mode}`,
+              extractedWith: "readability",
+              syncSeq: 1,
+              capturedAt: NOW_ISO,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+        });
+
+        const validBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7, 7, 7, 7]);
+        const corruptBytes = new Uint8Array([
+          0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0,
+        ]);
+        const hash = createHash("sha256").update(validBytes).digest("hex");
+        const cachePath = `file:///cache/almetia-media/${SPACE_A}/${hash}.png`;
+        const targetPath = `file:///document/almetia-media/${SPACE_A}/${hash}.png`;
+        const files = new Map<string, Uint8Array>([[cachePath, validBytes]]);
+
+        store.upsertDocumentMediaCache(
+          {
+            documentId: DOC_OLD,
+            mediaId: MEDIA_1,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+          },
+          { nowIso: NOW_ISO },
+        );
+        store.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+
+        let injectedFailure = false;
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => {
+            if (
+              !injectedFailure &&
+              path === targetPath &&
+              files.has(targetPath)
+            ) {
+              injectedFailure = true;
+              if (mode === "vanish") {
+                files.delete(targetPath);
+              } else {
+                files.set(targetPath, new Uint8Array(corruptBytes));
+              }
+            }
+            return files.has(path);
+          },
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {
+            throw new Error("Should not download");
+          },
+          atomicCopyStaging: true,
+          copyFileVerified: async (sourcePath, destPath, opts) => {
+            const bytes = files.get(sourcePath);
+            if (bytes === undefined) throw new Error("ENOENT");
+            if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+              throw new Error("Hash mismatch");
+            }
+            files.set(destPath, new Uint8Array(bytes));
+            return { byteSize: bytes.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const result = await migratePinnedDocumentMedia({
+          documentId: DOC_OLD,
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          getStore: () => store,
+          fileBackend: backend,
+          nowIso: NOW_ISO,
+        });
+
+        expect(injectedFailure).toBe(true);
+        expect(result.kind).toBe("storage_error");
+        expect(files.has(cachePath)).toBe(true);
+        expect(files.get(cachePath)).toEqual(validBytes);
+        expect(files.has(targetPath)).toBe(false);
+        expect(store.listPendingMediaDeletes()).not.toContain(cachePath);
+        const rowAfter = store.listDocumentMedia(DOC_OLD)[0] ?? null;
+        expect(rowAfter?.local_path).toBe(cachePath);
+        expect(rowAfter?.storage_root).toBe("cache");
+        expect(rowAfter?.evicted_at).toBeNull();
+      } finally {
+        store.close();
+      }
+    }
+  });
 });

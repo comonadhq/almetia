@@ -2009,24 +2009,48 @@ export async function migratePinnedDocumentMedia(
         return { kind: "cancelled" };
       }
       if (!targetVerifiedAfterSwitch) {
+        const sourceStillValid = await isVerifiedLocalMediaFile({
+          fileBackend: options.fileBackend,
+          localPath: sourcePath,
+          mimeType: row.mime_type,
+          byteSize: expectedSize,
+        });
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        let revertedToSource = false;
         if (
           switchedRow !== undefined &&
           switchedRow.local_path === targetPath &&
           switchedRow.evicted_at === null
         ) {
-          options.getStore().markDocumentMediaMissingOnDisk(
-            options.documentId,
-            [
-              {
-                mediaId: row.media_id,
-                expectedLocalPath: targetPath,
-                expectedRevision: switchedRow.revision,
-              },
-            ],
-            nowIso,
-          );
+          if (sourceStillValid) {
+            revertedToSource = options.getStore().updateDocumentMediaPath({
+              documentId: options.documentId,
+              mediaId: row.media_id,
+              localPath: sourcePath,
+              storageRoot: "cache",
+              byteSize: expectedSize,
+              expectedLocalPath: targetPath,
+              expectedRevision: switchedRow.revision,
+              allowDowngrade: true,
+              nowIso,
+            });
+          } else {
+            options.getStore().markDocumentMediaMissingOnDisk(
+              options.documentId,
+              [
+                {
+                  mediaId: row.media_id,
+                  expectedLocalPath: targetPath,
+                  expectedRevision: switchedRow.revision,
+                },
+              ],
+              nowIso,
+            );
+          }
         }
-        if (await isAlreadyDurableOnDisk(row.media_id)) {
+        if (!revertedToSource && (await isAlreadyDurableOnDisk(row.media_id))) {
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
