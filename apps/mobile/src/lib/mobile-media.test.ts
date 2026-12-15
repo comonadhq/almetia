@@ -6126,4 +6126,226 @@ try {
       store.close();
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] promotes media to durable storage when a second connection pins the Document right before a cache write", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r11-pin-before-write-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([61, 62, 63, 64, 65, 66]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [DOC_OLD, DOC_NEW].map((id, index) => ({
+          id,
+          spaceId: SPACE_A,
+          kind: "web" as const,
+          title: `Doc ${index}`,
+          author: null,
+          canonicalUrl: `https://example.com/r11-pin-race-${index}`,
+          readingStatus: "inbox" as const,
+          brainStatus: "evergreen" as const,
+          fetchStatus: "ready" as const,
+          readingProgress: 0,
+          syncSeq: index + 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        })),
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      for (const [index, docId] of [DOC_OLD, DOC_NEW].entries()) {
+        storeA.upsertDocumentSnapshot(
+          {
+            id: `40000000-0000-4000-8000-00000000099${index}`,
+            spaceId: SPACE_A,
+            documentId: docId,
+            markdownContent: md,
+            extractedWith: "defuddle",
+            contentHash: `snap-r11-pin-race-${index}`,
+            syncSeq: index + 10,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          { nowIso: NOW_ISO, pinDocument: true },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(cachePath, new Uint8Array(validBytes));
+      storeB.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array(validBytes));
+        },
+        atomicCopyStaging: true,
+        copyFileVerified: async (sourcePath, targetPath, opts) => {
+          const bytes = files.get(sourcePath);
+          if (bytes === undefined) throw new Error("ENOENT");
+          if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+            throw new Error("Hash mismatch");
+          }
+          files.set(targetPath, new Uint8Array(bytes));
+          return { byteSize: bytes.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const projection = projectMarkdownToReaderText(md);
+
+      let pinnedBeforeSiblingCacheWrite = false;
+      const storeRacingSibling: LocalSpaceStore = {
+        ...storeA,
+        upsertDocumentMediaCache(media, opts) {
+          if (
+            !pinnedBeforeSiblingCacheWrite &&
+            media.documentId === DOC_OLD &&
+            media.storageRoot !== "document"
+          ) {
+            pinnedBeforeSiblingCacheWrite = true;
+            storeB.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+          }
+          return storeA.upsertDocumentMediaCache(media, opts);
+        },
+      };
+
+      const offlineResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeRacingSibling,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+
+      expect(pinnedBeforeSiblingCacheWrite).toBe(true);
+      expect(offlineResult.kind).toBe("ok");
+      if (offlineResult.kind === "ok") {
+        expect(offlineResult.cachedCount).toBe(1);
+        expect(offlineResult.failedCount).toBe(0);
+      }
+      const rowAfterOffline = storeA.listDocumentMedia(DOC_OLD)[0];
+      expect(rowAfterOffline?.local_path).toBe(docPath);
+      expect(rowAfterOffline?.storage_root).toBe("document");
+      expect(files.has(docPath)).toBe(true);
+
+      storeA.unpinDocumentOffline(DOC_OLD, NOW_ISO);
+      storeA.markDocumentMediaMissingOnDisk(DOC_OLD, [MEDIA_1], NOW_ISO);
+      storeB.markDocumentMediaMissingOnDisk(DOC_NEW, [MEDIA_1], NOW_ISO);
+      files.clear();
+
+      let pinnedBeforeDownloadCacheWrite = false;
+      const storeRacingDownload: LocalSpaceStore = {
+        ...storeA,
+        upsertDocumentMediaCache(media, opts) {
+          if (
+            !pinnedBeforeDownloadCacheWrite &&
+            media.documentId === DOC_OLD &&
+            media.storageRoot !== "document"
+          ) {
+            pinnedBeforeDownloadCacheWrite = true;
+            storeB.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+          }
+          return storeA.upsertDocumentMediaCache(media, opts);
+        },
+      };
+
+      const onlineResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-1",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeRacingDownload,
+        fileBackend: backend,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  url: "https://media.example.com/pin-race.png",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: validHash,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        nowIso: NOW_ISO,
+      });
+
+      expect(pinnedBeforeDownloadCacheWrite).toBe(true);
+      expect(onlineResult.kind).toBe("ok");
+      if (onlineResult.kind === "ok") {
+        expect(onlineResult.downloadedCount).toBe(1);
+        expect(onlineResult.cachedCount).toBe(1);
+        expect(onlineResult.failedCount).toBe(0);
+      }
+      const rowAfterOnline = storeA.listDocumentMedia(DOC_OLD)[0];
+      expect(rowAfterOnline?.local_path).toBe(docPath);
+      expect(rowAfterOnline?.storage_root).toBe("document");
+      expect(files.has(docPath)).toBe(true);
+      expect(files.has(cachePath)).toBe(false);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

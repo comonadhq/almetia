@@ -706,7 +706,7 @@ export async function ensureDocumentMediaCached(
       return "not_found";
     }
     const triedCandidateKeys = new Set<string>();
-    for (let pass = 0; pass < 2; pass += 1) {
+    for (let pass = 0; pass < 3; pass += 1) {
       if (!isContextStillValidSync()) {
         return "cancelled";
       }
@@ -1007,6 +1007,14 @@ export async function ensureDocumentMediaCached(
             notifyMobileSpaceViewChange();
             return "restored";
           }
+          if (
+            candidate.storage_root !== "document" &&
+            isDocumentPinRequestedOrPinned(commitStore, options.documentId)
+          ) {
+            triedCandidateKeys.delete(candidateKey);
+            sawVanishedCandidate = true;
+            continue;
+          }
         } finally {
           releaseAdoptPath();
         }
@@ -1249,7 +1257,7 @@ export async function ensureDocumentMediaCached(
               await ensureMediaRootDir(downloadRoot);
               const releaseDownloadPath =
                 acquireActiveMediaWritePath(downloadPath);
-              let releaseDocumentPath: (() => void) | null = null;
+              const durableRelease: { fn: (() => void) | null } = { fn: null };
               let lease: {
                 readonly hasOtherOwners: () => boolean;
                 readonly release: () => void;
@@ -1273,13 +1281,9 @@ export async function ensureDocumentMediaCached(
                 }
                 let finalRoot: MediaStorageRoot = downloadRoot;
                 let finalPath = downloadPath;
-                if (
-                  downloadRoot !== "document" &&
-                  isDocumentPinRequestedOrPinned(
-                    options.getStore(),
-                    options.documentId,
-                  )
-                ) {
+                const promoteDownloadedToDurable = async (): Promise<
+                  "promoted" | "cancelled"
+                > => {
                   const copyFileVerified = options.fileBackend.copyFileVerified;
                   if (copyFileVerified === undefined) {
                     throw new Error(
@@ -1293,8 +1297,8 @@ export async function ensureDocumentMediaCached(
                     ext,
                     "document",
                   );
-                  releaseDocumentPath =
-                    acquireActiveMediaWritePath(documentPath);
+                  durableRelease.fn?.();
+                  durableRelease.fn = acquireActiveMediaWritePath(documentPath);
                   const expectedSize =
                     options.fileBackend.getFileSize !== undefined
                       ? await options.fileBackend.getFileSize(downloadPath)
@@ -1354,34 +1358,67 @@ export async function ensureDocumentMediaCached(
                         documentPath,
                       );
                     }
-                    return { kind: "cancelled" };
+                    return "cancelled";
                   }
                   finalRoot = "document";
                   finalPath = documentPath;
+                  return "promoted";
+                };
+                if (
+                  finalRoot !== "document" &&
+                  isDocumentPinRequestedOrPinned(
+                    options.getStore(),
+                    options.documentId,
+                  )
+                ) {
+                  if ((await promoteDownloadedToDurable()) === "cancelled") {
+                    return { kind: "cancelled" };
+                  }
                 }
                 const normalizedMediaId = item.mediaId.toLowerCase();
-                options.getStore().upsertDocumentMediaCache(
-                  {
-                    documentId: options.documentId,
-                    mediaId: normalizedMediaId,
-                    spaceId: options.spaceId,
-                    localPath: finalPath,
-                    storageRoot: finalRoot,
-                    mimeType: item.mimeType,
-                    byteSize: item.byteSize,
-                    width: item.width,
-                    height: item.height,
-                  },
-                  { nowIso, pinDocument: true },
-                );
-                const storedRow = options
-                  .getStore()
-                  .listDocumentMedia(options.documentId)
-                  .find((row) => row.media_id === normalizedMediaId);
+                const commitDownloadedRow = ():
+                  LocalDocumentMediaRow | undefined => {
+                  options.getStore().upsertDocumentMediaCache(
+                    {
+                      documentId: options.documentId,
+                      mediaId: normalizedMediaId,
+                      spaceId: options.spaceId,
+                      localPath: finalPath,
+                      storageRoot: finalRoot,
+                      mimeType: item.mimeType,
+                      byteSize: item.byteSize,
+                      width: item.width,
+                      height: item.height,
+                    },
+                    { nowIso, pinDocument: true },
+                  );
+                  return options
+                    .getStore()
+                    .listDocumentMedia(options.documentId)
+                    .find((row) => row.media_id === normalizedMediaId);
+                };
+                let storedRow = commitDownloadedRow();
                 mediaCached =
                   storedRow !== undefined &&
                   storedRow.evicted_at === null &&
                   storedRow.local_path !== null;
+                if (
+                  !mediaCached &&
+                  finalRoot !== "document" &&
+                  isDocumentPinRequestedOrPinned(
+                    options.getStore(),
+                    options.documentId,
+                  )
+                ) {
+                  if ((await promoteDownloadedToDurable()) === "cancelled") {
+                    return { kind: "cancelled" };
+                  }
+                  storedRow = commitDownloadedRow();
+                  mediaCached =
+                    storedRow !== undefined &&
+                    storedRow.evicted_at === null &&
+                    storedRow.local_path !== null;
+                }
                 if (
                   mediaCached &&
                   storedRow !== undefined &&
@@ -1430,7 +1467,7 @@ export async function ensureDocumentMediaCached(
                     }
                   } catch {}
                 }
-                releaseDocumentPath?.();
+                durableRelease.fn?.();
                 releaseDownloadPath();
                 lease?.release();
               }
