@@ -653,7 +653,7 @@ function captureTopVisiblePassageOffset(
   rendered: readonly RenderedProjectedBlock[],
   anchorTopY: number,
 ): number {
-  const safeAnchor = Number.isFinite(anchorTopY) ? Math.max(0, anchorTopY) : 0;
+  const safeAnchor = Number.isFinite(anchorTopY) ? anchorTopY : 0;
   let lastEnd = 0;
   for (const { el, block } of rendered) {
     lastEnd = Math.max(lastEnd, block.endOffset);
@@ -743,7 +743,10 @@ export function computePassageScrollProgress(input: {
   ) {
     return 0;
   }
-  const topOffset = captureTopVisiblePassageOffset(rendered, input.anchorTopY);
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const topOffset = captureTopVisiblePassageOffset(rendered, safeAnchor);
   const ratio = Math.min(
     1,
     Math.max(0, topOffset / input.projection.plainText.length),

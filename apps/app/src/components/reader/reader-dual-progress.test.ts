@@ -5,6 +5,7 @@ import {
   computeBlockAnchorScrollDelta,
   computePassageScrollProgress,
   computePassageTargetScrollY,
+  measurePassageProgressAtTargetScrollY,
 } from "./reader-anchors";
 import {
   canMoveResumeHere,
@@ -809,5 +810,76 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
         anchorTopY,
       }),
     ).toBe(0);
+  });
+
+  test("converts a legacy web scroll target accurately even when browser reload restores a deeper scrollY", () => {
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+
+    const contentTop = 428;
+    const viewportHeight = 800;
+    const anchorTopY = 140;
+    const restoredBrowserScrollY = 9_900;
+    let cursorY = 0;
+    const blockMetrics: {
+      readonly id: string;
+      readonly docTop: number;
+      readonly height: number;
+    }[] = [];
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const height = i < 150 ? 44 : 210;
+      blockMetrics.push({ id: block.id, docTop: contentTop + cursorY, height });
+      cursorY += height;
+    }
+    const contentHeight = cursorY;
+    const block150Metric = blockMetrics[150];
+    const block150 = projection.blocks[150];
+    if (block150Metric === undefined || block150 === undefined) {
+      throw new Error("Expected block 150");
+    }
+
+    const targetScrollYAtBlock150 = Math.round(
+      block150Metric.docTop - anchorTopY,
+    );
+    const expectedUtf16 =
+      Math.round(
+        (block150.startOffset / projection.plainText.length) * 10_000,
+      ) / 10_000;
+
+    const prose = document.createElement("div");
+    for (const metric of blockMetrics) {
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", metric.id);
+      el.getBoundingClientRect = () =>
+        makeRect(metric.docTop - restoredBrowserScrollY, metric.height);
+      prose.appendChild(el);
+    }
+
+    const converted = measurePassageProgressAtTargetScrollY({
+      contentEl: prose,
+      projection,
+      targetScrollY: targetScrollYAtBlock150,
+      currentScrollY: restoredBrowserScrollY,
+      contentTop,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(converted).toBe(expectedUtf16);
   });
 });
