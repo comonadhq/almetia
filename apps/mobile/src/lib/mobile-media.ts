@@ -37,29 +37,45 @@ const inFlightDownloadsByBackend = new WeakMap<
   Map<string, InFlightMediaDownload>
 >();
 const activeMediaWritePaths = new Map<string, number>();
+const pendingCleanupActiveMediaPaths = new Set<string>();
 const pendingPinDocuments = new Map<string, number>();
 
-export function acquireActiveMediaWritePath(path: string): () => void {
+interface ActiveMediaWriteHandle {
+  readonly release: (options?: {
+    readonly requestCleanup?: boolean;
+  }) => boolean;
+}
+
+function acquireActiveMediaWriteHandle(path: string): ActiveMediaWriteHandle {
   activeMediaWritePaths.set(path, (activeMediaWritePaths.get(path) ?? 0) + 1);
   let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const remaining = (activeMediaWritePaths.get(path) ?? 1) - 1;
-    if (remaining <= 0) {
-      activeMediaWritePaths.delete(path);
-    } else {
+  return {
+    release(releaseOptions) {
+      if (released) return false;
+      released = true;
+      if (releaseOptions?.requestCleanup === true) {
+        pendingCleanupActiveMediaPaths.add(path);
+      }
+      const remaining = (activeMediaWritePaths.get(path) ?? 1) - 1;
+      if (remaining <= 0) {
+        activeMediaWritePaths.delete(path);
+        return pendingCleanupActiveMediaPaths.delete(path);
+      }
       activeMediaWritePaths.set(path, remaining);
-    }
+      return false;
+    },
+  };
+}
+
+export function acquireActiveMediaWritePath(path: string): () => void {
+  const handle = acquireActiveMediaWriteHandle(path);
+  return () => {
+    handle.release();
   };
 }
 
 function isActiveMediaWritePath(path: string): boolean {
   return (activeMediaWritePaths.get(path) ?? 0) > 0;
-}
-
-function hasOtherActiveMediaWritePath(path: string): boolean {
-  return (activeMediaWritePaths.get(path) ?? 0) > 1;
 }
 
 async function cleanupUnreferencedMediaCopyInSpace(params: {
@@ -69,7 +85,7 @@ async function cleanupUnreferencedMediaCopyInSpace(params: {
   readonly sessionUserId: string;
   readonly path: string;
 }): Promise<void> {
-  if (hasOtherActiveMediaWritePath(params.path)) {
+  if (isActiveMediaWritePath(params.path)) {
     return;
   }
   const cleanupStore = params.getStore();
@@ -797,7 +813,8 @@ export async function ensureDocumentMediaCached(
             extension,
             "document",
           );
-          const releaseDocumentPath = acquireActiveMediaWritePath(documentPath);
+          const documentPathHandle =
+            acquireActiveMediaWriteHandle(documentPath);
           let copyCompleted = false;
           let durablePathStored = false;
           try {
@@ -915,11 +932,13 @@ export async function ensureDocumentMediaCached(
               return "cancelled";
             }
           } finally {
-            if (
-              (copyCompleted ||
-                options.fileBackend.atomicCopyStaging !== true) &&
-              !durablePathStored
-            ) {
+            const shouldCleanup = documentPathHandle.release({
+              requestCleanup:
+                (copyCompleted ||
+                  options.fileBackend.atomicCopyStaging !== true) &&
+                !durablePathStored,
+            });
+            if (shouldCleanup) {
               try {
                 await cleanupUnreferencedMediaCopyInSpace({
                   getStore: options.getStore,
@@ -930,11 +949,10 @@ export async function ensureDocumentMediaCached(
                 });
               } catch {}
             }
-            releaseDocumentPath();
           }
           continue;
         }
-        const releaseAdoptPath = acquireActiveMediaWritePath(
+        const adoptPathHandle = acquireActiveMediaWriteHandle(
           candidate.local_path,
         );
         try {
@@ -1038,7 +1056,17 @@ export async function ensureDocumentMediaCached(
             return "cancelled";
           }
         } finally {
-          releaseAdoptPath();
+          if (adoptPathHandle.release()) {
+            try {
+              await cleanupUnreferencedMediaCopyInSpace({
+                getStore: options.getStore,
+                fileBackend: options.fileBackend,
+                spaceId: options.spaceId,
+                sessionUserId: options.sessionUserId,
+                path: candidate.local_path,
+              });
+            } catch {}
+          }
         }
       }
       if (!sawVanishedCandidate) {
@@ -1277,13 +1305,13 @@ export async function ensureDocumentMediaCached(
             );
             try {
               await ensureMediaRootDir(downloadRoot);
-              const releaseDownloadPath =
-                acquireActiveMediaWritePath(downloadPath);
+              const downloadPathHandle =
+                acquireActiveMediaWriteHandle(downloadPath);
               const durableCopy: {
                 path: string | null;
                 completed: boolean;
-                release: (() => void) | null;
-              } = { path: null, completed: false, release: null };
+                handle: ActiveMediaWriteHandle | null;
+              } = { path: null, completed: false, handle: null };
               let lease: {
                 readonly hasOtherOwners: () => boolean;
                 readonly release: () => void;
@@ -1326,9 +1354,9 @@ export async function ensureDocumentMediaCached(
                   );
                   durableCopy.path = documentPath;
                   durableCopy.completed = false;
-                  durableCopy.release?.();
-                  durableCopy.release =
-                    acquireActiveMediaWritePath(documentPath);
+                  durableCopy.handle?.release();
+                  durableCopy.handle =
+                    acquireActiveMediaWriteHandle(documentPath);
                   const expectedSize =
                     options.fileBackend.getFileSize !== undefined
                       ? await options.fileBackend.getFileSize(downloadPath)
@@ -1461,50 +1489,45 @@ export async function ensureDocumentMediaCached(
                   durableCopy.path !== null &&
                   storedRow?.local_path === durableCopy.path;
               } finally {
-                if (
-                  durableCopy.path !== null &&
-                  (durableCopy.completed ||
-                    options.fileBackend.atomicCopyStaging !== true) &&
-                  !durablePathStoredForDocument
-                ) {
+                if (durableCopy.path !== null && durableCopy.handle !== null) {
+                  const shouldCleanupDurable = durableCopy.handle.release({
+                    requestCleanup:
+                      (durableCopy.completed ||
+                        options.fileBackend.atomicCopyStaging !== true) &&
+                      !durablePathStoredForDocument,
+                  });
+                  if (shouldCleanupDurable) {
+                    try {
+                      await cleanupUnreferencedMediaCopyInSpace({
+                        getStore: options.getStore,
+                        fileBackend: options.fileBackend,
+                        spaceId: options.spaceId,
+                        sessionUserId: options.sessionUserId,
+                        path: durableCopy.path,
+                      });
+                    } catch {}
+                  }
+                }
+                const shouldCleanupDownload = downloadPathHandle.release({
+                  requestCleanup:
+                    downloadCompleted && !downloadPathStoredForDocument,
+                });
+                const hasOtherDownloadOwners =
+                  lease !== null
+                    ? lease.hasOtherOwners()
+                    : hasInFlightDownload(options.fileBackend, downloadPath);
+                lease?.release();
+                if (shouldCleanupDownload && !hasOtherDownloadOwners) {
                   try {
                     await cleanupUnreferencedMediaCopyInSpace({
                       getStore: options.getStore,
                       fileBackend: options.fileBackend,
                       spaceId: options.spaceId,
                       sessionUserId: options.sessionUserId,
-                      path: durableCopy.path,
+                      path: downloadPath,
                     });
                   } catch {}
                 }
-                if (downloadCompleted && !downloadPathStoredForDocument) {
-                  try {
-                    const hasOtherDownloadOwners =
-                      lease !== null
-                        ? lease.hasOtherOwners()
-                        : hasInFlightDownload(
-                            options.fileBackend,
-                            downloadPath,
-                          );
-                    if (!hasOtherDownloadOwners) {
-                      const liveStore = options.getStore();
-                      const stillReferencedInSpace =
-                        liveStore.getActiveSpaceId() === options.spaceId &&
-                        liveStore.getVerifiedUserId() ===
-                          options.sessionUserId &&
-                        liveStore.hasLiveMediaPathReference(downloadPath);
-                      if (!stillReferencedInSpace) {
-                        await deleteMediaPathQuietly(
-                          options.fileBackend,
-                          downloadPath,
-                        );
-                      }
-                    }
-                  } catch {}
-                }
-                durableCopy.release?.();
-                releaseDownloadPath();
-                lease?.release();
               }
               if (mediaCached) {
                 downloadedCount += 1;
@@ -1730,7 +1753,7 @@ export async function migratePinnedDocumentMedia(
       "document",
     );
 
-    const releaseTargetPath = acquireActiveMediaWritePath(targetPath);
+    const targetPathHandle = acquireActiveMediaWriteHandle(targetPath);
     let copyCompleted = false;
     let targetPathCommitted = false;
     try {
@@ -1896,10 +1919,12 @@ export async function migratePinnedDocumentMedia(
       failureReason =
         error instanceof Error ? error.message : "Failed to copy pinned media.";
     } finally {
-      if (
-        (copyCompleted || options.fileBackend.atomicCopyStaging !== true) &&
-        !targetPathCommitted
-      ) {
+      const shouldCleanup = targetPathHandle.release({
+        requestCleanup:
+          (copyCompleted || options.fileBackend.atomicCopyStaging !== true) &&
+          !targetPathCommitted,
+      });
+      if (shouldCleanup) {
         try {
           await cleanupUnreferencedMediaCopyInSpace({
             getStore: options.getStore,
@@ -1910,7 +1935,6 @@ export async function migratePinnedDocumentMedia(
           });
         } catch {}
       }
-      releaseTargetPath();
     }
   }
 
