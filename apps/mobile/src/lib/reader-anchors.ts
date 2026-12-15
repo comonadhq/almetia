@@ -995,6 +995,11 @@ export interface DocumentBoundProgressCommitPayload {
   readonly reject: () => void;
 }
 
+export interface UserScrollProgressOptions {
+  readonly tentative?: boolean | undefined;
+  readonly supersedesTentative?: boolean | undefined;
+}
+
 export interface DocumentBoundProgressController {
   readonly getDocumentId: () => string | null;
   readonly getState: () => DualReadingProgressState;
@@ -1018,6 +1023,7 @@ export interface DocumentBoundProgressController {
   readonly handleUserScroll: (
     progress: number,
     direction?: ScrollDirection,
+    scrollOptions?: UserScrollProgressOptions,
   ) => DualProgressTransition;
   readonly handleProgrammaticJump: (progress: number) => DualProgressTransition;
   readonly setSavedHere: (progress?: number) => DualProgressTransition;
@@ -1051,6 +1057,10 @@ export function createDocumentBoundProgressController(options: {
   let lastExplicitError = false;
   let reflowLockDepth = 0;
   let cancelTimer: (() => void) | null = null;
+  let tentativeBaseline: {
+    readonly savedProgress: number;
+    readonly currentProgress: number;
+  } | null = null;
   const latestGenByDoc = new Map<string, number>();
   const detachedPendingByGen = new Map<
     number,
@@ -1247,6 +1257,7 @@ export function createDocumentBoundProgressController(options: {
         }
       }
       lastExplicitError = false;
+      tentativeBaseline = null;
       state = createInitialDualProgressState(initialProgress, scrollable);
       notify();
       return state;
@@ -1262,6 +1273,7 @@ export function createDocumentBoundProgressController(options: {
       return state;
     },
     rebaseBaseline(progress, scrollable, preserveCurrent) {
+      tentativeBaseline = null;
       const transition = reduceDualProgress(state, {
         kind: "rebase_baseline",
         progress: clampReadingProgress(progress),
@@ -1272,11 +1284,63 @@ export function createDocumentBoundProgressController(options: {
       notify();
       return state;
     },
-    handleUserScroll(progress, direction) {
+    handleUserScroll(progress, direction, scrollOptions) {
       if (activeDocumentId === null || reflowLockDepth > 0) {
         return { state, flushMode: "none", notifyExplicitError: false };
       }
       const clamped = clampReadingProgress(progress);
+      if (
+        scrollOptions?.supersedesTentative === true &&
+        tentativeBaseline !== null
+      ) {
+        const baseline = tentativeBaseline;
+        tentativeBaseline = null;
+        clearTimer();
+        const inferredDirection: ScrollDirection =
+          direction ??
+          (clamped < baseline.currentProgress ? "backward" : "forward");
+        const baseState: DualReadingProgressState = {
+          ...state,
+          currentProgress: baseline.currentProgress,
+          savedProgress: baseline.savedProgress,
+          pendingTarget: null,
+          pendingSource: null,
+        };
+        const reduced = reduceDualProgress(baseState, {
+          kind: "user_scroll",
+          progress: clamped,
+          direction: inferredDirection,
+        });
+        let transition = reduced;
+        if (
+          reduced.state.pendingTarget === null &&
+          reduced.state.savedProgress !== state.persistedProgress
+        ) {
+          transition = {
+            state: {
+              ...reduced.state,
+              pendingTarget: reduced.state.savedProgress,
+              pendingSource: "passive",
+            },
+            flushMode: state.inFlightTarget !== null ? "none" : "debounced",
+            notifyExplicitError: false,
+          };
+        }
+        state = transition.state;
+        notify();
+        scheduleFromTransition(transition, activeDocumentId, generation);
+        return transition;
+      }
+      if (scrollOptions?.tentative === true) {
+        if (tentativeBaseline === null) {
+          tentativeBaseline = {
+            savedProgress: state.savedProgress,
+            currentProgress: state.currentProgress,
+          };
+        }
+      } else {
+        tentativeBaseline = null;
+      }
       const inferredDirection: ScrollDirection =
         direction ?? (clamped < state.currentProgress ? "backward" : "forward");
       const transition = reduceDualProgress(state, {
@@ -1293,6 +1357,7 @@ export function createDocumentBoundProgressController(options: {
       if (activeDocumentId === null) {
         return { state, flushMode: "none", notifyExplicitError: false };
       }
+      tentativeBaseline = null;
       const transition = reduceDualProgress(state, {
         kind: "programmatic_scroll",
         progress: clampReadingProgress(progress),
@@ -1305,6 +1370,7 @@ export function createDocumentBoundProgressController(options: {
       if (activeDocumentId === null) {
         return { state, flushMode: "none", notifyExplicitError: false };
       }
+      tentativeBaseline = null;
       const target = clampReadingProgress(progress ?? state.currentProgress);
       const transition = reduceDualProgress(state, {
         kind: "explicit_resume",
@@ -1322,6 +1388,7 @@ export function createDocumentBoundProgressController(options: {
       generation += 1;
       activeDocumentId = null;
       lastExplicitError = false;
+      tentativeBaseline = null;
       state = createInitialDualProgressState(0, false);
       notify();
     },

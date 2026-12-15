@@ -47,6 +47,8 @@ const SAFE_DATA_IMAGE_URI_RE =
 export interface ReaderScrollProgressMeta {
   readonly direction?: "forward" | "backward" | undefined;
   readonly scrollable?: boolean | undefined;
+  readonly tentative?: boolean | undefined;
+  readonly supersedesTentative?: boolean | undefined;
 }
 
 export interface ReaderSurfaceProps {

@@ -935,6 +935,10 @@ export default function MobileDocumentReaderScreen() {
       const transition = progressControllerRef.current?.handleUserScroll(
         clamped,
         meta?.direction,
+        {
+          tentative: meta?.tentative,
+          supersedesTentative: meta?.supersedesTentative,
+        },
       );
       if (
         transition !== undefined &&
