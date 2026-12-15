@@ -5844,4 +5844,192 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(getRecordedScrollCalls().at(-1)?.y).toBe(100);
     unmount();
   });
+
+  test("[criterion:READ-7] reconciles tentative fallback progress across a second drag after quiet settle", async () => {
+    setTestPlatformOs("ios");
+    const leadingShortParagraphs = Array.from(
+      { length: 10 },
+      (_, idx) => `Leading short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const trailingShortParagraphs = Array.from(
+      { length: 140 },
+      (_, idx) => `Trailing short note ${String(idx + 1)}.`,
+    );
+    const projection = projectMarkdownToReaderText(
+      [
+        ...leadingShortParagraphs,
+        ...longParagraphs,
+        ...trailingShortParagraphs,
+      ].join("\n\n"),
+    );
+    const block10 = projection.blocks[10];
+    const block11 = projection.blocks[11];
+    if (block10 === undefined || block11 === undefined) {
+      throw new Error("Expected blocks 10 and 11");
+    }
+    const block11StartProgress =
+      Math.round(
+        (block11.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+
+    const { createDocumentBoundProgressController } =
+      await import("../lib/reader-anchors");
+    const committed: number[] = [];
+    const controller = createDocumentBoundProgressController({
+      delayMs: 450,
+      onCommit: ({ progress, resolve }) => {
+        committed.push(progress);
+        resolve();
+      },
+    });
+    controller.openDocument("doc-second-drag-tentative", 0, true);
+
+    const { rerender, unmount } = render(
+      <ReaderSurface
+        documentKey="doc-second-drag-tentative:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress, meta) => {
+          controller.handleUserScroll(progress, meta?.direction, meta);
+        }}
+      />,
+    );
+
+    const serifHeight = 10 * 44 + 28 * 360 + 140 * 44;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, serifHeight);
+      let cursorY = 0;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i >= 10 && i < 38 ? 360 : 44;
+        triggerMockViewLayout(`reader-block-${block.id}`, {
+          y: cursorY,
+          height,
+        });
+        cursorY += height;
+      }
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 160,
+        contentHeight: serifHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 480));
+    });
+    const commitsBeforeMono = committed.length;
+    expect(commitsBeforeMono).toBe(1);
+
+    rerender(
+      <ReaderSurface
+        documentKey="doc-second-drag-tentative:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress, meta) => {
+          controller.handleUserScroll(progress, meta?.direction, meta);
+        }}
+      />,
+    );
+
+    const monoHeight = serifHeight + 60;
+    act(() => {
+      triggerMockScrollViewContentSize(375, monoHeight);
+      let cursorY = 1160;
+      for (let i = 12; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i === 12 ? 420 : i < 38 ? 360 : 44;
+        triggerMockViewLayout(`reader-block-${block.id}`, {
+          y: cursorY,
+          height,
+        });
+        cursorY += height;
+      }
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 800,
+        contentHeight: monoHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    });
+
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockViewLayout(`reader-block-${block10.id}`, {
+        y: 440,
+        height: 420,
+      });
+      triggerMockViewLayout(`reader-block-${block11.id}`, {
+        y: 860,
+        height: 300,
+      });
+      triggerMockScrollViewScroll({
+        y: 820,
+        contentHeight: monoHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 520));
+    });
+
+    const monoCommits = committed.slice(commitsBeforeMono);
+    expect(monoCommits.length).toBe(1);
+    const savedProgress = monoCommits[0] ?? 1;
+    expect(savedProgress).toBeLessThan(block11StartProgress);
+    const restored = resolveFallbackScrollTargetY({
+      offset: Math.round(savedProgress * projection.plainText.length),
+      plainTextLength: projection.plainText.length,
+      blocks: projection.blocks,
+      blockLayouts: new Map([
+        [block10.id, { y: 440, height: 420 }],
+        [block11.id, { y: 860, height: 300 }],
+      ]),
+      contentHeight: monoHeight,
+      viewportHeight: 600,
+      lineHeight: Math.round(
+        DEFAULT_READER_PREFERENCES.fontSize *
+          DEFAULT_READER_PREFERENCES.lineHeightMultiple,
+      ),
+    });
+    expect(Math.abs((restored?.targetY ?? 0) - 820)).toBeLessThanOrEqual(2);
+    controller.cancelPending();
+    unmount();
+  });
 });

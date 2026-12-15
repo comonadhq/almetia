@@ -1089,4 +1089,77 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       expect(controller.getState().savedProgress).toBe(0.2);
     }
   });
+
+  test("[criterion:READ-2] reconciles flushed and in-flight tentative progress when a subsequent confirmed scroll arrives", () => {
+    const commits: {
+      readonly progress: number;
+      readonly resolve: () => void;
+      readonly reject: () => void;
+    }[] = [];
+    let scheduled: (() => void) | null = null;
+    const runScheduled = (): void => {
+      const fn = scheduled;
+      scheduled = null;
+      fn?.();
+    };
+    const controller = createDocumentBoundProgressController({
+      delayMs: 400,
+      scheduleTimer: (callback) => {
+        scheduled = callback;
+        return () => {
+          scheduled = null;
+        };
+      },
+      onCommit: ({ progress, resolve, reject }) => {
+        commits.push({ progress, resolve, reject });
+      },
+    });
+
+    controller.openDocument("doc-tentative-flushed", 0.2, true);
+    controller.handleUserScroll(0.8, "forward", { tentative: true });
+    controller.flushPending();
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.progress).toBe(0.8);
+    commits[0]?.resolve();
+    expect(controller.getState().persistedProgress).toBe(0.8);
+
+    controller.handleUserScroll(0.4, "backward");
+    expect(controller.getState().savedProgress).toBe(0.2);
+    expect(controller.getState().currentProgress).toBe(0.4);
+    expect(controller.getState().pendingTarget).toBe(0.2);
+    expect(scheduled).not.toBeNull();
+    runScheduled();
+    expect(commits).toHaveLength(2);
+    expect(commits[1]?.progress).toBe(0.2);
+    commits[1]?.resolve();
+    expect(controller.getState().persistedProgress).toBe(0.2);
+    expect(controller.getState().savedProgress).toBe(0.2);
+
+    controller.openDocument("doc-tentative-inflight", 0.2, true);
+    controller.handleUserScroll(0.8, "forward", { tentative: true });
+    controller.flushPending();
+    expect(commits).toHaveLength(3);
+    expect(commits[2]?.progress).toBe(0.8);
+
+    controller.handleUserScroll(0.4, "backward");
+    expect(controller.getState().savedProgress).toBe(0.2);
+    expect(controller.getState().pendingTarget).toBe(0.2);
+    commits[2]?.resolve();
+    expect(scheduled).not.toBeNull();
+    runScheduled();
+    expect(commits).toHaveLength(4);
+    expect(commits[3]?.progress).toBe(0.2);
+    commits[3]?.resolve();
+    expect(controller.getState().persistedProgress).toBe(0.2);
+
+    controller.openDocument("doc-tentative-confirmed-equal", 0.2, true);
+    controller.handleUserScroll(0.5, "forward", { tentative: true });
+    controller.flushPending();
+    commits[4]?.resolve();
+    controller.handleUserScroll(0.5, "forward", { supersedesTentative: true });
+    controller.handleUserScroll(0.3, "backward");
+    expect(controller.getState().savedProgress).toBe(0.5);
+    expect(controller.getState().persistedProgress).toBe(0.5);
+    expect(commits).toHaveLength(5);
+  });
 });

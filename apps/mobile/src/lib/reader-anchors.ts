@@ -1289,16 +1289,16 @@ export function createDocumentBoundProgressController(options: {
         return { state, flushMode: "none", notifyExplicitError: false };
       }
       const clamped = clampReadingProgress(progress);
-      if (
-        scrollOptions?.supersedesTentative === true &&
-        tentativeBaseline !== null
-      ) {
+      if (scrollOptions?.tentative !== true && tentativeBaseline !== null) {
         const baseline = tentativeBaseline;
         tentativeBaseline = null;
         clearTimer();
+        const referenceCurrent =
+          scrollOptions?.supersedesTentative === true
+            ? baseline.currentProgress
+            : state.currentProgress;
         const inferredDirection: ScrollDirection =
-          direction ??
-          (clamped < baseline.currentProgress ? "backward" : "forward");
+          direction ?? (clamped < referenceCurrent ? "backward" : "forward");
         const baseState: DualReadingProgressState = {
           ...state,
           currentProgress: baseline.currentProgress,
@@ -1312,10 +1312,12 @@ export function createDocumentBoundProgressController(options: {
           direction: inferredDirection,
         });
         let transition = reduced;
-        if (
+        const needsCorrection =
           reduced.state.pendingTarget === null &&
-          reduced.state.savedProgress !== state.persistedProgress
-        ) {
+          (reduced.state.savedProgress !== state.persistedProgress ||
+            (state.inFlightTarget !== null &&
+              reduced.state.savedProgress !== state.inFlightTarget));
+        if (needsCorrection) {
           transition = {
             state: {
               ...reduced.state,
@@ -1331,15 +1333,11 @@ export function createDocumentBoundProgressController(options: {
         scheduleFromTransition(transition, activeDocumentId, generation);
         return transition;
       }
-      if (scrollOptions?.tentative === true) {
-        if (tentativeBaseline === null) {
-          tentativeBaseline = {
-            savedProgress: state.savedProgress,
-            currentProgress: state.currentProgress,
-          };
-        }
-      } else {
-        tentativeBaseline = null;
+      if (scrollOptions?.tentative === true && tentativeBaseline === null) {
+        tentativeBaseline = {
+          savedProgress: state.savedProgress,
+          currentProgress: state.currentProgress,
+        };
       }
       const inferredDirection: ScrollDirection =
         direction ?? (clamped < state.currentProgress ? "backward" : "forward");
@@ -1357,7 +1355,6 @@ export function createDocumentBoundProgressController(options: {
       if (activeDocumentId === null) {
         return { state, flushMode: "none", notifyExplicitError: false };
       }
-      tentativeBaseline = null;
       const transition = reduceDualProgress(state, {
         kind: "programmatic_scroll",
         progress: clampReadingProgress(progress),

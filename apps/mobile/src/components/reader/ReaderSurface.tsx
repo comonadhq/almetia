@@ -803,7 +803,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     readonly contentHeight: number;
     readonly viewportHeight: number;
     readonly epoch: number;
-    readonly emittedProgress: number;
   } | null>(null);
   const fallbackTentativeReflowRef = useRef<{
     readonly anchor: FallbackReflowAnchor;
@@ -1422,13 +1421,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         viewportHeight: tentativeUserScroll.viewportHeight,
         lineHeight,
       });
-      if (confirmedMeasured.progress !== tentativeUserScroll.emittedProgress) {
-        onScrollProgress(confirmedMeasured.progress, {
-          direction: tentativeUserScroll.direction,
-          scrollable: confirmedMeasured.scrollable,
-          supersedesTentative: true,
-        });
-      }
+      onScrollProgress(confirmedMeasured.progress, {
+        direction: tentativeUserScroll.direction,
+        scrollable: confirmedMeasured.scrollable,
+        supersedesTentative: true,
+      });
     }
     const pendingUserScroll = fallbackPendingUserScrollRef.current;
     if (
@@ -1480,7 +1477,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           contentHeight: pendingUserScroll.contentHeight,
           viewportHeight: pendingUserScroll.viewportHeight,
           epoch: fallbackLayoutEpochRef.current,
-          emittedProgress: measuredPending.progress,
         };
       } else {
         fallbackTentativeUserScrollRef.current = null;
@@ -1498,6 +1494,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       fallbackHandledExactRequestIdRef.current !== scrollRequest.requestId;
     if (hasUnhandledScrollRequest) {
       fallbackPendingReflowRef.current = null;
+      fallbackTentativeUserScrollRef.current = null;
       fallbackTentativeReflowRef.current = null;
     }
     const tentativeReflow = fallbackTentativeReflowRef.current;
@@ -2321,7 +2318,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackInitialProportionalDoneRef.current = false;
         fallbackPendingLegacyJumpSettleRef.current = null;
         fallbackPendingReflowRef.current = null;
-        fallbackTentativeUserScrollRef.current = null;
         fallbackTentativeReflowRef.current = null;
         clearFallbackSettleTimer();
       }}
@@ -2362,6 +2358,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             viewportHeight: layoutMeasurement.height,
           })
         ) {
+          fallbackTentativeUserScrollRef.current = null;
           fallbackPendingUserScrollRef.current = {
             scrollY: contentOffset.y,
             direction,
@@ -2408,7 +2405,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             contentHeight: contentSize.height,
             viewportHeight: layoutMeasurement.height,
             epoch: fallbackLayoutEpochRef.current,
-            emittedProgress: measured.progress,
           };
         } else {
           fallbackTentativeUserScrollRef.current = null;
