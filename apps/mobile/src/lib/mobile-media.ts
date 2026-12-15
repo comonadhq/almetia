@@ -1271,35 +1271,241 @@ export async function ensureDocumentMediaCached(
     if (!checkValid()) {
       return { kind: "cancelled" };
     }
-    const rowsById = new Map<string, LocalDocumentMediaRow>();
-    for (const row of options
-      .getStore()
-      .listDocumentMedia(options.documentId)) {
-      rowsById.set(row.media_id.toLowerCase(), row);
-    }
-    let liveCount = 0;
-    const missingLiveIds: string[] = [];
+    const readRowsById = (): Map<string, LocalDocumentMediaRow> => {
+      const map = new Map<string, LocalDocumentMediaRow>();
+      for (const row of options
+        .getStore()
+        .listDocumentMedia(options.documentId)) {
+        map.set(row.media_id.toLowerCase(), row);
+      }
+      return map;
+    };
+
+    const verifyAndRecordRow = async (
+      mediaId: string,
+      row: LocalDocumentMediaRow,
+      verifiedById: Map<
+        string,
+        {
+          readonly localPath: string;
+          readonly revision: number;
+          readonly mimeType: string;
+          readonly byteSize: number;
+        }
+      >,
+      missingLiveIds: Set<string>,
+    ): Promise<"ok" | "cancelled"> => {
+      let currentRow: LocalDocumentMediaRow | undefined = row;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (
+          currentRow === undefined ||
+          currentRow.evicted_at !== null ||
+          currentRow.local_path === null
+        ) {
+          missingLiveIds.add(mediaId);
+          return "ok";
+        }
+        const checkedPath = currentRow.local_path;
+        const checkedRevision = currentRow.revision;
+        const verified = await isVerifiedLocalMediaFile({
+          fileBackend: options.fileBackend,
+          localPath: checkedPath,
+          mimeType: currentRow.mime_type,
+          byteSize: currentRow.byte_size,
+        });
+        if (!checkValid()) {
+          return "cancelled";
+        }
+        const liveRow = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find((entry) => entry.media_id.toLowerCase() === mediaId);
+        if (verified) {
+          if (
+            liveRow !== undefined &&
+            liveRow.evicted_at === null &&
+            liveRow.local_path === checkedPath &&
+            liveRow.mime_type === currentRow.mime_type &&
+            liveRow.byte_size === currentRow.byte_size
+          ) {
+            verifiedById.set(mediaId, {
+              localPath: checkedPath,
+              revision: liveRow.revision,
+              mimeType: liveRow.mime_type,
+              byteSize: liveRow.byte_size,
+            });
+            return "ok";
+          }
+          if (
+            liveRow !== undefined &&
+            liveRow.evicted_at === null &&
+            liveRow.local_path !== null
+          ) {
+            currentRow = liveRow;
+            continue;
+          }
+          missingLiveIds.add(mediaId);
+          return "ok";
+        }
+        if (isActiveMediaWritePath(checkedPath)) {
+          missingLiveIds.add(mediaId);
+          return "ok";
+        }
+        const storeNow = options.getStore();
+        storeNow.markDocumentMediaMissingOnDisk(
+          options.documentId,
+          [
+            {
+              mediaId,
+              expectedLocalPath: checkedPath,
+              expectedRevision: checkedRevision,
+            },
+          ],
+          nowIso,
+        );
+        const afterClear = storeNow
+          .listDocumentMedia(options.documentId)
+          .find((entry) => entry.media_id.toLowerCase() === mediaId);
+        const clearedCheckedRow =
+          afterClear === undefined ||
+          afterClear.evicted_at !== null ||
+          afterClear.local_path === null;
+        if (clearedCheckedRow) {
+          notifyMobileSpaceViewChange();
+          try {
+            await cleanupUnreferencedMediaCopyInSpace({
+              getStore: options.getStore,
+              fileBackend: options.fileBackend,
+              spaceId: options.spaceId,
+              sessionUserId: options.sessionUserId,
+              path: checkedPath,
+            });
+          } catch {}
+          if (!checkValid()) {
+            return "cancelled";
+          }
+          missingLiveIds.add(mediaId);
+          return "ok";
+        }
+        if (afterClear.local_path !== checkedPath) {
+          try {
+            await cleanupUnreferencedMediaCopyInSpace({
+              getStore: options.getStore,
+              fileBackend: options.fileBackend,
+              spaceId: options.spaceId,
+              sessionUserId: options.sessionUserId,
+              path: checkedPath,
+            });
+          } catch {}
+          if (!checkValid()) {
+            return "cancelled";
+          }
+        }
+        if (
+          afterClear.local_path !== checkedPath ||
+          afterClear.revision !== checkedRevision
+        ) {
+          currentRow = afterClear;
+          continue;
+        }
+        missingLiveIds.add(mediaId);
+        return "ok";
+      }
+      missingLiveIds.add(mediaId);
+      return "ok";
+    };
+
+    const initialRowsById = readRowsById();
+    const verifiedById = new Map<
+      string,
+      {
+        readonly localPath: string;
+        readonly revision: number;
+        readonly mimeType: string;
+        readonly byteSize: number;
+      }
+    >();
+    const missingLiveIds = new Set<string>();
     for (const mediaId of uniqueMediaIds) {
-      const row = rowsById.get(mediaId);
+      const row = initialRowsById.get(mediaId);
       if (
         row === undefined ||
         row.evicted_at !== null ||
         row.local_path === null
       ) {
-        missingLiveIds.push(mediaId);
+        missingLiveIds.add(mediaId);
         continue;
       }
-      const exists = await options.fileBackend.fileExists(row.local_path);
-      if (!checkValid()) {
+      const status = await verifyAndRecordRow(
+        mediaId,
+        row,
+        verifiedById,
+        missingLiveIds,
+      );
+      if (status === "cancelled") {
         return { kind: "cancelled" };
       }
-      if (exists && isLiveMediaPathInStore(mediaId, row.local_path)) {
-        liveCount += 1;
-      } else {
-        missingLiveIds.push(mediaId);
+    }
+
+    if (!checkValid()) {
+      return { kind: "cancelled" };
+    }
+    const recheckRowsById = readRowsById();
+    for (const [mediaId, verified] of Array.from(verifiedById.entries())) {
+      const current = recheckRowsById.get(mediaId);
+      if (
+        current === undefined ||
+        current.evicted_at !== null ||
+        current.local_path === null
+      ) {
+        verifiedById.delete(mediaId);
+        missingLiveIds.add(mediaId);
+        continue;
+      }
+      if (
+        current.local_path !== verified.localPath ||
+        current.revision !== verified.revision ||
+        current.mime_type !== verified.mimeType ||
+        current.byte_size !== verified.byteSize
+      ) {
+        verifiedById.delete(mediaId);
+        const status = await verifyAndRecordRow(
+          mediaId,
+          current,
+          verifiedById,
+          missingLiveIds,
+        );
+        if (status === "cancelled") {
+          return { kind: "cancelled" };
+        }
       }
     }
-    return { kind: "ok", liveCount, missingLiveIds };
+
+    if (!checkValid()) {
+      return { kind: "cancelled" };
+    }
+    const finalRowsById = readRowsById();
+    let liveCount = 0;
+    for (const [mediaId, verified] of verifiedById) {
+      const current = finalRowsById.get(mediaId);
+      if (
+        current !== undefined &&
+        current.evicted_at === null &&
+        current.local_path === verified.localPath &&
+        current.revision === verified.revision &&
+        current.mime_type === verified.mimeType &&
+        current.byte_size === verified.byteSize
+      ) {
+        liveCount += 1;
+      } else {
+        missingLiveIds.add(mediaId);
+      }
+    }
+    return {
+      kind: "ok",
+      liveCount,
+      missingLiveIds: [...missingLiveIds],
+    };
   };
 
   if (missingIds.length === 0) {
@@ -1322,6 +1528,7 @@ export async function ensureDocumentMediaCached(
     }
   }
 
+  let preDeletedPaths: readonly string[] = [];
   if (missingIds.length === 0) {
     const deletedPaths = await drainPendingMediaDeletes(
       options.getStore(),
@@ -1339,13 +1546,46 @@ export async function ensureDocumentMediaCached(
     if (postDrainRecount.kind === "cancelled") {
       return { kind: "cancelled" };
     }
-    return {
-      kind: "ok",
-      cachedCount: postDrainRecount.liveCount,
-      downloadedCount: 0,
-      failedCount: postDrainRecount.missingLiveIds.length,
-      deletedPaths,
-    };
+    if (postDrainRecount.missingLiveIds.length === 0) {
+      return {
+        kind: "ok",
+        cachedCount: postDrainRecount.liveCount,
+        downloadedCount: 0,
+        failedCount: 0,
+        deletedPaths,
+      };
+    }
+    for (const id of postDrainRecount.missingLiveIds) {
+      const outcome = await tryRestoreVerifiedMedia(id);
+      if (outcome === "cancelled") {
+        return { kind: "cancelled" };
+      }
+      if (outcome !== "restored") {
+        missingIds.push(id);
+      }
+    }
+    if (missingIds.length === 0) {
+      const restoredRecount = await recountLiveCachedMedia(
+        isContextStillValidSync,
+      );
+      if (restoredRecount.kind === "cancelled") {
+        return { kind: "cancelled" };
+      }
+      if (
+        restoredRecount.missingLiveIds.length > 0 &&
+        options.authToken.trim().length === 0
+      ) {
+        return { kind: "auth_required" };
+      }
+      return {
+        kind: "ok",
+        cachedCount: restoredRecount.liveCount,
+        downloadedCount: 0,
+        failedCount: restoredRecount.missingLiveIds.length,
+        deletedPaths,
+      };
+    }
+    preDeletedPaths = deletedPaths;
   }
 
   if (options.authToken.trim().length === 0) {
@@ -1871,7 +2111,8 @@ export async function ensureDocumentMediaCached(
         if (finalRecount.kind === "cancelled") {
           return { kind: "cancelled" };
         }
-        if (downloadedCount > 0 || deletedPaths.length > 0) {
+        const allDeletedPaths = [...preDeletedPaths, ...deletedPaths];
+        if (downloadedCount > 0 || allDeletedPaths.length > 0) {
           notifyMobileSpaceViewChange();
         }
         return {
@@ -1879,7 +2120,7 @@ export async function ensureDocumentMediaCached(
           cachedCount: finalRecount.liveCount,
           downloadedCount,
           failedCount: finalRecount.missingLiveIds.length,
-          deletedPaths,
+          deletedPaths: allDeletedPaths,
         };
       } finally {
         merged.cleanup();
