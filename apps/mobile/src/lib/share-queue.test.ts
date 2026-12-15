@@ -1512,6 +1512,23 @@ assertEq(
   "reports canonical UTF-16 passage progress on scrollable prose"
 )
 
+var shortDoc = ReaderScrollRestoreState()
+_ = shortDoc.setDocumentKey("doc-short-bounce")
+_ = shortDoc.setInitialProgress(0.3)
+_ = shortDoc.computePendingTargetY(boundsHeight: 667, attributedLength: 5, contentHeight: 140)
+assertEq(
+  shortDoc.recordUserScroll(
+    contentOffsetY: 3,
+    contentHeight: 140,
+    boundsHeight: 667,
+    attributedLength: 5,
+    topVisiblePlainOffset: 0,
+    plainTextLength: 5
+  ),
+  nil,
+  "bounce drag on short non-scrollable Document never reports 100% completion"
+)
+
 print("reader-s2-swift: passed")
 `,
         "utf8",

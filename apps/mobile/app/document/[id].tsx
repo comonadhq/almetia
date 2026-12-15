@@ -889,6 +889,10 @@ export default function MobileDocumentReaderScreen() {
   const handleScrollProgress = useCallback(
     (nextProgress: number, meta?: ReaderScrollProgressMeta) => {
       if (documentId === null || !view.authorized) return;
+      if (meta?.scrollable === false) {
+        progressControllerRef.current?.setScrollable(false);
+        return;
+      }
       userScrolledAfterRequestIdRef.current = activeScrollRequestIdRef.current;
       const clamped = Math.max(0, Math.min(1, nextProgress));
       if (meta?.scrollable !== undefined) {

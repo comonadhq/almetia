@@ -218,10 +218,11 @@ public struct ReaderScrollRestoreState: Equatable {
     if pendingInitialProgressRestore || isReflowInProgress { return nil }
     hasUserScrolled = true
     let scrollableHeight = contentHeight - boundsHeight
-    let rawProgress: Double
     if scrollableHeight <= 1.0 {
-      rawProgress = attributedLength > 0 ? 1.0 : 0.0
-    } else if contentOffsetY <= 1.0 {
+      return nil
+    }
+    let rawProgress: Double
+    if contentOffsetY <= 1.0 {
       rawProgress = 0.0
     } else if contentOffsetY >= scrollableHeight - 2.0 {
       rawProgress = 1.0

@@ -1548,7 +1548,7 @@ act(() => {
 if (screen.queryByLabelText("Set saved position here") !== null) {
   throw new Error("Delayed jump_settled from Document A leaked into Document B and showed Set here");
 }
-const outboxB = store.listOutbox().filter((row) => row.kind === "document.progress");
+const outboxB = store.listOutbox().filter((row) => row.kind === "document.update_progress");
 if (outboxB.length !== 0) {
   throw new Error("Unexpected progress outbox rows: " + JSON.stringify(outboxB));
 }
@@ -1567,5 +1567,170 @@ console.log("delayed-jump-settled-isolated: ok");
       );
     }
     expect(run.stdout).toContain("delayed-jump-settled-isolated: ok");
+  }, 15_000);
+
+  test("[criterion:READ-2] ignores scroll progress events marked scrollable false so short Documents never complete on bounce", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import { act, cleanup, render, screen, waitFor } from "./src/test/native";
+
+const DOC_SHORT = "11111111-1111-4111-8111-111111111119";
+const SNAP_SHORT = "22222222-2222-4222-8222-222222222229";
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+
+let capturedOnScrollProgress: ((progress: number, meta?: { direction?: "forward" | "backward"; scrollable?: boolean }) => void) | null = null;
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useLocalSearchParams: () => ({ id: DOC_SHORT }),
+  useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props: {
+    onScrollProgress: (progress: number, meta?: { direction?: "forward" | "backward"; scrollable?: boolean }) => void;
+  }) => {
+    capturedOnScrollProgress = props.onScrollProgress;
+    return React.createElement("div", { "data-testid": "mock-short-surface" });
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.setReaderPreferences(DEFAULT_READER_PREFERENCES);
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 1,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_SHORT,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Short",
+      author: "Author",
+      canonicalUrl: null,
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0.3,
+      activeSnapshotId: SNAP_SHORT,
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_SHORT,
+      spaceId: SPACE_ID,
+      documentId: DOC_SHORT,
+      markdownContent: "Hello",
+      extractedWith: "defuddle",
+      contentHash: "hash-short",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+const { unmount } = render(React.createElement(DocumentReaderScreen));
+
+await waitFor(() => {
+  screen.getByTestId("mock-short-surface");
+});
+
+act(() => {
+  capturedOnScrollProgress?.(1, { direction: "forward", scrollable: false });
+});
+await new Promise((resolve) => setTimeout(resolve, 500));
+
+unmount();
+const writes = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+if (writes.length !== 0) {
+  throw new Error("Short non-scrollable Document queued progress write: " + JSON.stringify(writes));
+}
+
+cleanup();
+store.close();
+console.log("short-doc-bounce-ignored: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("short-doc-bounce-ignored: ok");
   }, 15_000);
 });
