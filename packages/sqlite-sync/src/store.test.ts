@@ -6308,4 +6308,99 @@ describe("Keep offline", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("readSnapshot isolates reads from concurrent commits, supports nesting, and rolls back on throw", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-sqlite-read-snap-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      const spaceId = "10000000-0000-4000-8000-000000000097";
+      storeA.setActiveSpaceOwner(spaceId, "user-snap");
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-snap-1",
+            spaceId,
+            kind: "web",
+            title: "Snap Doc",
+            author: null,
+            canonicalUrl: "https://example.com/snap",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-15T07:40:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      const snapshotResult = storeA.readSnapshot(() => {
+        const firstRead = storeA.listDocuments()[0]?.reading_status;
+        storeB.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [
+            {
+              id: "doc-snap-1",
+              spaceId,
+              kind: "web",
+              title: "Snap Doc",
+              author: null,
+              canonicalUrl: "https://example.com/snap",
+              readingStatus: "discarded",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 2,
+              updatedAt: "2026-12-15T07:41:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+        const nestedRead = storeA.readSnapshot(
+          () => storeA.listDocuments()[0]?.reading_status,
+        );
+        return { firstRead, nestedRead };
+      });
+      expect(snapshotResult).toEqual({
+        firstRead: "inbox",
+        nestedRead: "inbox",
+      });
+      expect(storeA.listDocuments()[0]?.reading_status).toBe("discarded");
+
+      expect(() =>
+        storeA.readSnapshot(() => {
+          storeA.listDocuments();
+          throw new Error("snapshot read error");
+        }),
+      ).toThrow("snapshot read error");
+      expect(
+        storeA.readSnapshot(() => storeA.listDocuments()[0]?.reading_status),
+      ).toBe("discarded");
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

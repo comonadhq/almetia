@@ -933,6 +933,7 @@ export interface LocalSpaceStore {
   readonly withMediaWriteLock: <T>(
     fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
   ) => Promise<T>;
+  readonly readSnapshot: <T>(fn: () => T) => T;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
@@ -1134,6 +1135,8 @@ export function createLocalSpaceStore(
 ): LocalSpaceStore {
   let exclusiveAsyncWriteActive = false;
   let internalTxAccessDepth = 0;
+  let syncWriteTxDepth = 0;
+  let readSnapshotDepth = 0;
   let mediaWriteLockTail: Promise<void> = Promise.resolve();
 
   function assertNotLockedForExternalWrite(): void {
@@ -1158,12 +1161,41 @@ export function createLocalSpaceStore(
     },
     transaction(fn) {
       assertNotLockedForExternalWrite();
-      return rawDriver.transaction(fn);
+      syncWriteTxDepth += 1;
+      try {
+        return rawDriver.transaction(fn);
+      } finally {
+        syncWriteTxDepth -= 1;
+      }
     },
     close() {
       rawDriver.close();
     },
   };
+
+  function readSnapshot<T>(fn: () => T): T {
+    if (
+      readSnapshotDepth > 0 ||
+      syncWriteTxDepth > 0 ||
+      exclusiveAsyncWriteActive
+    ) {
+      return fn();
+    }
+    rawDriver.exec("BEGIN");
+    readSnapshotDepth += 1;
+    try {
+      const result = fn();
+      rawDriver.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        rawDriver.exec("ROLLBACK");
+      } catch {}
+      throw error;
+    } finally {
+      readSnapshotDepth -= 1;
+    }
+  }
 
   const inFlightOutboxCounts = new Map<string, number>();
   const snapshotCacheCapBytes = Math.max(
@@ -4858,6 +4890,7 @@ export function createLocalSpaceStore(
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     withMediaWriteLock,
+    readSnapshot,
     listHighlights(documentId) {
       const rows =
         documentId !== undefined

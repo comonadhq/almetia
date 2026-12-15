@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createLocalSpaceStore,
   flushOutbox,
+  type LocalSpaceStore,
   openAutoSqlite,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
@@ -945,5 +947,104 @@ console.log(JSON.stringify({ onDocumentsFilter, afterFilterToggle, withQueryActi
       loading: false,
       retry: true,
     });
+  });
+
+  test("[criterion:BROWSE-1] Browse never shows a discarded Document when sync acknowledges the queued discard between table reads", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r25-f5-browse-snap-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_ID, USER_ID);
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_INBOX_ID,
+            spaceId: SPACE_ID,
+            kind: "web",
+            title: "Discarded During Ack",
+            author: null,
+            canonicalUrl: "https://example.com/r25-f5",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      const queued = queueMobileDocumentTriage({
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+        documentId: DOC_INBOX_ID,
+        readingStatus: "discarded",
+        clientOpId: "op-discard-r25-f5",
+        nowIso: "2026-12-09T12:01:00.000Z",
+      });
+      expect(queued.kind).toBe("ok");
+
+      const beforeAck = readVerifiedMobileLibraryView({
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+      });
+      expect(beforeAck.items.map((doc) => doc.id)).toEqual([]);
+
+      let acknowledgedBetweenReads = false;
+      const racingStoreA: LocalSpaceStore = {
+        ...storeA,
+        listDocuments() {
+          const docs = storeA.listDocuments();
+          if (!acknowledgedBetweenReads) {
+            acknowledgedBetweenReads = true;
+            storeB.acknowledgeEntityOutboxItem({
+              outboxId: "op-discard-r25-f5",
+              spaceId: SPACE_ID,
+              target: { kind: "document", id: DOC_INBOX_ID },
+              baseSyncSeq: 1,
+              baseUpdatedAt: NOW_ISO,
+              serverRecord: {
+                id: DOC_INBOX_ID,
+                readingStatus: "discarded",
+                brainStatus: "none",
+                syncSeq: 2,
+                updatedAt: "2026-12-09T12:02:00.000Z",
+              },
+              acknowledgedAtIso: "2026-12-09T12:02:00.000Z",
+            });
+          }
+          return docs;
+        },
+      };
+
+      const duringAck = readVerifiedMobileLibraryView({
+        sessionUserId: USER_ID,
+        getStore: () => racingStoreA,
+      });
+      expect(acknowledgedBetweenReads).toBe(true);
+      expect(duringAck.items.map((doc) => doc.id)).toEqual([]);
+
+      const afterAck = readVerifiedMobileLibraryView({
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+      });
+      expect(afterAck.items.map((doc) => doc.id)).toEqual([]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

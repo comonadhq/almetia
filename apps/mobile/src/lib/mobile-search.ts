@@ -322,408 +322,417 @@ function overlayFor(
   sessionUserId: string,
   input: LibrarySearchInput,
 ) {
-  const scope = { sessionUserId, getStore: () => store };
-  const projectIds = input.projectIds && new Set(input.projectIds);
-  const projects = readVerifiedMobileProjectSearch({
-    ...scope,
-    query: input.query,
-    projectIds,
-  });
-  if (projects === null) return null;
-  const { memberships } = projects;
-  const outboxItems = store.listOutbox({ spaceId, status: "queued" });
-  const ops: SyncPushOp[] = [];
-  for (const item of outboxItems) {
-    try {
-      const parsed = SyncPushOpSchema.safeParse(JSON.parse(item.payload_json));
-      if (parsed.success) ops.push(parsed.data);
-    } catch {}
-  }
-  const deleted = new Set<string>();
-  const triage = new Map<string, { reading?: string; brain?: string }>();
-  const anchors = new Map<string, HighlightAnchor>();
-  const added = new Set<string>();
-  const membershipChanges = new Set<string>();
-  const deletedProjects = new Set<string>();
-  for (const op of ops) {
-    if (op.kind === "document.delete") deleted.add(op.documentId);
-    if (op.kind === "document.triage") {
-      const current = triage.get(op.documentId) ?? {};
-      if (op.readingStatus !== undefined) current.reading = op.readingStatus;
-      if (op.brainStatus !== undefined) current.brain = op.brainStatus;
-      triage.set(op.documentId, current);
+  return store.readSnapshot(() => {
+    const scope = { sessionUserId, getStore: () => store };
+    const projectIds = input.projectIds && new Set(input.projectIds);
+    const projects = readVerifiedMobileProjectSearch({
+      ...scope,
+      query: input.query,
+      projectIds,
+    });
+    if (projects === null) return null;
+    const { memberships } = projects;
+    const outboxItems = store.listOutbox({ spaceId, status: "queued" });
+    const ops: SyncPushOp[] = [];
+    for (const item of outboxItems) {
+      try {
+        const parsed = SyncPushOpSchema.safeParse(
+          JSON.parse(item.payload_json),
+        );
+        if (parsed.success) ops.push(parsed.data);
+      } catch {}
     }
-    if (op.kind === "highlight.create" && op.anchor)
-      anchors.set(op.clientOpId, op.anchor);
-    if (op.kind === "project.delete") deletedProjects.add(op.id);
-    if (
-      op.kind === "highlight.standalone.create" &&
-      op.projectId &&
-      projectIds?.has(op.projectId)
-    )
-      added.add(op.clientOpId);
-    if (
-      (op.kind === "project.items.add" || op.kind === "project.items.remove") &&
-      projectIds?.has(op.projectId)
-    ) {
-      for (const item of op.items) {
-        const id =
-          item.kind === "document"
-            ? item.documentId
-            : item.kind === "note"
-              ? item.noteId
-              : item.highlightId;
-        membershipChanges.add(id);
+    const deleted = new Set<string>();
+    const triage = new Map<string, { reading?: string; brain?: string }>();
+    const anchors = new Map<string, HighlightAnchor>();
+    const added = new Set<string>();
+    const membershipChanges = new Set<string>();
+    const deletedProjects = new Set<string>();
+    for (const op of ops) {
+      if (op.kind === "document.delete") deleted.add(op.documentId);
+      if (op.kind === "document.triage") {
+        const current = triage.get(op.documentId) ?? {};
+        if (op.readingStatus !== undefined) current.reading = op.readingStatus;
+        if (op.brainStatus !== undefined) current.brain = op.brainStatus;
+        triage.set(op.documentId, current);
+      }
+      if (op.kind === "highlight.create" && op.anchor)
+        anchors.set(op.clientOpId, op.anchor);
+      if (op.kind === "project.delete") deletedProjects.add(op.id);
+      if (
+        op.kind === "highlight.standalone.create" &&
+        op.projectId &&
+        projectIds?.has(op.projectId)
+      )
+        added.add(op.clientOpId);
+      if (
+        (op.kind === "project.items.add" ||
+          op.kind === "project.items.remove") &&
+        projectIds?.has(op.projectId)
+      ) {
+        for (const item of op.items) {
+          const id =
+            item.kind === "document"
+              ? item.documentId
+              : item.kind === "note"
+                ? item.noteId
+                : item.highlightId;
+          membershipChanges.add(id);
+        }
       }
     }
-  }
-  const pendingCandidates: {
-    readonly hit: PendingHit;
-    readonly searchText: string;
-  }[] = [];
-  const replaced = new Set<string>();
-  const queryTokens = extractSearchTokens(input.query);
-  function add(hit: PendingHit, fields: (string | null)[]) {
-    const searchText = fields
-      .filter((value): value is string => value !== null && value.length > 0)
-      .join(" ");
-    if (searchText.length > 0) {
-      pendingCandidates.push({ hit, searchText });
-    }
-  }
-  if (
-    ops.some((op) => op.kind.startsWith("highlight.")) ||
-    membershipChanges.size > 0 ||
-    triage.size > 0
-  ) {
-    for (const h of readVerifiedMobileHighlightsView(scope).items) {
-      if (
-        h.pendingSync === false &&
-        membershipChanges.has(h.id) === false &&
-        (h.documentId === null ||
-          (membershipChanges.has(h.documentId) === false &&
-            triage.has(h.documentId) === false))
-      )
-        continue;
-      if (h.pendingSync) replaced.add(h.id);
-      add(
-        {
-          kind: "highlight",
-          id: h.id,
-          documentId: h.documentId,
-          title: h.sourceTitle,
-          snippet: [h.text, h.note].filter(Boolean).join(" · "),
-          note: h.note,
-          isLocalDraft: h.isLocalDraft,
-          anchor: anchors.get(h.id) ?? null,
-        },
-        [
-          h.text,
-          h.note,
-          h.attributedTo,
-          h.attributedWork,
-          h.attributedUrl,
-          h.attributedLocator,
-          h.sourceTitle,
-        ],
-      );
-    }
-  }
-  if (
-    ops.some((op) => op.kind === "note.upsert") ||
-    membershipChanges.size > 0
-  ) {
-    for (const n of readVerifiedNotesView(scope).notes) {
-      if (n.pendingSync === false && membershipChanges.has(n.id) === false)
-        continue;
-      if (n.pendingSync) replaced.add(n.id);
-      add(
-        {
-          kind: "note",
-          id: n.id,
-          documentId: null,
-          title: n.title,
-          snippet: n.bodyMarkdown.slice(0, 240),
-          note: null,
-          isLocalDraft: n.noteId === null,
-          anchor: null,
-        },
-        [n.title, n.bodyMarkdown],
-      );
-    }
-  }
-  for (const id of new Set([...triage.keys(), ...membershipChanges])) {
-    const doc = store.getDocumentById(id);
-    if (doc !== null) {
-      const snapshot = store.getLatestSnapshot(id);
-      const bodyText =
-        snapshot === null
-          ? null
-          : projectMarkdownToReaderText(snapshot.markdown_content).plainText;
-      const metadataFields = [doc.title, doc.author, doc.canonical_url];
-      const metadataText = metadataFields
+    const pendingCandidates: {
+      readonly hit: PendingHit;
+      readonly searchText: string;
+    }[] = [];
+    const replaced = new Set<string>();
+    const queryTokens = extractSearchTokens(input.query);
+    function add(hit: PendingHit, fields: (string | null)[]) {
+      const searchText = fields
         .filter((value): value is string => value !== null && value.length > 0)
         .join(" ");
-      const metadataMatched =
-        metadataText.length > 0 &&
-        store.matchLocalSearchTexts(input.query, [metadataText]).has(0);
-      add(
-        {
-          kind: "document",
-          id,
-          documentId: id,
-          title: doc.title,
-          snippet: metadataMatched
-            ? (doc.author ?? "")
-            : extractPendingBodySnippet(
-                bodyText,
-                queryTokens,
-                doc.author ?? "",
-              ),
-          note: null,
-          isLocalDraft: false,
-          anchor: null,
-        },
-        [...metadataFields, bodyText],
-      );
-    }
-  }
-  const matchedPendingIndices = store.matchLocalSearchTexts(
-    input.query,
-    pendingCandidates.map((entry) => entry.searchText),
-  );
-  const pending: PendingHit[] = [];
-  for (let index = 0; index < pendingCandidates.length; index += 1) {
-    if (!matchedPendingIndices.has(index)) continue;
-    const entry = pendingCandidates[index];
-    if (entry !== undefined) {
-      pending.push(entry.hit);
-    }
-  }
-
-  function belongs(hit: Candidate, doc: string | null) {
-    if (projectIds === undefined) return true;
-    if (added.has(hit.id)) return true;
-    if (
-      "citation" in hit &&
-      membershipChanges.has(hit.id) === false &&
-      (doc === null || membershipChanges.has(doc) === false)
-    ) {
-      return (
-        deletedProjects.size === 0 ||
-        hit.citation.projectIds.some(
-          (id) => projectIds.has(id) && deletedProjects.has(id) === false,
-        )
-      );
-    }
-    return memberships.some(
-      (group) =>
-        (doc !== null && group.documentIds.has(doc)) ||
-        group.highlightIds.has(hit.id) ||
-        group.noteIds.has(hit.id),
-    );
-  }
-
-  function visible(hit: Candidate) {
-    if (input.types && input.types.includes(hit.kind) === false) return false;
-    const id = documentIdOf(hit);
-    if (id !== null && deleted.has(id)) return false;
-    if (belongs(hit, id) === false) return false;
-    const change = id === null ? undefined : triage.get(id);
-    if (change === undefined && "citation" in hit) return true;
-    const doc = id === null ? null : store.getDocumentById(id);
-    if (
-      id !== null &&
-      doc === null &&
-      ("isLocalDraft" in hit || "score" in hit)
-    )
-      return false;
-    const reading = change?.reading ?? doc?.reading_status;
-    const brain = change?.brain ?? doc?.brain_status ?? "evergreen";
-    if (
-      reading !== undefined &&
-      input.readingStatuses.some((status) => status === reading) === false
-    )
-      return false;
-    return input.brainStatuses?.some((status) => status === brain) ?? true;
-  }
-  const needsStatusBroaden =
-    triage.size > 0 &&
-    (input.readingStatuses.length < TriageStateSchema.options.length ||
-      input.brainStatuses !== undefined);
-  const needsProjectBroaden =
-    membershipChanges.size > 0 && input.projectIds !== undefined;
-  const localHighlightsById =
-    needsStatusBroaden &&
-    needsProjectBroaden &&
-    (input.types === undefined || input.types.includes("highlight"))
-      ? new Map(store.listHighlights().map((row) => [row.id, row.document_id]))
-      : null;
-  let needsDualBroaden = false;
-  if (needsStatusBroaden && needsProjectBroaden) {
-    for (const id of membershipChanges) {
-      if (triage.has(id)) {
-        needsDualBroaden = true;
-        break;
+      if (searchText.length > 0) {
+        pendingCandidates.push({ hit, searchText });
       }
-      if (localHighlightsById !== null) {
-        const parentDocId = localHighlightsById.get(id);
-        if (parentDocId !== undefined) {
-          if (parentDocId !== null && triage.has(parentDocId)) {
-            needsDualBroaden = true;
-            break;
-          }
-        } else if (
-          store.getDocumentById(id) === null &&
-          store.getNoteById(id) === null
-        ) {
+    }
+    if (
+      ops.some((op) => op.kind.startsWith("highlight.")) ||
+      membershipChanges.size > 0 ||
+      triage.size > 0
+    ) {
+      for (const h of readVerifiedMobileHighlightsView(scope).items) {
+        if (
+          h.pendingSync === false &&
+          membershipChanges.has(h.id) === false &&
+          (h.documentId === null ||
+            (membershipChanges.has(h.documentId) === false &&
+              triage.has(h.documentId) === false))
+        )
+          continue;
+        if (h.pendingSync) replaced.add(h.id);
+        add(
+          {
+            kind: "highlight",
+            id: h.id,
+            documentId: h.documentId,
+            title: h.sourceTitle,
+            snippet: [h.text, h.note].filter(Boolean).join(" · "),
+            note: h.note,
+            isLocalDraft: h.isLocalDraft,
+            anchor: anchors.get(h.id) ?? null,
+          },
+          [
+            h.text,
+            h.note,
+            h.attributedTo,
+            h.attributedWork,
+            h.attributedUrl,
+            h.attributedLocator,
+            h.sourceTitle,
+          ],
+        );
+      }
+    }
+    if (
+      ops.some((op) => op.kind === "note.upsert") ||
+      membershipChanges.size > 0
+    ) {
+      for (const n of readVerifiedNotesView(scope).notes) {
+        if (n.pendingSync === false && membershipChanges.has(n.id) === false)
+          continue;
+        if (n.pendingSync) replaced.add(n.id);
+        add(
+          {
+            kind: "note",
+            id: n.id,
+            documentId: null,
+            title: n.title,
+            snippet: n.bodyMarkdown.slice(0, 240),
+            note: null,
+            isLocalDraft: n.noteId === null,
+            anchor: null,
+          },
+          [n.title, n.bodyMarkdown],
+        );
+      }
+    }
+    for (const id of new Set([...triage.keys(), ...membershipChanges])) {
+      const doc = store.getDocumentById(id);
+      if (doc !== null) {
+        const snapshot = store.getLatestSnapshot(id);
+        const bodyText =
+          snapshot === null
+            ? null
+            : projectMarkdownToReaderText(snapshot.markdown_content).plainText;
+        const metadataFields = [doc.title, doc.author, doc.canonical_url];
+        const metadataText = metadataFields
+          .filter(
+            (value): value is string => value !== null && value.length > 0,
+          )
+          .join(" ");
+        const metadataMatched =
+          metadataText.length > 0 &&
+          store.matchLocalSearchTexts(input.query, [metadataText]).has(0);
+        add(
+          {
+            kind: "document",
+            id,
+            documentId: id,
+            title: doc.title,
+            snippet: metadataMatched
+              ? (doc.author ?? "")
+              : extractPendingBodySnippet(
+                  bodyText,
+                  queryTokens,
+                  doc.author ?? "",
+                ),
+            note: null,
+            isLocalDraft: false,
+            anchor: null,
+          },
+          [...metadataFields, bodyText],
+        );
+      }
+    }
+    const matchedPendingIndices = store.matchLocalSearchTexts(
+      input.query,
+      pendingCandidates.map((entry) => entry.searchText),
+    );
+    const pending: PendingHit[] = [];
+    for (let index = 0; index < pendingCandidates.length; index += 1) {
+      if (!matchedPendingIndices.has(index)) continue;
+      const entry = pendingCandidates[index];
+      if (entry !== undefined) {
+        pending.push(entry.hit);
+      }
+    }
+
+    function belongs(hit: Candidate, doc: string | null) {
+      if (projectIds === undefined) return true;
+      if (added.has(hit.id)) return true;
+      if (
+        "citation" in hit &&
+        membershipChanges.has(hit.id) === false &&
+        (doc === null || membershipChanges.has(doc) === false)
+      ) {
+        return (
+          deletedProjects.size === 0 ||
+          hit.citation.projectIds.some(
+            (id) => projectIds.has(id) && deletedProjects.has(id) === false,
+          )
+        );
+      }
+      return memberships.some(
+        (group) =>
+          (doc !== null && group.documentIds.has(doc)) ||
+          group.highlightIds.has(hit.id) ||
+          group.noteIds.has(hit.id),
+      );
+    }
+
+    function visible(hit: Candidate) {
+      if (input.types && input.types.includes(hit.kind) === false) return false;
+      const id = documentIdOf(hit);
+      if (id !== null && deleted.has(id)) return false;
+      if (belongs(hit, id) === false) return false;
+      const change = id === null ? undefined : triage.get(id);
+      if (change === undefined && "citation" in hit) return true;
+      const doc = id === null ? null : store.getDocumentById(id);
+      if (
+        id !== null &&
+        doc === null &&
+        ("isLocalDraft" in hit || "score" in hit)
+      )
+        return false;
+      const reading = change?.reading ?? doc?.reading_status;
+      const brain = change?.brain ?? doc?.brain_status ?? "evergreen";
+      if (
+        reading !== undefined &&
+        input.readingStatuses.some((status) => status === reading) === false
+      )
+        return false;
+      return input.brainStatuses?.some((status) => status === brain) ?? true;
+    }
+    const needsStatusBroaden =
+      triage.size > 0 &&
+      (input.readingStatuses.length < TriageStateSchema.options.length ||
+        input.brainStatuses !== undefined);
+    const needsProjectBroaden =
+      membershipChanges.size > 0 && input.projectIds !== undefined;
+    const localHighlightsById =
+      needsStatusBroaden &&
+      needsProjectBroaden &&
+      (input.types === undefined || input.types.includes("highlight"))
+        ? new Map(
+            store.listHighlights().map((row) => [row.id, row.document_id]),
+          )
+        : null;
+    let needsDualBroaden = false;
+    if (needsStatusBroaden && needsProjectBroaden) {
+      for (const id of membershipChanges) {
+        if (triage.has(id)) {
           needsDualBroaden = true;
           break;
         }
+        if (localHighlightsById !== null) {
+          const parentDocId = localHighlightsById.get(id);
+          if (parentDocId !== undefined) {
+            if (parentDocId !== null && triage.has(parentDocId)) {
+              needsDualBroaden = true;
+              break;
+            }
+          } else if (
+            store.getDocumentById(id) === null &&
+            store.getNoteById(id) === null
+          ) {
+            needsDualBroaden = true;
+            break;
+          }
+        }
       }
     }
-  }
-  const broadenedPasses: {
-    readonly broadenStatus: boolean;
-    readonly broadenProjects: boolean;
-    readonly admit: (hit: Candidate) => boolean;
-  }[] = [];
-  if (needsStatusBroaden) {
-    broadenedPasses.push({
-      broadenStatus: true,
-      broadenProjects: false,
-      admit(hit) {
-        const docId = documentIdOf(hit);
-        return docId !== null && triage.has(docId);
-      },
-    });
-  }
-  if (needsProjectBroaden) {
-    broadenedPasses.push({
-      broadenStatus: false,
-      broadenProjects: true,
-      admit(hit) {
-        const docId = documentIdOf(hit);
-        return (
-          membershipChanges.has(hit.id) ||
-          (docId !== null && membershipChanges.has(docId))
-        );
-      },
-    });
-  }
-  if (needsDualBroaden) {
-    broadenedPasses.push({
-      broadenStatus: true,
-      broadenProjects: true,
-      admit(hit) {
-        const docId = documentIdOf(hit);
-        return (
-          docId !== null &&
-          triage.has(docId) &&
-          (membershipChanges.has(hit.id) || membershipChanges.has(docId))
-        );
-      },
-    });
-  }
-
-  return {
-    projects: projects.projects.map((project) => ({
-      ...project,
-      route: {
-        pathname: "/projects/[id]",
-        params: { id: project.id },
-      } as const,
-    })),
-    hasPendingWrites: outboxItems.length > 0,
-    broaden: triage.size > 0 || membershipChanges.size > 0,
-    broadenedPasses,
-    admitBroadened(entry: BroadenedCandidate): boolean {
-      const docId = documentIdOf(entry.hit);
-      if (entry.broadenStatus) {
-        const hasPendingStatus = docId !== null && triage.has(docId);
-        if (!hasPendingStatus) {
-          const doc = docId === null ? null : store.getDocumentById(docId);
-          if (doc === null) return false;
-          if (
-            input.readingStatuses.some(
-              (status) => status === doc.reading_status,
-            ) === false
-          ) {
-            return false;
-          }
-          if (
-            input.brainStatuses !== undefined &&
-            input.brainStatuses.some(
-              (status) => status === doc.brain_status,
-            ) === false
-          ) {
-            return false;
-          }
-        }
-      }
-      if (entry.broadenProjects && projectIds !== undefined) {
-        const hasPendingMembership =
-          membershipChanges.has(entry.hit.id) ||
-          (docId !== null && membershipChanges.has(docId));
-        if (!hasPendingMembership) {
-          const inRemoteProject =
-            "citation" in entry.hit &&
-            entry.hit.citation.projectIds.some(
-              (id) => projectIds.has(id) && deletedProjects.has(id) === false,
-            );
-          const inLocalProject = memberships.some(
-            (group) =>
-              (docId !== null && group.documentIds.has(docId)) ||
-              group.highlightIds.has(entry.hit.id) ||
-              group.noteIds.has(entry.hit.id),
+    const broadenedPasses: {
+      readonly broadenStatus: boolean;
+      readonly broadenProjects: boolean;
+      readonly admit: (hit: Candidate) => boolean;
+    }[] = [];
+    if (needsStatusBroaden) {
+      broadenedPasses.push({
+        broadenStatus: true,
+        broadenProjects: false,
+        admit(hit) {
+          const docId = documentIdOf(hit);
+          return docId !== null && triage.has(docId);
+        },
+      });
+    }
+    if (needsProjectBroaden) {
+      broadenedPasses.push({
+        broadenStatus: false,
+        broadenProjects: true,
+        admit(hit) {
+          const docId = documentIdOf(hit);
+          return (
+            membershipChanges.has(hit.id) ||
+            (docId !== null && membershipChanges.has(docId))
           );
-          if (!inRemoteProject && !inLocalProject) {
-            return false;
+        },
+      });
+    }
+    if (needsDualBroaden) {
+      broadenedPasses.push({
+        broadenStatus: true,
+        broadenProjects: true,
+        admit(hit) {
+          const docId = documentIdOf(hit);
+          return (
+            docId !== null &&
+            triage.has(docId) &&
+            (membershipChanges.has(hit.id) || membershipChanges.has(docId))
+          );
+        },
+      });
+    }
+
+    return {
+      projects: projects.projects.map((project) => ({
+        ...project,
+        route: {
+          pathname: "/projects/[id]",
+          params: { id: project.id },
+        } as const,
+      })),
+      hasPendingWrites: outboxItems.length > 0,
+      broaden: triage.size > 0 || membershipChanges.size > 0,
+      broadenedPasses,
+      admitBroadened(entry: BroadenedCandidate): boolean {
+        const docId = documentIdOf(entry.hit);
+        if (entry.broadenStatus) {
+          const hasPendingStatus = docId !== null && triage.has(docId);
+          if (!hasPendingStatus) {
+            const doc = docId === null ? null : store.getDocumentById(docId);
+            if (doc === null) return false;
+            if (
+              input.readingStatuses.some(
+                (status) => status === doc.reading_status,
+              ) === false
+            ) {
+              return false;
+            }
+            if (
+              input.brainStatuses !== undefined &&
+              input.brainStatuses.some(
+                (status) => status === doc.brain_status,
+              ) === false
+            ) {
+              return false;
+            }
           }
         }
-      }
-      return true;
-    },
-    merge(candidates: readonly Candidate[]) {
-      const unique = new Map<string, Candidate>();
-      const protectedIds = new Set(
-        candidates
-          .filter(
-            (hit) =>
-              "citation" in hit &&
-              (hit.snippetMasked ||
-                (hit.kind === "highlight" &&
-                  hit.citation.documentId === null &&
-                  hit.citation.provenance === null)),
+        if (entry.broadenProjects && projectIds !== undefined) {
+          const hasPendingMembership =
+            membershipChanges.has(entry.hit.id) ||
+            (docId !== null && membershipChanges.has(docId));
+          if (!hasPendingMembership) {
+            const inRemoteProject =
+              "citation" in entry.hit &&
+              entry.hit.citation.projectIds.some(
+                (id) => projectIds.has(id) && deletedProjects.has(id) === false,
+              );
+            const inLocalProject = memberships.some(
+              (group) =>
+                (docId !== null && group.documentIds.has(docId)) ||
+                group.highlightIds.has(entry.hit.id) ||
+                group.noteIds.has(entry.hit.id),
+            );
+            if (!inRemoteProject && !inLocalProject) {
+              return false;
+            }
+          }
+        }
+        return true;
+      },
+      merge(candidates: readonly Candidate[]) {
+        const unique = new Map<string, Candidate>();
+        const protectedIds = new Set(
+          candidates
+            .filter(
+              (hit) =>
+                "citation" in hit &&
+                (hit.snippetMasked ||
+                  (hit.kind === "highlight" &&
+                    hit.citation.documentId === null &&
+                    hit.citation.provenance === null)),
+            )
+            .map((hit) => hit.id),
+        );
+        for (const hit of pending)
+          if (
+            replaced.has(hit.id) &&
+            protectedIds.has(hit.id) === false &&
+            visible(hit)
           )
-          .map((hit) => hit.id),
-      );
-      for (const hit of pending)
-        if (
-          replaced.has(hit.id) &&
-          protectedIds.has(hit.id) === false &&
-          visible(hit)
-        )
+            unique.set(hit.id, hit);
+        for (const hit of candidates) {
+          if (
+            (replaced.has(hit.id) && protectedIds.has(hit.id) === false) ||
+            unique.has(hit.id) ||
+            visible(hit) === false
+          )
+            continue;
           unique.set(hit.id, hit);
-      for (const hit of candidates) {
-        if (
-          (replaced.has(hit.id) && protectedIds.has(hit.id) === false) ||
-          unique.has(hit.id) ||
-          visible(hit) === false
-        )
-          continue;
-        unique.set(hit.id, hit);
-      }
-      for (const hit of pending)
-        if (
-          unique.has(hit.id) === false &&
-          protectedIds.has(hit.id) === false &&
-          visible(hit)
-        )
-          unique.set(hit.id, hit);
-      return [...unique.values()];
-    },
-  };
+        }
+        for (const hit of pending)
+          if (
+            unique.has(hit.id) === false &&
+            protectedIds.has(hit.id) === false &&
+            visible(hit)
+          )
+            unique.set(hit.id, hit);
+        return [...unique.values()];
+      },
+    };
+  });
 }
 
 interface Continuation {
@@ -837,138 +846,179 @@ export function createMobileSearchController(deps: SearchDependencies) {
                 .map((entry) => entry.hit),
             ]);
       let hits = mergeWithBroadened(overlay);
-      while (more && (hits.length < count || candidates.length === 0)) {
-        if (source === "library.search") {
-          const result = await fetchPage(
-            deps,
-            { ...input, cursor: cursor ?? undefined },
-            session.access_token,
-            controller.signal,
-          );
-          if (stale()) return { ok: false, error: "stale" };
-          if (result.ok === false && result.error !== "transport")
-            return { ok: false, error: result.error };
+      while (
+        source === "library.search" &&
+        more &&
+        (hits.length < count || candidates.length === 0)
+      ) {
+        const result = await fetchPage(
+          deps,
+          { ...input, cursor: cursor ?? undefined },
+          session.access_token,
+          controller.signal,
+        );
+        if (stale()) return { ok: false, error: "stale" };
+        if (result.ok === false && result.error !== "transport")
+          return { ok: false, error: result.error };
+        overlay = overlayFor(store, spaceId, session.user.id, input);
+        if (overlay === null) return { ok: false, error: "stale" };
+        if (result.ok === false) {
+          source = "fts5";
+          id = ++pageChainId;
+          count = input.limit;
+          cursor = null;
+          supplementalLoaded = false;
+          more = true;
+          seen.clear();
+          candidates = [];
+          broadenedCandidates = [];
+          hits = [];
+          break;
+        }
+        cursor = result.value.nextCursor;
+        if (cursor !== null) {
+          if (seen.has(cursor))
+            return { ok: false, error: "malformed_response" };
+          seen.add(cursor);
+        }
+        more = cursor !== null;
+        candidates.push(...result.value.hits);
+        if (!supplementalLoaded && overlay.broadenedPasses.length > 0) {
+          let broadenedComplete = true;
+          for (const pass of overlay.broadenedPasses) {
+            const broadenedSeen = new Set<string>();
+            let broadenedCursor: string | null = null;
+            while (true) {
+              const broadened = await fetchPage(
+                deps,
+                {
+                  ...input,
+                  limit: 50,
+                  cursor: broadenedCursor ?? undefined,
+                  readingStatuses: pass.broadenStatus
+                    ? [...TriageStateSchema.options]
+                    : input.readingStatuses,
+                  brainStatuses: pass.broadenStatus
+                    ? undefined
+                    : input.brainStatuses,
+                  projectIds: pass.broadenProjects
+                    ? undefined
+                    : input.projectIds,
+                },
+                session.access_token,
+                controller.signal,
+              );
+              if (stale()) return { ok: false, error: "stale" };
+              if (broadened.ok === false) {
+                if (broadened.error !== "transport") {
+                  return { ok: false, error: broadened.error };
+                }
+                broadenedComplete = false;
+                break;
+              }
+              for (const hit of broadened.value.hits) {
+                if (pass.admit(hit)) {
+                  broadenedCandidates.push({
+                    hit,
+                    broadenStatus: pass.broadenStatus,
+                    broadenProjects: pass.broadenProjects,
+                  });
+                }
+              }
+              const nextBroadened = broadened.value.nextCursor;
+              if (nextBroadened === null) {
+                break;
+              }
+              if (broadenedSeen.has(nextBroadened)) {
+                return { ok: false, error: "malformed_response" };
+              }
+              broadenedSeen.add(nextBroadened);
+              broadenedCursor = nextBroadened;
+            }
+            if (!broadenedComplete) {
+              break;
+            }
+          }
           overlay = overlayFor(store, spaceId, session.user.id, input);
           if (overlay === null) return { ok: false, error: "stale" };
-          if (result.ok === false) {
+          if (!broadenedComplete) {
             source = "fts5";
             id = ++pageChainId;
             count = input.limit;
             cursor = null;
             supplementalLoaded = false;
+            more = true;
             seen.clear();
             candidates = [];
             broadenedCandidates = [];
             hits = [];
-            continue;
+            break;
           }
-          cursor = result.value.nextCursor;
-          if (cursor !== null) {
-            if (seen.has(cursor))
-              return { ok: false, error: "malformed_response" };
-            seen.add(cursor);
-          }
-          more = cursor !== null;
-          candidates.push(...result.value.hits);
-          if (!supplementalLoaded && overlay.broadenedPasses.length > 0) {
-            let broadenedComplete = true;
-            for (const pass of overlay.broadenedPasses) {
-              const broadenedSeen = new Set<string>();
-              let broadenedCursor: string | null = null;
-              while (true) {
-                const broadened = await fetchPage(
-                  deps,
-                  {
-                    ...input,
-                    limit: 50,
-                    cursor: broadenedCursor ?? undefined,
-                    readingStatuses: pass.broadenStatus
-                      ? [...TriageStateSchema.options]
-                      : input.readingStatuses,
-                    brainStatuses: pass.broadenStatus
-                      ? undefined
-                      : input.brainStatuses,
-                    projectIds: pass.broadenProjects
-                      ? undefined
-                      : input.projectIds,
-                  },
-                  session.access_token,
-                  controller.signal,
-                );
-                if (stale()) return { ok: false, error: "stale" };
-                if (broadened.ok === false) {
-                  if (broadened.error !== "transport") {
-                    return { ok: false, error: broadened.error };
-                  }
-                  broadenedComplete = false;
-                  break;
-                }
-                for (const hit of broadened.value.hits) {
-                  if (pass.admit(hit)) {
-                    broadenedCandidates.push({
-                      hit,
-                      broadenStatus: pass.broadenStatus,
-                      broadenProjects: pass.broadenProjects,
-                    });
-                  }
-                }
-                const nextBroadened = broadened.value.nextCursor;
-                if (nextBroadened === null) {
-                  break;
-                }
-                if (broadenedSeen.has(nextBroadened)) {
-                  return { ok: false, error: "malformed_response" };
-                }
-                broadenedSeen.add(nextBroadened);
-                broadenedCursor = nextBroadened;
-              }
-              if (!broadenedComplete) {
-                break;
-              }
-            }
-            overlay = overlayFor(store, spaceId, session.user.id, input);
-            if (overlay === null) return { ok: false, error: "stale" };
-            if (!broadenedComplete) {
-              source = "fts5";
-              id = ++pageChainId;
-              count = input.limit;
-              cursor = null;
-              supplementalLoaded = false;
-              more = true;
-              seen.clear();
-              candidates = [];
-              broadenedCandidates = [];
-              hits = [];
-              continue;
-            }
-            supplementalLoaded = true;
-          }
-        } else {
-          const batchLimit = Math.max(input.limit, count - hits.length);
-          const local = overlay.broaden
-            ? { query: input.query, types: input.types, includeDiscarded: true }
-            : input;
-          const rows = store.searchLocalLibrary({
-            ...local,
-            spaceId,
-            limit: batchLimit + 1,
-            offset: candidates.length,
-          });
-          candidates.push(...rows.slice(0, batchLimit));
-          more = rows.length > batchLimit;
+          supplementalLoaded = true;
         }
         hits = mergeWithBroadened(overlay);
       }
-      const page = {
+      if (source === "fts5") {
+        const ftsPage = store.readSnapshot(() => {
+          const ftsOverlay = overlayFor(store, spaceId, session.user.id, input);
+          if (ftsOverlay === null) return null;
+          overlay = ftsOverlay;
+          hits = mergeWithBroadened(overlay);
+          while (more && (hits.length < count || candidates.length === 0)) {
+            const batchLimit = Math.max(input.limit, count - hits.length);
+            const local = overlay.broaden
+              ? {
+                  query: input.query,
+                  types: input.types,
+                  includeDiscarded: true,
+                }
+              : input;
+            const rows = store.searchLocalLibrary({
+              ...local,
+              spaceId,
+              limit: batchLimit + 1,
+              offset: candidates.length,
+            });
+            candidates.push(...rows.slice(0, batchLimit));
+            more = rows.length > batchLimit;
+            hits = mergeWithBroadened(overlay);
+          }
+          return {
+            source,
+            projects: overlay.projects,
+            hasPendingWrites: overlay.hasPendingWrites,
+            pageChainId: id,
+            hits: hits
+              .slice(0, count)
+              .map((hit) => presentHit(hit, store, spaceId, epoch)),
+            next:
+              more || hits.length > count ? { pageChainId: id, count } : null,
+          };
+        });
+        if (ftsPage === null) return { ok: false, error: "stale" };
+        chain = {
+          key,
+          page: ftsPage,
+          candidates,
+          broadenedCandidates,
+          cursor,
+          seen,
+          offline,
+          supplementalLoaded,
+        };
+        return { ok: true, value: ftsPage };
+      }
+      const finalOverlay = overlay;
+      const page = store.readSnapshot(() => ({
         source,
-        projects: overlay.projects,
-        hasPendingWrites: overlay.hasPendingWrites,
+        projects: finalOverlay.projects,
+        hasPendingWrites: finalOverlay.hasPendingWrites,
         pageChainId: id,
         hits: hits
           .slice(0, count)
           .map((hit) => presentHit(hit, store, spaceId, epoch)),
         next: more || hits.length > count ? { pageChainId: id, count } : null,
-      };
+      }));
       chain = {
         key,
         page,

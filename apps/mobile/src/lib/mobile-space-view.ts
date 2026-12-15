@@ -321,15 +321,19 @@ export function readVerifiedLibraryView(params: {
     return { docs: [], failedItems: [] };
   }
   const store = getStoreOnce();
-  const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
-  const docs = store.listDocuments().map((doc) => {
-    const pending = pendingProgress.get(doc.id);
-    return pending !== undefined ? { ...doc, reading_progress: pending } : doc;
+  return store.readSnapshot(() => {
+    const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
+    const docs = store.listDocuments().map((doc) => {
+      const pending = pendingProgress.get(doc.id);
+      return pending !== undefined
+        ? { ...doc, reading_progress: pending }
+        : doc;
+    });
+    return {
+      docs,
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    };
   });
-  return {
-    docs,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
 }
 
 export interface VerifiedOfflineCacheSnapshot {
@@ -482,73 +486,75 @@ export function readVerifiedDocumentReaderView(params: {
       targetHighlightDeleted: false,
     };
   }
+  const documentId = params.documentId;
   const store = getStoreOnce();
-  const rawDocument = store.getDocumentById(params.documentId);
-  const pendingProgress = readPendingDocumentProgressMap(store, spaceId).get(
-    params.documentId,
-  );
-  const document =
-    rawDocument !== null && pendingProgress !== undefined
-      ? { ...rawDocument, reading_progress: pendingProgress }
-      : rawDocument;
-  const snapshot = store.getLatestSnapshot(params.documentId);
-  const syncedHighlights: readonly DocumentReaderHighlightRow[] =
-    store.listHighlights(params.documentId);
-  const pendingHighlights: DocumentReaderHighlightRow[] = [];
-  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
-    if (outboxItem.kind !== "highlight.create") continue;
-    try {
-      const parsed = HighlightCreateSyncOpSchema.safeParse(
-        JSON.parse(outboxItem.payload_json),
-      );
-      if (!parsed.success || parsed.data.documentId !== params.documentId) {
-        continue;
-      }
-      pendingHighlights.unshift({
-        id: outboxItem.id,
-        text: parsed.data.text,
-        note: parsed.data.note ?? null,
-        color: parsed.data.color ?? null,
-        anchor_json:
-          parsed.data.anchor !== undefined && parsed.data.anchor !== null
-            ? JSON.stringify(parsed.data.anchor)
-            : null,
-        sync_seq: 0,
-      });
-    } catch {}
-  }
-  const highlights = [...pendingHighlights, ...syncedHighlights];
-  const media = store.listDocumentMedia(params.documentId);
-  const downloadState =
-    document?.download_state ??
-    store.getDocumentDownloadState(params.documentId);
-  const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
-  const targetHighlightId = params.targetHighlightId ?? null;
-  const targetHighlightPresence =
-    targetHighlightId !== null && targetHighlightId.length > 0
-      ? store.getHighlightDocumentPresence(
-          targetHighlightId,
-          params.documentId,
-          spaceId,
-        )
-      : "unknown";
-  const targetHighlightDeleted =
-    targetHighlightId !== null &&
-    targetHighlightId.length > 0 &&
-    !highlights.some((hl) => hl.id === targetHighlightId) &&
-    (targetHighlightPresence === "deleted" ||
-      targetHighlightPresence === "detached");
-  return {
-    authorized: true,
-    spaceId,
-    document,
-    snapshot,
-    highlights,
-    media,
-    downloadState,
-    autoCachePaused,
-    targetHighlightDeleted,
-  };
+  return store.readSnapshot(() => {
+    const rawDocument = store.getDocumentById(documentId);
+    const pendingProgress = readPendingDocumentProgressMap(store, spaceId).get(
+      documentId,
+    );
+    const document =
+      rawDocument !== null && pendingProgress !== undefined
+        ? { ...rawDocument, reading_progress: pendingProgress }
+        : rawDocument;
+    const snapshot = store.getLatestSnapshot(documentId);
+    const syncedHighlights: readonly DocumentReaderHighlightRow[] =
+      store.listHighlights(documentId);
+    const pendingHighlights: DocumentReaderHighlightRow[] = [];
+    for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+      if (outboxItem.kind !== "highlight.create") continue;
+      try {
+        const parsed = HighlightCreateSyncOpSchema.safeParse(
+          JSON.parse(outboxItem.payload_json),
+        );
+        if (!parsed.success || parsed.data.documentId !== documentId) {
+          continue;
+        }
+        pendingHighlights.unshift({
+          id: outboxItem.id,
+          text: parsed.data.text,
+          note: parsed.data.note ?? null,
+          color: parsed.data.color ?? null,
+          anchor_json:
+            parsed.data.anchor !== undefined && parsed.data.anchor !== null
+              ? JSON.stringify(parsed.data.anchor)
+              : null,
+          sync_seq: 0,
+        });
+      } catch {}
+    }
+    const highlights = [...pendingHighlights, ...syncedHighlights];
+    const media = store.listDocumentMedia(documentId);
+    const downloadState =
+      document?.download_state ?? store.getDocumentDownloadState(documentId);
+    const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
+    const targetHighlightId = params.targetHighlightId ?? null;
+    const targetHighlightPresence =
+      targetHighlightId !== null && targetHighlightId.length > 0
+        ? store.getHighlightDocumentPresence(
+            targetHighlightId,
+            documentId,
+            spaceId,
+          )
+        : "unknown";
+    const targetHighlightDeleted =
+      targetHighlightId !== null &&
+      targetHighlightId.length > 0 &&
+      !highlights.some((hl) => hl.id === targetHighlightId) &&
+      (targetHighlightPresence === "deleted" ||
+        targetHighlightPresence === "detached");
+    return {
+      authorized: true,
+      spaceId,
+      document,
+      snapshot,
+      highlights,
+      media,
+      downloadState,
+      autoCachePaused,
+      targetHighlightDeleted,
+    };
+  });
 }
 
 export async function refreshLibraryView(params: {

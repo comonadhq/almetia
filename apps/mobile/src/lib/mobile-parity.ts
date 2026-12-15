@@ -235,49 +235,51 @@ function listOverlayDocuments(
   store: LocalSpaceStore,
   spaceId: string,
 ): LocalDocumentRow[] {
-  const byId = new Map<string, LocalDocumentRow>();
-  for (const doc of store.listDocuments()) {
-    byId.set(doc.id, doc);
-  }
-  const deletedIds = new Set<string>();
-  const queued = store.listOutbox({ spaceId, status: "queued" });
-  for (const item of queued) {
-    try {
-      const raw: unknown = JSON.parse(item.payload_json);
-      if (item.kind === "document.update_progress") {
-        const parsed = DocumentUpdateProgressSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const current = byId.get(parsed.data.documentId);
-        if (current !== undefined) {
-          byId.set(current.id, {
-            ...current,
-            reading_progress: parsed.data.readingProgress,
-          });
+  return store.readSnapshot(() => {
+    const byId = new Map<string, LocalDocumentRow>();
+    for (const doc of store.listDocuments()) {
+      byId.set(doc.id, doc);
+    }
+    const deletedIds = new Set<string>();
+    const queued = store.listOutbox({ spaceId, status: "queued" });
+    for (const item of queued) {
+      try {
+        const raw: unknown = JSON.parse(item.payload_json);
+        if (item.kind === "document.update_progress") {
+          const parsed = DocumentUpdateProgressSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const current = byId.get(parsed.data.documentId);
+          if (current !== undefined) {
+            byId.set(current.id, {
+              ...current,
+              reading_progress: parsed.data.readingProgress,
+            });
+          }
+        } else if (item.kind === "document.triage") {
+          const parsed = DocumentTriageSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const current = byId.get(parsed.data.documentId);
+          if (current !== undefined) {
+            byId.set(current.id, {
+              ...current,
+              ...(parsed.data.readingStatus !== undefined
+                ? { reading_status: parsed.data.readingStatus }
+                : {}),
+              ...(parsed.data.brainStatus !== undefined
+                ? { brain_status: parsed.data.brainStatus }
+                : {}),
+            });
+          }
+        } else if (item.kind === "document.delete") {
+          const parsed = DocumentDeleteSyncOpSchema.safeParse(raw);
+          if (parsed.success) {
+            deletedIds.add(parsed.data.documentId);
+          }
         }
-      } else if (item.kind === "document.triage") {
-        const parsed = DocumentTriageSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const current = byId.get(parsed.data.documentId);
-        if (current !== undefined) {
-          byId.set(current.id, {
-            ...current,
-            ...(parsed.data.readingStatus !== undefined
-              ? { reading_status: parsed.data.readingStatus }
-              : {}),
-            ...(parsed.data.brainStatus !== undefined
-              ? { brain_status: parsed.data.brainStatus }
-              : {}),
-          });
-        }
-      } else if (item.kind === "document.delete") {
-        const parsed = DocumentDeleteSyncOpSchema.safeParse(raw);
-        if (parsed.success) {
-          deletedIds.add(parsed.data.documentId);
-        }
-      }
-    } catch {}
-  }
-  return [...byId.values()].filter((doc) => !deletedIds.has(doc.id));
+      } catch {}
+    }
+    return [...byId.values()].filter((doc) => !deletedIds.has(doc.id));
+  });
 }
 
 function resolveHighlightSourceTitle(
@@ -307,112 +309,114 @@ function listOverlayHighlights(
   spaceId: string,
   docsById: ReadonlyMap<string, LocalDocumentRow>,
 ): MobileHighlightItem[] {
-  const byId = new Map<string, MobileHighlightItem>();
-  for (const row of store.listHighlights()) {
-    byId.set(row.id, {
-      id: row.id,
-      documentId: row.document_id,
-      text: row.text,
-      note: row.note,
-      color: row.color,
-      provenance: row.provenance,
-      attributedTo: row.attributed_to,
-      attributedWork: row.attributed_work,
-      attributedUrl: row.attributed_url,
-      attributedLocator: row.attributed_locator,
-      sourceTitle: resolveHighlightSourceTitle(row, docsById),
-      isStandalone: row.document_id === null,
-      isLocalDraft: false,
-      pendingSync: false,
-      syncSeq: row.sync_seq,
-    });
-  }
+  return store.readSnapshot(() => {
+    const byId = new Map<string, MobileHighlightItem>();
+    for (const row of store.listHighlights()) {
+      byId.set(row.id, {
+        id: row.id,
+        documentId: row.document_id,
+        text: row.text,
+        note: row.note,
+        color: row.color,
+        provenance: row.provenance,
+        attributedTo: row.attributed_to,
+        attributedWork: row.attributed_work,
+        attributedUrl: row.attributed_url,
+        attributedLocator: row.attributed_locator,
+        sourceTitle: resolveHighlightSourceTitle(row, docsById),
+        isStandalone: row.document_id === null,
+        isLocalDraft: false,
+        pendingSync: false,
+        syncSeq: row.sync_seq,
+      });
+    }
 
-  const pendingCreated: MobileHighlightItem[] = [];
-  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
-    try {
-      const raw: unknown = JSON.parse(item.payload_json);
-      if (item.kind === "highlight.create") {
-        const parsed = HighlightCreateSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const doc = docsById.get(parsed.data.documentId);
-        pendingCreated.unshift({
-          id: item.id,
-          documentId: parsed.data.documentId,
-          text: parsed.data.text,
-          note: parsed.data.note ?? null,
-          color: parsed.data.color ?? "amber",
-          provenance: "document",
-          attributedTo: null,
-          attributedWork: null,
-          attributedUrl: null,
-          attributedLocator: null,
-          sourceTitle: doc?.title ?? "Document",
-          isStandalone: false,
-          isLocalDraft: true,
-          pendingSync: true,
-          syncSeq: 0,
-        });
-      } else if (item.kind === "highlight.standalone.create") {
-        const parsed = StandaloneHighlightCreateSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const sourceTitle =
-          parsed.data.attributedWork?.trim() ||
-          parsed.data.attributedTo?.trim() ||
-          "Standalone Highlight";
-        pendingCreated.unshift({
-          id: item.id,
-          documentId: null,
-          text: parsed.data.text,
-          note: parsed.data.note ?? null,
-          color: parsed.data.color ?? "amber",
-          provenance: parsed.data.provenance ?? "unverified",
-          attributedTo: parsed.data.attributedTo ?? null,
-          attributedWork: parsed.data.attributedWork ?? null,
-          attributedUrl: parsed.data.attributedUrl ?? null,
-          attributedLocator: parsed.data.attributedLocator ?? null,
-          sourceTitle,
-          isStandalone: true,
-          isLocalDraft: true,
-          pendingSync: true,
-          syncSeq: 0,
-        });
-      } else if (item.kind === "highlight.standalone.update") {
-        const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const current = byId.get(parsed.data.id);
-        if (current !== undefined) {
-          const nextWork =
-            parsed.data.attributedWork !== undefined
-              ? parsed.data.attributedWork
-              : current.attributedWork;
-          const nextTo =
-            parsed.data.attributedTo !== undefined
-              ? parsed.data.attributedTo
-              : current.attributedTo;
-          byId.set(current.id, {
-            ...current,
-            ...(parsed.data.text !== undefined
-              ? { text: parsed.data.text }
-              : {}),
-            ...(parsed.data.note !== undefined
-              ? { note: parsed.data.note }
-              : {}),
-            ...(parsed.data.color !== undefined
-              ? { color: parsed.data.color }
-              : {}),
-            attributedWork: nextWork,
-            attributedTo: nextTo,
-            sourceTitle:
-              nextWork?.trim() || nextTo?.trim() || "Standalone Highlight",
+    const pendingCreated: MobileHighlightItem[] = [];
+    for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+      try {
+        const raw: unknown = JSON.parse(item.payload_json);
+        if (item.kind === "highlight.create") {
+          const parsed = HighlightCreateSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const doc = docsById.get(parsed.data.documentId);
+          pendingCreated.unshift({
+            id: item.id,
+            documentId: parsed.data.documentId,
+            text: parsed.data.text,
+            note: parsed.data.note ?? null,
+            color: parsed.data.color ?? "amber",
+            provenance: "document",
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            sourceTitle: doc?.title ?? "Document",
+            isStandalone: false,
+            isLocalDraft: true,
             pendingSync: true,
+            syncSeq: 0,
           });
+        } else if (item.kind === "highlight.standalone.create") {
+          const parsed = StandaloneHighlightCreateSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const sourceTitle =
+            parsed.data.attributedWork?.trim() ||
+            parsed.data.attributedTo?.trim() ||
+            "Standalone Highlight";
+          pendingCreated.unshift({
+            id: item.id,
+            documentId: null,
+            text: parsed.data.text,
+            note: parsed.data.note ?? null,
+            color: parsed.data.color ?? "amber",
+            provenance: parsed.data.provenance ?? "unverified",
+            attributedTo: parsed.data.attributedTo ?? null,
+            attributedWork: parsed.data.attributedWork ?? null,
+            attributedUrl: parsed.data.attributedUrl ?? null,
+            attributedLocator: parsed.data.attributedLocator ?? null,
+            sourceTitle,
+            isStandalone: true,
+            isLocalDraft: true,
+            pendingSync: true,
+            syncSeq: 0,
+          });
+        } else if (item.kind === "highlight.standalone.update") {
+          const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const current = byId.get(parsed.data.id);
+          if (current !== undefined) {
+            const nextWork =
+              parsed.data.attributedWork !== undefined
+                ? parsed.data.attributedWork
+                : current.attributedWork;
+            const nextTo =
+              parsed.data.attributedTo !== undefined
+                ? parsed.data.attributedTo
+                : current.attributedTo;
+            byId.set(current.id, {
+              ...current,
+              ...(parsed.data.text !== undefined
+                ? { text: parsed.data.text }
+                : {}),
+              ...(parsed.data.note !== undefined
+                ? { note: parsed.data.note }
+                : {}),
+              ...(parsed.data.color !== undefined
+                ? { color: parsed.data.color }
+                : {}),
+              attributedWork: nextWork,
+              attributedTo: nextTo,
+              sourceTitle:
+                nextWork?.trim() || nextTo?.trim() || "Standalone Highlight",
+              pendingSync: true,
+            });
+          }
         }
-      }
-    } catch {}
-  }
+      } catch {}
+    }
 
-  return [...pendingCreated, ...byId.values()];
+    return [...pendingCreated, ...byId.values()];
+  });
 }
 
 interface OverlayProjectMembership {
@@ -429,156 +433,158 @@ function listOverlayProjectsWithMemberships(
   readonly projects: MobileProjectSummary[];
   readonly memberships: Map<string, OverlayProjectMembership>;
 } {
-  const byId = new Map<
-    string,
-    {
+  return store.readSnapshot(() => {
+    const byId = new Map<
+      string,
+      {
+        readonly row: LocalProjectRow;
+        readonly isLocalDraft: boolean;
+        readonly pendingSync: boolean;
+      }
+    >();
+    for (const row of store.listProjects()) {
+      byId.set(row.id, { row, isLocalDraft: false, pendingSync: false });
+    }
+
+    const memberships = new Map<string, OverlayProjectMembership>();
+    const ensureMembership = (projectId: string): OverlayProjectMembership => {
+      const existing = memberships.get(projectId);
+      if (existing !== undefined) return existing;
+      const created: OverlayProjectMembership = {
+        projectId,
+        documentIds: new Set<string>(),
+        highlightIds: new Set<string>(),
+        noteIds: new Set<string>(),
+      };
+      memberships.set(projectId, created);
+      return created;
+    };
+
+    for (const item of store.listProjectItems()) {
+      const entry = ensureMembership(item.project_id);
+      if (item.document_id !== null) entry.documentIds.add(item.document_id);
+      if (item.highlight_id !== null) entry.highlightIds.add(item.highlight_id);
+      if (item.note_id !== null) entry.noteIds.add(item.note_id);
+    }
+
+    const deletedProjectIds = new Set<string>();
+    const createdProjects: {
       readonly row: LocalProjectRow;
       readonly isLocalDraft: boolean;
       readonly pendingSync: boolean;
+    }[] = [];
+
+    for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+      try {
+        const raw: unknown = JSON.parse(item.payload_json);
+        if (item.kind === "project.create") {
+          const parsed = ProjectCreateSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          createdProjects.unshift({
+            row: {
+              id: item.id,
+              name: parsed.data.name,
+              description_markdown: parsed.data.descriptionMarkdown,
+              status: "active",
+              learning_paused: 0,
+              sync_seq: 0,
+              updated_at: item.created_at,
+            },
+            isLocalDraft: true,
+            pendingSync: true,
+          });
+        } else if (item.kind === "project.update") {
+          const parsed = ProjectUpdateSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const current = byId.get(parsed.data.id);
+          if (current !== undefined) {
+            byId.set(parsed.data.id, {
+              row: {
+                ...current.row,
+                ...(parsed.data.name !== undefined
+                  ? { name: parsed.data.name }
+                  : {}),
+                ...(parsed.data.descriptionMarkdown !== undefined
+                  ? { description_markdown: parsed.data.descriptionMarkdown }
+                  : {}),
+                ...(parsed.data.status !== undefined
+                  ? { status: parsed.data.status }
+                  : {}),
+              },
+              isLocalDraft: current.isLocalDraft,
+              pendingSync: true,
+            });
+          }
+        } else if (item.kind === "project.delete") {
+          const parsed = ProjectDeleteSyncOpSchema.safeParse(raw);
+          if (parsed.success) {
+            deletedProjectIds.add(parsed.data.id);
+          }
+        } else if (item.kind === "project.learning_pause.set") {
+          const parsed = ProjectLearningPauseSetSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const current = byId.get(parsed.data.projectId);
+          if (current !== undefined) {
+            byId.set(parsed.data.projectId, {
+              row: {
+                ...current.row,
+                learning_paused: parsed.data.learningPaused ? 1 : 0,
+              },
+              isLocalDraft: current.isLocalDraft,
+              pendingSync: true,
+            });
+          }
+        } else if (item.kind === "project.items.add") {
+          const parsed = ProjectItemsAddSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const entry = ensureMembership(parsed.data.projectId);
+          for (const subject of parsed.data.items) {
+            if (subject.kind === "document")
+              entry.documentIds.add(subject.documentId);
+            else if (subject.kind === "highlight")
+              entry.highlightIds.add(subject.highlightId);
+            else entry.noteIds.add(subject.noteId);
+          }
+        } else if (item.kind === "project.items.remove") {
+          const parsed = ProjectItemsRemoveSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const entry = ensureMembership(parsed.data.projectId);
+          for (const subject of parsed.data.items) {
+            if (subject.kind === "document")
+              entry.documentIds.delete(subject.documentId);
+            else if (subject.kind === "highlight")
+              entry.highlightIds.delete(subject.highlightId);
+            else entry.noteIds.delete(subject.noteId);
+          }
+        }
+      } catch {}
     }
-  >();
-  for (const row of store.listProjects()) {
-    byId.set(row.id, { row, isLocalDraft: false, pendingSync: false });
-  }
 
-  const memberships = new Map<string, OverlayProjectMembership>();
-  const ensureMembership = (projectId: string): OverlayProjectMembership => {
-    const existing = memberships.get(projectId);
-    if (existing !== undefined) return existing;
-    const created: OverlayProjectMembership = {
-      projectId,
-      documentIds: new Set<string>(),
-      highlightIds: new Set<string>(),
-      noteIds: new Set<string>(),
-    };
-    memberships.set(projectId, created);
-    return created;
-  };
-
-  for (const item of store.listProjectItems()) {
-    const entry = ensureMembership(item.project_id);
-    if (item.document_id !== null) entry.documentIds.add(item.document_id);
-    if (item.highlight_id !== null) entry.highlightIds.add(item.highlight_id);
-    if (item.note_id !== null) entry.noteIds.add(item.note_id);
-  }
-
-  const deletedProjectIds = new Set<string>();
-  const createdProjects: {
-    readonly row: LocalProjectRow;
-    readonly isLocalDraft: boolean;
-    readonly pendingSync: boolean;
-  }[] = [];
-
-  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
-    try {
-      const raw: unknown = JSON.parse(item.payload_json);
-      if (item.kind === "project.create") {
-        const parsed = ProjectCreateSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        createdProjects.unshift({
-          row: {
-            id: item.id,
-            name: parsed.data.name,
-            description_markdown: parsed.data.descriptionMarkdown,
-            status: "active",
-            learning_paused: 0,
-            sync_seq: 0,
-            updated_at: item.created_at,
-          },
-          isLocalDraft: true,
-          pendingSync: true,
-        });
-      } else if (item.kind === "project.update") {
-        const parsed = ProjectUpdateSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const current = byId.get(parsed.data.id);
-        if (current !== undefined) {
-          byId.set(parsed.data.id, {
-            row: {
-              ...current.row,
-              ...(parsed.data.name !== undefined
-                ? { name: parsed.data.name }
-                : {}),
-              ...(parsed.data.descriptionMarkdown !== undefined
-                ? { description_markdown: parsed.data.descriptionMarkdown }
-                : {}),
-              ...(parsed.data.status !== undefined
-                ? { status: parsed.data.status }
-                : {}),
-            },
-            isLocalDraft: current.isLocalDraft,
-            pendingSync: true,
-          });
-        }
-      } else if (item.kind === "project.delete") {
-        const parsed = ProjectDeleteSyncOpSchema.safeParse(raw);
-        if (parsed.success) {
-          deletedProjectIds.add(parsed.data.id);
-        }
-      } else if (item.kind === "project.learning_pause.set") {
-        const parsed = ProjectLearningPauseSetSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const current = byId.get(parsed.data.projectId);
-        if (current !== undefined) {
-          byId.set(parsed.data.projectId, {
-            row: {
-              ...current.row,
-              learning_paused: parsed.data.learningPaused ? 1 : 0,
-            },
-            isLocalDraft: current.isLocalDraft,
-            pendingSync: true,
-          });
-        }
-      } else if (item.kind === "project.items.add") {
-        const parsed = ProjectItemsAddSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const entry = ensureMembership(parsed.data.projectId);
-        for (const subject of parsed.data.items) {
-          if (subject.kind === "document")
-            entry.documentIds.add(subject.documentId);
-          else if (subject.kind === "highlight")
-            entry.highlightIds.add(subject.highlightId);
-          else entry.noteIds.add(subject.noteId);
-        }
-      } else if (item.kind === "project.items.remove") {
-        const parsed = ProjectItemsRemoveSyncOpSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const entry = ensureMembership(parsed.data.projectId);
-        for (const subject of parsed.data.items) {
-          if (subject.kind === "document")
-            entry.documentIds.delete(subject.documentId);
-          else if (subject.kind === "highlight")
-            entry.highlightIds.delete(subject.highlightId);
-          else entry.noteIds.delete(subject.noteId);
-        }
-      }
-    } catch {}
-  }
-
-  const allEntries = [
-    ...createdProjects,
-    ...[...byId.values()].filter((e) => !deletedProjectIds.has(e.row.id)),
-  ];
-  const projects: MobileProjectSummary[] = allEntries.map(
-    ({ row, isLocalDraft, pendingSync }) => {
-      const m = memberships.get(row.id);
-      return {
-        id: row.id,
-        name: row.name,
-        descriptionMarkdown: row.description_markdown,
-        status: row.status,
-        learningPaused: row.learning_paused === 1,
-        documentCount: m?.documentIds.size ?? 0,
-        highlightCount: m?.highlightIds.size ?? 0,
-        noteCount: m?.noteIds.size ?? 0,
-        isLocalDraft,
-        pendingSync,
-        syncSeq: row.sync_seq,
-        updatedAt: row.updated_at,
-      };
-    },
-  );
-  return { projects, memberships };
+    const allEntries = [
+      ...createdProjects,
+      ...[...byId.values()].filter((e) => !deletedProjectIds.has(e.row.id)),
+    ];
+    const projects: MobileProjectSummary[] = allEntries.map(
+      ({ row, isLocalDraft, pendingSync }) => {
+        const m = memberships.get(row.id);
+        return {
+          id: row.id,
+          name: row.name,
+          descriptionMarkdown: row.description_markdown,
+          status: row.status,
+          learningPaused: row.learning_paused === 1,
+          documentCount: m?.documentIds.size ?? 0,
+          highlightCount: m?.highlightIds.size ?? 0,
+          noteCount: m?.noteIds.size ?? 0,
+          isLocalDraft,
+          pendingSync,
+          syncSeq: row.sync_seq,
+          updatedAt: row.updated_at,
+        };
+      },
+    );
+    return { projects, memberships };
+  });
 }
 
 export function readVerifiedMobileTodayView(
@@ -620,45 +626,47 @@ export function readVerifiedMobileTodayView(
       failedItems: [],
     };
   }
-  const docs = listOverlayDocuments(store, spaceId);
-  const docsById = new Map(docs.map((doc) => [doc.id, doc]));
-  const inboxAll = docs.filter((doc) => doc.reading_status === "inbox");
-  const continueReading = docs
-    .filter(
-      (doc) =>
-        doc.reading_status !== "discarded" &&
-        ((doc.reading_progress > 0 && doc.reading_progress < 0.9) ||
-          doc.reading_status === "later"),
-    )
-    .slice(0, 5);
-  const recentHighlights = listOverlayHighlights(
-    store,
-    spaceId,
-    docsById,
-  ).slice(0, 5);
-  const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
-  const activeProjects = projects
-    .filter((project) => project.status === "active")
-    .slice(0, 6);
+  return store.readSnapshot(() => {
+    const docs = listOverlayDocuments(store, spaceId);
+    const docsById = new Map(docs.map((doc) => [doc.id, doc]));
+    const inboxAll = docs.filter((doc) => doc.reading_status === "inbox");
+    const continueReading = docs
+      .filter(
+        (doc) =>
+          doc.reading_status !== "discarded" &&
+          ((doc.reading_progress > 0 && doc.reading_progress < 0.9) ||
+            doc.reading_status === "later"),
+      )
+      .slice(0, 5);
+    const recentHighlights = listOverlayHighlights(
+      store,
+      spaceId,
+      docsById,
+    ).slice(0, 5);
+    const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
+    const activeProjects = projects
+      .filter((project) => project.status === "active")
+      .slice(0, 6);
 
-  return {
-    authorized: true,
-    spaceId,
-    reviewCounts: {
-      recall: reviewSession.recall.length,
-      rediscover: reviewSession.rediscover.length,
-      reflect: reviewSession.reflect.length,
-      dueTotal: reviewSession.items.length,
-      totalDueRecall: reviewSession.totalDueRecall,
-    },
-    reviewSession,
-    inboxCount: inboxAll.length,
-    inboxItems: inboxAll.slice(0, 5),
-    continueReading,
-    recentHighlights,
-    activeProjects,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
+    return {
+      authorized: true,
+      spaceId,
+      reviewCounts: {
+        recall: reviewSession.recall.length,
+        rediscover: reviewSession.rediscover.length,
+        reflect: reviewSession.reflect.length,
+        dueTotal: reviewSession.items.length,
+        totalDueRecall: reviewSession.totalDueRecall,
+      },
+      reviewSession,
+      inboxCount: inboxAll.length,
+      inboxItems: inboxAll.slice(0, 5),
+      continueReading,
+      recentHighlights,
+      activeProjects,
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    };
+  });
 }
 
 export function readVerifiedMobileInboxView(
@@ -668,15 +676,17 @@ export function readVerifiedMobileInboxView(
   if (spaceId === null || store === null) {
     return { authorized: false, spaceId: null, items: [], failedItems: [] };
   }
-  const docs = listOverlayDocuments(store, spaceId).filter(
-    (doc) => doc.reading_status === "inbox",
-  );
-  return {
-    authorized: true,
-    spaceId,
-    items: docs,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
+  return store.readSnapshot(() => {
+    const docs = listOverlayDocuments(store, spaceId).filter(
+      (doc) => doc.reading_status === "inbox",
+    );
+    return {
+      authorized: true,
+      spaceId,
+      items: docs,
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    };
+  });
 }
 
 export function readVerifiedMobileLibraryView(
@@ -699,35 +709,37 @@ export function readVerifiedMobileLibraryView(
   const readingFilter = params.readingFilter ?? "all";
   const brainFilter = params.brainFilter ?? "all";
   const normalizedQuery = (params.query ?? "").trim().toLowerCase();
-  const docs = listOverlayDocuments(store, spaceId);
-  const nonDiscardedCount = docs.filter(
-    (doc) => doc.reading_status !== "discarded",
-  ).length;
-  const filtered = docs.filter((doc) => {
-    if (readingFilter === "all") {
-      if (doc.reading_status === "discarded") return false;
-    } else if (doc.reading_status !== readingFilter) {
-      return false;
-    }
-    if (brainFilter === "unsorted") {
-      if (doc.brain_status !== "none") return false;
-    } else if (brainFilter !== "all" && doc.brain_status !== brainFilter) {
-      return false;
-    }
-    if (normalizedQuery.length > 0) {
-      const hay =
-        `${doc.title} ${doc.author ?? ""} ${doc.canonical_url ?? ""}`.toLowerCase();
-      if (!hay.includes(normalizedQuery)) return false;
-    }
-    return true;
+  return store.readSnapshot(() => {
+    const docs = listOverlayDocuments(store, spaceId);
+    const nonDiscardedCount = docs.filter(
+      (doc) => doc.reading_status !== "discarded",
+    ).length;
+    const filtered = docs.filter((doc) => {
+      if (readingFilter === "all") {
+        if (doc.reading_status === "discarded") return false;
+      } else if (doc.reading_status !== readingFilter) {
+        return false;
+      }
+      if (brainFilter === "unsorted") {
+        if (doc.brain_status !== "none") return false;
+      } else if (brainFilter !== "all" && doc.brain_status !== brainFilter) {
+        return false;
+      }
+      if (normalizedQuery.length > 0) {
+        const hay =
+          `${doc.title} ${doc.author ?? ""} ${doc.canonical_url ?? ""}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) return false;
+      }
+      return true;
+    });
+    return {
+      authorized: true,
+      spaceId,
+      items: filtered,
+      totalCount: nonDiscardedCount,
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    };
   });
-  return {
-    authorized: true,
-    spaceId,
-    items: filtered,
-    totalCount: nonDiscardedCount,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
 }
 
 export function readVerifiedMobileHighlightsView(
@@ -740,28 +752,30 @@ export function readVerifiedMobileHighlightsView(
   if (spaceId === null || store === null) {
     return { authorized: false, spaceId: null, items: [], failedItems: [] };
   }
-  const docs = listOverlayDocuments(store, spaceId);
-  const docsById = new Map(docs.map((doc) => [doc.id, doc]));
   const filter = params.filter ?? "all";
   const normalizedQuery = (params.query ?? "").trim().toLowerCase();
-  const items = listOverlayHighlights(store, spaceId, docsById).filter(
-    (item) => {
-      if (filter === "standalone" && !item.isStandalone) return false;
-      if (filter === "document" && item.isStandalone) return false;
-      if (normalizedQuery.length > 0) {
-        const hay =
-          `${item.text} ${item.note ?? ""} ${item.sourceTitle}`.toLowerCase();
-        if (!hay.includes(normalizedQuery)) return false;
-      }
-      return true;
-    },
-  );
-  return {
-    authorized: true,
-    spaceId,
-    items,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
+  return store.readSnapshot(() => {
+    const docs = listOverlayDocuments(store, spaceId);
+    const docsById = new Map(docs.map((doc) => [doc.id, doc]));
+    const items = listOverlayHighlights(store, spaceId, docsById).filter(
+      (item) => {
+        if (filter === "standalone" && !item.isStandalone) return false;
+        if (filter === "document" && item.isStandalone) return false;
+        if (normalizedQuery.length > 0) {
+          const hay =
+            `${item.text} ${item.note ?? ""} ${item.sourceTitle}`.toLowerCase();
+          if (!hay.includes(normalizedQuery)) return false;
+        }
+        return true;
+      },
+    );
+    return {
+      authorized: true,
+      spaceId,
+      items,
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    };
+  });
 }
 
 export function orderMobileHighlightsForTarget(
@@ -883,13 +897,15 @@ export function readVerifiedMobileProjectsView(
   if (spaceId === null || store === null) {
     return { authorized: false, spaceId: null, projects: [], failedItems: [] };
   }
-  const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
-  return {
-    authorized: true,
-    spaceId,
-    projects,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
+  return store.readSnapshot(() => {
+    const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
+    return {
+      authorized: true,
+      spaceId,
+      projects,
+      failedItems: listFailedOutboxEntries(store, spaceId),
+    };
+  });
 }
 
 export function readVerifiedMobileProjectDetailView(
@@ -908,54 +924,56 @@ export function readVerifiedMobileProjectDetailView(
       failedItems: [],
     };
   }
-  const { projects, memberships } = listOverlayProjectsWithMemberships(
-    store,
-    spaceId,
-  );
-  const project =
-    projects.find((entry) => entry.id === params.projectId) ?? null;
-  if (project === null) {
+  return store.readSnapshot(() => {
+    const { projects, memberships } = listOverlayProjectsWithMemberships(
+      store,
+      spaceId,
+    );
+    const project =
+      projects.find((entry) => entry.id === params.projectId) ?? null;
+    if (project === null) {
+      return {
+        authorized: true,
+        spaceId,
+        project: null,
+        documents: [],
+        highlights: [],
+        notes: [],
+        availableDocuments: [],
+        failedItems: listFailedOutboxEntries(store, spaceId),
+      };
+    }
+    const membership = memberships.get(project.id);
+    const allDocs = listOverlayDocuments(store, spaceId);
+    const docsById = new Map(allDocs.map((doc) => [doc.id, doc]));
+    const documents = allDocs.filter((doc) =>
+      membership?.documentIds.has(doc.id),
+    );
+    const availableDocuments = allDocs.filter(
+      (doc) =>
+        doc.reading_status !== "discarded" &&
+        !membership?.documentIds.has(doc.id),
+    );
+    const allHighlights = listOverlayHighlights(store, spaceId, docsById);
+    const highlights = allHighlights.filter(
+      (hl) =>
+        membership?.highlightIds.has(hl.id) ||
+        (hl.documentId !== null && membership?.documentIds.has(hl.documentId)),
+    );
+    const notes = store
+      .listNotes()
+      .filter((note) => membership?.noteIds.has(note.id));
     return {
       authorized: true,
       spaceId,
-      project: null,
-      documents: [],
-      highlights: [],
-      notes: [],
-      availableDocuments: [],
+      project,
+      documents,
+      highlights,
+      notes,
+      availableDocuments,
       failedItems: listFailedOutboxEntries(store, spaceId),
     };
-  }
-  const membership = memberships.get(project.id);
-  const allDocs = listOverlayDocuments(store, spaceId);
-  const docsById = new Map(allDocs.map((doc) => [doc.id, doc]));
-  const documents = allDocs.filter((doc) =>
-    membership?.documentIds.has(doc.id),
-  );
-  const availableDocuments = allDocs.filter(
-    (doc) =>
-      doc.reading_status !== "discarded" &&
-      !membership?.documentIds.has(doc.id),
-  );
-  const allHighlights = listOverlayHighlights(store, spaceId, docsById);
-  const highlights = allHighlights.filter(
-    (hl) =>
-      membership?.highlightIds.has(hl.id) ||
-      (hl.documentId !== null && membership?.documentIds.has(hl.documentId)),
-  );
-  const notes = store
-    .listNotes()
-    .filter((note) => membership?.noteIds.has(note.id));
-  return {
-    authorized: true,
-    spaceId,
-    project,
-    documents,
-    highlights,
-    notes,
-    availableDocuments,
-    failedItems: listFailedOutboxEntries(store, spaceId),
-  };
+  });
 }
 
 export function reloadVerifiedMobileProjectDetailView(
