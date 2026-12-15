@@ -17,8 +17,8 @@ import {
   type MobileSearchRequest,
 } from "./mobile-search";
 import {
-  resolveReading,
   resetMobileSpaceVerificationState,
+  resolveReading,
 } from "./mobile-space-view";
 
 const spaceId = "10000000-0000-4000-8000-000000000001";
@@ -1348,5 +1348,137 @@ test("[criterion:SEARCH-2] [criterion:SEARCH-5] falls back to FTS5 when a broade
   });
   expect(result.source).toBe("fts5");
   expect(result.hits.map((hit) => hit.id)).toEqual([docId]);
+  store.close();
+});
+
+test("[criterion:SEARCH-5] excludes archived or out-of-project broadened hits when the queued triage or membership op fails mid-request", async () => {
+  const archivedDocId = "20000000-0000-4000-8000-00000000009c";
+  const outOfProjectDocId = "20000000-0000-4000-8000-00000000009d";
+  const targetProjectId = "50000000-0000-4000-8000-00000000009c";
+  let failTriageOp: (() => void) | null = null;
+  let failProjectOp: (() => void) | null = null;
+  const { store, controller } = await fixture(async (url) => {
+    const params = new URL(url).searchParams;
+    const query = params.get("query") ?? "";
+    const statuses = (params.get("readingStatuses") ?? "").split(",");
+    const projects = params.get("projectIds");
+    if (query === "eclipse") {
+      if (!statuses.includes("archived")) {
+        return response([], null, "eclipse");
+      }
+      failTriageOp?.();
+      return response(
+        [
+          {
+            ...documentHit(archivedDocId),
+            title: "Eclipse Archived Doc",
+            snippet: "Body mentions <mark>eclipse</mark>",
+          },
+        ],
+        null,
+        "eclipse",
+      );
+    }
+    if (projects !== null) {
+      return response([], null, "comet");
+    }
+    failProjectOp?.();
+    return response(
+      [
+        {
+          ...documentHit(outOfProjectDocId),
+          title: "Comet Outside Project Doc",
+          snippet: "Body mentions <mark>comet</mark>",
+        },
+      ],
+      null,
+      "comet",
+    );
+  });
+
+  store.applyDelta({
+    ...delta,
+    documents: [
+      {
+        ...book,
+        id: archivedDocId,
+        title: "Eclipse Archived Doc",
+        readingStatus: "archived",
+      },
+      {
+        ...book,
+        id: outOfProjectDocId,
+        title: "Comet Outside Project Doc",
+        readingStatus: "later",
+      },
+    ],
+    projects: [
+      {
+        ...revision,
+        id: targetProjectId,
+        name: "Target Project",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+      },
+    ],
+  });
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: archivedDocId,
+      readingStatus: "later",
+      clientOpId: "triage-failed-mid-broaden",
+    },
+    { spaceId },
+  );
+  failTriageOp = () => {
+    store.markFailed("triage-failed-mid-broaden", "rejected by server");
+  };
+
+  const onlineLater = await page(controller, {
+    ...request,
+    offline: false,
+    query: "eclipse",
+    readingStatuses: ["later"],
+  });
+  const offlineLater = await page(controller, {
+    ...request,
+    offline: true,
+    query: "eclipse",
+    readingStatuses: ["later"],
+  });
+  expect(offlineLater.hits).toEqual([]);
+  expect(onlineLater.hits).toEqual([]);
+
+  store.enqueueSyncOp(
+    {
+      kind: "project.items.add",
+      projectId: targetProjectId,
+      items: [{ kind: "document", documentId: outOfProjectDocId }],
+      clientOpId: "project-add-failed-mid-broaden",
+    },
+    { spaceId },
+  );
+  failProjectOp = () => {
+    store.markFailed("project-add-failed-mid-broaden", "rejected by server");
+  };
+
+  const onlineProject = await page(controller, {
+    ...request,
+    offline: false,
+    query: "comet",
+    readingStatuses: ["later"],
+    projectIds: [targetProjectId],
+  });
+  const offlineProject = await page(controller, {
+    ...request,
+    offline: true,
+    query: "comet",
+    readingStatuses: ["later"],
+    projectIds: [targetProjectId],
+  });
+  expect(offlineProject.hits).toEqual([]);
+  expect(onlineProject.hits).toEqual([]);
   store.close();
 });

@@ -1,31 +1,31 @@
 import {
   type HighlightAnchor,
   HighlightAnchorSchema,
-  type SyncPushOp,
-  SyncPushOpSchema,
-  LibrarySearchInputSchema,
-  LibrarySearchOutputSchema,
   type LibrarySearchHit,
   type LibrarySearchInput,
+  LibrarySearchInputSchema,
   type LibrarySearchOutput,
+  LibrarySearchOutputSchema,
   projectMarkdownToReaderText,
   type Result,
+  type SyncPushOp,
+  SyncPushOpSchema,
   TriageStateSchema,
 } from "@almetia/schemas";
 import type { LocalSpaceStore, SyncFetch } from "@almetia/sqlite-sync";
 import { readVerifiedNotesView } from "./mobile-notes";
 import {
-  readVerifiedMobileProjectSearch,
   readVerifiedMobileHighlightsView,
+  readVerifiedMobileProjectSearch,
 } from "./mobile-parity";
-import {
-  getMobileSyncEpoch,
-  getActiveMobileSessionUserId,
-} from "./sync-lifecycle";
 import {
   type ActiveMobileSpaceSession,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import {
+  getActiveMobileSessionUserId,
+  getMobileSyncEpoch,
+} from "./sync-lifecycle";
 
 export interface MobileSearchRequest extends Partial<
   Pick<
@@ -319,9 +319,7 @@ function overlayFor(
     try {
       const parsed = SyncPushOpSchema.safeParse(JSON.parse(item.payload_json));
       if (parsed.success) ops.push(parsed.data);
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   const deleted = new Set<string>();
   const triage = new Map<string, { reading?: string; brain?: string }>();
@@ -621,6 +619,53 @@ function overlayFor(
     hasPendingWrites: outboxItems.length > 0,
     broaden: triage.size > 0 || membershipChanges.size > 0,
     broadenedPasses,
+    admitBroadened(entry: BroadenedCandidate): boolean {
+      const docId = documentIdOf(entry.hit);
+      if (entry.broadenStatus) {
+        const hasPendingStatus = docId !== null && triage.has(docId);
+        if (!hasPendingStatus) {
+          const doc = docId === null ? null : store.getDocumentById(docId);
+          if (doc === null) return false;
+          if (
+            input.readingStatuses.some(
+              (status) => status === doc.reading_status,
+            ) === false
+          ) {
+            return false;
+          }
+          if (
+            input.brainStatuses !== undefined &&
+            input.brainStatuses.some(
+              (status) => status === doc.brain_status,
+            ) === false
+          ) {
+            return false;
+          }
+        }
+      }
+      if (entry.broadenProjects && projectIds !== undefined) {
+        const hasPendingMembership =
+          membershipChanges.has(entry.hit.id) ||
+          (docId !== null && membershipChanges.has(docId));
+        if (!hasPendingMembership) {
+          const inRemoteProject =
+            "citation" in entry.hit &&
+            entry.hit.citation.projectIds.some(
+              (id) => projectIds.has(id) && deletedProjects.has(id) === false,
+            );
+          const inLocalProject = memberships.some(
+            (group) =>
+              (docId !== null && group.documentIds.has(docId)) ||
+              group.highlightIds.has(entry.hit.id) ||
+              group.noteIds.has(entry.hit.id),
+          );
+          if (!inRemoteProject && !inLocalProject) {
+            return false;
+          }
+        }
+      }
+      return true;
+    },
     merge(candidates: readonly Candidate[]) {
       const unique = new Map<string, Candidate>();
       const protectedIds = new Set(
@@ -677,11 +722,18 @@ export interface MobileSearchPage {
   readonly next: Continuation | null;
 }
 
+interface BroadenedCandidate {
+  readonly hit: Candidate;
+  readonly broadenStatus: boolean;
+  readonly broadenProjects: boolean;
+}
+
 interface Chain {
   readonly offline: boolean;
   readonly key: string;
   readonly page: MobileSearchPage;
   readonly candidates: readonly Candidate[];
+  readonly broadenedCandidates: readonly BroadenedCandidate[];
   readonly cursor: string | null;
   readonly seen: ReadonlySet<string>;
   readonly supplementalLoaded: boolean;
@@ -747,13 +799,25 @@ export function createMobileSearchController(deps: SearchDependencies) {
       let count = (resume?.page.hits.length ?? 0) + input.limit;
       let source = resume?.page.source ?? (offline ? "fts5" : "library.search");
       let candidates = [...(resume?.candidates ?? [])];
+      let broadenedCandidates = [...(resume?.broadenedCandidates ?? [])];
       const seen = new Set(resume?.seen);
       let cursor = resume?.cursor ?? null;
       let supplementalLoaded = resume?.supplementalLoaded ?? false;
       let more = resume === undefined || cursor !== null || source === "fts5";
       let overlay = overlayFor(store, spaceId, session.user.id, input);
       if (overlay === null) return { ok: false, error: "unauthorized" };
-      let hits = overlay.merge(candidates);
+      const mergeWithBroadened = (
+        currentOverlay: NonNullable<ReturnType<typeof overlayFor>>,
+      ) =>
+        broadenedCandidates.length === 0
+          ? currentOverlay.merge(candidates)
+          : currentOverlay.merge([
+              ...candidates,
+              ...broadenedCandidates
+                .filter((entry) => currentOverlay.admitBroadened(entry))
+                .map((entry) => entry.hit),
+            ]);
+      let hits = mergeWithBroadened(overlay);
       while (more && (hits.length < count || candidates.length === 0)) {
         if (source === "library.search") {
           const result = await fetchPage(
@@ -775,6 +839,7 @@ export function createMobileSearchController(deps: SearchDependencies) {
             supplementalLoaded = false;
             seen.clear();
             candidates = [];
+            broadenedCandidates = [];
             hits = [];
             continue;
           }
@@ -821,7 +886,11 @@ export function createMobileSearchController(deps: SearchDependencies) {
                 }
                 for (const hit of broadened.value.hits) {
                   if (pass.admit(hit)) {
-                    candidates.push(hit);
+                    broadenedCandidates.push({
+                      hit,
+                      broadenStatus: pass.broadenStatus,
+                      broadenProjects: pass.broadenProjects,
+                    });
                   }
                 }
                 const nextBroadened = broadened.value.nextCursor;
@@ -849,6 +918,7 @@ export function createMobileSearchController(deps: SearchDependencies) {
               more = true;
               seen.clear();
               candidates = [];
+              broadenedCandidates = [];
               hits = [];
               continue;
             }
@@ -867,7 +937,7 @@ export function createMobileSearchController(deps: SearchDependencies) {
           candidates.push(...rows.slice(0, input.limit));
           more = rows.length > input.limit;
         }
-        hits = overlay.merge(candidates);
+        hits = mergeWithBroadened(overlay);
       }
       const page = {
         source,
@@ -881,6 +951,7 @@ export function createMobileSearchController(deps: SearchDependencies) {
         key,
         page,
         candidates,
+        broadenedCandidates,
         cursor,
         seen,
         offline,
