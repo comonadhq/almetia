@@ -862,11 +862,11 @@ export async function ensureDocumentMediaCached(
               restored.evicted_at === null &&
               restored.local_path !== null
             ) {
+              const restoredPath = restored.local_path;
               if (
-                restored.local_path === documentPath &&
                 !(await isVerifiedLocalMediaFile({
                   fileBackend: options.fileBackend,
-                  localPath: documentPath,
+                  localPath: restoredPath,
                   mimeType: restored.mime_type,
                   byteSize: restored.byte_size,
                 }))
@@ -881,7 +881,7 @@ export async function ensureDocumentMediaCached(
                     [
                       {
                         mediaId,
-                        expectedLocalPath: documentPath,
+                        expectedLocalPath: restoredPath,
                         expectedRevision: restored.revision,
                       },
                     ],
@@ -891,6 +891,9 @@ export async function ensureDocumentMediaCached(
                 }
                 if (!isContextStillValidSync()) {
                   return "cancelled";
+                }
+                if (restoredPath !== documentPath) {
+                  triedCandidateKeys.delete(candidateKey);
                 }
                 sawVanishedCandidate = true;
                 continue;
@@ -976,11 +979,11 @@ export async function ensureDocumentMediaCached(
             restored.evicted_at === null &&
             restored.local_path !== null
           ) {
+            const restoredPath = restored.local_path;
             if (
-              restored.local_path === candidate.local_path &&
               !(await isVerifiedLocalMediaFile({
                 fileBackend: options.fileBackend,
-                localPath: candidate.local_path,
+                localPath: restoredPath,
                 mimeType: restored.mime_type,
                 byteSize: restored.byte_size,
               }))
@@ -995,7 +998,7 @@ export async function ensureDocumentMediaCached(
                   [
                     {
                       mediaId,
-                      expectedLocalPath: candidate.local_path,
+                      expectedLocalPath: restoredPath,
                       expectedRevision: restored.revision,
                     },
                   ],
@@ -1005,6 +1008,9 @@ export async function ensureDocumentMediaCached(
               }
               if (!isContextStillValidSync()) {
                 return "cancelled";
+              }
+              if (restoredPath !== candidate.local_path) {
+                triedCandidateKeys.delete(candidateKey);
               }
               sawVanishedCandidate = true;
               continue;
@@ -1423,15 +1429,20 @@ export async function ensureDocumentMediaCached(
                 if (
                   mediaCached &&
                   storedRow !== undefined &&
-                  storedRow.local_path === finalPath &&
-                  !(await options.fileBackend.fileExists(finalPath))
+                  storedRow.local_path !== null &&
+                  !(await isVerifiedLocalMediaFile({
+                    fileBackend: options.fileBackend,
+                    localPath: storedRow.local_path,
+                    mimeType: storedRow.mime_type,
+                    byteSize: storedRow.byte_size,
+                  }))
                 ) {
                   options.getStore().markDocumentMediaMissingOnDisk(
                     options.documentId,
                     [
                       {
                         mediaId: normalizedMediaId,
-                        expectedLocalPath: finalPath,
+                        expectedLocalPath: storedRow.local_path,
                         expectedRevision: storedRow.revision,
                       },
                     ],
