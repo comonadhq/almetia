@@ -3279,4 +3279,206 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(scrollEvents[1]?.progress).toBeGreaterThan(0.74);
     expect(scrollEvents[1]?.progress).toBeLessThan(0.84);
   });
+
+  test("[criterion:READ-7] preserves the visible image slot across resize and update in a mixed text-and-media Document", () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const mediaIds = Array.from(
+      { length: 11 },
+      (_, idx) =>
+        `55555555-5555-4555-8555-${String(idx + 1).padStart(12, "0")}`,
+    );
+    const markdown = [
+      "Opening note before the gallery.",
+      ...mediaIds.map((id) => `![](almetia-media:${id})`),
+      "Closing note after the gallery.",
+    ].join("\n\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    expect(projection.plainText.length).toBeGreaterThan(0);
+    expect(projection.media.length).toBe(11);
+
+    const mediaDataUris = new Map(mediaIds.map((id) => [id, validUri]));
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-mixed-gallery-resize",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: projection.media.map((slot, idx) => ({
+        id: slot.id,
+        mediaId: slot.mediaId,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: `file:///cache/img-${String(idx)}.png`,
+        width: idx === 0 ? 6000 : 96,
+        height: idx === 0 ? 4000 : 128,
+        state: "cached" as const,
+      })),
+      mediaDataUris,
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 375,
+      maxContentWidth: 680,
+    });
+
+    let currentScrollY = 0;
+    let firstImageHeight = 250;
+    const smallImageHeight = 160;
+    const paraHeight = 40;
+    const computeLayout = () => {
+      const topPara = { top: 16, height: paraHeight };
+      let cursor = topPara.top + topPara.height + 16;
+      const slotRects: { readonly top: number; readonly height: number }[] = [];
+      for (let i = 0; i < 11; i += 1) {
+        const h = i === 0 ? firstImageHeight : smallImageHeight;
+        slotRects.push({ top: cursor, height: h });
+        cursor += h + 16;
+      }
+      const bottomPara = { top: cursor, height: paraHeight };
+      const totalHeight = cursor + paraHeight + 128;
+      return { topPara, slotRects, bottomPara, totalHeight };
+    };
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      beforeParse(window) {
+        Object.defineProperty(window, "innerHeight", {
+          value: 667,
+          configurable: true,
+        });
+        Object.defineProperty(window, "scrollY", {
+          get: () => currentScrollY,
+          configurable: true,
+        });
+        Object.defineProperty(window.HTMLElement.prototype, "scrollHeight", {
+          get: () => computeLayout().totalHeight,
+          configurable: true,
+        });
+        Object.defineProperty(window, "scrollTo", {
+          value: (arg1: unknown, arg2?: unknown) => {
+            const maxScroll = Math.max(0, computeLayout().totalHeight - 667);
+            const rawTop =
+              typeof arg1 === "object" && arg1 !== null && "top" in arg1
+                ? Reflect.get(arg1, "top")
+                : arg2;
+            if (typeof rawTop === "number") {
+              currentScrollY = Math.max(0, Math.min(maxScroll, rawTop));
+            }
+          },
+          configurable: true,
+        });
+        Object.defineProperty(window, "ReactNativeWebView", {
+          value: { postMessage: () => {} },
+          configurable: true,
+        });
+      },
+    });
+
+    const blocks = dom.window.document.querySelectorAll(
+      "[data-reader-block-id]",
+    );
+    expect(blocks.length).toBe(2);
+    const firstBlock = blocks[0];
+    const lastBlock = blocks[1];
+    if (firstBlock !== undefined) {
+      Object.defineProperty(firstBlock, "getBoundingClientRect", {
+        value: () => {
+          const r = computeLayout().topPara;
+          return {
+            top: r.top - currentScrollY,
+            bottom: r.top + r.height - currentScrollY,
+            left: 0,
+            right: 340,
+            width: 340,
+            height: r.height,
+            x: 0,
+            y: r.top - currentScrollY,
+            toJSON: () => ({}),
+          };
+        },
+        configurable: true,
+      });
+    }
+    if (lastBlock !== undefined) {
+      Object.defineProperty(lastBlock, "getBoundingClientRect", {
+        value: () => {
+          const r = computeLayout().bottomPara;
+          return {
+            top: r.top - currentScrollY,
+            bottom: r.top + r.height - currentScrollY,
+            left: 0,
+            right: 340,
+            width: 340,
+            height: r.height,
+            x: 0,
+            y: r.top - currentScrollY,
+            toJSON: () => ({}),
+          };
+        },
+        configurable: true,
+      });
+    }
+    const slots = dom.window.document.querySelectorAll(
+      "[data-reader-media-slot]",
+    );
+    expect(slots.length).toBe(11);
+    slots.forEach((slotEl, idx) => {
+      Object.defineProperty(slotEl, "getBoundingClientRect", {
+        value: () => {
+          const r = computeLayout().slotRects[idx] ?? { top: 0, height: 160 };
+          return {
+            top: r.top - currentScrollY,
+            bottom: r.top + r.height - currentScrollY,
+            left: 0,
+            right: 340,
+            width: 340,
+            height: r.height,
+            x: 0,
+            y: r.top - currentScrollY,
+            toJSON: () => ({}),
+          };
+        },
+        configurable: true,
+      });
+    });
+
+    const image5Before = computeLayout().slotRects[5];
+    expect(image5Before).toBeDefined();
+    if (image5Before === undefined) return;
+    currentScrollY = image5Before.top + image5Before.height * 0.5 - 12;
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+
+    firstImageHeight = 366;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    const image5AfterFirstResize = computeLayout().slotRects[5];
+    expect(image5AfterFirstResize).toBeDefined();
+    if (image5AfterFirstResize === undefined) return;
+    const expectedYAfterResize =
+      image5AfterFirstResize.top + image5AfterFirstResize.height * 0.5 - 12;
+    expect(Math.abs(currentScrollY - expectedYAfterResize)).toBeLessThan(8);
+
+    const readerApi = toRecord(Reflect.get(dom.window, "__almetiaReader"));
+    const applyUpdateFn = readerApi?.applyUpdate;
+    expect(typeof applyUpdateFn).toBe("function");
+    if (typeof applyUpdateFn === "function") {
+      applyUpdateFn({ fontSize: 19 });
+    }
+    expect(Math.abs(currentScrollY - expectedYAfterResize)).toBeLessThan(8);
+
+    firstImageHeight = 306;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    const image5AfterSecondResize = computeLayout().slotRects[5];
+    expect(image5AfterSecondResize).toBeDefined();
+    if (image5AfterSecondResize === undefined) return;
+    const expectedYAfterSecond =
+      image5AfterSecondResize.top + image5AfterSecondResize.height * 0.5 - 12;
+    expect(Math.abs(currentScrollY - expectedYAfterSecond)).toBeLessThan(8);
+
+    dom.window.close();
+  });
 });
