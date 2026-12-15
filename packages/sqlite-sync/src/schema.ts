@@ -82,7 +82,32 @@ export const localDocumentMedia = sqliteTable("document_media_cache", {
 export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
   localPath: text("local_path").primaryKey(),
   queuedAt: text("queued_at").notNull(),
+  spaceId: text("space_id"),
+  documentId: text("document_id"),
+  mediaId: text("media_id"),
+  storageRoot: text("storage_root"),
+  mimeType: text("mime_type"),
+  byteSize: integer("byte_size"),
+  width: integer("width"),
+  height: integer("height"),
 });
+
+export const LocalPendingMediaDeleteRowSchema = z.object({
+  local_path: z.string().min(1),
+  queued_at: z.string(),
+  space_id: z.string().nullable().optional().default(null),
+  document_id: z.string().nullable().optional().default(null),
+  media_id: z.string().nullable().optional().default(null),
+  storage_root: MediaStorageRootSchema.nullable().optional().default(null),
+  mime_type: z.string().nullable().optional().default(null),
+  byte_size: z.number().int().nonnegative().nullable().optional().default(null),
+  width: z.number().int().positive().nullable().optional().default(null),
+  height: z.number().int().positive().nullable().optional().default(null),
+});
+
+export type LocalPendingMediaDeleteRow = z.infer<
+  typeof LocalPendingMediaDeleteRowSchema
+>;
 
 export const UpsertDocumentMediaCacheInputSchema = z.object({
   documentId: z.string().min(1),
@@ -605,7 +630,15 @@ create index if not exists idx_document_media_cache_media_id
 
 create table if not exists pending_media_deletes (
   local_path text primary key,
-  queued_at text not null
+  queued_at text not null,
+  space_id text,
+  document_id text,
+  media_id text,
+  storage_root text,
+  mime_type text,
+  byte_size integer,
+  width integer,
+  height integer
 );
 
 create table if not exists highlights (

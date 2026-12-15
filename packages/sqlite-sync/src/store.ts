@@ -16,6 +16,9 @@ import {
   LOCAL_SQLITE_TABLES_DDL,
   type LocalDocumentMediaRow,
   LocalDocumentMediaRowSchema,
+  type LocalPendingMediaDeleteRow,
+  LocalPendingMediaDeleteRowSchema,
+  type MediaStorageRoot,
   type OutboxStatus,
   OutboxStatusSchema,
   type SyncCursor,
@@ -826,6 +829,11 @@ export interface LocalSpaceStore {
     nowIso?: string | undefined,
   ) => void;
   readonly listPendingMediaDeletes: () => readonly string[];
+  readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
+  readonly listPendingMediaDeletesForMedia: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalPendingMediaDeleteRow[];
   readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
   readonly listHighlights: (
     documentId?: string,
@@ -1153,6 +1161,23 @@ export function createLocalSpaceStore(
         driver.exec(
           "alter table document_media_cache add column revision integer not null default 0",
         );
+      }
+      const pendingDeleteCols = readTableColumns("pending_media_deletes");
+      for (const [col, def] of [
+        ["space_id", "text"],
+        ["document_id", "text"],
+        ["media_id", "text"],
+        ["storage_root", "text"],
+        ["mime_type", "text"],
+        ["byte_size", "integer"],
+        ["width", "integer"],
+        ["height", "integer"],
+      ] as const) {
+        if (pendingDeleteCols.has(col) === false) {
+          driver.exec(
+            `alter table pending_media_deletes add column ${col} ${def}`,
+          );
+        }
       }
       const docCols = readTableColumns("documents");
       if (!docCols.has("reading_progress")) {
@@ -2275,16 +2300,51 @@ export function createLocalSpaceStore(
     local_path: z.string(),
   });
 
+  interface PendingMediaDeleteProvenance {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly mediaId: string;
+    readonly storageRoot: MediaStorageRoot;
+    readonly mimeType: string;
+    readonly byteSize: number;
+    readonly width: number | null;
+    readonly height: number | null;
+  }
+
   function queueUnreferencedMediaInTx(
     localPath: string,
     queuedAt: string,
+    provenance?: PendingMediaDeleteProvenance,
   ): boolean {
     if (hasLiveMediaPathReference(localPath)) return false;
     driver.run(
-      `insert into pending_media_deletes (local_path, queued_at)
-       values (?, ?)
-       on conflict(local_path) do update set queued_at = excluded.queued_at`,
-      [localPath, queuedAt],
+      `insert into pending_media_deletes (
+         local_path, queued_at, space_id, document_id, media_id,
+         storage_root, mime_type, byte_size, width, height
+       )
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       on conflict(local_path) do update set
+         queued_at = excluded.queued_at,
+         space_id = coalesce(excluded.space_id, pending_media_deletes.space_id),
+         document_id = coalesce(excluded.document_id, pending_media_deletes.document_id),
+         media_id = coalesce(excluded.media_id, pending_media_deletes.media_id),
+         storage_root = coalesce(excluded.storage_root, pending_media_deletes.storage_root),
+         mime_type = coalesce(excluded.mime_type, pending_media_deletes.mime_type),
+         byte_size = coalesce(excluded.byte_size, pending_media_deletes.byte_size),
+         width = coalesce(excluded.width, pending_media_deletes.width),
+         height = coalesce(excluded.height, pending_media_deletes.height)`,
+      [
+        localPath,
+        queuedAt,
+        provenance?.spaceId ?? null,
+        provenance?.documentId ?? null,
+        provenance?.mediaId ?? null,
+        provenance?.storageRoot ?? null,
+        provenance?.mimeType ?? null,
+        provenance?.byteSize ?? null,
+        provenance?.width ?? null,
+        provenance?.height ?? null,
+      ],
     );
     return true;
   }
@@ -2298,6 +2358,37 @@ export function createLocalSpaceStore(
          order by p.queued_at asc, p.local_path asc`,
       )
       .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
+  }
+
+  function listPendingMediaDeleteEntries(): readonly LocalPendingMediaDeleteRow[] {
+    return driver
+      .all(
+        `select p.local_path, p.queued_at, p.space_id, p.document_id, p.media_id,
+                p.storage_root, p.mime_type, p.byte_size, p.width, p.height
+         from pending_media_deletes p
+         where not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
+         order by p.queued_at asc, p.local_path asc`,
+      )
+      .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
+  }
+
+  function listPendingMediaDeletesForMedia(
+    spaceId: string,
+    mediaId: string,
+  ): readonly LocalPendingMediaDeleteRow[] {
+    return driver
+      .all(
+        `select p.local_path, p.queued_at, p.space_id, p.document_id, p.media_id,
+                p.storage_root, p.mime_type, p.byte_size, p.width, p.height
+         from pending_media_deletes p
+         where p.space_id = ?
+           and lower(p.media_id) = lower(?)
+           and not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
+         order by case when p.storage_root = 'document' then 0 else 1 end asc,
+                  p.queued_at desc, p.local_path asc`,
+        [spaceId, mediaId],
+      )
+      .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
   }
 
   function acknowledgeMediaDeletes(paths: readonly string[]): void {
@@ -2642,8 +2733,13 @@ export function createLocalSpaceStore(
   }
 
   const MediaStorageStateRowSchema = z.object({
+    space_id: z.string(),
     storage_root: z.string(),
     local_path: z.string().nullable(),
+    mime_type: z.string(),
+    byte_size: z.number().int().nonnegative(),
+    width: z.number().int().positive().nullable(),
+    height: z.number().int().positive().nullable(),
     evicted_at: z.string().nullable(),
     revision: z.number().int().nonnegative().default(0),
   });
@@ -2653,7 +2749,7 @@ export function createLocalSpaceStore(
     mediaId: string,
   ): z.infer<typeof MediaStorageStateRowSchema> | null {
     const [row] = driver.all(
-      `select storage_root, local_path, evicted_at, revision
+      `select space_id, storage_root, local_path, mime_type, byte_size, width, height, evicted_at, revision
        from document_media_cache
        where document_id = ? and media_id = ?`,
       [documentId, mediaId],
@@ -2665,12 +2761,13 @@ export function createLocalSpaceStore(
     previousPath: string | null,
     localPath: string,
     nowIso: string,
+    provenance?: PendingMediaDeleteProvenance,
   ): void {
     driver.run("delete from pending_media_deletes where local_path = ?", [
       localPath,
     ]);
     if (previousPath !== null && previousPath !== localPath) {
-      queueUnreferencedMediaInTx(previousPath, nowIso);
+      queueUnreferencedMediaInTx(previousPath, nowIso, provenance);
     }
   }
 
@@ -2742,7 +2839,17 @@ export function createLocalSpaceStore(
         media.documentId,
         media.mediaId,
       );
-      reconcileMediaPathsInTx(previous, media.localPath, nowIso);
+      reconcileMediaPathsInTx(previous, media.localPath, nowIso, {
+        spaceId: existing.space_id,
+        documentId: media.documentId,
+        mediaId: media.mediaId,
+        storageRoot:
+          existing.storage_root === "document" ? "document" : "cache",
+        mimeType: existing.mime_type,
+        byteSize: existing.byte_size,
+        width: existing.width,
+        height: existing.height,
+      });
       evictSnapshotsToCapInTx({
         nowIso,
         extraProtectedDocumentIds: [media.documentId],
@@ -2830,7 +2937,24 @@ export function createLocalSpaceStore(
         media.documentId,
         media.mediaId,
       );
-      reconcileMediaPathsInTx(previousPath, media.localPath, accessedAt);
+      reconcileMediaPathsInTx(
+        previousPath,
+        media.localPath,
+        accessedAt,
+        existing !== null
+          ? {
+              spaceId: existing.space_id,
+              documentId: media.documentId,
+              mediaId: media.mediaId,
+              storageRoot:
+                existing.storage_root === "document" ? "document" : "cache",
+              mimeType: existing.mime_type,
+              byteSize: existing.byte_size,
+              width: existing.width,
+              height: existing.height,
+            }
+          : undefined,
+      );
       const extraProtectedDocumentIds =
         options?.pinDocument !== false ? [media.documentId] : [];
       return evictSnapshotsToCapInTx({
@@ -4034,6 +4158,8 @@ export function createLocalSpaceStore(
       });
     },
     listPendingMediaDeletes,
+    listPendingMediaDeleteEntries,
+    listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     listHighlights(documentId) {
       const rows =

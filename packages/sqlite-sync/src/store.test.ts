@@ -5743,4 +5743,54 @@ describe("Keep offline", () => {
     ).toBe("unknown");
     store.close();
   });
+
+  test("migrates legacy pending_media_deletes and records Space-scoped provenance on path switch [criterion:CACHE-4]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(
+      "create table pending_media_deletes (local_path text primary key, queued_at text not null)",
+    );
+    driver.run(
+      "insert into pending_media_deletes (local_path, queued_at) values (?, ?)",
+      ["/cache/legacy.png", "2026-04-11T00:00:00.000Z"],
+    );
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "a",
+        localPath: "/cache/map",
+        storageRoot: "cache",
+      },
+      { nowIso: "2026-04-12T00:00:01.000Z" },
+    );
+    expect(
+      store.updateDocumentMediaPath({
+        documentId: "a",
+        mediaId: media.mediaId,
+        localPath: "/document/map",
+        storageRoot: "document",
+        nowIso: "2026-04-12T00:00:02.000Z",
+      }),
+    ).toBe(true);
+    const entries = store.listPendingMediaDeleteEntries();
+    expect(entries.map((entry) => entry.local_path)).toEqual([
+      "/cache/legacy.png",
+      "/cache/map",
+    ]);
+    expect(entries[0]?.space_id).toBeNull();
+    const byMedia = store.listPendingMediaDeletesForMedia(
+      spaceId,
+      media.mediaId,
+    );
+    expect(byMedia).toHaveLength(1);
+    expect(byMedia[0]?.local_path).toBe("/cache/map");
+    expect(byMedia[0]?.storage_root).toBe("cache");
+    expect(byMedia[0]?.byte_size).toBe(media.byteSize);
+    expect(
+      store.listPendingMediaDeletesForMedia("other-space", media.mediaId),
+    ).toEqual([]);
+    store.close();
+  });
 });

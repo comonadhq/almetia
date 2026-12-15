@@ -440,13 +440,14 @@ export async function drainPendingMediaDeletes(
   if (isStillValid !== undefined && !isStillValid()) {
     return [];
   }
-  const pending = store.listPendingMediaDeletes();
+  const pending = store.listPendingMediaDeleteEntries();
   if (pending.length === 0) {
     return [];
   }
   const removed: string[] = [];
   const skippedLive: string[] = [];
-  for (const path of pending) {
+  for (const entry of pending) {
+    const path = entry.local_path;
     if (isStillValid !== undefined && !isStillValid()) {
       return removed;
     }
@@ -456,6 +457,51 @@ export async function drainPendingMediaDeletes(
     }
     if (isActiveMediaWritePath(path)) {
       continue;
+    }
+    if (
+      entry.space_id !== null &&
+      entry.media_id !== null &&
+      entry.mime_type !== null &&
+      entry.byte_size !== null &&
+      entry.byte_size > 0
+    ) {
+      const liveCopies = store.listLiveMediaInSpace(
+        entry.space_id,
+        entry.media_id,
+      );
+      let hasMissingLiveReplacement = false;
+      for (const liveRow of liveCopies) {
+        if (liveRow.local_path === null || liveRow.local_path === path) {
+          continue;
+        }
+        const liveVerified = await isVerifiedLocalMediaFile({
+          fileBackend,
+          localPath: liveRow.local_path,
+          mimeType: liveRow.mime_type,
+          byteSize: liveRow.byte_size,
+        });
+        if (isStillValid !== undefined && !isStillValid()) {
+          return removed;
+        }
+        if (!liveVerified) {
+          hasMissingLiveReplacement = true;
+          break;
+        }
+      }
+      if (hasMissingLiveReplacement) {
+        const pendingVerified = await isVerifiedLocalMediaFile({
+          fileBackend,
+          localPath: path,
+          mimeType: entry.mime_type,
+          byteSize: entry.byte_size,
+        });
+        if (isStillValid !== undefined && !isStillValid()) {
+          return removed;
+        }
+        if (pendingVerified) {
+          continue;
+        }
+      }
     }
     try {
       await fileBackend.deleteFileIfExists(path);
@@ -852,6 +898,32 @@ export async function ensureDocumentMediaCached(
       rawCandidates.push(
         ...passStore.listLiveMediaInSpace(options.spaceId, mediaId),
       );
+      for (const pendingEntry of passStore.listPendingMediaDeletesForMedia(
+        options.spaceId,
+        mediaId,
+      )) {
+        if (
+          pendingEntry.mime_type === null ||
+          pendingEntry.byte_size === null ||
+          pendingEntry.byte_size <= 0
+        ) {
+          continue;
+        }
+        rawCandidates.push({
+          document_id: `__pending__:${pendingEntry.document_id ?? options.documentId}`,
+          media_id: pendingEntry.media_id ?? mediaId,
+          space_id: pendingEntry.space_id ?? options.spaceId,
+          local_path: pendingEntry.local_path,
+          storage_root: pendingEntry.storage_root ?? "cache",
+          mime_type: pendingEntry.mime_type,
+          byte_size: pendingEntry.byte_size,
+          width: pendingEntry.width,
+          height: pendingEntry.height,
+          evicted_at: null,
+          last_accessed_at: pendingEntry.queued_at,
+          revision: 0,
+        });
+      }
       const orderedRawCandidates = [
         ...rawCandidates.filter((row) => row.storage_root === "document"),
         ...rawCandidates.filter((row) => row.storage_root !== "document"),
@@ -2203,52 +2275,16 @@ export async function migratePinnedDocumentMedia(
   }
 
   const store = options.getStore();
-  const candidates = store
-    .listDocumentMedia(options.documentId)
-    .filter(
-      (row) =>
-        row.evicted_at === null &&
-        row.local_path !== null &&
-        row.storage_root !== "document",
-    );
-  if (candidates.length === 0) {
-    const deletedPaths = await drainPendingMediaDeletes(
-      store,
-      options.fileBackend,
-      {
-        isStillValid,
-      },
-    );
-    if (!isStillValid()) {
-      return { kind: "cancelled" };
-    }
-    return { kind: "ok", migratedCount: 0, deletedPaths };
-  }
-
-  const copyFileVerified = options.fileBackend.copyFileVerified;
-  if (copyFileVerified === undefined) {
-    return {
-      kind: "storage_error",
-      migratedCount: 0,
-      failedMediaIds: candidates.map((row) => row.media_id),
-      reason: "Durable media copy backend is unavailable.",
-    };
-  }
-
   const nowIso = options.nowIso ?? new Date().toISOString();
-  try {
-    await options.fileBackend.ensureSpaceMediaDir(options.spaceId, "document");
-  } catch (error) {
-    return {
-      kind: "storage_error",
-      migratedCount: 0,
-      failedMediaIds: candidates.map((row) => row.media_id),
-      reason:
-        error instanceof Error
-          ? error.message
-          : "Failed to create durable media directory.",
-    };
-  }
+  const allLiveRows = store
+    .listDocumentMedia(options.documentId)
+    .filter((row) => row.evicted_at === null && row.local_path !== null);
+  const durableRows = allLiveRows.filter(
+    (row) => row.storage_root === "document",
+  );
+  const candidates: LocalDocumentMediaRow[] = allLiveRows.filter(
+    (row) => row.storage_root !== "document",
+  );
 
   let migratedCount = 0;
   const failedMediaIds: string[] = [];
@@ -2287,6 +2323,321 @@ export async function migratePinnedDocumentMedia(
       afterRow.storage_root === "document"
     );
   };
+
+  for (const durableRow of durableRows) {
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
+    if (durableRow.local_path === null) continue;
+    const durableVerified = await isVerifiedLocalMediaFile({
+      fileBackend: options.fileBackend,
+      localPath: durableRow.local_path,
+      mimeType: durableRow.mime_type,
+      byteSize: durableRow.byte_size,
+    });
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
+    const liveAfter = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find(
+        (entry) =>
+          entry.media_id.toLowerCase() === durableRow.media_id.toLowerCase(),
+      );
+    if (durableVerified) {
+      if (
+        liveAfter !== undefined &&
+        liveAfter.evicted_at === null &&
+        liveAfter.local_path === durableRow.local_path &&
+        liveAfter.storage_root === "document"
+      ) {
+        continue;
+      }
+      if (
+        liveAfter !== undefined &&
+        liveAfter.evicted_at === null &&
+        liveAfter.local_path !== null &&
+        liveAfter.storage_root !== "document"
+      ) {
+        candidates.push(liveAfter);
+        continue;
+      }
+    }
+    if (await isAlreadyDurableOnDisk(durableRow.media_id)) {
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      continue;
+    }
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
+    const brokenRow = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find(
+        (entry) =>
+          entry.media_id.toLowerCase() === durableRow.media_id.toLowerCase(),
+      );
+    if (
+      brokenRow === undefined ||
+      brokenRow.evicted_at !== null ||
+      brokenRow.local_path === null
+    ) {
+      failedMediaIds.push(durableRow.media_id);
+      failureReason = "Durable media file is missing on disk.";
+      continue;
+    }
+    if (brokenRow.storage_root !== "document") {
+      candidates.push(brokenRow);
+      continue;
+    }
+    const recoveryStore = options.getStore();
+    const recoverySources: {
+      readonly localPath: string;
+      readonly storageRoot: MediaStorageRoot;
+      readonly mimeType: string;
+      readonly byteSize: number;
+    }[] = [];
+    const seenRecoveryPaths = new Set<string>([brokenRow.local_path]);
+    for (const sibling of recoveryStore.listLiveMediaInSpace(
+      options.spaceId,
+      brokenRow.media_id,
+    )) {
+      if (
+        sibling.local_path === null ||
+        seenRecoveryPaths.has(sibling.local_path)
+      ) {
+        continue;
+      }
+      seenRecoveryPaths.add(sibling.local_path);
+      recoverySources.push({
+        localPath: sibling.local_path,
+        storageRoot: sibling.storage_root,
+        mimeType: sibling.mime_type,
+        byteSize: sibling.byte_size,
+      });
+    }
+    for (const pendingEntry of recoveryStore.listPendingMediaDeletesForMedia(
+      options.spaceId,
+      brokenRow.media_id,
+    )) {
+      if (
+        seenRecoveryPaths.has(pendingEntry.local_path) ||
+        pendingEntry.mime_type === null ||
+        pendingEntry.byte_size === null ||
+        pendingEntry.byte_size <= 0
+      ) {
+        continue;
+      }
+      seenRecoveryPaths.add(pendingEntry.local_path);
+      recoverySources.push({
+        localPath: pendingEntry.local_path,
+        storageRoot: pendingEntry.storage_root ?? "cache",
+        mimeType: pendingEntry.mime_type,
+        byteSize: pendingEntry.byte_size,
+      });
+    }
+    let recoveredBrokenRow = false;
+    for (const source of recoverySources) {
+      const sourceOk = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: source.localPath,
+        mimeType: source.mimeType,
+        byteSize: source.byteSize,
+      });
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      if (!sourceOk) {
+        continue;
+      }
+      const currentBroken = options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (entry) =>
+            entry.media_id.toLowerCase() === brokenRow.media_id.toLowerCase(),
+        );
+      if (
+        currentBroken === undefined ||
+        currentBroken.evicted_at !== null ||
+        currentBroken.local_path === null
+      ) {
+        break;
+      }
+      if (currentBroken.storage_root !== "document") {
+        candidates.push(currentBroken);
+        recoveredBrokenRow = true;
+        break;
+      }
+      const switched = options.getStore().updateDocumentMediaPath({
+        documentId: options.documentId,
+        mediaId: currentBroken.media_id,
+        localPath: source.localPath,
+        storageRoot: source.storageRoot,
+        byteSize: source.byteSize,
+        expectedLocalPath: currentBroken.local_path,
+        expectedRevision: currentBroken.revision,
+        allowDowngrade: source.storageRoot !== "document",
+        nowIso,
+      });
+      if (switched) {
+        if (source.storageRoot === "document") {
+          if (await isAlreadyDurableOnDisk(currentBroken.media_id)) {
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            migratedCount += 1;
+            recoveredBrokenRow = true;
+            break;
+          }
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          continue;
+        }
+        const restoredCacheRow = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find(
+            (entry) =>
+              entry.media_id.toLowerCase() ===
+              currentBroken.media_id.toLowerCase(),
+          );
+        if (
+          restoredCacheRow !== undefined &&
+          restoredCacheRow.evicted_at === null &&
+          restoredCacheRow.local_path !== null &&
+          restoredCacheRow.storage_root !== "document"
+        ) {
+          candidates.push(restoredCacheRow);
+          recoveredBrokenRow = true;
+          break;
+        }
+      }
+      if (await isAlreadyDurableOnDisk(currentBroken.media_id)) {
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        recoveredBrokenRow = true;
+        break;
+      }
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+    }
+    if (recoveredBrokenRow) {
+      continue;
+    }
+    const finalBroken = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find(
+        (entry) =>
+          entry.media_id.toLowerCase() === brokenRow.media_id.toLowerCase(),
+      );
+    if (
+      finalBroken !== undefined &&
+      finalBroken.evicted_at === null &&
+      finalBroken.local_path !== null
+    ) {
+      if (await isAlreadyDurableOnDisk(finalBroken.media_id)) {
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        continue;
+      }
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      options.getStore().markDocumentMediaMissingOnDisk(
+        options.documentId,
+        [
+          {
+            mediaId: finalBroken.media_id,
+            expectedLocalPath: finalBroken.local_path,
+            expectedRevision: finalBroken.revision,
+          },
+        ],
+        nowIso,
+      );
+      notifyMobileSpaceViewChange();
+      try {
+        await cleanupUnreferencedMediaCopyInSpace({
+          getStore: options.getStore,
+          fileBackend: options.fileBackend,
+          spaceId: options.spaceId,
+          sessionUserId: options.sessionUserId,
+          path: finalBroken.local_path,
+        });
+      } catch {}
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+    }
+    failedMediaIds.push(brokenRow.media_id);
+    failureReason = "Durable media file is missing on disk.";
+  }
+
+  if (candidates.length === 0) {
+    if (failedMediaIds.length > 0) {
+      if (migratedCount > 0) {
+        notifyMobileSpaceViewChange();
+      }
+      return {
+        kind: "storage_error",
+        migratedCount,
+        failedMediaIds,
+        reason: failureReason,
+      };
+    }
+    const deletedPaths = await drainPendingMediaDeletes(
+      options.getStore(),
+      options.fileBackend,
+      {
+        isStillValid,
+      },
+    );
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
+    if (migratedCount > 0 || deletedPaths.length > 0) {
+      notifyMobileSpaceViewChange();
+    }
+    return { kind: "ok", migratedCount, deletedPaths };
+  }
+
+  const copyFileVerified = options.fileBackend.copyFileVerified;
+  if (copyFileVerified === undefined) {
+    return {
+      kind: "storage_error",
+      migratedCount,
+      failedMediaIds: [
+        ...failedMediaIds,
+        ...candidates.map((row) => row.media_id),
+      ],
+      reason: "Durable media copy backend is unavailable.",
+    };
+  }
+
+  try {
+    await options.fileBackend.ensureSpaceMediaDir(options.spaceId, "document");
+  } catch (error) {
+    return {
+      kind: "storage_error",
+      migratedCount,
+      failedMediaIds: [
+        ...failedMediaIds,
+        ...candidates.map((row) => row.media_id),
+      ],
+      reason:
+        error instanceof Error
+          ? error.message
+          : "Failed to create durable media directory.",
+    };
+  }
 
   const recoverVanishedMigrationRow = async (params: {
     readonly row: LocalDocumentMediaRow;
@@ -2817,6 +3168,17 @@ export async function migratePinnedDocumentMedia(
     }
   }
 
+  if (failedMediaIds.length > 0) {
+    if (migratedCount > 0) {
+      notifyMobileSpaceViewChange();
+    }
+    return {
+      kind: "storage_error",
+      migratedCount,
+      failedMediaIds,
+      reason: failureReason,
+    };
+  }
   const deletedPaths = await drainPendingMediaDeletes(
     options.getStore(),
     options.fileBackend,
@@ -2829,14 +3191,6 @@ export async function migratePinnedDocumentMedia(
   }
   if (migratedCount > 0 || deletedPaths.length > 0) {
     notifyMobileSpaceViewChange();
-  }
-  if (failedMediaIds.length > 0) {
-    return {
-      kind: "storage_error",
-      migratedCount,
-      failedMediaIds,
-      reason: failureReason,
-    };
   }
   return { kind: "ok", migratedCount, deletedPaths };
 }
@@ -2891,6 +3245,7 @@ export async function recoverMediaStorageOnStartup(options: {
   ) {
     const livePaths = new Set([
       ...store.listAllLiveMediaPaths(),
+      ...store.listPendingMediaDeletes(),
       ...listActiveMediaWritePaths(),
     ]);
     sweptPaths.push(
