@@ -7639,4 +7639,149 @@ try {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] retries copying a valid cache sibling on the next pass if the durable target vanishes during final verification", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([141, 142, 143, 144, 145, 146]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [DOC_OLD, DOC_NEW].map((id, index) => ({
+          id,
+          spaceId: SPACE_A,
+          kind: "web" as const,
+          title: `Doc ${index}`,
+          author: null,
+          canonicalUrl: `https://example.com/r12-f3-${index}`,
+          readingStatus: "inbox" as const,
+          brainStatus: "evergreen" as const,
+          fetchStatus: "ready" as const,
+          readingProgress: 0,
+          syncSeq: index + 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        })),
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      for (const [index, docId] of [DOC_OLD, DOC_NEW].entries()) {
+        store.upsertDocumentSnapshot(
+          {
+            id: `40000000-0000-4000-8000-0000000009f${index + 5}`,
+            spaceId: SPACE_A,
+            documentId: docId,
+            markdownContent: md,
+            extractedWith: "defuddle",
+            contentHash: `snap-r12-f3-${index}`,
+            syncSeq: index + 10,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          { nowIso: NOW_ISO, pinDocument: true },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(cachePath, new Uint8Array(validBytes));
+      store.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      store.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+
+      let removedDurableOnce = false;
+      let copyCalls = 0;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => {
+          if (!removedDurableOnce && path === docPath && copyCalls === 1) {
+            removedDurableOnce = true;
+            files.delete(docPath);
+            return false;
+          }
+          return files.has(path);
+        },
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download offline");
+        },
+        atomicCopyStaging: true,
+        copyFileVerified: async (sourcePath, targetPath, opts) => {
+          copyCalls += 1;
+          const bytes = files.get(sourcePath);
+          if (bytes === undefined) throw new Error("ENOENT");
+          if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+            throw new Error("Hash mismatch");
+          }
+          files.set(targetPath, new Uint8Array(bytes));
+          return { byteSize: bytes.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const projection = projectMarkdownToReaderText(md);
+      const result = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => store,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+
+      expect(removedDurableOnce).toBe(true);
+      expect(copyCalls).toBe(2);
+      expect(result.kind).toBe("ok");
+      if (result.kind === "ok") {
+        expect(result.cachedCount).toBe(1);
+      }
+      const rowA = store.listDocumentMedia(DOC_OLD)[0];
+      expect(rowA?.local_path).toBe(docPath);
+      expect(rowA?.storage_root).toBe("document");
+      expect(files.has(docPath)).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });

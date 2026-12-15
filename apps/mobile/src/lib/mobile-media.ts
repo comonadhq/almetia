@@ -922,7 +922,7 @@ export async function ensureDocumentMediaCached(
                   );
                   notifyMobileSpaceViewChange();
                 }
-                if (restoredPath !== documentPath) {
+                if (restoredPath !== candidate.local_path) {
                   triedRevisionByCandidateKey.delete(candidateKey);
                 }
                 sawVanishedCandidate = true;
