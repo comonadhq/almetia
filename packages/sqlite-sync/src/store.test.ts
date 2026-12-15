@@ -5872,4 +5872,167 @@ describe("Keep offline", () => {
     expect(missingEntries[0]?.storage_root).toBe("document");
     store.close();
   });
+
+  test("withMediaWriteLock holds BEGIN IMMEDIATE across async work, rejects concurrent writes, and rolls back on error", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-media-write-lock-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      const spaceId = "11111111-1111-4111-8111-111111119611";
+      storeA.setActiveSpaceOwner(spaceId, "user-lock");
+      storeA.applyDelta({
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-lock-1",
+            spaceId,
+            kind: "web",
+            title: "Lock Doc",
+            author: null,
+            canonicalUrl: "https://example.com/lock-1",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-15T05:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "snap-lock-1",
+            documentId: "doc-lock-1",
+            spaceId,
+            markdownContent: "![Img](almetia-media:media-lock-1)",
+            extractedWith: "defuddle",
+            contentHash: "hash-lock-1",
+            capturedAt: "2026-12-15T05:00:00.000Z",
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/cache/lock-1.png",
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: 8,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T05:00:01.000Z" },
+      );
+      storeA.updateDocumentMediaPath({
+        documentId: "doc-lock-1",
+        mediaId: "media-lock-1",
+        localPath: "/document/lock-1.png",
+        storageRoot: "document",
+        byteSize: 8,
+        nowIso: "2026-12-15T05:00:02.000Z",
+      });
+      const seq = storeA.getPendingMediaDeleteEntrySeq("/cache/lock-1.png");
+      expect(seq).not.toBeNull();
+
+      let releaseGate = (): void => {};
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let entered = false;
+      const order: string[] = [];
+
+      const first = storeA.withMediaWriteLock(async (tx) => {
+        order.push("first-start");
+        entered = true;
+        expect(tx.getMediaPathDeleteGuardState("/cache/lock-1.png")).toEqual({
+          kind: "pending",
+          entrySeq: seq ?? -1,
+        });
+        await gate;
+        tx.acknowledgeMediaDeletes([
+          { localPath: "/cache/lock-1.png", expectedEntrySeq: seq ?? -1 },
+        ]);
+        order.push("first-end");
+      });
+
+      const second = storeA.withMediaWriteLock(async (tx) => {
+        order.push("second-start");
+        expect(tx.getMediaPathDeleteGuardState("/cache/lock-1.png")).toEqual({
+          kind: "untracked",
+        });
+        order.push("second-end");
+      });
+
+      await Promise.resolve();
+      expect(entered).toBe(true);
+      expect(() =>
+        storeA.upsertDocumentMediaCache({
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/cache/lock-1.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        }),
+      ).toThrow(/SQLITE_BUSY/);
+      expect(() =>
+        storeB.upsertDocumentMediaCache({
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/cache/lock-1.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        }),
+      ).toThrow();
+
+      releaseGate();
+      await Promise.all([first, second]);
+      expect(order).toEqual([
+        "first-start",
+        "first-end",
+        "second-start",
+        "second-end",
+      ]);
+      expect(
+        storeA.getPendingMediaDeleteEntrySeq("/cache/lock-1.png"),
+      ).toBeNull();
+
+      const missingQueued = storeA.markDocumentMediaMissingOnDisk(
+        "doc-lock-1",
+        ["media-lock-1"],
+        "2026-12-15T05:00:05.000Z",
+      );
+      const docSeq = missingQueued[0]?.entrySeq ?? 0;
+      await expect(
+        storeA.withMediaWriteLock(async (tx) => {
+          tx.acknowledgeMediaDeletes([
+            { localPath: "/document/lock-1.png", expectedEntrySeq: docSeq },
+          ]);
+          throw new Error("abort lock");
+        }),
+      ).rejects.toThrow("abort lock");
+      expect(storeA.getPendingMediaDeleteEntrySeq("/document/lock-1.png")).toBe(
+        docSeq,
+      );
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

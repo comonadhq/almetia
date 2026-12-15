@@ -12248,4 +12248,406 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] cleanup, failed non-atomic download, and drain hold SQLite write locks across file unlink against concurrent connections and subprocesses", async () => {
+    const validBytes = new Uint8Array([137, 80, 78, 71, 51, 52, 53, 54]);
+    const corruptBytes = new Uint8Array([137, 80, 78, 71, 91, 92, 93, 94]);
+    const validHash = sha256BytesHex(validBytes);
+    const cachePath = `file:///cache/${SPACE_A}/${validHash}.png`;
+    const durablePath = `file:///document/${SPACE_A}/${validHash}.png`;
+    const DOC_A = "11111111-1111-4111-8111-111111119601";
+    const DOC_B = "11111111-1111-4111-8111-111111119602";
+    const MEDIA_LOCK = "22222222-2222-4222-8222-222222229601";
+    const nowIso = "2026-12-15T05:00:00.000Z";
+
+    const seedSpace = (store: LocalSpaceStore) => {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 4,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_A,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc A lock",
+            author: null,
+            canonicalUrl: "https://example.com/r23-f1-a",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+          {
+            id: DOC_B,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc B lock",
+            author: null,
+            canonicalUrl: "https://example.com/r23-f1-b",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339601",
+            documentId: DOC_A,
+            spaceId: SPACE_A,
+            markdownContent: `Doc A\n\n![Img](almetia-media:${MEDIA_LOCK})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r23-f1-a",
+            capturedAt: nowIso,
+            syncSeq: 3,
+            deletedAt: null,
+          },
+          {
+            id: "33333333-3333-4333-8333-333333339602",
+            documentId: DOC_B,
+            spaceId: SPACE_A,
+            markdownContent: `Doc B\n\n![Img](almetia-media:${MEDIA_LOCK})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r23-f1-b",
+            capturedAt: nowIso,
+            syncSeq: 4,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+    };
+
+    {
+      const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r23-f1-drain-"));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        seedSpace(storeA);
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_A,
+            mediaId: MEDIA_LOCK,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T05:00:01.000Z" },
+        );
+        storeA.updateDocumentMediaPath({
+          documentId: DOC_A,
+          mediaId: MEDIA_LOCK,
+          localPath: durablePath,
+          storageRoot: "document",
+          byteSize: validBytes.byteLength,
+          nowIso: "2026-12-15T05:00:02.000Z",
+        });
+
+        const files = new Map<string, Uint8Array>([
+          [cachePath, new Uint8Array(validBytes)],
+          [durablePath, new Uint8Array(validBytes)],
+        ]);
+        let sameProcessAdoptBlocked = false;
+        let childProcessAdoptBlocked = false;
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {},
+          deleteFileIfExists: async (path) => {
+            if (path === cachePath) {
+              try {
+                storeB.upsertDocumentMediaCache(
+                  {
+                    documentId: DOC_B,
+                    mediaId: MEDIA_LOCK,
+                    spaceId: SPACE_A,
+                    localPath: cachePath,
+                    storageRoot: "cache",
+                    mimeType: "image/png",
+                    byteSize: validBytes.byteLength,
+                    width: 10,
+                    height: 10,
+                  },
+                  { nowIso: "2026-12-15T05:00:03.000Z" },
+                );
+              } catch {
+                sameProcessAdoptBlocked = true;
+              }
+              const child = Bun.spawnSync(
+                [
+                  process.execPath,
+                  "-e",
+                  `
+                    import { Database } from "bun:sqlite";
+                    const db = new Database(process.argv[1]);
+                    db.exec("BEGIN IMMEDIATE");
+                    db.query("insert into document_media_cache (document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height, evicted_at, last_accessed_at, revision) values (?, ?, ?, ?, 'cache', 'image/png', 8, 10, 10, null, '2026-12-15T05:00:03.000Z', 1)").run(process.argv[2], process.argv[3], process.argv[4], process.argv[5]);
+                    db.exec("COMMIT");
+                  `,
+                  dbPath,
+                  DOC_B,
+                  MEDIA_LOCK,
+                  SPACE_A,
+                  cachePath,
+                ],
+                { stdout: "pipe", stderr: "pipe" },
+              );
+              childProcessAdoptBlocked = child.exitCode !== 0;
+            }
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const removed = await drainPendingMediaDeletes(storeA, backend);
+        expect(sameProcessAdoptBlocked).toBe(true);
+        expect(childProcessAdoptBlocked).toBe(true);
+        expect(removed).toEqual([cachePath]);
+        expect(storeA.hasLiveMediaPathReference(cachePath)).toBe(false);
+        expect(storeA.listPendingMediaDeletes()).not.toContain(cachePath);
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    {
+      const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r23-f1-cleanup-"));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        seedSpace(storeA);
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_A,
+            mediaId: MEDIA_LOCK,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T05:00:01.000Z" },
+        );
+        const files = new Map<string, Uint8Array>([
+          [cachePath, new Uint8Array(validBytes)],
+        ]);
+        let corruptedAfterSwitch = false;
+        let adoptBlocked = false;
+        const storeAProxy: LocalSpaceStore = {
+          ...storeA,
+          updateDocumentMediaPath(input, options) {
+            const res = storeA.updateDocumentMediaPath(input, options);
+            if (
+              res &&
+              input.storageRoot === "document" &&
+              !corruptedAfterSwitch
+            ) {
+              corruptedAfterSwitch = true;
+              files.set(durablePath, new Uint8Array(corruptBytes));
+            }
+            return res;
+          },
+        };
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {
+            throw new Error("Offline");
+          },
+          atomicCopyStaging: true,
+          copyFileVerified: async (src, dest) => {
+            const b = files.get(src);
+            if (b === undefined) throw new Error("ENOENT");
+            files.set(dest, new Uint8Array(b));
+            return { byteSize: b.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            if (path === durablePath) {
+              try {
+                storeB.upsertDocumentMediaCache(
+                  {
+                    documentId: DOC_B,
+                    mediaId: MEDIA_LOCK,
+                    spaceId: SPACE_A,
+                    localPath: durablePath,
+                    storageRoot: "document",
+                    mimeType: "image/png",
+                    byteSize: validBytes.byteLength,
+                    width: 10,
+                    height: 10,
+                  },
+                  { nowIso: "2026-12-15T05:00:04.000Z" },
+                );
+              } catch {
+                adoptBlocked = true;
+              }
+            }
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const result = await migratePinnedDocumentMedia({
+          documentId: DOC_A,
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          getStore: () => storeAProxy,
+          fileBackend: backend,
+          nowIso,
+        });
+        expect(corruptedAfterSwitch).toBe(true);
+        expect(adoptBlocked).toBe(true);
+        expect(result.kind).toBe("storage_error");
+        expect(storeA.hasLiveMediaPathReference(durablePath)).toBe(false);
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    {
+      const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r23-f1-download-"));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        seedSpace(storeA);
+        const files = new Map<string, Uint8Array>();
+        let adoptBlocked = false;
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          atomicDownloadStaging: false,
+          downloadToPath: async (_url, targetPath) => {
+            files.set(targetPath, new Uint8Array(corruptBytes));
+            throw new Error("network reset");
+          },
+          deleteFileIfExists: async (path) => {
+            if (path === cachePath) {
+              try {
+                storeB.upsertDocumentMediaCache(
+                  {
+                    documentId: DOC_B,
+                    mediaId: MEDIA_LOCK,
+                    spaceId: SPACE_A,
+                    localPath: cachePath,
+                    storageRoot: "cache",
+                    mimeType: "image/png",
+                    byteSize: validBytes.byteLength,
+                    width: 10,
+                    height: 10,
+                  },
+                  { nowIso: "2026-12-15T05:00:05.000Z" },
+                );
+              } catch {
+                adoptBlocked = true;
+              }
+            }
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        await ensureDocumentMediaCached({
+          apiBaseUrl: "https://api.example.com",
+          authToken: "token-1",
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          documentId: DOC_A,
+          mediaSlots: [
+            {
+              id: "slot-1",
+              mediaId: MEDIA_LOCK,
+              anchorOffset: 0,
+              alt: "Img",
+              placement: "block",
+              blockId: "b-0",
+              afterBlockIndex: 0,
+            },
+          ],
+          getStore: () => storeA,
+          fileBackend: backend,
+          nowIso,
+          fetchFn: async () =>
+            new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    mediaId: MEDIA_LOCK,
+                    url: "https://cdn.example.com/img.png",
+                    mimeType: "image/png",
+                    byteSize: validBytes.byteLength,
+                    contentHash: validHash,
+                    width: 10,
+                    height: 10,
+                    expiresAt: "2026-12-16T00:00:00.000Z",
+                  },
+                ],
+              }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+        });
+        expect(adoptBlocked).toBe(true);
+        expect(storeA.hasLiveMediaPathReference(cachePath)).toBe(false);
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

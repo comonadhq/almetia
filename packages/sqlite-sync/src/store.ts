@@ -747,6 +747,36 @@ export type MediaPathDeleteGuardState =
   | { readonly kind: "pending"; readonly entrySeq: number }
   | { readonly kind: "untracked" };
 
+export type MediaDeleteAcknowledgement =
+  | string
+  | {
+      readonly localPath: string;
+      readonly expectedEntrySeq?: number | undefined;
+      readonly onlyIfLive?: boolean | undefined;
+    };
+
+export interface LocalMediaWriteLockTx {
+  readonly getActiveSpaceId: () => string | null;
+  readonly getVerifiedUserId: () => string | null;
+  readonly getMediaPathDeleteGuardState: (
+    localPath: string,
+  ) => MediaPathDeleteGuardState;
+  readonly listAllLiveMediaPaths: () => readonly string[];
+  readonly listPendingMediaDeletes: () => readonly string[];
+  readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
+  readonly listLiveMediaInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
+  readonly listMediaRowsWithLiveSnapshotInSpace: (
+    spaceId: string,
+    mediaId: string,
+  ) => readonly LocalDocumentMediaRow[];
+  readonly acknowledgeMediaDeletes: (
+    paths: readonly MediaDeleteAcknowledgement[],
+  ) => void;
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -857,15 +887,11 @@ export interface LocalSpaceStore {
     mediaId: string,
   ) => readonly LocalPendingMediaDeleteRow[];
   readonly acknowledgeMediaDeletes: (
-    paths: readonly (
-      | string
-      | {
-          readonly localPath: string;
-          readonly expectedEntrySeq?: number | undefined;
-          readonly onlyIfLive?: boolean | undefined;
-        }
-    )[],
+    paths: readonly MediaDeleteAcknowledgement[],
   ) => void;
+  readonly withMediaWriteLock: <T>(
+    fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+  ) => Promise<T>;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
@@ -1062,9 +1088,42 @@ const HIGHLIGHTS_B06_COLUMNS = [
 ] as const;
 
 export function createLocalSpaceStore(
-  driver: SqliteDriver,
+  rawDriver: SqliteDriver,
   options?: LocalSpaceStoreOptions,
 ): LocalSpaceStore {
+  let exclusiveAsyncWriteActive = false;
+  let internalTxAccessDepth = 0;
+  let mediaWriteLockTail: Promise<void> = Promise.resolve();
+
+  function assertNotLockedForExternalWrite(): void {
+    if (exclusiveAsyncWriteActive && internalTxAccessDepth === 0) {
+      throw new Error(
+        "SQLITE_BUSY: database is locked by an active media write lock",
+      );
+    }
+  }
+
+  const driver: SqliteDriver = {
+    exec(sqlText) {
+      assertNotLockedForExternalWrite();
+      rawDriver.exec(sqlText);
+    },
+    run(sqlText, params) {
+      assertNotLockedForExternalWrite();
+      rawDriver.run(sqlText, params);
+    },
+    all(sqlText, params) {
+      return rawDriver.all(sqlText, params);
+    },
+    transaction(fn) {
+      assertNotLockedForExternalWrite();
+      return rawDriver.transaction(fn);
+    },
+    close() {
+      rawDriver.close();
+    },
+  };
+
   const inFlightOutboxCounts = new Map<string, number>();
   const snapshotCacheCapBytes = Math.max(
     1,
@@ -2502,45 +2561,147 @@ export function createLocalSpaceStore(
       .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
   }
 
+  function acknowledgeMediaDeletesInTx(
+    paths: readonly MediaDeleteAcknowledgement[],
+  ): void {
+    for (const entry of paths) {
+      if (typeof entry === "string") {
+        driver.run("delete from pending_media_deletes where local_path = ?", [
+          entry,
+        ]);
+        continue;
+      }
+      if (entry.expectedEntrySeq !== undefined && entry.onlyIfLive === true) {
+        driver.run(
+          `delete from pending_media_deletes
+           where local_path = ?
+             and entry_seq = ?
+             and exists (select 1 from (${liveMedia}) m where m.local_path = pending_media_deletes.local_path)`,
+          [entry.localPath, entry.expectedEntrySeq],
+        );
+      } else if (entry.expectedEntrySeq !== undefined) {
+        driver.run(
+          "delete from pending_media_deletes where local_path = ? and entry_seq = ?",
+          [entry.localPath, entry.expectedEntrySeq],
+        );
+      } else {
+        driver.run("delete from pending_media_deletes where local_path = ?", [
+          entry.localPath,
+        ]);
+      }
+    }
+  }
+
   function acknowledgeMediaDeletes(
-    paths: readonly (
-      | string
-      | {
-          readonly localPath: string;
-          readonly expectedEntrySeq?: number | undefined;
-          readonly onlyIfLive?: boolean | undefined;
-        }
-    )[],
+    paths: readonly MediaDeleteAcknowledgement[],
   ): void {
     if (paths.length === 0) return;
     driver.transaction(() => {
-      for (const entry of paths) {
-        if (typeof entry === "string") {
-          driver.run("delete from pending_media_deletes where local_path = ?", [
-            entry,
-          ]);
-          continue;
-        }
-        if (entry.expectedEntrySeq !== undefined && entry.onlyIfLive === true) {
-          driver.run(
-            `delete from pending_media_deletes
-             where local_path = ?
-               and entry_seq = ?
-               and exists (select 1 from (${liveMedia}) m where m.local_path = pending_media_deletes.local_path)`,
-            [entry.localPath, entry.expectedEntrySeq],
-          );
-        } else if (entry.expectedEntrySeq !== undefined) {
-          driver.run(
-            "delete from pending_media_deletes where local_path = ? and entry_seq = ?",
-            [entry.localPath, entry.expectedEntrySeq],
-          );
-        } else {
-          driver.run("delete from pending_media_deletes where local_path = ?", [
-            entry.localPath,
-          ]);
-        }
-      }
+      acknowledgeMediaDeletesInTx(paths);
     });
+  }
+
+  function listLiveMediaInSpace(
+    spaceId: string,
+    mediaId: string,
+  ): readonly LocalDocumentMediaRow[] {
+    const normalized = mediaId.trim().toLowerCase();
+    if (normalized.length === 0) return [];
+    return driver
+      .all(
+        `select document_id, media_id, space_id, local_path, storage_root, mime_type,
+                byte_size, width, height, evicted_at, last_accessed_at, revision
+         from document_media_cache
+         where space_id = ?
+           and lower(media_id) = ?
+           and local_path is not null
+           and evicted_at is null
+         order by case when storage_root = 'document' then 0 else 1 end asc,
+                  last_accessed_at desc`,
+        [spaceId, normalized],
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
+  }
+
+  function listMediaRowsWithLiveSnapshotInSpace(
+    spaceId: string,
+    mediaId: string,
+  ): readonly LocalDocumentMediaRow[] {
+    const normalized = mediaId.trim().toLowerCase();
+    if (normalized.length === 0) return [];
+    return driver
+      .all(
+        `select m.document_id, m.media_id, m.space_id, m.local_path, m.storage_root,
+                m.mime_type, m.byte_size, m.width, m.height, m.evicted_at,
+                m.last_accessed_at, m.revision
+         from document_media_cache m
+         join documents d on d.id = m.document_id
+         where m.space_id = ?
+           and lower(m.media_id) = ?
+           and d.deleted_at is null
+           and exists (
+             select 1 from document_snapshots ds
+             where ds.document_id = m.document_id and ds.deleted_at is null
+           )
+         order by case when m.storage_root = 'document' then 0 else 1 end asc,
+                  m.last_accessed_at desc`,
+        [spaceId, normalized],
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
+  }
+
+  function listAllLiveMediaPaths(): readonly string[] {
+    return driver
+      .all(`select distinct local_path from (${liveMedia}) order by local_path`)
+      .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
+  }
+
+  async function withMediaWriteLock<T>(
+    fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+  ): Promise<T> {
+    let releaseQueue = (): void => {};
+    const previous = mediaWriteLockTail;
+    mediaWriteLockTail = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    await previous;
+    try {
+      rawDriver.exec("BEGIN IMMEDIATE");
+      exclusiveAsyncWriteActive = true;
+      try {
+        const tx: LocalMediaWriteLockTx = {
+          getActiveSpaceId,
+          getVerifiedUserId,
+          getMediaPathDeleteGuardState,
+          listAllLiveMediaPaths,
+          listPendingMediaDeletes,
+          listPendingMediaDeleteEntries,
+          listLiveMediaInSpace,
+          listMediaRowsWithLiveSnapshotInSpace,
+          acknowledgeMediaDeletes(paths) {
+            if (paths.length === 0) return;
+            internalTxAccessDepth += 1;
+            try {
+              acknowledgeMediaDeletesInTx(paths);
+            } finally {
+              internalTxAccessDepth -= 1;
+            }
+          },
+        };
+        const result = await fn(tx);
+        rawDriver.exec("COMMIT");
+        return result;
+      } catch (error) {
+        try {
+          rawDriver.exec("ROLLBACK");
+        } catch {}
+        throw error;
+      } finally {
+        exclusiveAsyncWriteActive = false;
+      }
+    } finally {
+      releaseQueue();
+    }
   }
 
   function reclaimOrphanedDeletedMediaInTx(
@@ -4231,56 +4392,11 @@ export function createLocalSpaceStore(
       }
       return PendingMediaDeleteRowSchema.parse(first).local_path;
     },
-    listLiveMediaInSpace(spaceId, mediaId) {
-      const normalized = mediaId.trim().toLowerCase();
-      if (normalized.length === 0) return [];
-      return driver
-        .all(
-          `select document_id, media_id, space_id, local_path, storage_root, mime_type,
-                  byte_size, width, height, evicted_at, last_accessed_at, revision
-           from document_media_cache
-           where space_id = ?
-             and lower(media_id) = ?
-             and local_path is not null
-             and evicted_at is null
-           order by case when storage_root = 'document' then 0 else 1 end asc,
-                    last_accessed_at desc`,
-          [spaceId, normalized],
-        )
-        .map((row) => LocalDocumentMediaRowSchema.parse(row));
-    },
-    listMediaRowsWithLiveSnapshotInSpace(spaceId, mediaId) {
-      const normalized = mediaId.trim().toLowerCase();
-      if (normalized.length === 0) return [];
-      return driver
-        .all(
-          `select m.document_id, m.media_id, m.space_id, m.local_path, m.storage_root,
-                  m.mime_type, m.byte_size, m.width, m.height, m.evicted_at,
-                  m.last_accessed_at, m.revision
-           from document_media_cache m
-           join documents d on d.id = m.document_id
-           where m.space_id = ?
-             and lower(m.media_id) = ?
-             and d.deleted_at is null
-             and exists (
-               select 1 from document_snapshots ds
-               where ds.document_id = m.document_id and ds.deleted_at is null
-             )
-           order by case when m.storage_root = 'document' then 0 else 1 end asc,
-                    m.last_accessed_at desc`,
-          [spaceId, normalized],
-        )
-        .map((row) => LocalDocumentMediaRowSchema.parse(row));
-    },
+    listLiveMediaInSpace,
+    listMediaRowsWithLiveSnapshotInSpace,
     hasLiveMediaPathReference,
     updateDocumentMediaPath,
-    listAllLiveMediaPaths() {
-      return driver
-        .all(
-          `select distinct local_path from (${liveMedia}) order by local_path`,
-        )
-        .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
-    },
+    listAllLiveMediaPaths,
     markDocumentMediaMissingOnDisk(documentId, mediaIds, nowIso) {
       const entries = mediaIds
         .map((entry) =>
@@ -4422,6 +4538,7 @@ export function createLocalSpaceStore(
     getMediaPathDeleteGuardState,
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
+    withMediaWriteLock,
     listHighlights(documentId) {
       const rows =
         documentId !== undefined

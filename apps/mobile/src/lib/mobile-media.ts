@@ -113,53 +113,52 @@ async function cleanupUnreferencedMediaCopyInSpace(params: {
     return;
   }
   const cleanupStore = params.getStore();
-  if (
-    cleanupStore.getActiveSpaceId() !== params.spaceId ||
-    cleanupStore.getVerifiedUserId() !== params.sessionUserId
-  ) {
-    return;
-  }
-  const guardState = cleanupStore.getMediaPathDeleteGuardState(params.path);
-  switch (params.cleanupMode.kind) {
-    case "queued_corrupt_entry":
+  try {
+    await cleanupStore.withMediaWriteLock(async (tx) => {
       if (
-        guardState.kind !== "pending" ||
-        guardState.entrySeq !== params.cleanupMode.expectedEntrySeq
+        isActiveMediaWritePath(params.path) ||
+        tx.getActiveSpaceId() !== params.spaceId ||
+        tx.getVerifiedUserId() !== params.sessionUserId
       ) {
         return;
       }
-      break;
-    case "uncommitted_write":
-      if (guardState.kind !== "untracked") {
+      const guardState = tx.getMediaPathDeleteGuardState(params.path);
+      switch (params.cleanupMode.kind) {
+        case "queued_corrupt_entry":
+          if (
+            guardState.kind !== "pending" ||
+            guardState.entrySeq !== params.cleanupMode.expectedEntrySeq
+          ) {
+            return;
+          }
+          break;
+        case "uncommitted_write":
+          if (guardState.kind !== "untracked") {
+            return;
+          }
+          break;
+        default: {
+          const exhaustive: never = params.cleanupMode;
+          throw new Error(
+            `Unhandled unreferenced media cleanup mode: ${String(exhaustive)}`,
+          );
+        }
+      }
+      try {
+        await params.fileBackend.deleteFileIfExists(params.path);
+      } catch {
         return;
       }
-      break;
-    default: {
-      const exhaustive: never = params.cleanupMode;
-      throw new Error(
-        `Unhandled unreferenced media cleanup mode: ${String(exhaustive)}`,
-      );
-    }
-  }
-  try {
-    await params.fileBackend.deleteFileIfExists(params.path);
-  } catch {
-    return;
-  }
-  if (params.cleanupMode.kind === "queued_corrupt_entry") {
-    const postDeleteStore = params.getStore();
-    if (
-      postDeleteStore.getActiveSpaceId() === params.spaceId &&
-      postDeleteStore.getVerifiedUserId() === params.sessionUserId
-    ) {
-      postDeleteStore.acknowledgeMediaDeletes([
-        {
-          localPath: params.path,
-          expectedEntrySeq: params.cleanupMode.expectedEntrySeq,
-        },
-      ]);
-    }
-  }
+      if (params.cleanupMode.kind === "queued_corrupt_entry") {
+        tx.acknowledgeMediaDeletes([
+          {
+            localPath: params.path,
+            expectedEntrySeq: params.cleanupMode.expectedEntrySeq,
+          },
+        ]);
+      }
+    });
+  } catch {}
 }
 
 function listActiveMediaWritePaths(): readonly string[] {
@@ -360,7 +359,7 @@ async function downloadMediaPathShared(params: {
   readonly targetPath: string;
   readonly expectedContentHash: string;
   readonly expectedByteSize: number;
-  readonly isLiveReferenced: () => boolean;
+  readonly getStore: () => LocalSpaceStore;
 }): Promise<{
   readonly hasOtherOwners: () => boolean;
   readonly release: () => void;
@@ -368,7 +367,10 @@ async function downloadMediaPathShared(params: {
   const { backend, url, targetPath } = params;
   const isLiveReferencedSafely = (): boolean => {
     try {
-      return params.isLiveReferenced();
+      return (
+        params.getStore().getMediaPathDeleteGuardState(targetPath).kind !==
+        "untracked"
+      );
     } catch {
       return true;
     }
@@ -418,8 +420,18 @@ async function downloadMediaPathShared(params: {
               hasLiveSqlRef: false,
               preserveOnReadError: true,
             }));
-          if (!hasVerifiedBytes && !isLiveReferencedSafely()) {
-            await deleteMediaPathQuietly(backend, targetPath);
+          if (!hasVerifiedBytes) {
+            try {
+              await params.getStore().withMediaWriteLock(async (tx) => {
+                if (
+                  tx.getMediaPathDeleteGuardState(targetPath).kind !==
+                  "untracked"
+                ) {
+                  return;
+                }
+                await deleteMediaPathQuietly(backend, targetPath);
+              });
+            } catch {}
           }
         }
         throw error;
@@ -588,12 +600,23 @@ export async function drainPendingMediaDeletes(
     if (isActiveMediaWritePath(path)) {
       continue;
     }
-    if (
+    const hasProvenance =
       entry.space_id !== null &&
       entry.media_id !== null &&
       entry.mime_type !== null &&
       entry.byte_size !== null &&
-      entry.byte_size > 0
+      entry.byte_size > 0;
+    let allowDeleteViaCorruptPending = false;
+    let verifiedByDocForLock: ReadonlyMap<
+      string,
+      { readonly localPath: string; readonly revision: number }
+    > | null = null;
+    if (
+      hasProvenance &&
+      entry.space_id !== null &&
+      entry.media_id !== null &&
+      entry.mime_type !== null &&
+      entry.byte_size !== null
     ) {
       let skipDelete = false;
       let verifiedStableSnapshot = false;
@@ -663,6 +686,7 @@ export async function drainPendingMediaDeletes(
               skipDelete = true;
               break;
             case "corrupt":
+              allowDeleteViaCorruptPending = true;
               verifiedStableSnapshot = true;
               break;
             default: {
@@ -730,6 +754,7 @@ export async function drainPendingMediaDeletes(
           !currentHasUnverifiedLiveRow &&
           (!currentNeedsRecovery || currentHasVerifiedLiveCopy)
         ) {
+          verifiedByDocForLock = verifiedByDoc;
           verifiedStableSnapshot = true;
           break;
         }
@@ -741,38 +766,118 @@ export async function drainPendingMediaDeletes(
     if (isActiveMediaWritePath(path)) {
       continue;
     }
-    const finalGuardState = store.getMediaPathDeleteGuardState(path);
-    switch (finalGuardState.kind) {
+    let lockOutcome: "deleted" | "skipped" | "cancelled" | "live" = "skipped";
+    try {
+      lockOutcome = await store.withMediaWriteLock(async (tx) => {
+        if (isStillValid !== undefined && !isStillValid()) {
+          return "cancelled" as const;
+        }
+        if (isActiveMediaWritePath(path)) {
+          return "skipped" as const;
+        }
+        const finalGuardState = tx.getMediaPathDeleteGuardState(path);
+        switch (finalGuardState.kind) {
+          case "live":
+            return "live" as const;
+          case "untracked":
+            return "skipped" as const;
+          case "pending":
+            if (finalGuardState.entrySeq !== entry.entry_seq) {
+              return "skipped" as const;
+            }
+            break;
+          default: {
+            const exhaustive: never = finalGuardState;
+            throw new Error(
+              `Unhandled delete guard state: ${String(exhaustive)}`,
+            );
+          }
+        }
+        if (
+          hasProvenance &&
+          !allowDeleteViaCorruptPending &&
+          entry.space_id !== null &&
+          entry.media_id !== null
+        ) {
+          const lockedSnapshotRows = tx.listMediaRowsWithLiveSnapshotInSpace(
+            entry.space_id,
+            entry.media_id,
+          );
+          const lockedLiveCopies = tx.listLiveMediaInSpace(
+            entry.space_id,
+            entry.media_id,
+          );
+          const lockedRowsByDoc = new Map<string, LocalDocumentMediaRow>();
+          for (const row of lockedSnapshotRows) {
+            lockedRowsByDoc.set(row.document_id, row);
+          }
+          for (const row of lockedLiveCopies) {
+            lockedRowsByDoc.set(row.document_id, row);
+          }
+          let lockedNeedsRecovery = false;
+          let lockedHasVerifiedLiveCopy = false;
+          for (const row of lockedRowsByDoc.values()) {
+            if (row.evicted_at !== null || row.local_path === null) {
+              lockedNeedsRecovery = true;
+              continue;
+            }
+            if (row.local_path === path) {
+              return "skipped" as const;
+            }
+            const verified = verifiedByDocForLock?.get(row.document_id);
+            if (
+              verified !== undefined &&
+              verified.localPath === row.local_path &&
+              verified.revision === row.revision
+            ) {
+              lockedHasVerifiedLiveCopy = true;
+            } else {
+              return "skipped" as const;
+            }
+          }
+          if (lockedNeedsRecovery && !lockedHasVerifiedLiveCopy) {
+            return "skipped" as const;
+          }
+        }
+        try {
+          await fileBackend.deleteFileIfExists(path);
+        } catch {
+          return "skipped" as const;
+        }
+        if (isStillValid !== undefined && !isStillValid()) {
+          return "cancelled" as const;
+        }
+        tx.acknowledgeMediaDeletes([
+          {
+            localPath: path,
+            expectedEntrySeq: entry.entry_seq,
+          },
+        ]);
+        return "deleted" as const;
+      });
+    } catch {
+      continue;
+    }
+    switch (lockOutcome) {
+      case "cancelled":
+        return removed;
+      case "deleted":
+        removed.push(path);
+        break;
       case "live":
         acknowledged.push({
           localPath: path,
           expectedEntrySeq: entry.entry_seq,
           onlyIfLive: true,
         });
-        continue;
-      case "untracked":
-        continue;
-      case "pending":
-        if (finalGuardState.entrySeq !== entry.entry_seq) {
-          continue;
-        }
+        break;
+      case "skipped":
         break;
       default: {
-        const exhaustive: never = finalGuardState;
-        throw new Error(`Unhandled delete guard state: ${String(exhaustive)}`);
+        const exhaustive: never = lockOutcome;
+        throw new Error(`Unhandled drain lock outcome: ${String(exhaustive)}`);
       }
     }
-    try {
-      await fileBackend.deleteFileIfExists(path);
-      if (isStillValid !== undefined && !isStillValid()) {
-        return removed;
-      }
-      removed.push(path);
-      acknowledged.push({
-        localPath: path,
-        expectedEntrySeq: entry.entry_seq,
-      });
-    } catch {}
   }
   if (isStillValid !== undefined && !isStillValid()) {
     return removed;
@@ -2239,11 +2344,7 @@ export async function ensureDocumentMediaCached(
                   targetPath: downloadPath,
                   expectedContentHash: item.contentHash,
                   expectedByteSize: item.byteSize,
-                  isLiveReferenced: () =>
-                    options
-                      .getStore()
-                      .getMediaPathDeleteGuardState(downloadPath).kind !==
-                    "untracked",
+                  getStore: options.getStore,
                 });
                 downloadCompleted = true;
                 if (!(await checkValid())) {
