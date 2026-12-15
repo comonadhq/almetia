@@ -1036,6 +1036,14 @@ export function createDocumentBoundProgressController(options: {
   let lastExplicitError = false;
   let reflowLockDepth = 0;
   let cancelTimer: (() => void) | null = null;
+  const detachedPendingByGen = new Map<
+    number,
+    {
+      readonly documentId: string;
+      readonly progress: number;
+      readonly source: ProgressWriteSource;
+    }
+  >();
 
   const notify = (): void => {
     options.onStateChange?.(state);
@@ -1046,6 +1054,25 @@ export function createDocumentBoundProgressController(options: {
       cancelTimer();
       cancelTimer = null;
     }
+  };
+
+  const drainDetachedForGen = (
+    targetGen: number,
+    targetDocId: string,
+    settledProgress: number,
+  ): void => {
+    const drained = detachedPendingByGen.get(targetGen);
+    if (drained === undefined) {
+      return;
+    }
+    detachedPendingByGen.delete(targetGen);
+    if (
+      drained.documentId !== targetDocId ||
+      drained.progress === settledProgress
+    ) {
+      return;
+    }
+    dispatchCommitNow(drained.documentId, -1, drained.progress, drained.source);
   };
 
   const dispatchCommitNow = (
@@ -1072,8 +1099,10 @@ export function createDocumentBoundProgressController(options: {
         if (settled) return;
         settled = true;
         if (targetGen !== generation || activeDocumentId !== targetDocId) {
+          drainDetachedForGen(targetGen, targetDocId, targetProgress);
           return;
         }
+        detachedPendingByGen.delete(targetGen);
         const transition = reduceDualProgress(state, {
           kind: "write_succeeded",
           target: targetProgress,
@@ -1087,8 +1116,10 @@ export function createDocumentBoundProgressController(options: {
         if (settled) return;
         settled = true;
         if (targetGen !== generation || activeDocumentId !== targetDocId) {
+          drainDetachedForGen(targetGen, targetDocId, targetProgress);
           return;
         }
+        detachedPendingByGen.delete(targetGen);
         const transition = reduceDualProgress(state, {
           kind: "write_failed",
           target: targetProgress,
@@ -1137,12 +1168,19 @@ export function createDocumentBoundProgressController(options: {
 
   const flushPending = (): boolean => {
     clearTimer();
-    if (
-      activeDocumentId === null ||
-      state.inFlightTarget !== null ||
-      state.pendingTarget === null
-    ) {
+    if (activeDocumentId === null || state.pendingTarget === null) {
       return false;
+    }
+    if (state.inFlightTarget !== null) {
+      if (state.pendingTarget === state.inFlightTarget) {
+        return false;
+      }
+      detachedPendingByGen.set(generation, {
+        documentId: activeDocumentId,
+        progress: state.pendingTarget,
+        source: state.pendingSource ?? "passive",
+      });
+      return true;
     }
     dispatchCommitNow(
       activeDocumentId,

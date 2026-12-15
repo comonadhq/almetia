@@ -841,4 +841,56 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(sample150?.paragraphDrift).toBeLessThanOrEqual(2);
     expect(sample150?.passageVisibleInViewport).toBe(true);
   });
+
+  test("[criterion:READ-2] preserves latest queued progress across Document switch and unmount cleanup while an earlier commit is in flight", () => {
+    const commits: {
+      readonly documentId: string;
+      readonly progress: number;
+      readonly resolve: () => void;
+      readonly reject: () => void;
+    }[] = [];
+    const controller = createDocumentBoundProgressController({
+      delayMs: 400,
+      onCommit: (commit) => {
+        commits.push({
+          documentId: commit.documentId,
+          progress: commit.progress,
+          resolve: commit.resolve,
+          reject: commit.reject,
+        });
+      },
+    });
+
+    controller.openDocument("doc-a", 0, true);
+    controller.handleUserScroll(0.6, "forward");
+    expect(controller.flushPending()).toBe(true);
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.documentId).toBe("doc-a");
+    expect(commits[0]?.progress).toBe(0.6);
+
+    controller.handleUserScroll(0.9, "forward");
+    controller.openDocument("doc-b", 0.1, true);
+
+    commits[0]?.resolve();
+    expect(commits).toHaveLength(2);
+    expect(commits[1]?.documentId).toBe("doc-a");
+    expect(commits[1]?.progress).toBe(0.9);
+    commits[1]?.resolve();
+
+    controller.handleUserScroll(0.5, "forward");
+    expect(controller.flushPending()).toBe(true);
+    expect(commits).toHaveLength(3);
+    expect(commits[2]?.documentId).toBe("doc-b");
+    expect(commits[2]?.progress).toBe(0.5);
+
+    controller.handleUserScroll(0.85, "forward");
+    controller.flushPending();
+    controller.cancelPending();
+
+    commits[2]?.resolve();
+    expect(commits).toHaveLength(4);
+    expect(commits[3]?.documentId).toBe("doc-b");
+    expect(commits[3]?.progress).toBe(0.85);
+    commits[3]?.resolve();
+  });
 });
