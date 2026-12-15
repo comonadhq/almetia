@@ -4878,12 +4878,10 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       });
     });
 
-    expect(scrollEvents.length).toBe(eventsBeforeMono);
-
-    await waitFor(() => {
-      expect(scrollEvents.length).toBe(eventsBeforeMono + 1);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
     });
-    expect(scrollEvents.at(-1)).toBe(expectedBlock8Progress);
+    expect(scrollEvents.length).toBe(eventsBeforeMono);
 
     act(() => {
       triggerMockScrollViewBeginDrag();
@@ -4898,7 +4896,7 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 60));
     });
-    expect(scrollEvents.length).toBe(eventsBeforeMono + 1);
+    expect(scrollEvents.length).toBe(eventsBeforeMono);
 
     act(() => {
       let cursorY = 10 * 44 + 15 * 420;
@@ -4914,8 +4912,25 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       }
     });
 
-    expect(scrollEvents.length).toBe(eventsBeforeMono + 2);
+    expect(scrollEvents.length).toBe(eventsBeforeMono + 1);
     expect(scrollEvents.at(-1)).toBe(expectedBlock25Progress);
+
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 8 * 44,
+        contentHeight: monoHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    expect(scrollEvents.length).toBe(eventsBeforeMono + 1);
+
+    await waitFor(() => {
+      expect(scrollEvents.length).toBe(eventsBeforeMono + 2);
+    });
+    expect(scrollEvents.at(-1)).toBe(expectedBlock8Progress);
 
     const grownHeight = 10 * 60 + 28 * 480 + 140 * 60;
     const eventsBeforeGrow = scrollEvents.length;
@@ -6031,5 +6046,152 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(Math.abs((restored?.targetY ?? 0) - 820)).toBeLessThanOrEqual(2);
     controller.cancelPending();
     unmount();
+  });
+
+  test("[criterion:READ-7] withholds settled fallback saves on close while any downstream run remains layout-inconsistent", async () => {
+    setTestPlatformOs("ios");
+    const leadingShortParagraphs = Array.from(
+      { length: 10 },
+      (_, idx) => `Leading short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const trailingShortParagraphs = Array.from(
+      { length: 140 },
+      (_, idx) => `Trailing short note ${String(idx + 1)}.`,
+    );
+    const projection = projectMarkdownToReaderText(
+      [
+        ...leadingShortParagraphs,
+        ...longParagraphs,
+        ...trailingShortParagraphs,
+      ].join("\n\n"),
+    );
+    const block12 = projection.blocks[12];
+    if (block12 === undefined) {
+      throw new Error("Expected block 12");
+    }
+
+    const { createDocumentBoundProgressController } =
+      await import("../lib/reader-anchors");
+    const serifHeight = 10 * 44 + 28 * 360 + 140 * 44;
+    const monoHeight = serifHeight + 60;
+
+    for (const waitMs of [80, 650] as const) {
+      resetMobileTestHarness();
+      setTestPlatformOs("ios");
+      const committed: number[] = [];
+      const controller = createDocumentBoundProgressController({
+        delayMs: 450,
+        onCommit: ({ progress, resolve }) => {
+          committed.push(progress);
+          resolve();
+        },
+      });
+      controller.openDocument(
+        `doc-incomplete-close-${String(waitMs)}`,
+        0,
+        true,
+      );
+
+      const view = render(
+        <ReaderSurface
+          documentKey={`doc-incomplete-close-${String(waitMs)}:snap-1`}
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={null}
+          initialProgress={0}
+          preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={(progress, meta) => {
+            controller.handleUserScroll(progress, meta?.direction, meta);
+          }}
+        />,
+      );
+
+      act(() => {
+        triggerMockScrollViewLayout({ width: 375, height: 600 });
+        triggerMockScrollViewContentSize(375, serifHeight);
+        let cursorY = 0;
+        for (let i = 0; i < projection.blocks.length; i += 1) {
+          const block = projection.blocks[i];
+          if (block === undefined) continue;
+          const height = i >= 10 && i < 38 ? 360 : 44;
+          triggerMockViewLayout(`reader-block-${block.id}`, {
+            y: cursorY,
+            height,
+          });
+          cursorY += height;
+        }
+        triggerMockScrollViewBeginDrag();
+        triggerMockScrollViewScroll({
+          y: 160,
+          contentHeight: serifHeight,
+          viewportHeight: 600,
+          width: 375,
+        });
+      });
+
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 480));
+      });
+      expect(committed).toHaveLength(1);
+      const baselineSaved = committed[0];
+
+      view.rerender(
+        <ReaderSurface
+          documentKey={`doc-incomplete-close-${String(waitMs)}:snap-1`}
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={null}
+          initialProgress={0}
+          preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={(progress, meta) => {
+            controller.handleUserScroll(progress, meta?.direction, meta);
+          }}
+        />,
+      );
+
+      act(() => {
+        triggerMockScrollViewContentSize(375, monoHeight);
+        triggerMockViewLayout(`reader-block-${block12.id}`, {
+          y: 1160,
+          height: 420,
+        });
+        triggerMockScrollViewBeginDrag();
+        triggerMockScrollViewScroll({
+          y: 800,
+          contentHeight: monoHeight,
+          viewportHeight: 600,
+          width: 375,
+        });
+      });
+
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      });
+
+      controller.flushPending();
+      view.unmount();
+
+      expect(committed).toHaveLength(1);
+      expect(committed[0]).toBe(baselineSaved);
+      controller.cancelPending();
+    }
   });
 });

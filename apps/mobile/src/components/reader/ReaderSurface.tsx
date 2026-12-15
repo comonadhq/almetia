@@ -127,6 +127,11 @@ function resolveConsistentFallbackLayouts(params: {
 
   const validBlocks = new Map<string, FallbackBlockLayout>();
   const validMedia = new Map<string, FallbackBlockLayout>();
+  const candidateRuns: {
+    readonly runStart: number;
+    readonly runEnd: number;
+  }[] = [];
+  let hasInconsistentRun = false;
   const totalItems = params.orderedItems.length;
   let index = 0;
   while (index < totalItems) {
@@ -156,6 +161,18 @@ function resolveConsistentFallbackLayouts(params: {
     }
 
     if (!params.allowSettledUnchangedRuns) {
+      index = runEnd + 1;
+      continue;
+    }
+
+    let hasMeasuredInRun = false;
+    for (let cursor = runStart; cursor <= runEnd; cursor += 1) {
+      if (getEntry(params.orderedItems[cursor]) !== undefined) {
+        hasMeasuredInRun = true;
+        break;
+      }
+    }
+    if (!hasMeasuredInRun) {
       index = runEnd + 1;
       continue;
     }
@@ -229,6 +246,7 @@ function resolveConsistentFallbackLayouts(params: {
       rightValid = contentHeightUnchanged || tailPaddingMatches;
     }
 
+    let runValid = false;
     if (leftValid && rightValid) {
       let monotonic = true;
       let cursorBottom =
@@ -249,20 +267,29 @@ function resolveConsistentFallbackLayouts(params: {
         }
         cursorBottom = runEntry.y + runEntry.height;
       }
-      if (monotonic) {
-        for (let cursor = runStart; cursor <= runEnd; cursor += 1) {
-          const runItem = params.orderedItems[cursor];
-          const runEntry = getEntry(runItem);
-          if (runItem === undefined || runEntry === undefined) continue;
-          if (runItem.kind === "block") {
-            validBlocks.set(runItem.id, runEntry);
-          } else {
-            validMedia.set(runItem.id, runEntry);
-          }
+      runValid = monotonic;
+    }
+    if (runValid) {
+      candidateRuns.push({ runStart, runEnd });
+    } else {
+      hasInconsistentRun = true;
+    }
+    index = runEnd + 1;
+  }
+
+  if (!hasInconsistentRun) {
+    for (const run of candidateRuns) {
+      for (let cursor = run.runStart; cursor <= run.runEnd; cursor += 1) {
+        const runItem = params.orderedItems[cursor];
+        const runEntry = getEntry(runItem);
+        if (runItem === undefined || runEntry === undefined) continue;
+        if (runItem.kind === "block") {
+          validBlocks.set(runItem.id, runEntry);
+        } else {
+          validMedia.set(runItem.id, runEntry);
         }
       }
     }
-    index = runEnd + 1;
   }
 
   return {
