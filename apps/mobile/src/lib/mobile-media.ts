@@ -742,7 +742,7 @@ export async function ensureDocumentMediaCached(
     if (options.fileBackend.readFileBytes === undefined) {
       return "not_found";
     }
-    const triedCandidateKeys = new Set<string>();
+    const triedRevisionByCandidateKey = new Map<string, number>();
     for (let pass = 0; pass < 3; pass += 1) {
       if (!isContextStillValidSync()) {
         return "cancelled";
@@ -758,7 +758,7 @@ export async function ensureDocumentMediaCached(
       rawCandidates.push(
         ...passStore.listLiveMediaInSpace(options.spaceId, mediaId),
       );
-      const candidates: LocalDocumentMediaRow[] = [];
+      const bestByKey = new Map<string, LocalDocumentMediaRow>();
       const orderedRawCandidates = [
         ...rawCandidates.filter((row) => row.storage_root === "document"),
         ...rawCandidates.filter((row) => row.storage_root !== "document"),
@@ -766,8 +766,19 @@ export async function ensureDocumentMediaCached(
       for (const row of orderedRawCandidates) {
         if (row.local_path === null) continue;
         const key = `${row.storage_root}\0${row.local_path}\0${row.byte_size}\0${row.mime_type}`;
-        if (triedCandidateKeys.has(key)) continue;
-        triedCandidateKeys.add(key);
+        const existingBest = bestByKey.get(key);
+        if (
+          existingBest === undefined ||
+          row.revision > existingBest.revision
+        ) {
+          bestByKey.set(key, row);
+        }
+      }
+      const candidates: LocalDocumentMediaRow[] = [];
+      for (const [key, row] of bestByKey) {
+        const prevRev = triedRevisionByCandidateKey.get(key);
+        if (prevRev !== undefined && row.revision <= prevRev) continue;
+        triedRevisionByCandidateKey.set(key, row.revision);
         candidates.push(row);
       }
       let sawVanishedCandidate = false;
@@ -912,7 +923,7 @@ export async function ensureDocumentMediaCached(
                   notifyMobileSpaceViewChange();
                 }
                 if (restoredPath !== documentPath) {
-                  triedCandidateKeys.delete(candidateKey);
+                  triedRevisionByCandidateKey.delete(candidateKey);
                 }
                 sawVanishedCandidate = true;
                 continue;
@@ -970,7 +981,7 @@ export async function ensureDocumentMediaCached(
             isDocumentPinRequestedOrPinned(commitStore, options.documentId) &&
             candidate.storage_root !== "document"
           ) {
-            triedCandidateKeys.delete(candidateKey);
+            triedRevisionByCandidateKey.delete(candidateKey);
             sawVanishedCandidate = true;
             continue;
           }
@@ -1026,7 +1037,7 @@ export async function ensureDocumentMediaCached(
                 notifyMobileSpaceViewChange();
               }
               if (restoredPath !== candidate.local_path) {
-                triedCandidateKeys.delete(candidateKey);
+                triedRevisionByCandidateKey.delete(candidateKey);
               }
               sawVanishedCandidate = true;
               continue;
@@ -1039,7 +1050,7 @@ export async function ensureDocumentMediaCached(
             candidate.storage_root !== "document" &&
             isDocumentPinRequestedOrPinned(commitStore, options.documentId)
           ) {
-            triedCandidateKeys.delete(candidateKey);
+            triedRevisionByCandidateKey.delete(candidateKey);
             sawVanishedCandidate = true;
             continue;
           }

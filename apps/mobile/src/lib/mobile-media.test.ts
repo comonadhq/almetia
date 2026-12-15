@@ -7492,4 +7492,151 @@ try {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] retries a sibling path on refresh when another connection repairs it at the same path with a higher revision", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r12-f2-samepath-rev-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([131, 132, 133, 134, 135, 136]);
+      const corruptBytes = new Uint8Array([1, 1, 1, 1, 1, 1]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [DOC_OLD, DOC_NEW].map((id, index) => ({
+          id,
+          spaceId: SPACE_A,
+          kind: "web" as const,
+          title: `Doc ${index}`,
+          author: null,
+          canonicalUrl: `https://example.com/r12-f2-${index}`,
+          readingStatus: "inbox" as const,
+          brainStatus: "evergreen" as const,
+          fetchStatus: "ready" as const,
+          readingProgress: 0,
+          syncSeq: index + 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        })),
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      for (const [index, docId] of [DOC_OLD, DOC_NEW].entries()) {
+        storeA.upsertDocumentSnapshot(
+          {
+            id: `40000000-0000-4000-8000-0000000009f${index + 2}`,
+            spaceId: SPACE_A,
+            documentId: docId,
+            markdownContent: md,
+            extractedWith: "defuddle",
+            contentHash: `snap-r12-f2-${index}`,
+            syncSeq: index + 10,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          { nowIso: NOW_ISO, pinDocument: true },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>();
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(docPath, new Uint8Array(corruptBytes));
+      storeB.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: docPath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      let repairedDuringCorruptRead = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          if (!repairedDuringCorruptRead && path === docPath) {
+            repairedDuringCorruptRead = true;
+            files.set(docPath, new Uint8Array(validBytes));
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_NEW,
+                mediaId: MEDIA_1,
+                spaceId: SPACE_A,
+                localPath: docPath,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+              },
+              { nowIso: NOW_ISO, pinDocument: true },
+            );
+            return existing === undefined ? null : new Uint8Array(existing);
+          }
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download offline");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const projection = projectMarkdownToReaderText(md);
+      const result = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+
+      expect(repairedDuringCorruptRead).toBe(true);
+      expect(result.kind).toBe("ok");
+      if (result.kind === "ok") {
+        expect(result.cachedCount).toBe(1);
+      }
+      const rowA = storeA.listDocumentMedia(DOC_OLD)[0];
+      expect(rowA?.local_path).toBe(docPath);
+      expect(rowA?.storage_root).toBe("document");
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
