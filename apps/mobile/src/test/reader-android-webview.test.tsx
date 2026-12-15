@@ -224,6 +224,9 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
   test("[criterion:READ-4] [control:reading-s2-android-media] bounds embedded data URIs, rejects SVG/oversized media, and keeps almetia-media slots outside canonical offsets with stable placeholder dimensions", async () => {
     const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
     expect(validUri).toStartWith("data:image/png;base64,");
+    if (validUri === null) {
+      throw new Error("Expected valid PNG data URI");
+    }
 
     const svgBytes = new TextEncoder().encode(
       '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
