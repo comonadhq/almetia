@@ -3614,4 +3614,153 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(endWebMsg?.progress).toBe(1);
     dom.window.close();
   });
+
+  test("[criterion:READ-7] re-anchors the React Native fallback on viewport resize and ignores stale post-resize scroll events without a new drag", () => {
+    setTestPlatformOs("ios");
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const projection = projectMarkdownToReaderText(
+      [...longParagraphs, ...shortParagraphs].join("\n\n"),
+    );
+    const block18 = projection.blocks[18];
+    const block24 = projection.blocks[24];
+    const block26 = projection.blocks[26];
+    if (
+      block18 === undefined ||
+      block24 === undefined ||
+      block26 === undefined
+    ) {
+      throw new Error("Expected blocks 18, 24, and 26");
+    }
+    const expectedBlock24Progress =
+      Math.round(
+        (block24.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const expectedBlock26Progress =
+      Math.round(
+        (block26.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+
+    const scrollProgressEvents: {
+      readonly progress: number;
+      readonly direction?: "forward" | "backward" | undefined;
+    }[] = [];
+
+    render(
+      <ReaderSurface
+        documentKey="doc-fallback-resize-reflow:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{ offset: block18.startOffset, requestId: 1 }}
+        initialProgress={0}
+        initialProgressUnit="scroll"
+        legacySavedProgress={0.5165}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress, meta) => {
+          scrollProgressEvents.push({
+            progress,
+            direction: meta?.direction,
+          });
+        }}
+      />,
+    );
+
+    const narrowHeight = 16_694;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, narrowHeight);
+      let cursorY = 0;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i < 28 ? 360.5 : 44;
+        triggerMockViewLayout(`reader-block-${block.id}`, {
+          y: cursorY,
+          height,
+        });
+        cursorY += height;
+      }
+    });
+
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 8652,
+        contentHeight: narrowHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+    expect(scrollProgressEvents.at(-1)?.progress).toBe(expectedBlock24Progress);
+
+    const scrollCallsBeforeResize = getRecordedScrollCalls().length;
+    const eventsBeforeResize = scrollProgressEvents.length;
+
+    act(() => {
+      triggerMockScrollViewLayout({ width: 1024, height: 667 });
+      triggerMockScrollViewContentSize(1024, 9980);
+      let cursorY = 0;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i < 28 ? 120 : 44;
+        triggerMockViewLayout(`reader-block-${block.id}`, {
+          y: cursorY,
+          height,
+        });
+        cursorY += height;
+      }
+    });
+
+    const resizeScrollCalls = getRecordedScrollCalls().slice(
+      scrollCallsBeforeResize,
+    );
+    expect(resizeScrollCalls.length).toBeGreaterThanOrEqual(1);
+    expect(resizeScrollCalls.at(-1)?.y).toBe(24 * 120);
+
+    act(() => {
+      triggerMockScrollViewScroll({
+        y: 8652,
+        contentHeight: 9980,
+        viewportHeight: 667,
+        width: 1024,
+      });
+      triggerMockScrollViewScroll({
+        y: 24 * 120,
+        contentHeight: 9980,
+        viewportHeight: 667,
+        width: 1024,
+      });
+    });
+    expect(scrollProgressEvents.length).toBe(eventsBeforeResize);
+
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 26 * 120,
+        contentHeight: 9980,
+        viewportHeight: 667,
+        width: 1024,
+      });
+    });
+    expect(scrollProgressEvents.at(-1)).toEqual({
+      progress: expectedBlock26Progress,
+      direction: "forward",
+    });
+  });
 });
