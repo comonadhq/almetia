@@ -3911,6 +3911,10 @@ try {
   }));
   mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
   mock.module("@/lib/auth/supabase", () => ({ DEFAULT_MOBILE_API_URL: "https://api.example.com" }));
+  mock.module("@/lib/sync-active-space", () => ({
+    confirmPendingSpaceSwitchChanges: async () => true,
+    syncActiveMobileSpace: async () => null,
+  }));
   mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => storeA }));
   mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
   mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));

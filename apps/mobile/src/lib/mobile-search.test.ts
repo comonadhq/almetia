@@ -1,4 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 import {
   buildDocumentCitation,
   buildHighlightCitation,
@@ -11,6 +13,7 @@ import {
   openAutoSqlite,
   type SyncFetch,
 } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import {
   createMobileSearchController,
   type MobileSearchPage,
@@ -1669,4 +1672,342 @@ test("[criterion:SEARCH-2] [criterion:SEARCH-5] FTS5 continuations match fresh r
     }
     store.close();
   }
+});
+
+test("uncached remote Highlight on an older Snapshot preserves its full anchor, re-anchors on Reader open, hydrates via sync, and clears on invalidation [criterion:SEARCH-6]", () => {
+  const script = `
+Reflect.set(globalThis, "__DEV__", false);
+import React from "react";
+import { mock } from "bun:test";
+import {
+  buildHighlightCitation,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+
+const SPACE_ID = "10000000-0000-4000-8000-000000000001";
+const DOC_ID = "20000000-0000-4000-8000-000000000001";
+const HL_ID = "30000000-0000-4000-8000-000000000009";
+const SNAP_V1 = "40000000-0000-4000-8000-000000000001";
+const SNAP_V2 = "40000000-0000-4000-8000-000000000002";
+const USER_ID = "reader";
+
+const driver = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(driver);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+
+const v1Markdown = "Intro before Atlas🌎 quote after.";
+const v2Markdown = "Preamble added later.\\n\\nIntro before Atlas🌎 quote after.";
+const v1Plain = projectMarkdownToReaderText(v1Markdown).plainText;
+const v2Plain = projectMarkdownToReaderText(v2Markdown).plainText;
+const exact = "Atlas🌎 quote";
+const v1Start = v1Plain.indexOf(exact);
+const v2Start = v2Plain.indexOf(exact);
+
+const oldAnchor = {
+  snapshotId: SNAP_V1,
+  exact,
+  prefix: "Intro before ",
+  suffix: " after.",
+  startOffset: v1Start,
+  endOffset: v1Start + exact.length,
+};
+
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 1,
+  hasMore: false,
+  documents: [{
+    id: DOC_ID,
+    spaceId: SPACE_ID,
+    title: "Atlas",
+    author: null,
+    canonicalUrl: null,
+    kind: "book",
+    readingStatus: "later",
+    brainStatus: "none",
+    readingProgress: 0.75,
+    fetchStatus: "ready",
+    sourceType: "web",
+    wordCount: 12,
+    readingTimeMinutes: 1,
+    syncSeq: 1,
+    syncXid: 1,
+    updatedAt: "2026-12-14T12:00:00.000Z",
+    deletedAt: null,
+  }],
+  snapshots: [{
+    id: SNAP_V2,
+    spaceId: SPACE_ID,
+    documentId: DOC_ID,
+    markdownContent: v2Markdown,
+    contentHash: "hash-v2",
+    extractedWith: "test",
+    capturedAt: "2026-12-14T12:05:00.000Z",
+    syncSeq: 1,
+    syncXid: 1,
+    deletedAt: null,
+  }],
+  highlights: [],
+  recallCards: [],
+  notes: [],
+  projects: [],
+  projectItems: [],
+  captureEvents: [],
+  learningEnrolments: [],
+  reviewEvents: [],
+});
+
+const { createMobileSearchController } = await import("./src/lib/mobile-search");
+const controller = createMobileSearchController({
+  getStore: () => store,
+  apiBaseUrl: "https://api.example.test",
+  fetchFn: async () =>
+    new Response(
+      JSON.stringify({
+        query: "Atlas",
+        requestedMode: "hybrid",
+        effectiveMode: "hybrid",
+        nextCursor: null,
+        hits: [{
+          kind: "highlight",
+          id: HL_ID,
+          title: "Atlas",
+          snippet: "Intro before <mark>Atlas🌎 quote</mark> after.",
+          snippetMasked: false,
+          sources: ["fts"],
+          score: 1,
+          matchedIn: ["body"],
+          appUrl: "https://almetia.example/document/" + DOC_ID,
+          citation: buildHighlightCitation(
+            { highlightId: HL_ID, documentId: DOC_ID, anchor: oldAnchor, projectIds: [] },
+            new Set(),
+          ),
+        }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    ),
+});
+
+const searchRes = await controller.search({
+  session: { user: { id: USER_ID }, access_token: "token" },
+  offline: false,
+  query: "Atlas",
+  types: ["highlight"],
+});
+if (!searchRes.ok) throw new Error("search failed: " + searchRes.error);
+const routeParams = searchRes.value.hits[0].route.params;
+
+let activeRouteParams = routeParams;
+let capturedSurfaceProps = [];
+let syncCalls = 0;
+let finishSync = null;
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+}));
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children,
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => activeRouteParams,
+  useRouter: () => ({ push: () => {}, replace: () => {}, back: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { user: { id: USER_ID }, access_token: "token" },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: {}, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props) => {
+    capturedSurfaceProps.push({
+      scrollRequest: props.scrollRequest,
+      initialProgress: props.initialProgress,
+      highlights: props.highlights,
+    });
+    return null;
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFileIfExists: async () => {},
+    purgeAllMedia: async () => {},
+  }),
+}));
+
+const { notifyMobileSpaceViewChange } = await import("./src/lib/mobile-space-view");
+const { invalidateMobileSync } = await import("./src/lib/sync-lifecycle");
+
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => {
+    syncCalls += 1;
+    await new Promise((resolve) => {
+      finishSync = resolve;
+    });
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [{
+        id: HL_ID,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: exact,
+        note: "Synced note",
+        color: "mint",
+        locationStart: "offset:" + v1Start,
+        contentHash: "hash-hl-9",
+        anchor: oldAnchor,
+        syncSeq: 2,
+        syncXid: 1,
+        updatedAt: "2026-12-14T12:06:00.000Z",
+        deletedAt: null,
+      }],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    notifyMobileSpaceViewChange();
+    return {
+      ok: true,
+      result: {
+        flushedCount: 0,
+        failedCount: 0,
+        queuedCount: 0,
+        requiresSignIn: false,
+        stats: { cursorSeq: 2, documentsCount: 1, highlightsCount: 1, notesCount: 0 },
+        widgetProps: { state: "empty", items: [] },
+      },
+    };
+  },
+}));
+
+const { act, render, screen } = await import("./src/test/native");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+const firstRender = render(React.createElement(MobileDocumentReaderScreen));
+await act(async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+});
+
+const beforeSync = capturedSurfaceProps[capturedSurfaceProps.length - 1] ?? null;
+const beforeSyncCalls = syncCalls;
+
+finishSync?.();
+await act(async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+});
+
+const afterSync = capturedSurfaceProps[capturedSurfaceProps.length - 1] ?? null;
+const afterSyncHlButton = screen.queryByText("HL (1)") !== null;
+firstRender.unmount();
+
+await invalidateMobileSync();
+const afterInvalidationAnchor =
+  typeof (await import("./src/lib/reader-anchors")).readReaderHighlightAnchor === "function"
+    ? (await import("./src/lib/reader-anchors")).readReaderHighlightAnchor({
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        highlightId: HL_ID,
+      })
+    : "missing_helper";
+
+console.log(JSON.stringify({
+  v1Start,
+  v2Start,
+  beforeSync,
+  beforeSyncCalls,
+  afterSync,
+  afterSyncHlButton,
+  afterInvalidationAnchor,
+}));
+store.close();
+`;
+  const proc = spawnSync(process.execPath, ["-e", script], {
+    cwd: path.resolve(import.meta.dir, "../.."),
+    encoding: "utf8",
+  });
+  if (proc.status !== 0) {
+    throw new Error(proc.stderr);
+  }
+  const surfaceSnapshotSchema = z.object({
+    scrollRequest: z.object({ offset: z.number() }).nullable(),
+    initialProgress: z.number(),
+    highlights: z.array(
+      z.object({
+        id: z.string(),
+        startOffset: z.number(),
+        endOffset: z.number(),
+        color: z.string(),
+      }),
+    ),
+  });
+  const parsed = z
+    .object({
+      v1Start: z.number(),
+      v2Start: z.number(),
+      beforeSync: surfaceSnapshotSchema.nullable(),
+      beforeSyncCalls: z.number(),
+      afterSync: surfaceSnapshotSchema.nullable(),
+      afterSyncHlButton: z.boolean(),
+      afterInvalidationAnchor: z.unknown(),
+    })
+    .parse(JSON.parse(proc.stdout.trim()));
+  expect(parsed.v2Start).toBeGreaterThan(parsed.v1Start);
+  expect(parsed.beforeSync?.scrollRequest?.offset).toBe(parsed.v2Start);
+  expect(parsed.beforeSync?.initialProgress).toBe(0);
+  expect(parsed.beforeSync?.highlights).toEqual([
+    {
+      id: "30000000-0000-4000-8000-000000000009",
+      startOffset: parsed.v2Start,
+      endOffset: parsed.v2Start + "Atlas🌎 quote".length,
+      color: "amber",
+    },
+  ]);
+  expect(parsed.beforeSyncCalls).toBe(1);
+  expect(parsed.afterSync?.scrollRequest?.offset).toBe(parsed.v2Start);
+  expect(parsed.afterSync?.highlights).toEqual([
+    {
+      id: "30000000-0000-4000-8000-000000000009",
+      startOffset: parsed.v2Start,
+      endOffset: parsed.v2Start + "Atlas🌎 quote".length,
+      color: "mint",
+    },
+  ]);
+  expect(parsed.afterSyncHlButton).toBe(true);
+  expect(parsed.afterInvalidationAnchor).toBeNull();
 });

@@ -55,14 +55,21 @@ import {
   queueReadingProgress,
 } from "@/lib/mobile-sync";
 import {
+  clearReaderHighlightAnchor,
   createReadingProgressDebouncer,
   createScrollJumpRequest,
   parseReaderHighlightRouteParams,
   type ReadingProgressDebouncer,
+  readReaderHighlightAnchor,
+  resolveFallbackRouteHighlightAnchor,
   resolveFocusedPinDocumentId,
   resolveInitialReaderJumpOffset,
   type ScrollJumpRequest,
 } from "@/lib/reader-anchors";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 import { useMobileTheme } from "@/theme/theme-context";
 import type {
   NativeReaderHighlightSpanProp,
@@ -135,11 +142,23 @@ export default function MobileDocumentReaderScreen() {
   const [progressValue, setProgressValue] = useState(0);
   const [initialProgress, setInitialProgress] = useState(0);
   const [isFocused, setIsFocused] = useState(false);
+  const [fallbackAnchorTick, setFallbackAnchorTick] = useState(0);
 
   const lastQueuedProgressRef = useRef<number>(-1);
   const initializedProgressDocRef = useRef<string | null>(null);
   const activeDocumentIdRef = useRef<string | null>(documentId);
   const progressDebouncerRef = useRef<ReadingProgressDebouncer | null>(null);
+  const mountedRef = useRef(true);
+  const highlightHydrateTokenRef = useRef(0);
+  const pendingHighlightHydrateKeyRef = useRef<string | null>(null);
+  const completedHighlightHydrateKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
@@ -431,6 +450,111 @@ export default function MobileDocumentReaderScreen() {
     [activeMatchIndex, matches],
   );
 
+  const targetRouteHighlightId = routeHighlightTarget?.highlightId ?? null;
+  const hasRouteHighlightInView =
+    targetRouteHighlightId !== null &&
+    view.highlights.some((hl) => hl.id === targetRouteHighlightId);
+
+  useEffect(() => {
+    highlightHydrateTokenRef.current += 1;
+    pendingHighlightHydrateKeyRef.current = null;
+    completedHighlightHydrateKeyRef.current = null;
+  }, [documentId, sessionUserId, targetRouteHighlightId]);
+
+  useEffect(() => {
+    if (
+      !isFocused ||
+      !view.authorized ||
+      view.spaceId === null ||
+      documentId === null ||
+      sessionUserId === null ||
+      targetRouteHighlightId === null ||
+      hasRouteHighlightInView
+    ) {
+      return;
+    }
+    const hydrateKey = `${sessionUserId}:${view.spaceId}:${documentId}:${targetRouteHighlightId}`;
+    if (
+      pendingHighlightHydrateKeyRef.current === hydrateKey ||
+      completedHighlightHydrateKeyRef.current === hydrateKey
+    ) {
+      return;
+    }
+    const token = highlightHydrateTokenRef.current;
+    const expectedSpaceId = view.spaceId;
+    pendingHighlightHydrateKeyRef.current = hydrateKey;
+    void syncActiveMobileSpace({
+      expectedUserId: sessionUserId,
+      confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+    })
+      .then((outcome) => {
+        if (!mountedRef.current || highlightHydrateTokenRef.current !== token) {
+          return;
+        }
+        pendingHighlightHydrateKeyRef.current = null;
+        completedHighlightHydrateKeyRef.current = hydrateKey;
+        const refreshed = readVerifiedDocumentReaderView({
+          documentId,
+          sessionUserId: sessionUserIdRef.current,
+          getStore: getMobileSpaceStore,
+        });
+        if (
+          outcome.ok &&
+          !outcome.result.cancelled &&
+          !outcome.result.requiresSignIn &&
+          outcome.result.pendingSpaceSwitchCount === undefined &&
+          outcome.result.failedCount === 0 &&
+          !refreshed.highlights.some((hl) => hl.id === targetRouteHighlightId)
+        ) {
+          clearReaderHighlightAnchor({
+            spaceId: expectedSpaceId,
+            documentId,
+            highlightId: targetRouteHighlightId,
+          });
+          setFallbackAnchorTick((prev) => prev + 1);
+        }
+        reloadView();
+      })
+      .catch(() => {
+        if (!mountedRef.current || highlightHydrateTokenRef.current !== token) {
+          return;
+        }
+        pendingHighlightHydrateKeyRef.current = null;
+      });
+  }, [
+    documentId,
+    hasRouteHighlightInView,
+    isFocused,
+    reloadView,
+    sessionUserId,
+    targetRouteHighlightId,
+    view.authorized,
+    view.spaceId,
+  ]);
+
+  const fallbackRouteAnchor = useMemo(() => {
+    void fallbackAnchorTick;
+    if (
+      !view.authorized ||
+      targetRouteHighlightId === null ||
+      hasRouteHighlightInView
+    ) {
+      return null;
+    }
+    return readReaderHighlightAnchor({
+      spaceId: view.spaceId,
+      documentId,
+      highlightId: targetRouteHighlightId,
+    });
+  }, [
+    documentId,
+    fallbackAnchorTick,
+    hasRouteHighlightInView,
+    targetRouteHighlightId,
+    view.authorized,
+    view.spaceId,
+  ]);
+
   const resolvedHighlights = useMemo(() => {
     const items: ResolvedMobileHighlightItem[] = [];
     const spans: NativeReaderHighlightSpanProp[] = [];
@@ -481,8 +605,39 @@ export default function MobileDocumentReaderScreen() {
       });
     }
 
-    return { items, spans };
-  }, [projection, view.highlights, view.snapshot]);
+    if (
+      targetRouteHighlightId !== null &&
+      !hasRouteHighlightInView &&
+      projection !== null &&
+      fallbackRouteAnchor !== null
+    ) {
+      const fallbackSpan = resolveFallbackRouteHighlightAnchor({
+        target: routeHighlightTarget,
+        plainText: projection.plainText,
+        activeSnapshotId: view.snapshot?.id ?? null,
+        resolutionIndex,
+        fallbackAnchor: fallbackRouteAnchor,
+      });
+      if (fallbackSpan !== null) {
+        spans.push({
+          id: targetRouteHighlightId,
+          startOffset: fallbackSpan.startOffset,
+          endOffset: fallbackSpan.endOffset,
+          color: "amber",
+        });
+      }
+    }
+
+    return { items, spans, resolutionIndex };
+  }, [
+    fallbackRouteAnchor,
+    hasRouteHighlightInView,
+    projection,
+    routeHighlightTarget,
+    targetRouteHighlightId,
+    view.highlights,
+    view.snapshot,
+  ]);
 
   const handleSaveSelection = useCallback(
     (
@@ -577,10 +732,15 @@ export default function MobileDocumentReaderScreen() {
         plainTextLength: projection?.plainText.length ?? 0,
         activeSnapshotId: view.snapshot?.id ?? null,
         resolvedHighlights: resolvedHighlights.items,
+        plainText: projection?.plainText ?? null,
+        resolutionIndex: resolvedHighlights.resolutionIndex,
+        fallbackAnchor: fallbackRouteAnchor,
       }),
     [
-      projection?.plainText.length,
+      fallbackRouteAnchor,
+      projection?.plainText,
       resolvedHighlights.items,
+      resolvedHighlights.resolutionIndex,
       routeHighlightTarget,
       view.snapshot?.id,
     ],

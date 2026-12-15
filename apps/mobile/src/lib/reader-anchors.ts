@@ -2,12 +2,17 @@ import {
   buildHighlightAnchor,
   createHighlightResolutionIndex,
   type HighlightAnchor,
+  HighlightAnchorSchema,
   projectMarkdownToReaderText,
   type ReaderBlock,
   type ReaderProjection,
   type Result,
   resolveHighlightAnchor,
 } from "@almetia/schemas";
+import {
+  getMobileSyncEpoch,
+  subscribeMobileSyncInvalidation,
+} from "./sync-lifecycle";
 
 export type ReaderSelectionSubstrate =
   "uitextview_native_module" | "react_native_webview";
@@ -504,6 +509,162 @@ export function parseReaderHighlightRouteParams(params: {
   return { highlightId, snapshotId, startOffset, endOffset };
 }
 
+const MAX_REMEMBERED_ROUTE_HIGHLIGHT_ANCHORS = 128;
+
+interface RememberedRouteHighlightAnchor {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly highlightId: string;
+  readonly epoch: number;
+  readonly anchor: HighlightAnchor;
+}
+
+const rememberedRouteHighlightAnchors = new Map<
+  string,
+  RememberedRouteHighlightAnchor
+>();
+
+subscribeMobileSyncInvalidation(() => {
+  rememberedRouteHighlightAnchors.clear();
+});
+
+function routeHighlightAnchorKey(
+  spaceId: string,
+  documentId: string,
+  highlightId: string,
+): string {
+  return `${spaceId}:${documentId}:${highlightId}`;
+}
+
+export function rememberReaderHighlightAnchor(params: {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly highlightId: string;
+  readonly anchor: HighlightAnchor;
+  readonly epoch?: number | undefined;
+}): void {
+  const parsed = HighlightAnchorSchema.safeParse(params.anchor);
+  if (!parsed.success) return;
+  const key = routeHighlightAnchorKey(
+    params.spaceId,
+    params.documentId,
+    params.highlightId,
+  );
+  rememberedRouteHighlightAnchors.delete(key);
+  rememberedRouteHighlightAnchors.set(key, {
+    spaceId: params.spaceId,
+    documentId: params.documentId,
+    highlightId: params.highlightId,
+    epoch: params.epoch ?? getMobileSyncEpoch(),
+    anchor: parsed.data,
+  });
+  while (
+    rememberedRouteHighlightAnchors.size >
+    MAX_REMEMBERED_ROUTE_HIGHLIGHT_ANCHORS
+  ) {
+    const oldest = rememberedRouteHighlightAnchors.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedRouteHighlightAnchors.delete(oldest);
+  }
+}
+
+export function readReaderHighlightAnchor(params: {
+  readonly spaceId: string | null;
+  readonly documentId: string | null;
+  readonly highlightId: string | null;
+  readonly currentEpoch?: number | undefined;
+}): HighlightAnchor | null {
+  if (
+    params.spaceId === null ||
+    params.spaceId.length === 0 ||
+    params.documentId === null ||
+    params.documentId.length === 0 ||
+    params.highlightId === null ||
+    params.highlightId.length === 0
+  ) {
+    return null;
+  }
+  const key = routeHighlightAnchorKey(
+    params.spaceId,
+    params.documentId,
+    params.highlightId,
+  );
+  const entry = rememberedRouteHighlightAnchors.get(key);
+  const expectedEpoch = params.currentEpoch ?? getMobileSyncEpoch();
+  if (
+    entry === undefined ||
+    entry.epoch !== expectedEpoch ||
+    entry.spaceId !== params.spaceId ||
+    entry.documentId !== params.documentId ||
+    entry.highlightId !== params.highlightId
+  ) {
+    return null;
+  }
+  return entry.anchor;
+}
+
+export function clearReaderHighlightAnchor(params?: {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly highlightId: string;
+}): void {
+  if (params === undefined) {
+    rememberedRouteHighlightAnchors.clear();
+    return;
+  }
+  rememberedRouteHighlightAnchors.delete(
+    routeHighlightAnchorKey(
+      params.spaceId,
+      params.documentId,
+      params.highlightId,
+    ),
+  );
+}
+
+export function resolveFallbackRouteHighlightAnchor(params: {
+  readonly target: ReaderHighlightRouteTarget | null;
+  readonly plainText: string | null;
+  readonly activeSnapshotId: string | null;
+  readonly resolutionIndex?:
+    ReturnType<typeof createHighlightResolutionIndex> | undefined;
+  readonly fallbackAnchor: HighlightAnchor | null;
+}): { readonly startOffset: number; readonly endOffset: number } | null {
+  const {
+    target,
+    plainText,
+    activeSnapshotId,
+    resolutionIndex,
+    fallbackAnchor,
+  } = params;
+  if (
+    target === null ||
+    plainText === null ||
+    plainText.length === 0 ||
+    fallbackAnchor === null
+  ) {
+    return null;
+  }
+  if (
+    target.snapshotId !== null &&
+    fallbackAnchor.snapshotId !== target.snapshotId
+  ) {
+    return null;
+  }
+  const resolved = resolveHighlightAnchor(
+    plainText,
+    fallbackAnchor,
+    activeSnapshotId,
+    resolutionIndex,
+  );
+  if (resolved.status === "exact" || resolved.status === "reanchored") {
+    return {
+      startOffset: resolved.startOffset,
+      endOffset: resolved.endOffset,
+    };
+  }
+  return null;
+}
+
 export function resolveInitialReaderJumpOffset(params: {
   readonly target: ReaderHighlightRouteTarget | null;
   readonly plainTextLength: number;
@@ -512,9 +673,20 @@ export function resolveInitialReaderJumpOffset(params: {
     readonly id: string;
     readonly startOffset: number | null;
   }[];
+  readonly plainText?: string | null | undefined;
+  readonly resolutionIndex?:
+    ReturnType<typeof createHighlightResolutionIndex> | undefined;
+  readonly fallbackAnchor?: HighlightAnchor | null | undefined;
 }): number | null {
-  const { target, plainTextLength, activeSnapshotId, resolvedHighlights } =
-    params;
+  const {
+    target,
+    plainTextLength,
+    activeSnapshotId,
+    resolvedHighlights,
+    plainText,
+    resolutionIndex,
+    fallbackAnchor,
+  } = params;
   if (target === null || plainTextLength <= 0) {
     return null;
   }
@@ -522,14 +694,38 @@ export function resolveInitialReaderJumpOffset(params: {
     const matched = resolvedHighlights.find(
       (item) => item.id === target.highlightId,
     );
-    if (
-      matched !== undefined &&
-      matched.startOffset !== null &&
-      matched.startOffset >= 0 &&
-      matched.startOffset < plainTextLength
-    ) {
-      return matched.startOffset;
+    if (matched !== undefined) {
+      if (
+        matched.startOffset !== null &&
+        matched.startOffset >= 0 &&
+        matched.startOffset < plainTextLength
+      ) {
+        return matched.startOffset;
+      }
+      return null;
     }
+  }
+  if (
+    plainText !== undefined &&
+    plainText !== null &&
+    fallbackAnchor !== undefined &&
+    fallbackAnchor !== null
+  ) {
+    const fallbackSpan = resolveFallbackRouteHighlightAnchor({
+      target,
+      plainText,
+      activeSnapshotId,
+      resolutionIndex,
+      fallbackAnchor,
+    });
+    if (
+      fallbackSpan !== null &&
+      fallbackSpan.startOffset >= 0 &&
+      fallbackSpan.startOffset < plainTextLength
+    ) {
+      return fallbackSpan.startOffset;
+    }
+    return null;
   }
   if (
     target.startOffset !== null &&

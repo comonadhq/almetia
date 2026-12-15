@@ -22,6 +22,7 @@ import {
   type ActiveMobileSpaceSession,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { rememberReaderHighlightAnchor } from "./reader-anchors";
 import {
   getActiveMobileSessionUserId,
   getMobileSyncEpoch,
@@ -199,7 +200,12 @@ function cachedAnchor(store: LocalSpaceStore, documentId: string, id: string) {
   }
 }
 
-function destination(hit: Candidate, store: LocalSpaceStore) {
+function destination(
+  hit: Candidate,
+  store: LocalSpaceStore,
+  spaceId: string,
+  epoch: number,
+) {
   const { id } = hit;
   if (hit.kind === "document")
     return { pathname: "/document/[id]", params: { id } } as const;
@@ -223,6 +229,13 @@ function destination(hit: Candidate, store: LocalSpaceStore) {
     anchor.endOffset - anchor.startOffset !== anchor.exact.length
   )
     return safe;
+  rememberReaderHighlightAnchor({
+    spaceId,
+    documentId,
+    highlightId: id,
+    anchor,
+    epoch,
+  });
   return {
     pathname: "/document/[id]",
     params: {
@@ -235,7 +248,12 @@ function destination(hit: Candidate, store: LocalSpaceStore) {
   } as const;
 }
 
-function presentHit(hit: Candidate, store: LocalSpaceStore) {
+function presentHit(
+  hit: Candidate,
+  store: LocalSpaceStore,
+  spaceId: string,
+  epoch: number,
+) {
   const masked = "snippetMasked" in hit && hit.snippetMasked;
   const pending = "isLocalDraft" in hit;
   const segments = masked
@@ -248,7 +266,7 @@ function presentHit(hit: Candidate, store: LocalSpaceStore) {
     kind: hit.kind,
     title: hit.title,
     segments,
-    route: destination(hit, store),
+    route: destination(hit, store, spaceId, epoch),
     pendingSync: pending,
     isLocalDraft: pending && hit.isLocalDraft,
     note: pending ? hit.note : null,
@@ -946,7 +964,9 @@ export function createMobileSearchController(deps: SearchDependencies) {
         projects: overlay.projects,
         hasPendingWrites: overlay.hasPendingWrites,
         pageChainId: id,
-        hits: hits.slice(0, count).map((hit) => presentHit(hit, store)),
+        hits: hits
+          .slice(0, count)
+          .map((hit) => presentHit(hit, store, spaceId, epoch)),
         next: more || hits.length > count ? { pageChainId: id, count } : null,
       };
       chain = {
