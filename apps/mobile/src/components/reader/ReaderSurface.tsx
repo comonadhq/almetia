@@ -824,13 +824,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     readonly contentHeight: number;
     readonly viewportHeight: number;
   } | null>(null);
-  const fallbackTentativeUserScrollRef = useRef<{
-    readonly scrollY: number;
-    readonly direction: "forward" | "backward";
-    readonly contentHeight: number;
-    readonly viewportHeight: number;
-    readonly epoch: number;
-  } | null>(null);
   const fallbackTentativeReflowRef = useRef<{
     readonly anchor: FallbackReflowAnchor;
     readonly targetEpoch: number;
@@ -925,7 +918,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackHandledProportionalRequestIdRef.current = null;
     fallbackPendingLegacyJumpSettleRef.current = null;
     fallbackPendingUserScrollRef.current = null;
-    fallbackTentativeUserScrollRef.current = null;
     fallbackTentativeReflowRef.current = null;
   }, [clearFallbackSettleTimer, documentKey, plainText]);
 
@@ -1069,7 +1061,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   );
 
   const tryMeasureFallbackItem = useCallback(
-    (kind: "block" | "media", id: string): boolean => {
+    (
+      kind: "block" | "media",
+      id: string,
+      allowSettleOnFail = true,
+    ): boolean => {
       const innerView = fallbackScrollRef.current?.getInnerViewRef?.() ?? null;
       const viewRef =
         kind === "block"
@@ -1102,7 +1098,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             return;
           }
           fallbackMeasureRequestedRef.current.delete(reqKey);
-          scheduleFallbackLayoutSettle();
+          if (allowSettleOnFail) {
+            scheduleFallbackLayoutSettle();
+          }
         },
       );
       return true;
@@ -1208,7 +1206,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       const currentEpoch = fallbackLayoutEpochRef.current;
       if (
         currentEpoch <= 0 ||
-        fallbackSettledEpochRef.current >= currentEpoch ||
         (fallbackEpochExpectsRelayoutRef.current &&
           !hasCurrentEpochLayoutSignal())
       ) {
@@ -1268,29 +1265,21 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         index = runEnd + 1;
       }
       candidates.sort((a, b) => a.distance - b.distance);
-      let measuredNatively = false;
       let dispatched = 0;
       for (const candidate of candidates) {
         if (dispatched >= MAX_NATIVE_FALLBACK_MEASURE_BATCH) {
           break;
         }
-        if (tryMeasureFallbackItem(candidate.item.kind, candidate.item.id)) {
-          measuredNatively = true;
+        if (
+          tryMeasureFallbackItem(candidate.item.kind, candidate.item.id, false)
+        ) {
           dispatched += 1;
         } else {
           break;
         }
       }
-      if (!measuredNatively) {
-        scheduleFallbackLayoutSettle();
-      }
     },
-    [
-      hasCurrentEpochLayoutSignal,
-      orderedFlowItems,
-      scheduleFallbackLayoutSettle,
-      tryMeasureFallbackItem,
-    ],
+    [hasCurrentEpochLayoutSignal, orderedFlowItems, tryMeasureFallbackItem],
   );
 
   const beginFallbackReflow = useCallback(
@@ -1299,6 +1288,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       const prevContentHeight = fallbackContentHeightRef.current;
       const consistentLayouts = getConsistentFallbackLayouts(
         prevContentHeight,
+        false,
         false,
       );
       const anchor =
@@ -1317,7 +1307,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           : null);
       fallbackUserScrollingRef.current = false;
       fallbackPendingUserScrollRef.current = null;
-      fallbackTentativeUserScrollRef.current = null;
       fallbackTentativeReflowRef.current = null;
       const shouldAdvanceEpoch = advanceEpoch || expectsRelayout;
       if (shouldAdvanceEpoch) {
@@ -1395,7 +1384,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           scrollY: legacyTargetY,
           plainTextLength: plainText.length,
           blocks,
-          blockLayouts: activeBlockLayouts,
+          blockLayouts: confirmedBlockLayouts,
           contentHeight,
           viewportHeight,
         })
@@ -1406,53 +1395,13 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             scrollY: legacyTargetY,
             plainTextLength: plainText.length,
             blocks,
-            blockLayouts: activeBlockLayouts,
+            blockLayouts: confirmedBlockLayouts,
             contentHeight,
             viewportHeight,
             lineHeight,
           }),
         );
       }
-    }
-    const tentativeUserScroll = fallbackTentativeUserScrollRef.current;
-    if (
-      fallbackUserScrollingRef.current &&
-      tentativeUserScroll !== null &&
-      tentativeUserScroll.epoch === fallbackLayoutEpochRef.current &&
-      isFallbackScrollYMeasured({
-        scrollY: tentativeUserScroll.scrollY,
-        plainTextLength: plainText.length,
-        blocks,
-        blockLayouts: confirmedBlockLayouts,
-        contentHeight: tentativeUserScroll.contentHeight,
-        viewportHeight: tentativeUserScroll.viewportHeight,
-      })
-    ) {
-      fallbackTentativeUserScrollRef.current = null;
-      fallbackCurrentAnchorRef.current = resolveFallbackAnchorFromScrollY({
-        scrollY: tentativeUserScroll.scrollY,
-        plainTextLength: plainText.length,
-        blocks,
-        blockLayouts: confirmedBlockLayouts,
-        mediaLayouts: confirmedMediaLayouts,
-        contentHeight: tentativeUserScroll.contentHeight,
-        viewportHeight: tentativeUserScroll.viewportHeight,
-        lineHeight,
-      });
-      const confirmedMeasured = resolveFallbackProgressFromScrollY({
-        scrollY: tentativeUserScroll.scrollY,
-        plainTextLength: plainText.length,
-        blocks,
-        blockLayouts: confirmedBlockLayouts,
-        contentHeight: tentativeUserScroll.contentHeight,
-        viewportHeight: tentativeUserScroll.viewportHeight,
-        lineHeight,
-      });
-      onScrollProgress(confirmedMeasured.progress, {
-        direction: tentativeUserScroll.direction,
-        scrollable: confirmedMeasured.scrollable,
-        supersedesTentative: true,
-      });
     }
     const pendingUserScroll = fallbackPendingUserScrollRef.current;
     if (
@@ -1462,28 +1411,18 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         scrollY: pendingUserScroll.scrollY,
         plainTextLength: plainText.length,
         blocks,
-        blockLayouts: activeBlockLayouts,
+        blockLayouts: confirmedBlockLayouts,
         contentHeight: pendingUserScroll.contentHeight,
         viewportHeight: pendingUserScroll.viewportHeight,
       })
     ) {
-      const confirmedNow =
-        fallbackLayoutEpochRef.current <= 0 ||
-        isFallbackScrollYMeasured({
-          scrollY: pendingUserScroll.scrollY,
-          plainTextLength: plainText.length,
-          blocks,
-          blockLayouts: confirmedBlockLayouts,
-          contentHeight: pendingUserScroll.contentHeight,
-          viewportHeight: pendingUserScroll.viewportHeight,
-        });
       fallbackPendingUserScrollRef.current = null;
       fallbackCurrentAnchorRef.current = resolveFallbackAnchorFromScrollY({
         scrollY: pendingUserScroll.scrollY,
         plainTextLength: plainText.length,
         blocks,
-        blockLayouts: activeBlockLayouts,
-        mediaLayouts: activeMediaLayouts,
+        blockLayouts: confirmedBlockLayouts,
+        mediaLayouts: confirmedMediaLayouts,
         contentHeight: pendingUserScroll.contentHeight,
         viewportHeight: pendingUserScroll.viewportHeight,
         lineHeight,
@@ -1492,26 +1431,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         scrollY: pendingUserScroll.scrollY,
         plainTextLength: plainText.length,
         blocks,
-        blockLayouts: activeBlockLayouts,
+        blockLayouts: confirmedBlockLayouts,
         contentHeight: pendingUserScroll.contentHeight,
         viewportHeight: pendingUserScroll.viewportHeight,
         lineHeight,
       });
-      if (!confirmedNow) {
-        fallbackTentativeUserScrollRef.current = {
-          scrollY: pendingUserScroll.scrollY,
-          direction: pendingUserScroll.direction,
-          contentHeight: pendingUserScroll.contentHeight,
-          viewportHeight: pendingUserScroll.viewportHeight,
-          epoch: fallbackLayoutEpochRef.current,
-        };
-      } else {
-        fallbackTentativeUserScrollRef.current = null;
-      }
       onScrollProgress(measuredPending.progress, {
         direction: pendingUserScroll.direction,
         scrollable: measuredPending.scrollable,
-        ...(confirmedNow ? {} : { tentative: true }),
       });
     } else if (fallbackUserScrollingRef.current && pendingUserScroll !== null) {
       confirmFallbackScrollY(pendingUserScroll.scrollY);
@@ -1521,7 +1448,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       fallbackHandledExactRequestIdRef.current !== scrollRequest.requestId;
     if (hasUnhandledScrollRequest) {
       fallbackPendingReflowRef.current = null;
-      fallbackTentativeUserScrollRef.current = null;
       fallbackTentativeReflowRef.current = null;
     }
     const tentativeReflow = fallbackTentativeReflowRef.current;
@@ -1695,7 +1621,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               scrollY: pendingLegacyJump.targetY,
               plainTextLength: plainText.length,
               blocks,
-              blockLayouts: activeBlockLayouts,
+              blockLayouts: confirmedBlockLayouts,
               contentHeight,
               viewportHeight,
             })
@@ -1706,7 +1632,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               scrollY: pendingLegacyJump.targetY,
               plainTextLength: plainText.length,
               blocks,
-              blockLayouts: activeBlockLayouts,
+              blockLayouts: confirmedBlockLayouts,
               contentHeight,
               viewportHeight,
               lineHeight,
@@ -1845,7 +1771,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               scrollY: targetY,
               plainTextLength: plainText.length,
               blocks,
-              blockLayouts: activeBlockLayouts,
+              blockLayouts: confirmedBlockLayouts,
               contentHeight,
               viewportHeight,
             })
@@ -1854,6 +1780,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               requestId: scrollRequest.requestId,
               targetY,
             };
+            confirmFallbackScrollY(targetY);
             return;
           }
           fallbackPendingLegacyJumpSettleRef.current = null;
@@ -1865,7 +1792,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 scrollY: targetY,
                 plainTextLength: plainText.length,
                 blocks,
-                blockLayouts: activeBlockLayouts,
+                blockLayouts: confirmedBlockLayouts,
                 contentHeight,
                 viewportHeight,
                 lineHeight,
@@ -2370,22 +2297,19 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             : "forward";
         fallbackLastScrollYRef.current = contentOffset.y;
         const {
-          blockLayouts: activeBlockLayouts,
-          mediaLayouts: activeMediaLayouts,
-        } = getConsistentFallbackLayouts(contentSize.height, false);
-        const { blockLayouts: confirmedBlockLayouts } =
-          getConsistentFallbackLayouts(contentSize.height, false, false);
+          blockLayouts: confirmedBlockLayouts,
+          mediaLayouts: confirmedMediaLayouts,
+        } = getConsistentFallbackLayouts(contentSize.height, false, false);
         if (
           !isFallbackScrollYMeasured({
             scrollY: contentOffset.y,
             plainTextLength: plainText.length,
             blocks,
-            blockLayouts: activeBlockLayouts,
+            blockLayouts: confirmedBlockLayouts,
             contentHeight: contentSize.height,
             viewportHeight: layoutMeasurement.height,
           })
         ) {
-          fallbackTentativeUserScrollRef.current = null;
           fallbackPendingUserScrollRef.current = {
             scrollY: contentOffset.y,
             direction,
@@ -2395,23 +2319,13 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           confirmFallbackScrollY(contentOffset.y);
           return;
         }
-        const confirmedNow =
-          fallbackLayoutEpochRef.current <= 0 ||
-          isFallbackScrollYMeasured({
-            scrollY: contentOffset.y,
-            plainTextLength: plainText.length,
-            blocks,
-            blockLayouts: confirmedBlockLayouts,
-            contentHeight: contentSize.height,
-            viewportHeight: layoutMeasurement.height,
-          });
         fallbackPendingUserScrollRef.current = null;
         fallbackCurrentAnchorRef.current = resolveFallbackAnchorFromScrollY({
           scrollY: contentOffset.y,
           plainTextLength: plainText.length,
           blocks,
-          blockLayouts: activeBlockLayouts,
-          mediaLayouts: activeMediaLayouts,
+          blockLayouts: confirmedBlockLayouts,
+          mediaLayouts: confirmedMediaLayouts,
           contentHeight: contentSize.height,
           viewportHeight: layoutMeasurement.height,
           lineHeight,
@@ -2420,26 +2334,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           scrollY: contentOffset.y,
           plainTextLength: plainText.length,
           blocks,
-          blockLayouts: activeBlockLayouts,
+          blockLayouts: confirmedBlockLayouts,
           contentHeight: contentSize.height,
           viewportHeight: layoutMeasurement.height,
           lineHeight,
         });
-        if (!confirmedNow) {
-          fallbackTentativeUserScrollRef.current = {
-            scrollY: contentOffset.y,
-            direction,
-            contentHeight: contentSize.height,
-            viewportHeight: layoutMeasurement.height,
-            epoch: fallbackLayoutEpochRef.current,
-          };
-        } else {
-          fallbackTentativeUserScrollRef.current = null;
-        }
         onScrollProgress(measured.progress, {
           direction,
           scrollable: measured.scrollable,
-          ...(confirmedNow ? {} : { tentative: true }),
         });
       }}
       scrollEventThrottle={120}
