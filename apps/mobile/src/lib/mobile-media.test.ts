@@ -13810,4 +13810,211 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-4] active write handle remembers a concurrent commit and suppresses uncommitted_write cleanup", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r24-f2-handle-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([137, 80, 78, 71, 61, 62, 63, 64]);
+      const altBytes = new Uint8Array([137, 80, 78, 71, 65, 66, 67, 68]);
+      const validHash = sha256BytesHex(validBytes);
+      const altHash = sha256BytesHex(altBytes);
+      const cachePath = `file:///cache/${SPACE_A}/${validHash}.png`;
+      const durablePath = `file:///document/${SPACE_A}/${validHash}.png`;
+      const altPath = `file:///document/${SPACE_A}/${altHash}.png`;
+      const DOC_1 = "11111111-1111-4111-8111-111111119703";
+      const DOC_2 = "11111111-1111-4111-8111-111111119704";
+      const MEDIA_H = "22222222-2222-4222-8222-222222229702";
+      const nowIso = "2026-12-15T06:10:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 4,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_1,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc 1",
+            author: null,
+            canonicalUrl: "https://example.com/r24-f2-1",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+          {
+            id: DOC_2,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc 2",
+            author: null,
+            canonicalUrl: "https://example.com/r24-f2-2",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339703",
+            documentId: DOC_1,
+            spaceId: SPACE_A,
+            markdownContent: `Doc 1\n\n![Img](almetia-media:${MEDIA_H})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r24-f2-1",
+            capturedAt: nowIso,
+            syncSeq: 3,
+            deletedAt: null,
+          },
+          {
+            id: "33333333-3333-4333-8333-333333339704",
+            documentId: DOC_2,
+            spaceId: SPACE_A,
+            markdownContent: `Doc 2\n\n![Img](almetia-media:${MEDIA_H})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r24-f2-2",
+            capturedAt: nowIso,
+            syncSeq: 4,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      for (const docId of [DOC_1, DOC_2]) {
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: docId,
+            mediaId: MEDIA_H,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T06:10:01.000Z" },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>([
+        [cachePath, new Uint8Array(validBytes)],
+        [altPath, new Uint8Array(altBytes)],
+      ]);
+
+      let enteredFirstCopy = (): void => {};
+      const firstCopyPaused = new Promise<void>((resolve) => {
+        enteredFirstCopy = resolve;
+      });
+      let resumeFirstCopy = (): void => {};
+      const firstCopyGate = new Promise<void>((resolve) => {
+        resumeFirstCopy = resolve;
+      });
+      let copyCount = 0;
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {},
+        atomicCopyStaging: true,
+        copyFileVerified: async (src, dest) => {
+          const b = files.get(src);
+          if (b === undefined) throw new Error("ENOENT");
+          files.set(dest, new Uint8Array(b));
+          copyCount += 1;
+          if (copyCount === 1) {
+            enteredFirstCopy();
+            await firstCopyGate;
+          }
+          return { byteSize: b.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const migration1 = migratePinnedDocumentMedia({
+        documentId: DOC_1,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      await firstCopyPaused;
+
+      const migration2 = await migratePinnedDocumentMedia({
+        documentId: DOC_2,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => storeB,
+        fileBackend: backend,
+        nowIso,
+      });
+      expect(migration2.kind).toBe("ok");
+
+      storeB.updateDocumentMediaPath({
+        documentId: DOC_2,
+        mediaId: MEDIA_H,
+        localPath: altPath,
+        storageRoot: "document",
+        byteSize: altBytes.byteLength,
+        nowIso: "2026-12-15T06:10:02.000Z",
+      });
+      storeB.updateDocumentMediaPath({
+        documentId: DOC_1,
+        mediaId: MEDIA_H,
+        localPath: altPath,
+        storageRoot: "document",
+        byteSize: altBytes.byteLength,
+        nowIso: "2026-12-15T06:10:02.500Z",
+      });
+      const seq = storeB.getPendingMediaDeleteEntrySeq(durablePath);
+      if (seq !== null) {
+        storeB.acknowledgeMediaDeletes([
+          { localPath: durablePath, expectedEntrySeq: seq },
+        ]);
+      }
+      files.set(durablePath, new Uint8Array(validBytes));
+
+      resumeFirstCopy();
+      const res1 = await migration1;
+      expect(res1.kind).toBe("ok");
+      expect(files.has(durablePath)).toBe(true);
+      expect(files.get(durablePath)).toEqual(validBytes);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

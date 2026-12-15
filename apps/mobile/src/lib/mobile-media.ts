@@ -44,6 +44,7 @@ const inFlightDownloadsByBackend = new WeakMap<
   Map<string, InFlightMediaDownload>
 >();
 const activeMediaWritePaths = new Map<string, number>();
+const committedActiveMediaPaths = new Set<string>();
 const pendingCleanupActiveMediaPaths = new Map<
   string,
   CleanupUnreferencedMediaMode
@@ -67,6 +68,7 @@ function acquireActiveMediaWriteHandle(path: string): ActiveMediaWriteHandle {
       const requestedMode = releaseOptions?.cleanupMode ?? null;
       const existingMode = pendingCleanupActiveMediaPaths.get(path);
       if (releaseOptions?.pathWasCommitted === true) {
+        committedActiveMediaPaths.add(path);
         if (requestedMode?.kind === "queued_corrupt_entry") {
           if (
             existingMode === undefined ||
@@ -78,7 +80,13 @@ function acquireActiveMediaWriteHandle(path: string): ActiveMediaWriteHandle {
         } else if (existingMode?.kind === "uncommitted_write") {
           pendingCleanupActiveMediaPaths.delete(path);
         }
-      } else if (requestedMode !== null) {
+      } else if (
+        requestedMode !== null &&
+        !(
+          requestedMode.kind === "uncommitted_write" &&
+          committedActiveMediaPaths.has(path)
+        )
+      ) {
         if (existingMode === undefined) {
           pendingCleanupActiveMediaPaths.set(path, requestedMode);
         } else if (
@@ -92,6 +100,7 @@ function acquireActiveMediaWriteHandle(path: string): ActiveMediaWriteHandle {
       const remaining = (activeMediaWritePaths.get(path) ?? 1) - 1;
       if (remaining <= 0) {
         activeMediaWritePaths.delete(path);
+        committedActiveMediaPaths.delete(path);
         const resolvedMode = pendingCleanupActiveMediaPaths.get(path) ?? null;
         pendingCleanupActiveMediaPaths.delete(path);
         return resolvedMode;
