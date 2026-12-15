@@ -3763,4 +3763,81 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       direction: "forward",
     });
   });
+
+  test("[criterion:READ-7] applies the selected compact, comfortable, and wide horizontal margin presets in the React Native fallback", () => {
+    setTestPlatformOs("ios");
+    const projection = projectMarkdownToReaderText(
+      "First paragraph.\n\nSecond paragraph.",
+    );
+    const { container, rerender } = render(
+      <ReaderSurface
+        documentKey="doc-fallback-margins:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={{
+          ...DEFAULT_READER_PREFERENCES,
+          horizontalMargin: "compact",
+        }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+      />,
+    );
+
+    const scrollView = container.querySelector('[data-scrollview="true"]');
+    expect(scrollView?.getAttribute("data-content-padding-horizontal")).toBe(
+      "12",
+    );
+
+    rerender(
+      <ReaderSurface
+        documentKey="doc-fallback-margins:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={{
+          ...DEFAULT_READER_PREFERENCES,
+          horizontalMargin: "comfortable",
+        }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+      />,
+    );
+    expect(scrollView?.getAttribute("data-content-padding-horizontal")).toBe(
+      "20",
+    );
+
+    rerender(
+      <ReaderSurface
+        documentKey="doc-fallback-margins:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={{
+          ...DEFAULT_READER_PREFERENCES,
+          horizontalMargin: "wide",
+        }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+      />,
+    );
+    expect(scrollView?.getAttribute("data-content-padding-horizontal")).toBe(
+      "32",
+    );
+  });
 });

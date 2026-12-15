@@ -1211,13 +1211,17 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       : preferences.fontFamily === "serif"
         ? "Georgia"
         : undefined;
-  const contentWidth = Math.max(160, fallbackWidth - 40);
+  const horizontalMargin = READER_MARGIN_POINTS[preferences.horizontalMargin];
+  const contentWidth = Math.max(160, fallbackWidth - horizontalMargin * 2);
 
   return (
     <ScrollView
       ref={fallbackScrollRef}
       style={[styles.fallbackScroll, { backgroundColor: palette.background }]}
-      contentContainerStyle={styles.fallbackContent}
+      contentContainerStyle={[
+        styles.fallbackContent,
+        { paddingHorizontal: horizontalMargin },
+      ]}
       onLayout={(event) => {
         const nextWidth = event.nativeEvent.layout.width;
         const nextHeight = event.nativeEvent.layout.height;
@@ -1440,7 +1444,6 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   fallbackContent: {
-    paddingHorizontal: 20,
     paddingTop: 16,
     paddingBottom: 120,
     gap: 12,

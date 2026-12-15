@@ -440,6 +440,7 @@ function MockView(props: MockViewProps) {
 }
 
 interface MockScrollViewProps extends MockViewProps {
+  readonly contentContainerStyle?: unknown;
   readonly onContentSizeChange?: (width: number, height: number) => void;
   readonly onScrollBeginDrag?: () => void;
   readonly onScroll?: (event: {
@@ -475,12 +476,20 @@ const MockScrollView = React.forwardRef<
       recordedScrollCalls.push(options);
     },
   }));
+  const flattenedContent = flattenStyle(props.contentContainerStyle);
+  const contentPaddingHorizontal =
+    typeof flattenedContent?.paddingHorizontal === "number"
+      ? String(flattenedContent.paddingHorizontal)
+      : undefined;
   return React.createElement(
     "div",
     {
       ...mapAccessibilityProps(props),
       ...mapLayoutMetadata(props.style),
       "data-scrollview": "true",
+      ...(contentPaddingHorizontal !== undefined
+        ? { "data-content-padding-horizontal": contentPaddingHorizontal }
+        : {}),
     },
     props.children,
   );
