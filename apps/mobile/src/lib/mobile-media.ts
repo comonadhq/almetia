@@ -62,6 +62,27 @@ function hasOtherActiveMediaWritePath(path: string): boolean {
   return (activeMediaWritePaths.get(path) ?? 0) > 1;
 }
 
+async function cleanupUnreferencedMediaCopyInSpace(params: {
+  readonly getStore: () => LocalSpaceStore;
+  readonly fileBackend: MobileMediaFileBackend;
+  readonly spaceId: string;
+  readonly sessionUserId: string;
+  readonly path: string;
+}): Promise<void> {
+  if (hasOtherActiveMediaWritePath(params.path)) {
+    return;
+  }
+  const cleanupStore = params.getStore();
+  if (
+    cleanupStore.getActiveSpaceId() !== params.spaceId ||
+    cleanupStore.getVerifiedUserId() !== params.sessionUserId ||
+    cleanupStore.hasLiveMediaPathReference(params.path)
+  ) {
+    return;
+  }
+  await deleteMediaPathQuietly(params.fileBackend, params.path);
+}
+
 function listActiveMediaWritePaths(): readonly string[] {
   return [...activeMediaWritePaths.keys()];
 }
@@ -774,6 +795,8 @@ export async function ensureDocumentMediaCached(
             "document",
           );
           const releaseDocumentPath = acquireActiveMediaWritePath(documentPath);
+          let copyCompleted = false;
+          let durablePathStored = false;
           try {
             await options.fileBackend.ensureSpaceMediaDir(
               options.spaceId,
@@ -782,20 +805,6 @@ export async function ensureDocumentMediaCached(
             if (!isContextStillValidSync()) {
               return "cancelled";
             }
-            const cleanupUnreferencedDurableCopy = async (): Promise<void> => {
-              if (hasOtherActiveMediaWritePath(documentPath)) {
-                return;
-              }
-              const cleanupStore = options.getStore();
-              if (
-                cleanupStore.getActiveSpaceId() !== options.spaceId ||
-                cleanupStore.getVerifiedUserId() !== options.sessionUserId ||
-                cleanupStore.hasLiveMediaPathReference(documentPath)
-              ) {
-                return;
-              }
-              await deleteMediaPathQuietly(options.fileBackend, documentPath);
-            };
             const verifyCopiedBytes = (bytes: Uint8Array): boolean =>
               matchesExpectedMediaBytes(bytes, candidate.byte_size, stem);
             const copied = await copyFileVerified(
@@ -803,8 +812,8 @@ export async function ensureDocumentMediaCached(
               documentPath,
               { verifyBytes: verifyCopiedBytes },
             );
+            copyCompleted = true;
             if (!isContextStillValidSync()) {
-              await cleanupUnreferencedDurableCopy();
               return "cancelled";
             }
             const copiedHashValid =
@@ -816,7 +825,6 @@ export async function ensureDocumentMediaCached(
                       new Uint8Array(),
                   );
             if (!(await isContextStillValidAsync())) {
-              await cleanupUnreferencedDurableCopy();
               return "cancelled";
             }
             if (
@@ -825,9 +833,6 @@ export async function ensureDocumentMediaCached(
                 copied.byteSize !== candidate.byte_size) ||
               !copiedHashValid
             ) {
-              if (options.fileBackend.atomicCopyStaging !== true) {
-                await cleanupUnreferencedDurableCopy();
-              }
               sawVanishedCandidate = true;
               continue;
             }
@@ -890,6 +895,7 @@ export async function ensureDocumentMediaCached(
                 sawVanishedCandidate = true;
                 continue;
               }
+              durablePathStored = restored.local_path === documentPath;
               if (!isContextStillValidSync()) {
                 return "cancelled";
               }
@@ -899,22 +905,25 @@ export async function ensureDocumentMediaCached(
             }
           } catch {
             sawVanishedCandidate = true;
-            try {
-              const cleanupStore = options.getStore();
-              if (
-                options.fileBackend.atomicCopyStaging !== true &&
-                !hasOtherActiveMediaWritePath(documentPath) &&
-                cleanupStore.getActiveSpaceId() === options.spaceId &&
-                cleanupStore.getVerifiedUserId() === options.sessionUserId &&
-                !cleanupStore.hasLiveMediaPathReference(documentPath)
-              ) {
-                await deleteMediaPathQuietly(options.fileBackend, documentPath);
-              }
-            } catch {}
             if (!isContextStillValidSync()) {
               return "cancelled";
             }
           } finally {
+            if (
+              (copyCompleted ||
+                options.fileBackend.atomicCopyStaging !== true) &&
+              !durablePathStored
+            ) {
+              try {
+                await cleanupUnreferencedMediaCopyInSpace({
+                  getStore: options.getStore,
+                  fileBackend: options.fileBackend,
+                  spaceId: options.spaceId,
+                  sessionUserId: options.sessionUserId,
+                  path: documentPath,
+                });
+              } catch {}
+            }
             releaseDocumentPath();
           }
           continue;
@@ -1014,6 +1023,10 @@ export async function ensureDocumentMediaCached(
             triedCandidateKeys.delete(candidateKey);
             sawVanishedCandidate = true;
             continue;
+          }
+        } catch {
+          if (!isContextStillValidSync()) {
+            return "cancelled";
           }
         } finally {
           releaseAdoptPath();
@@ -1257,13 +1270,18 @@ export async function ensureDocumentMediaCached(
               await ensureMediaRootDir(downloadRoot);
               const releaseDownloadPath =
                 acquireActiveMediaWritePath(downloadPath);
-              const durableRelease: { fn: (() => void) | null } = { fn: null };
+              const durableCopy: {
+                path: string | null;
+                completed: boolean;
+                release: (() => void) | null;
+              } = { path: null, completed: false, release: null };
               let lease: {
                 readonly hasOtherOwners: () => boolean;
                 readonly release: () => void;
               } | null = null;
               let downloadCompleted = false;
               let downloadPathStoredForDocument = false;
+              let durablePathStoredForDocument = false;
               let mediaCached = false;
               try {
                 lease = await downloadMediaPathShared({
@@ -1297,8 +1315,11 @@ export async function ensureDocumentMediaCached(
                     ext,
                     "document",
                   );
-                  durableRelease.fn?.();
-                  durableRelease.fn = acquireActiveMediaWritePath(documentPath);
+                  durableCopy.path = documentPath;
+                  durableCopy.completed = false;
+                  durableCopy.release?.();
+                  durableCopy.release =
+                    acquireActiveMediaWritePath(documentPath);
                   const expectedSize =
                     options.fileBackend.getFileSize !== undefined
                       ? await options.fileBackend.getFileSize(downloadPath)
@@ -1314,6 +1335,7 @@ export async function ensureDocumentMediaCached(
                     documentPath,
                     { verifyBytes: verifyCopiedBytes },
                   );
+                  durableCopy.completed = true;
                   const copiedHashValid =
                     options.fileBackend.atomicCopyStaging === true ||
                     options.fileBackend.readFileBytes === undefined
@@ -1330,17 +1352,6 @@ export async function ensureDocumentMediaCached(
                       copied.byteSize !== expectedSize) ||
                     !copiedHashValid
                   ) {
-                    if (
-                      options.fileBackend.atomicCopyStaging !== true &&
-                      !options
-                        .getStore()
-                        .hasLiveMediaPathReference(documentPath)
-                    ) {
-                      await deleteMediaPathQuietly(
-                        options.fileBackend,
-                        documentPath,
-                      );
-                    }
                     throw new Error(
                       copiedHashValid
                         ? "Copied media byte size did not match downloaded file."
@@ -1348,16 +1359,6 @@ export async function ensureDocumentMediaCached(
                     );
                   }
                   if (!(await checkValid())) {
-                    if (
-                      !options
-                        .getStore()
-                        .hasLiveMediaPathReference(documentPath)
-                    ) {
-                      await deleteMediaPathQuietly(
-                        options.fileBackend,
-                        documentPath,
-                      );
-                    }
                     return "cancelled";
                   }
                   finalRoot = "document";
@@ -1441,7 +1442,27 @@ export async function ensureDocumentMediaCached(
                 }
                 downloadPathStoredForDocument =
                   mediaCached && storedRow?.local_path === downloadPath;
+                durablePathStoredForDocument =
+                  mediaCached &&
+                  durableCopy.path !== null &&
+                  storedRow?.local_path === durableCopy.path;
               } finally {
+                if (
+                  durableCopy.path !== null &&
+                  (durableCopy.completed ||
+                    options.fileBackend.atomicCopyStaging !== true) &&
+                  !durablePathStoredForDocument
+                ) {
+                  try {
+                    await cleanupUnreferencedMediaCopyInSpace({
+                      getStore: options.getStore,
+                      fileBackend: options.fileBackend,
+                      spaceId: options.spaceId,
+                      sessionUserId: options.sessionUserId,
+                      path: durableCopy.path,
+                    });
+                  } catch {}
+                }
                 if (downloadCompleted && !downloadPathStoredForDocument) {
                   try {
                     const hasOtherDownloadOwners =
@@ -1467,7 +1488,7 @@ export async function ensureDocumentMediaCached(
                     }
                   } catch {}
                 }
-                durableRelease.fn?.();
+                durableCopy.release?.();
                 releaseDownloadPath();
                 lease?.release();
               }
@@ -1696,6 +1717,8 @@ export async function migratePinnedDocumentMedia(
     );
 
     const releaseTargetPath = acquireActiveMediaWritePath(targetPath);
+    let copyCompleted = false;
+    let targetPathCommitted = false;
     try {
       const sourceSize =
         options.fileBackend.getFileSize !== undefined
@@ -1774,6 +1797,7 @@ export async function migratePinnedDocumentMedia(
           ? { verifyBytes: verifyCopiedBytes }
           : undefined,
       );
+      copyCompleted = true;
       const copiedHashValid =
         verifyCopiedBytes === undefined ||
         options.fileBackend.atomicCopyStaging === true ||
@@ -1788,12 +1812,6 @@ export async function migratePinnedDocumentMedia(
         copied.byteSize <= 0 ||
         !copiedHashValid
       ) {
-        if (
-          options.fileBackend.atomicCopyStaging !== true &&
-          !options.getStore().hasLiveMediaPathReference(targetPath)
-        ) {
-          await deleteMediaPathQuietly(options.fileBackend, targetPath);
-        }
         if (await isAlreadyDurableOnDisk(row.media_id)) {
           continue;
         }
@@ -1806,9 +1824,6 @@ export async function migratePinnedDocumentMedia(
       const verifiedSize = copied.byteSize;
 
       if (!isStillValid()) {
-        if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
-          await deleteMediaPathQuietly(options.fileBackend, targetPath);
-        }
         return { kind: "cancelled" };
       }
 
@@ -1857,14 +1872,9 @@ export async function migratePinnedDocumentMedia(
         failureReason = "Migrated media file disappeared before commit.";
         continue;
       }
+      targetPathCommitted = true;
       migratedCount += 1;
     } catch (error) {
-      if (
-        options.fileBackend.atomicCopyStaging !== true &&
-        !options.getStore().hasLiveMediaPathReference(targetPath)
-      ) {
-        await deleteMediaPathQuietly(options.fileBackend, targetPath);
-      }
       if (await isAlreadyDurableOnDisk(row.media_id)) {
         continue;
       }
@@ -1872,6 +1882,20 @@ export async function migratePinnedDocumentMedia(
       failureReason =
         error instanceof Error ? error.message : "Failed to copy pinned media.";
     } finally {
+      if (
+        (copyCompleted || options.fileBackend.atomicCopyStaging !== true) &&
+        !targetPathCommitted
+      ) {
+        try {
+          await cleanupUnreferencedMediaCopyInSpace({
+            getStore: options.getStore,
+            fileBackend: options.fileBackend,
+            spaceId: options.spaceId,
+            sessionUserId: options.sessionUserId,
+            path: targetPath,
+          });
+        } catch {}
+      }
       releaseTargetPath();
     }
   }

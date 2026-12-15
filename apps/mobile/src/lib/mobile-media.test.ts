@@ -6348,4 +6348,250 @@ try {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] deletes unreferenced durable copies when SQLite commit throws or fails across recovery, download promotion, and migration without deleting live shared files", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const docC = "10000000-0000-4000-8000-000000000995";
+      const validBytes = new Uint8Array([71, 72, 73, 74, 75, 76]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [DOC_OLD, DOC_NEW, docC].map((id, index) => ({
+          id,
+          spaceId: SPACE_A,
+          kind: "web" as const,
+          title: `Doc ${index}`,
+          author: null,
+          canonicalUrl: `https://example.com/r11-orphan-${index}`,
+          readingStatus: "inbox" as const,
+          brainStatus: "evergreen" as const,
+          fetchStatus: "ready" as const,
+          readingProgress: 0,
+          syncSeq: index + 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        })),
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      for (const [index, docId] of [DOC_OLD, DOC_NEW, docC].entries()) {
+        store.upsertDocumentSnapshot(
+          {
+            id: `40000000-0000-4000-8000-0000000009a${index}`,
+            spaceId: SPACE_A,
+            documentId: docId,
+            markdownContent: md,
+            extractedWith: "defuddle",
+            contentHash: `snap-r11-orphan-${index}`,
+            syncSeq: index + 10,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          { nowIso: NOW_ISO, pinDocument: true },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      let pinOnDownload = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array(validBytes));
+          if (pinOnDownload) {
+            store.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+          }
+        },
+        atomicCopyStaging: true,
+        copyFileVerified: async (sourcePath, targetPath, opts) => {
+          const bytes = files.get(sourcePath);
+          if (bytes === undefined) throw new Error("ENOENT");
+          if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+            throw new Error("Hash mismatch");
+          }
+          files.set(targetPath, new Uint8Array(bytes));
+          return { byteSize: bytes.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const projection = projectMarkdownToReaderText(md);
+
+      files.set(cachePath, new Uint8Array(validBytes));
+      store.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      store.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+
+      const throwingUpsertStore: LocalSpaceStore = {
+        ...store,
+        upsertDocumentMediaCache(media, opts) {
+          if (
+            media.documentId === DOC_OLD &&
+            media.storageRoot === "document"
+          ) {
+            throw new Error("SQLITE_BUSY");
+          }
+          return store.upsertDocumentMediaCache(media, opts);
+        },
+      };
+
+      const recoveryResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => throwingUpsertStore,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      expect(recoveryResult.kind).toBe("auth_required");
+      expect(files.has(docPath)).toBe(false);
+
+      files.set(docPath, new Uint8Array(validBytes));
+      store.upsertDocumentMediaCache(
+        {
+          documentId: docC,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: docPath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => throwingUpsertStore,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      expect(files.has(docPath)).toBe(true);
+
+      store.markDocumentMediaMissingOnDisk(docC, [MEDIA_1], NOW_ISO);
+      store.markDocumentMediaMissingOnDisk(DOC_NEW, [MEDIA_1], NOW_ISO);
+      store.unpinDocumentOffline(DOC_OLD, NOW_ISO);
+      files.clear();
+      pinOnDownload = true;
+
+      const downloadResult = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-1",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => throwingUpsertStore,
+        fileBackend: backend,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  url: "https://media.example.com/orphan.png",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: validHash,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        nowIso: NOW_ISO,
+      });
+      pinOnDownload = false;
+      expect(downloadResult.kind).toBe("ok");
+      if (downloadResult.kind === "ok") {
+        expect(downloadResult.failedCount).toBe(1);
+      }
+      expect(files.has(cachePath)).toBe(false);
+      expect(files.has(docPath)).toBe(false);
+
+      store.unpinDocumentOffline(DOC_OLD, NOW_ISO);
+      files.set(cachePath, new Uint8Array(validBytes));
+      store.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      const failingMigrateStore: LocalSpaceStore = {
+        ...store,
+        updateDocumentMediaPath() {
+          return false;
+        },
+      };
+      const migrateResult = await migratePinnedDocumentMedia({
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => failingMigrateStore,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      expect(migrateResult.kind).toBe("storage_error");
+      expect(files.has(docPath)).toBe(false);
+      expect(files.has(cachePath)).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });
