@@ -2064,3 +2064,300 @@ store.close();
   expect(parsed.afterDeleteSyncCalls).toBe(1);
   expect(parsed.afterInvalidationAnchor).toBeNull();
 });
+
+test("Reader suppresses a Highlight tombstoned in SQLite before open across matching and mismatched Snapshots even when offline sync fails [criterion:SEARCH-6]", () => {
+  const script = `
+Reflect.set(globalThis, "__DEV__", false);
+import React from "react";
+import { mock } from "bun:test";
+import {
+  buildHighlightCitation,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+
+const SPACE_ID = "10000000-0000-4000-8000-000000000001";
+const DOC_ID = "20000000-0000-4000-8000-000000000001";
+const HL_ID = "30000000-0000-4000-8000-000000000011";
+const SNAP_V1 = "40000000-0000-4000-8000-000000000001";
+const SNAP_V2 = "40000000-0000-4000-8000-000000000002";
+const USER_ID = "reader";
+
+const v1Markdown = "Intro before Atlas🌎 quote after.";
+const v2Markdown = "Preamble added later.\\n\\nIntro before Atlas🌎 quote after.";
+const v1Plain = projectMarkdownToReaderText(v1Markdown).plainText;
+const v2Plain = projectMarkdownToReaderText(v2Markdown).plainText;
+const exact = "Atlas🌎 quote";
+const v1Start = v1Plain.indexOf(exact);
+const v2Start = v2Plain.indexOf(exact);
+
+let activeStore = null;
+let activeRouteParams = {};
+let capturedSurfaceProps = [];
+let syncCalls = 0;
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+}));
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children,
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => activeRouteParams,
+  useRouter: () => ({ push: () => {}, replace: () => {}, back: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { user: { id: USER_ID }, access_token: "token" },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => activeStore }));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: {}, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props) => {
+    capturedSurfaceProps.push({
+      scrollRequest: props.scrollRequest,
+      highlights: props.highlights,
+    });
+    return null;
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFileIfExists: async () => {},
+    purgeAllMedia: async () => {},
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => {
+    syncCalls += 1;
+    throw new Error("Offline");
+  },
+}));
+
+const { createMobileSearchController } = await import("./src/lib/mobile-search");
+const { readReaderHighlightAnchor } = await import("./src/lib/reader-anchors");
+const { act, render, screen } = await import("./src/test/native");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+const results = {};
+for (const variant of ["mismatched", "matching", "detached"]) {
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  activeStore = store;
+  capturedSurfaceProps = [];
+  syncCalls = 0;
+
+  const anchor = variant === "matching"
+    ? {
+        snapshotId: SNAP_V2,
+        exact,
+        prefix: "Intro before ",
+        suffix: " after.",
+        startOffset: v2Start,
+        endOffset: v2Start + exact.length,
+      }
+    : {
+        snapshotId: SNAP_V1,
+        exact,
+        prefix: "Intro before ",
+        suffix: " after.",
+        startOffset: v1Start,
+        endOffset: v1Start + exact.length,
+      };
+
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 1,
+    hasMore: false,
+    documents: [{
+      id: DOC_ID,
+      spaceId: SPACE_ID,
+      title: "Atlas",
+      author: null,
+      canonicalUrl: null,
+      kind: "book",
+      readingStatus: "later",
+      brainStatus: "none",
+      readingProgress: 0.75,
+      fetchStatus: "ready",
+      sourceType: "web",
+      wordCount: 12,
+      readingTimeMinutes: 1,
+      syncSeq: 1,
+      syncXid: 1,
+      updatedAt: "2026-12-14T12:00:00.000Z",
+      deletedAt: null,
+    }],
+    snapshots: [{
+      id: SNAP_V2,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      markdownContent: v2Markdown,
+      contentHash: "hash-v2",
+      extractedWith: "test",
+      capturedAt: "2026-12-14T12:05:00.000Z",
+      syncSeq: 1,
+      syncXid: 1,
+      deletedAt: null,
+    }],
+    highlights: [],
+    recallCards: [],
+    notes: [],
+    projects: [],
+    projectItems: [],
+    captureEvents: [],
+    learningEnrolments: [],
+    reviewEvents: [],
+  });
+
+  const controller = createMobileSearchController({
+    getStore: () => store,
+    apiBaseUrl: "https://api.example.test",
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          query: "Atlas",
+          requestedMode: "hybrid",
+          effectiveMode: "hybrid",
+          nextCursor: null,
+          hits: [{
+            kind: "highlight",
+            id: HL_ID,
+            title: "Atlas",
+            snippet: "Intro before <mark>Atlas🌎 quote</mark> after.",
+            snippetMasked: false,
+            sources: ["fts"],
+            score: 1,
+            matchedIn: ["body"],
+            appUrl: "https://almetia.example/document/" + DOC_ID,
+            citation: buildHighlightCitation(
+              { highlightId: HL_ID, documentId: DOC_ID, anchor, projectIds: [] },
+              new Set(),
+            ),
+          }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+
+  const searchRes = await controller.search({
+    session: { user: { id: USER_ID }, access_token: "token" },
+    offline: false,
+    query: "Atlas",
+    types: ["highlight"],
+  });
+  if (!searchRes.ok) throw new Error("search failed: " + searchRes.error);
+  activeRouteParams = searchRes.value.hits[0].route.params;
+
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 2,
+    hasMore: false,
+    documents: [],
+    snapshots: [],
+    highlights: [{
+      id: HL_ID,
+      spaceId: SPACE_ID,
+      documentId: variant === "detached" ? null : DOC_ID,
+      text: exact,
+      note: null,
+      color: "amber",
+      locationStart: "offset:" + anchor.startOffset,
+      contentHash: "hash-hl-11",
+      anchor,
+      syncSeq: 2,
+      syncXid: 1,
+      updatedAt: "2026-12-14T12:06:00.000Z",
+      deletedAt: variant === "detached" ? null : "2026-12-14T12:06:00.000Z",
+    }],
+    recallCards: [],
+    notes: [],
+    projects: [],
+    projectItems: [],
+    captureEvents: [],
+    learningEnrolments: [],
+    reviewEvents: [],
+  });
+
+  const rendered = render(React.createElement(MobileDocumentReaderScreen));
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  results[variant] = {
+    last: capturedSurfaceProps[capturedSurfaceProps.length - 1] ?? null,
+    hlZero: screen.queryByText("HL (0)") !== null,
+    syncCalls,
+    rememberedAnchor: readReaderHighlightAnchor({
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      highlightId: HL_ID,
+    }),
+  };
+  rendered.unmount();
+  store.close();
+}
+
+console.log(JSON.stringify(results));
+`;
+  const proc = spawnSync(process.execPath, ["-e", script], {
+    cwd: path.resolve(import.meta.dir, "../.."),
+    encoding: "utf8",
+  });
+  if (proc.status !== 0) {
+    throw new Error(proc.stderr);
+  }
+  const variantSchema = z.object({
+    last: z
+      .object({
+        scrollRequest: z.object({ offset: z.number() }).nullable(),
+        highlights: z.array(z.unknown()),
+      })
+      .nullable(),
+    hlZero: z.boolean(),
+    syncCalls: z.number(),
+    rememberedAnchor: z.unknown().nullable(),
+  });
+  const parsed = z
+    .object({
+      mismatched: variantSchema,
+      matching: variantSchema,
+      detached: variantSchema,
+    })
+    .parse(JSON.parse(proc.stdout.trim()));
+
+  for (const variant of [parsed.mismatched, parsed.matching, parsed.detached]) {
+    expect(variant.hlZero).toBe(true);
+    expect(variant.last?.highlights).toEqual([]);
+    expect(variant.last?.scrollRequest).toBeNull();
+    expect(variant.syncCalls).toBe(0);
+    expect(variant.rememberedAnchor).toBeNull();
+  }
+});

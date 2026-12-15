@@ -5668,4 +5668,79 @@ describe("Keep offline", () => {
     );
     store.close();
   });
+
+  test("distinguishes live, deleted, detached, and unknown Highlights per Document and Space [criterion:SEARCH-6]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta({
+      ...page,
+      highlights: [
+        {
+          id: "hl-live",
+          spaceId,
+          documentId: "a",
+          text: "Live quote",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-live",
+          anchor: null,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-04-12T00:00:01.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "hl-deleted",
+          spaceId,
+          documentId: "a",
+          text: "Deleted quote",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-deleted",
+          anchor: null,
+          syncSeq: 3,
+          syncXid: 1,
+          updatedAt: "2026-04-12T00:00:02.000Z",
+          deletedAt: "2026-04-12T00:00:02.000Z",
+        },
+        {
+          id: "hl-detached",
+          spaceId,
+          documentId: null,
+          text: "Standalone quote",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-detached",
+          anchor: null,
+          syncSeq: 4,
+          syncXid: 1,
+          updatedAt: "2026-04-12T00:00:03.000Z",
+          deletedAt: null,
+        },
+      ],
+    });
+    expect(store.getHighlightDocumentPresence("hl-live", "a", spaceId)).toBe(
+      "live",
+    );
+    expect(store.getHighlightDocumentPresence("hl-live", "b", spaceId)).toBe(
+      "detached",
+    );
+    expect(store.getHighlightDocumentPresence("hl-deleted", "a", spaceId)).toBe(
+      "deleted",
+    );
+    expect(
+      store.getHighlightDocumentPresence("hl-detached", "a", spaceId),
+    ).toBe("detached");
+    expect(
+      store.getHighlightDocumentPresence("hl-uncached", "a", spaceId),
+    ).toBe("unknown");
+    expect(
+      store.getHighlightDocumentPresence("hl-deleted", "a", "other-space"),
+    ).toBe("unknown");
+    store.close();
+  });
 });

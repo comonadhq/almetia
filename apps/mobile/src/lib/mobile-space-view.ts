@@ -102,6 +102,7 @@ export interface VerifiedDocumentReaderView {
   readonly media: readonly LocalDocumentMediaRow[];
   readonly downloadState: DocumentDownloadState;
   readonly autoCachePaused: boolean;
+  readonly targetHighlightDeleted: boolean;
 }
 
 export interface LibraryRefreshOutcome extends LibraryViewSnapshot {
@@ -430,6 +431,7 @@ export function readVerifiedSnapshotCacheAutoPause(params: {
 
 export function readVerifiedDocumentReaderView(params: {
   readonly documentId: string | null;
+  readonly targetHighlightId?: string | null;
   readonly sessionUserId: string | null;
   readonly previousUserId?: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -446,6 +448,7 @@ export function readVerifiedDocumentReaderView(params: {
       media: [],
       downloadState: "not_downloaded",
       autoCachePaused: false,
+      targetHighlightDeleted: false,
     };
   }
   let cachedStore: LocalSpaceStore | undefined;
@@ -476,6 +479,7 @@ export function readVerifiedDocumentReaderView(params: {
       media: [],
       downloadState: "not_downloaded",
       autoCachePaused: false,
+      targetHighlightDeleted: false,
     };
   }
   const store = getStoreOnce();
@@ -519,6 +523,21 @@ export function readVerifiedDocumentReaderView(params: {
     document?.download_state ??
     store.getDocumentDownloadState(params.documentId);
   const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
+  const targetHighlightId = params.targetHighlightId ?? null;
+  const targetHighlightPresence =
+    targetHighlightId !== null && targetHighlightId.length > 0
+      ? store.getHighlightDocumentPresence(
+          targetHighlightId,
+          params.documentId,
+          spaceId,
+        )
+      : "unknown";
+  const targetHighlightDeleted =
+    targetHighlightId !== null &&
+    targetHighlightId.length > 0 &&
+    !highlights.some((hl) => hl.id === targetHighlightId) &&
+    (targetHighlightPresence === "deleted" ||
+      targetHighlightPresence === "detached");
   return {
     authorized: true,
     spaceId,
@@ -528,6 +547,7 @@ export function readVerifiedDocumentReaderView(params: {
     media,
     downloadState,
     autoCachePaused,
+    targetHighlightDeleted,
   };
 }
 

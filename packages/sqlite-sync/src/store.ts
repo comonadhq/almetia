@@ -731,6 +731,14 @@ export interface AcknowledgeBulkPauseEnrolmentsOutboxItemParams {
   readonly updatedAt: string;
 }
 
+export type LocalHighlightDocumentPresence =
+  "live" | "deleted" | "detached" | "unknown";
+
+const LocalHighlightPresenceRowSchema = z.object({
+  document_id: z.string().nullable(),
+  deleted_at: z.string().nullable(),
+});
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -822,6 +830,11 @@ export interface LocalSpaceStore {
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
+  readonly getHighlightDocumentPresence: (
+    highlightId: string,
+    documentId: string,
+    spaceId?: string,
+  ) => LocalHighlightDocumentPresence;
   readonly listDueRecallCards: (
     nowIso?: string,
     limit?: number,
@@ -4044,6 +4057,31 @@ export function createLocalSpaceStore(
                from highlights where deleted_at is null order by updated_at desc`,
             );
       return rows.map((row) => LocalHighlightRowSchema.parse(row));
+    },
+    getHighlightDocumentPresence(highlightId, documentId, spaceId) {
+      const resolvedSpaceId = spaceId ?? getActiveSpaceId();
+      const rows =
+        resolvedSpaceId !== null
+          ? driver.all(
+              "select document_id, deleted_at from highlights where id = ? and space_id = ? limit 1",
+              [highlightId, resolvedSpaceId],
+            )
+          : driver.all(
+              "select document_id, deleted_at from highlights where id = ? limit 1",
+              [highlightId],
+            );
+      const first = rows[0];
+      if (first === undefined) {
+        return "unknown";
+      }
+      const parsed = LocalHighlightPresenceRowSchema.parse(first);
+      if (parsed.deleted_at !== null) {
+        return "deleted";
+      }
+      if (parsed.document_id !== documentId) {
+        return "detached";
+      }
+      return "live";
     },
     listDueRecallCards(nowIso = new Date().toISOString(), limit = 15) {
       if (limit <= 0) {
