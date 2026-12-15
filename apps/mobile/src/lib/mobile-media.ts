@@ -508,10 +508,32 @@ export async function ensureDocumentMediaCached(
   }
 
   const store = options.getStore();
-  if (
-    store.getActiveSpaceId() !== options.spaceId ||
-    store.getVerifiedUserId() !== options.sessionUserId
-  ) {
+  const isContextStillValidSync = (): boolean => {
+    if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+      return false;
+    }
+    const liveStore = options.getStore();
+    return (
+      liveStore.getActiveSpaceId() === options.spaceId &&
+      liveStore.getVerifiedUserId() === options.sessionUserId
+    );
+  };
+  const isContextStillValidAsync = async (): Promise<boolean> => {
+    if (!isContextStillValidSync()) {
+      return false;
+    }
+    if (options.getCurrentSessionUserId !== undefined) {
+      const currentUser = await options.getCurrentSessionUserId();
+      if (currentUser !== options.sessionUserId) {
+        return false;
+      }
+      if (!isContextStillValidSync()) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!isContextStillValidSync()) {
     return { kind: "cancelled" };
   }
 
@@ -543,6 +565,9 @@ export async function ensureDocumentMediaCached(
         mimeType: row.mime_type,
         byteSize: row.byte_size,
       });
+      if (!isContextStillValidSync()) {
+        return { kind: "cancelled" };
+      }
       if (!existingOk) {
         const activeDownload = inFlightDownloadsByBackend
           .get(options.fileBackend)
@@ -552,7 +577,7 @@ export async function ensureDocumentMediaCached(
             activeDownload.promise,
             options.signal,
           );
-          if (!completed || isMobileSyncInvalidated(startEpoch)) {
+          if (!completed || !isContextStillValidSync()) {
             return { kind: "cancelled" };
           }
           existingOk = await isVerifiedLocalMediaFile({
@@ -561,8 +586,11 @@ export async function ensureDocumentMediaCached(
             mimeType: row.mime_type,
             byteSize: row.byte_size,
           });
+          if (!isContextStillValidSync()) {
+            return { kind: "cancelled" };
+          }
         } else {
-          if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+          if (!isContextStillValidSync()) {
             return { kind: "cancelled" };
           }
           existingOk = await isVerifiedLocalMediaFile({
@@ -571,6 +599,9 @@ export async function ensureDocumentMediaCached(
             mimeType: row.mime_type,
             byteSize: row.byte_size,
           });
+          if (!isContextStillValidSync()) {
+            return { kind: "cancelled" };
+          }
         }
       }
       if (existingOk) {
@@ -589,6 +620,9 @@ export async function ensureDocumentMediaCached(
   }
 
   if (staleOnDiskEntries.length > 0) {
+    if (!isContextStillValidSync()) {
+      return { kind: "cancelled" };
+    }
     const liveStore = options.getStore();
     liveStore.markDocumentMediaMissingOnDisk(
       options.documentId,
@@ -615,6 +649,9 @@ export async function ensureDocumentMediaCached(
           mimeType: current.mime_type,
           byteSize: current.byte_size,
         });
+        if (!isContextStillValidSync()) {
+          return { kind: "cancelled" };
+        }
         if (repairedOk) {
           cachedCount += 1;
         } else {
@@ -657,29 +694,23 @@ export async function ensureDocumentMediaCached(
     }
   }
 
-  const tryRestoreVerifiedMedia = async (mediaId: string): Promise<boolean> => {
+  type RestoreVerifiedMediaOutcome = "restored" | "not_found" | "cancelled";
+
+  const tryRestoreVerifiedMedia = async (
+    mediaId: string,
+  ): Promise<RestoreVerifiedMediaOutcome> => {
+    if (!isContextStillValidSync()) {
+      return "cancelled";
+    }
     if (options.fileBackend.readFileBytes === undefined) {
-      return false;
-    }
-    if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
-      return false;
-    }
-    const liveStore = options.getStore();
-    if (
-      liveStore.getActiveSpaceId() !== options.spaceId ||
-      liveStore.getVerifiedUserId() !== options.sessionUserId
-    ) {
-      return false;
+      return "not_found";
     }
     const triedCandidateKeys = new Set<string>();
     for (let pass = 0; pass < 2; pass += 1) {
-      const passStore = options.getStore();
-      if (
-        passStore.getActiveSpaceId() !== options.spaceId ||
-        passStore.getVerifiedUserId() !== options.sessionUserId
-      ) {
-        return false;
+      if (!isContextStillValidSync()) {
+        return "cancelled";
       }
+      const passStore = options.getStore();
       const rawCandidates: LocalDocumentMediaRow[] = [];
       if (pass === 0) {
         const prior = clearedRowsByMediaId.get(mediaId);
@@ -704,6 +735,9 @@ export async function ensureDocumentMediaCached(
       }
       let sawVanishedCandidate = false;
       for (const candidate of candidates) {
+        if (!isContextStillValidSync()) {
+          return "cancelled";
+        }
         if (candidate.local_path === null) continue;
         const candidateKey = `${candidate.storage_root}\0${candidate.local_path}\0${candidate.byte_size}\0${candidate.mime_type}`;
         const { stem, extension } = parseCachedMediaFileName(
@@ -717,23 +751,14 @@ export async function ensureDocumentMediaCached(
           mimeType: candidate.mime_type,
           byteSize: candidate.byte_size,
         });
-        if (!verifiedOnDisk) continue;
-        if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
-          return false;
+        if (!isContextStillValidSync()) {
+          return "cancelled";
         }
-        if (options.getCurrentSessionUserId !== undefined) {
-          const currentUser = await options.getCurrentSessionUserId();
-          if (currentUser !== options.sessionUserId) {
-            return false;
-          }
+        if (!verifiedOnDisk) continue;
+        if (!(await isContextStillValidAsync())) {
+          return "cancelled";
         }
         const postStore = options.getStore();
-        if (
-          postStore.getActiveSpaceId() !== options.spaceId ||
-          postStore.getVerifiedUserId() !== options.sessionUserId
-        ) {
-          return false;
-        }
         if (
           isDocumentPinRequestedOrPinned(postStore, options.documentId) &&
           candidate.storage_root !== "document"
@@ -754,6 +779,9 @@ export async function ensureDocumentMediaCached(
               options.spaceId,
               "document",
             );
+            if (!isContextStillValidSync()) {
+              return "cancelled";
+            }
             const cleanupUnreferencedDurableCopy = async (): Promise<void> => {
               if (hasOtherActiveMediaWritePath(documentPath)) {
                 return;
@@ -775,6 +803,10 @@ export async function ensureDocumentMediaCached(
               documentPath,
               { verifyBytes: verifyCopiedBytes },
             );
+            if (!isContextStillValidSync()) {
+              await cleanupUnreferencedDurableCopy();
+              return "cancelled";
+            }
             const copiedHashValid =
               options.fileBackend.atomicCopyStaging === true ||
               options.fileBackend.readFileBytes === undefined
@@ -783,6 +815,10 @@ export async function ensureDocumentMediaCached(
                     (await options.fileBackend.readFileBytes(documentPath)) ??
                       new Uint8Array(),
                   );
+            if (!(await isContextStillValidAsync())) {
+              await cleanupUnreferencedDurableCopy();
+              return "cancelled";
+            }
             if (
               copied.byteSize <= 0 ||
               (candidate.byte_size > 0 &&
@@ -796,15 +832,6 @@ export async function ensureDocumentMediaCached(
               continue;
             }
             const commitStore = options.getStore();
-            if (
-              options.signal?.aborted ||
-              isMobileSyncInvalidated(startEpoch) ||
-              commitStore.getActiveSpaceId() !== options.spaceId ||
-              commitStore.getVerifiedUserId() !== options.sessionUserId
-            ) {
-              await cleanupUnreferencedDurableCopy();
-              return false;
-            }
             commitStore.upsertDocumentMediaCache(
               {
                 documentId: options.documentId,
@@ -857,12 +884,18 @@ export async function ensureDocumentMediaCached(
                   );
                   notifyMobileSpaceViewChange();
                 }
+                if (!isContextStillValidSync()) {
+                  return "cancelled";
+                }
                 sawVanishedCandidate = true;
                 continue;
               }
+              if (!isContextStillValidSync()) {
+                return "cancelled";
+              }
               clearedRowsByMediaId.delete(mediaId);
               notifyMobileSpaceViewChange();
-              return true;
+              return "restored";
             }
           } catch {
             sawVanishedCandidate = true;
@@ -878,6 +911,9 @@ export async function ensureDocumentMediaCached(
                 await deleteMediaPathQuietly(options.fileBackend, documentPath);
               }
             } catch {}
+            if (!isContextStillValidSync()) {
+              return "cancelled";
+            }
           } finally {
             releaseDocumentPath();
           }
@@ -893,19 +929,14 @@ export async function ensureDocumentMediaCached(
             mimeType: candidate.mime_type,
             byteSize: candidate.byte_size,
           });
+          if (!isContextStillValidSync()) {
+            return "cancelled";
+          }
           if (!stillVerifiedBeforeCommit) {
             sawVanishedCandidate = true;
             continue;
           }
           const commitStore = options.getStore();
-          if (
-            options.signal?.aborted ||
-            isMobileSyncInvalidated(startEpoch) ||
-            commitStore.getActiveSpaceId() !== options.spaceId ||
-            commitStore.getVerifiedUserId() !== options.sessionUserId
-          ) {
-            return false;
-          }
           if (
             isDocumentPinRequestedOrPinned(commitStore, options.documentId) &&
             candidate.storage_root !== "document"
@@ -963,12 +994,18 @@ export async function ensureDocumentMediaCached(
                 );
                 notifyMobileSpaceViewChange();
               }
+              if (!isContextStillValidSync()) {
+                return "cancelled";
+              }
               sawVanishedCandidate = true;
               continue;
             }
+            if (!isContextStillValidSync()) {
+              return "cancelled";
+            }
             clearedRowsByMediaId.delete(mediaId);
             notifyMobileSpaceViewChange();
-            return true;
+            return "restored";
           }
         } finally {
           releaseAdoptPath();
@@ -978,13 +1015,17 @@ export async function ensureDocumentMediaCached(
         break;
       }
     }
-    return false;
+    return isContextStillValidSync() ? "not_found" : "cancelled";
   };
 
   if (missingIds.length > 0) {
     const unresolvedMissing: string[] = [];
     for (const id of missingIds) {
-      if (await tryRestoreVerifiedMedia(id)) {
+      const outcome = await tryRestoreVerifiedMedia(id);
+      if (outcome === "cancelled") {
+        return { kind: "cancelled" };
+      }
+      if (outcome === "restored") {
         cachedCount += 1;
       } else {
         unresolvedMissing.push(id);
@@ -994,9 +1035,13 @@ export async function ensureDocumentMediaCached(
     missingIds.push(...unresolvedMissing);
   }
 
+  if (!isContextStillValidSync()) {
+    return { kind: "cancelled" };
+  }
+
   if (missingIds.length === 0) {
     const deletedPaths = await drainPendingMediaDeletes(
-      store,
+      options.getStore(),
       options.fileBackend,
     );
     return {
@@ -1009,27 +1054,6 @@ export async function ensureDocumentMediaCached(
   }
 
   if (options.authToken.trim().length === 0) {
-    let remainingMissing = 0;
-    for (const id of missingIds) {
-      if (await tryRestoreVerifiedMedia(id)) {
-        cachedCount += 1;
-      } else {
-        remainingMissing += 1;
-      }
-    }
-    if (remainingMissing === 0) {
-      const deletedPaths = await drainPendingMediaDeletes(
-        options.getStore(),
-        options.fileBackend,
-      );
-      return {
-        kind: "ok",
-        cachedCount,
-        downloadedCount: 0,
-        failedCount: 0,
-        deletedPaths,
-      };
-    }
     return { kind: "auth_required" };
   }
 
@@ -1055,12 +1079,35 @@ export async function ensureDocumentMediaCached(
             if (currentUser !== options.sessionUserId) {
               return false;
             }
+            if (
+              merged.signal.aborted ||
+              isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+            ) {
+              return false;
+            }
           }
           const liveStore = options.getStore();
           return (
             liveStore.getActiveSpaceId() === options.spaceId &&
             liveStore.getVerifiedUserId() === options.sessionUserId
           );
+        };
+
+        const tryRestoreWithinRun = async (
+          id: string,
+        ): Promise<RestoreVerifiedMediaOutcome> => {
+          if (!(await checkValid())) {
+            return "cancelled";
+          }
+          const outcome = await tryRestoreVerifiedMedia(id);
+          if (
+            outcome === "cancelled" ||
+            merged.signal.aborted ||
+            isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+          ) {
+            return "cancelled";
+          }
+          return outcome;
         };
 
         const ensuredRoots = new Set<MediaStorageRoot>();
@@ -1109,7 +1156,11 @@ export async function ensureDocumentMediaCached(
               throw batchError;
             }
             for (const id of batch) {
-              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+              const outcome = await tryRestoreWithinRun(id);
+              if (outcome === "cancelled") {
+                return { kind: "cancelled" };
+              }
+              if (outcome === "restored") {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -1122,7 +1173,11 @@ export async function ensureDocumentMediaCached(
           }
           if (!resp.ok) {
             for (const id of batch) {
-              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+              const outcome = await tryRestoreWithinRun(id);
+              if (outcome === "cancelled") {
+                return { kind: "cancelled" };
+              }
+              if (outcome === "restored") {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -1142,7 +1197,11 @@ export async function ensureDocumentMediaCached(
               throw parseError;
             }
             for (const id of batch) {
-              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+              const outcome = await tryRestoreWithinRun(id);
+              if (outcome === "cancelled") {
+                return { kind: "cancelled" };
+              }
+              if (outcome === "restored") {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -1153,7 +1212,11 @@ export async function ensureDocumentMediaCached(
           const parsed = MediaResolveResultSchema.safeParse(raw);
           if (!parsed.success) {
             for (const id of batch) {
-              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+              const outcome = await tryRestoreWithinRun(id);
+              if (outcome === "cancelled") {
+                return { kind: "cancelled" };
+              }
+              if (outcome === "restored") {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -1374,19 +1437,27 @@ export async function ensureDocumentMediaCached(
               if (mediaCached) {
                 downloadedCount += 1;
                 cachedCount += 1;
-              } else if (
-                (await checkValid()) &&
-                (await tryRestoreVerifiedMedia(item.mediaId.toLowerCase()))
-              ) {
-                cachedCount += 1;
               } else {
-                failedCount += 1;
+                const outcome = await tryRestoreWithinRun(
+                  item.mediaId.toLowerCase(),
+                );
+                if (outcome === "cancelled") {
+                  return { kind: "cancelled" };
+                }
+                if (outcome === "restored") {
+                  cachedCount += 1;
+                } else {
+                  failedCount += 1;
+                }
               }
             } catch {
-              if (
-                (await checkValid()) &&
-                (await tryRestoreVerifiedMedia(item.mediaId.toLowerCase()))
-              ) {
+              const outcome = await tryRestoreWithinRun(
+                item.mediaId.toLowerCase(),
+              );
+              if (outcome === "cancelled") {
+                return { kind: "cancelled" };
+              }
+              if (outcome === "restored") {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
@@ -1396,7 +1467,11 @@ export async function ensureDocumentMediaCached(
 
           for (const id of batch) {
             if (!resolvedIds.has(id)) {
-              if ((await checkValid()) && (await tryRestoreVerifiedMedia(id))) {
+              const outcome = await tryRestoreWithinRun(id);
+              if (outcome === "cancelled") {
+                return { kind: "cancelled" };
+              }
+              if (outcome === "restored") {
                 cachedCount += 1;
               } else {
                 failedCount += 1;
