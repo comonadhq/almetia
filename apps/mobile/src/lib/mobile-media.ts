@@ -613,6 +613,21 @@ export async function ensureDocumentMediaCached(
     readonly row: LocalDocumentMediaRow;
   }[] = [];
   let cachedCount = 0;
+  const isLiveMediaPathInStore = (
+    mediaId: string,
+    expectedPath: string,
+  ): boolean => {
+    const liveRow = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find((entry) => entry.media_id.toLowerCase() === mediaId);
+    return (
+      liveRow !== undefined &&
+      liveRow.evicted_at === null &&
+      liveRow.local_path === expectedPath
+    );
+  };
+
   for (const mediaId of uniqueMediaIds) {
     const row = existingByMediaId.get(mediaId);
     if (
@@ -666,7 +681,39 @@ export async function ensureDocumentMediaCached(
         }
       }
       if (existingOk) {
-        cachedCount += 1;
+        const liveAfterVerify = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find((entry) => entry.media_id.toLowerCase() === mediaId);
+        if (
+          liveAfterVerify !== undefined &&
+          liveAfterVerify.evicted_at === null &&
+          liveAfterVerify.local_path !== null
+        ) {
+          if (liveAfterVerify.local_path === row.local_path) {
+            cachedCount += 1;
+          } else {
+            const switchedOk = await isVerifiedLocalMediaFile({
+              fileBackend: options.fileBackend,
+              localPath: liveAfterVerify.local_path,
+              mimeType: liveAfterVerify.mime_type,
+              byteSize: liveAfterVerify.byte_size,
+            });
+            if (!isContextStillValidSync()) {
+              return { kind: "cancelled" };
+            }
+            if (
+              switchedOk &&
+              isLiveMediaPathInStore(mediaId, liveAfterVerify.local_path)
+            ) {
+              cachedCount += 1;
+            } else {
+              missingIds.push(mediaId);
+            }
+          }
+        } else {
+          missingIds.push(mediaId);
+        }
       } else {
         staleOnDiskEntries.push({
           mediaId,
@@ -713,8 +760,15 @@ export async function ensureDocumentMediaCached(
         if (!isContextStillValidSync()) {
           return { kind: "cancelled" };
         }
-        if (repairedOk) {
+        if (
+          repairedOk &&
+          isLiveMediaPathInStore(entry.mediaId, current.local_path)
+        ) {
           cachedCount += 1;
+        } else if (repairedOk) {
+          clearedAny = true;
+          clearedRowsByMediaId.set(entry.mediaId, current);
+          missingIds.push(entry.mediaId);
         } else {
           liveStore.markDocumentMediaMissingOnDisk(
             options.documentId,
@@ -737,7 +791,25 @@ export async function ensureDocumentMediaCached(
             (afterRecheck.local_path !== current.local_path ||
               afterRecheck.revision !== current.revision)
           ) {
-            cachedCount += 1;
+            const recheckedOk = await isVerifiedLocalMediaFile({
+              fileBackend: options.fileBackend,
+              localPath: afterRecheck.local_path,
+              mimeType: afterRecheck.mime_type,
+              byteSize: afterRecheck.byte_size,
+            });
+            if (!isContextStillValidSync()) {
+              return { kind: "cancelled" };
+            }
+            if (
+              recheckedOk &&
+              isLiveMediaPathInStore(entry.mediaId, afterRecheck.local_path)
+            ) {
+              cachedCount += 1;
+            } else {
+              clearedAny = true;
+              clearedRowsByMediaId.set(entry.mediaId, afterRecheck);
+              missingIds.push(entry.mediaId);
+            }
           } else {
             clearedAny = true;
             clearedRowsByMediaId.set(entry.mediaId, current);
@@ -984,6 +1056,11 @@ export async function ensureDocumentMediaCached(
                 sawVanishedCandidate = true;
                 continue;
               }
+              if (!isLiveMediaPathInStore(mediaId, restoredPath)) {
+                resetCandidateRetry();
+                sawVanishedCandidate = true;
+                continue;
+              }
               durablePathStored = restored.local_path === documentPath;
               clearedRowsByMediaId.delete(mediaId);
               notifyMobileSpaceViewChange();
@@ -1098,6 +1175,11 @@ export async function ensureDocumentMediaCached(
               sawVanishedCandidate = true;
               continue;
             }
+            if (!isLiveMediaPathInStore(mediaId, restoredPath)) {
+              resetCandidateRetry();
+              sawVanishedCandidate = true;
+              continue;
+            }
             clearedRowsByMediaId.delete(mediaId);
             notifyMobileSpaceViewChange();
             return "restored";
@@ -1177,6 +1259,12 @@ export async function ensureDocumentMediaCached(
   }
 
   if (options.authToken.trim().length === 0) {
+    await drainPendingMediaDeletes(options.getStore(), options.fileBackend, {
+      isStillValid: isContextStillValidSync,
+    });
+    if (!isContextStillValidSync()) {
+      return { kind: "cancelled" };
+    }
     return { kind: "auth_required" };
   }
 
@@ -1569,7 +1657,11 @@ export async function ensureDocumentMediaCached(
                     return { kind: "cancelled" };
                   }
                   if (storedVerified) {
-                    break;
+                    if (isLiveMediaPathInStore(normalizedMediaId, storedPath)) {
+                      break;
+                    }
+                    mediaCached = false;
+                    continue;
                   }
                   recheckStore.markDocumentMediaMissingOnDisk(
                     options.documentId,
@@ -1857,12 +1949,25 @@ export async function migratePinnedDocumentMedia(
     ) {
       return false;
     }
-    return isVerifiedLocalMediaFile({
+    const verified = await isVerifiedLocalMediaFile({
       fileBackend: options.fileBackend,
       localPath: liveRow.local_path,
       mimeType: liveRow.mime_type,
       byteSize: liveRow.byte_size,
     });
+    if (!verified || !isStillValid()) {
+      return false;
+    }
+    const afterRow = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find((entry) => entry.media_id.toLowerCase() === mediaId.toLowerCase());
+    return (
+      afterRow !== undefined &&
+      afterRow.evicted_at === null &&
+      afterRow.local_path === liveRow.local_path &&
+      afterRow.storage_root === "document"
+    );
   };
 
   for (const row of candidates) {
@@ -2103,7 +2208,23 @@ export async function migratePinnedDocumentMedia(
           "Migrated media file failed verification before commit.";
         continue;
       }
-      targetPathCommitted = true;
+      const afterSwitchRow = options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (item) => item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+        );
+      if (
+        afterSwitchRow === undefined ||
+        afterSwitchRow.evicted_at !== null ||
+        afterSwitchRow.local_path === null ||
+        afterSwitchRow.storage_root !== "document"
+      ) {
+        failedMediaIds.push(row.media_id);
+        failureReason = "Media cache reference no longer exists.";
+        continue;
+      }
+      targetPathCommitted = afterSwitchRow.local_path === targetPath;
       migratedCount += 1;
     } catch (error) {
       if (await isAlreadyDurableOnDisk(row.media_id)) {

@@ -8685,4 +8685,162 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-1] [criterion:CACHE-2] concurrent Snapshot eviction during cached image byte read never reports cachedCount 1 with a null media path", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r13-f6-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath), {
+      snapshotCacheCapBytes: 300,
+    });
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath), {
+      snapshotCacheCapBytes: 300,
+    });
+    try {
+      const DOC_ARCHIVED = "70000000-0000-4000-8000-000000000601";
+      const DOC_BIG = "70000000-0000-4000-8000-000000000602";
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      storeA.applyDelta({
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_ARCHIVED,
+            spaceId: SPACE_A,
+            title: "Archived Doc",
+            author: null,
+            canonicalUrl: "https://example.com/r13-f6-archived",
+            kind: "article",
+            readingStatus: "archived",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 1,
+            syncSeq: 1,
+            updatedAt: "2026-12-10T00:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "80000000-0000-4000-8000-000000000601",
+            spaceId: SPACE_A,
+            documentId: DOC_ARCHIVED,
+            markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+            contentHash: "snap-r13-f6-archived",
+            extractedWith: "readability",
+            syncSeq: 1,
+            capturedAt: "2026-12-10T00:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      });
+
+      const validBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 6, 6, 6, 6]);
+      const hash = createHash("sha256").update(validBytes).digest("hex");
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${hash}.png`;
+      const files = new Map<string, Uint8Array>([[cachePath, validBytes]]);
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_ARCHIVED,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: "2026-12-10T00:00:00.000Z" },
+      );
+
+      let evictedDuringRead = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (!evictedDuringRead && path === cachePath) {
+            evictedDuringRead = true;
+            storeB.applyDelta({
+              cursorSeq: 2,
+              hasMore: false,
+              documents: [
+                {
+                  id: DOC_BIG,
+                  spaceId: SPACE_A,
+                  title: "Big Unread Doc",
+                  author: null,
+                  canonicalUrl: "https://example.com/r13-f6-big",
+                  kind: "article",
+                  readingStatus: "later",
+                  brainStatus: "none",
+                  fetchStatus: "ready",
+                  readingProgress: 0,
+                  syncSeq: 2,
+                  updatedAt: NOW_ISO,
+                  deletedAt: null,
+                },
+              ],
+              snapshots: [
+                {
+                  id: "80000000-0000-4000-8000-000000000602",
+                  spaceId: SPACE_A,
+                  documentId: DOC_BIG,
+                  markdownContent: "x".repeat(260),
+                  contentHash: "snap-r13-f6-big",
+                  extractedWith: "readability",
+                  syncSeq: 2,
+                  capturedAt: NOW_ISO,
+                  deletedAt: null,
+                },
+              ],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+            });
+          }
+          return snapshot;
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download offline");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.test",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_ARCHIVED,
+        mediaSlots: [{ mediaId: MEDIA_1, alt: "Img", anchorOffset: 0 }],
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+
+      expect(evictedDuringRead).toBe(true);
+      const rowAfter = storeA.listDocumentMedia(DOC_ARCHIVED)[0] ?? null;
+      expect(rowAfter?.local_path ?? null).toBeNull();
+      expect(files.has(cachePath)).toBe(false);
+      expect(result.kind).toBe("auth_required");
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
