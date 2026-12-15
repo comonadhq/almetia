@@ -225,18 +225,26 @@ export function detectSafeWebViewImageMime(
   return null;
 }
 
+const BASE64_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 function bytesToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
-    let chunk = "";
-    for (const byte of slice) {
-      chunk += String.fromCharCode(byte);
-    }
-    binary += chunk;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += 3) {
+    const b0 = bytes[i] ?? 0;
+    const hasB1 = i + 1 < bytes.byteLength;
+    const hasB2 = i + 2 < bytes.byteLength;
+    const b1 = hasB1 ? (bytes[i + 1] ?? 0) : 0;
+    const b2 = hasB2 ? (bytes[i + 2] ?? 0) : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    parts.push(
+      BASE64_ALPHABET[(triple >> 18) & 0x3f] ?? "A",
+      BASE64_ALPHABET[(triple >> 12) & 0x3f] ?? "A",
+      hasB1 ? (BASE64_ALPHABET[(triple >> 6) & 0x3f] ?? "A") : "=",
+      hasB2 ? (BASE64_ALPHABET[triple & 0x3f] ?? "A") : "=",
+    );
   }
-  return btoa(binary);
+  return parts.join("");
 }
 
 export function encodeBoundedMediaDataUri(

@@ -2697,7 +2697,7 @@ export function segmentReaderBlock(
 ): readonly ReaderBlockMediaSegment[] {
   const attached = mediaSlots
     .filter((slot) => slot.blockId === block.id)
-    .toSorted((a, b) => a.anchorOffset - b.anchorOffset);
+    .sort((a, b) => a.anchorOffset - b.anchorOffset);
 
   if (attached.length === 0) {
     return [
@@ -2762,7 +2762,7 @@ export function buildAttachmentOffsetMap(
   const safeLen = Math.max(0, plainTextLength);
   const sorted = attachmentPlainOffsets
     .map((offset) => Math.max(0, Math.min(safeLen, offset)))
-    .toSorted((a, b) => a - b);
+    .sort((a, b) => a - b);
   const nativeTextLength = safeLen + sorted.length;
 
   const plainOffsetToNative = (plainOffset: number): number => {

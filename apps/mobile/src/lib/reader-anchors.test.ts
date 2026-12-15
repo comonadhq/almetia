@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  createInitialDualProgressState,
   projectMarkdownToReaderText,
+  type Result,
   resolveHighlightAnchor,
 } from "@almetia/schemas";
 import {
@@ -19,6 +21,11 @@ import {
   mapNativeSelection,
   mapWebViewDomSelection,
   measureCrossDevicePassageDrift,
+  type ReaderApplyError,
+  type ReaderChange,
+  type ReaderIntent,
+  type ReaderResolveError,
+  type ReaderSession,
   reconcileReaderScrollState,
   resolveFocusedPinDocumentId,
   resolveMobileHighlightAnchor,
@@ -651,5 +658,141 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
     expect(report.allPassagesVisibleInViewport).toBe(true);
     expect(report.samples).toHaveLength(4);
+  });
+
+  test("[criterion:READ-2] [criterion:READ-7] [criterion:READ-8] [control:reading-s2-flow-laws] witnesses Kleisli identity, associativity, monad laws, first-error preservation, and ordered effects for resolveReader >=> applyReader", () => {
+    type FlowError = ReaderResolveError | ReaderApplyError;
+    type Arrow<A, B> = (input: A) => Result<B, FlowError>;
+
+    const idArrow = <A>(value: A): Result<A, FlowError> => ({
+      ok: true,
+      value,
+    });
+    const compose =
+      <A, B, C>(first: Arrow<A, B>, second: Arrow<B, C>): Arrow<A, C> =>
+      (input: A) => {
+        const out = first(input);
+        if (!out.ok) {
+          return out;
+        }
+        return second(out.value);
+      };
+
+    const baseSession: ReaderSession = {
+      documentId: "doc-laws",
+      preferences: {
+        fontFamily: "serif",
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMargin: "comfortable",
+        theme: "light",
+      },
+      progress: createInitialDualProgressState(0.4, true),
+      reflowAnchorOffset: 120,
+      lastOpenedSourceUrl: null,
+    };
+
+    const makeApply = (
+      trace: string[],
+      failAt?: "prefs" | "progress" | "open",
+    ): Arrow<ReaderChange, ReaderSession> => {
+      return (change) =>
+        applyReader(change, baseSession, {
+          writePreferences: (prefs) => {
+            trace.push(
+              `writePrefs:${prefs.horizontalMargin}:${prefs.fontSize}`,
+            );
+            return failAt === "prefs"
+              ? { ok: false, error: "StorageError" }
+              : { ok: true, value: undefined };
+          },
+          commitProgress: (p) => {
+            trace.push(`commitProgress:${p.documentId}:${p.progress}`);
+            return failAt === "progress"
+              ? { ok: false, error: "StorageError" }
+              : { ok: true, value: undefined };
+          },
+          openExternalUrl: (url) => {
+            trace.push(`openSource:${url}`);
+            return failAt === "open"
+              ? { ok: false, error: "TransportError" }
+              : { ok: true, value: undefined };
+          },
+        });
+    };
+
+    const observe =
+      (trace: string[]): Arrow<ReaderSession, string> =>
+      (session) => {
+        trace.push(
+          `observe:${session.documentId}:${session.preferences.horizontalMargin}:${session.progress.savedProgress}`,
+        );
+        return {
+          ok: true,
+          value: `${session.documentId}:${session.preferences.horizontalMargin}:${session.progress.savedProgress}`,
+        };
+      };
+
+    const intents: readonly ReaderIntent[] = [
+      {
+        kind: "update_preferences",
+        current: baseSession.preferences,
+        patch: { horizontalMargin: "wide", fontSize: 19 },
+      },
+      { kind: "set_saved_here", documentId: "doc-laws", progress: 0.2 },
+      { kind: "open_source", url: "https://example.com/article" },
+      { kind: "open_source", url: "javascript:alert(1)" },
+      { kind: "reflow_preserve", documentId: "doc-laws", anchorOffset: 300 },
+    ];
+
+    for (const intent of intents) {
+      const resolveStep: Arrow<ReaderIntent, ReaderChange> = (x) =>
+        resolveReader(x, { authorized: true });
+
+      const direct = resolveStep(intent);
+      const idIntent: Arrow<ReaderIntent, ReaderIntent> = idArrow;
+      const idChange: Arrow<ReaderChange, ReaderChange> = idArrow;
+      expect(compose(idIntent, resolveStep)(intent)).toEqual(direct);
+      expect(compose(resolveStep, idChange)(intent)).toEqual(direct);
+
+      const leftTrace: string[] = [];
+      const rightTrace: string[] = [];
+      const leftRes = compose(
+        compose(resolveStep, makeApply(leftTrace)),
+        observe(leftTrace),
+      )(intent);
+      const rightRes = compose(
+        resolveStep,
+        compose(makeApply(rightTrace), observe(rightTrace)),
+      )(intent);
+
+      expect(leftRes).toEqual(rightRes);
+      expect(leftTrace).toEqual(rightTrace);
+
+      const failTraceA: string[] = [];
+      const failTraceB: string[] = [];
+      const failLeft = compose(
+        compose(resolveStep, makeApply(failTraceA, "prefs")),
+        observe(failTraceA),
+      )(intent);
+      const failRight = compose(
+        resolveStep,
+        compose(makeApply(failTraceB, "prefs"), observe(failTraceB)),
+      )(intent);
+      expect(failLeft).toEqual(failRight);
+      expect(failTraceA).toEqual(failTraceB);
+    }
+
+    const unauthTrace: string[] = [];
+    const unauthRes = compose(
+      (x: ReaderIntent) => resolveReader(x, { authorized: false }),
+      makeApply(unauthTrace),
+    )({
+      kind: "update_preferences",
+      current: baseSession.preferences,
+      patch: { horizontalMargin: "wide" },
+    });
+    expect(unauthRes).toEqual({ ok: false, error: "Unauthorized" });
+    expect(unauthTrace).toEqual([]);
   });
 });

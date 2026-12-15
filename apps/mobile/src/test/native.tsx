@@ -706,6 +706,9 @@ mock.module("react-native", () => ({
   Share: {
     share: async () => ({ action: "sharedAction" }),
   },
+  StatusBar: {
+    currentHeight: 24,
+  },
 }));
 
 mock.module("react-native-webview", () => {

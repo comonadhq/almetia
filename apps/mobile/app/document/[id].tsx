@@ -13,7 +13,10 @@ import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
+  SafeAreaView,
+  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -1059,8 +1062,18 @@ export default function MobileDocumentReaderScreen() {
     );
   }
 
+  const quietTopInset =
+    !isChromeVisible && Platform.OS === "android"
+      ? (StatusBar.currentHeight ?? 24)
+      : 0;
+
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}>
+    <SafeAreaView
+      style={[
+        styles.container,
+        { backgroundColor: palette.background, paddingTop: quietTopInset },
+      ]}
+    >
       <Stack.Screen
         options={{
           title: view.document?.title ?? "Reader",
@@ -1482,7 +1495,7 @@ export default function MobileDocumentReaderScreen() {
           />
         </View>
       ) : null}
-    </View>
+    </SafeAreaView>
   );
 }
 

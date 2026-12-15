@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "specs": ["formal/mobile-reading-patterns-s2-contract.md"],
+  "tests": [
+    "packages/schemas/src/reader-dual-progress.test.ts",
+    "packages/sqlite-sync/src/store.test.ts",
+    "apps/mobile/src/lib/reader-anchors.test.ts",
+    "apps/mobile/src/lib/share-queue.test.ts",
+    "apps/mobile/src/test/reader-android-webview.test.tsx",
+    "apps/mobile/src/test/reader-s2-ui.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "READ-1",
+      "controls": ["reading-s2-shared-dual"]
+    },
+    {
+      "criterion": "READ-2",
+      "controls": [
+        "reading-s2-doc-bound",
+        "reading-s2-toc-drawer",
+        "reading-s2-dual-progress-ui",
+        "reading-s2-flow-laws"
+      ]
+    },
+    {
+      "criterion": "READ-3",
+      "controls": ["reading-s2-android-csp"]
+    },
+    {
+      "criterion": "READ-4",
+      "controls": ["reading-s2-android-media"]
+    },
+    {
+      "criterion": "READ-5",
+      "controls": ["reading-s2-utf16", "reading-s2-toc-drawer"]
+    },
+    {
+      "criterion": "READ-6",
+      "controls": [
+        "reading-s2-ios-swift",
+        "reading-s2-gestures",
+        "reading-s2-open-source-and-chrome"
+      ]
+    },
+    {
+      "criterion": "READ-7",
+      "controls": [
+        "reading-s2-prefs-sqlite",
+        "reading-s2-prefs-ui",
+        "reading-s2-ios-swift",
+        "reading-s2-android-reflow",
+        "reading-s2-cross-device-drift",
+        "reading-s2-doc-bound",
+        "reading-s2-flow-laws"
+      ]
+    },
+    {
+      "criterion": "READ-8",
+      "controls": [
+        "reading-s2-schema-reanchor",
+        "reading-s2-reanchor",
+        "reading-s2-open-source-and-chrome",
+        "reading-s2-flow-laws"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite delta idempotency regression test in store.test.ts."
+    },
+    {
+      "control": "wipe-empty",
+      "kind": "regression",
+      "reason": "Preserves existing full wipe zero-row regression test in store.test.ts."
+    },
+    {
+      "control": "local-graded",
+      "kind": "regression",
+      "reason": "Preserves existing offline recall grading regression test in store.test.ts."
+    },
+    {
+      "control": "b08-sqlite-media-lru",
+      "kind": "regression",
+      "reason": "Preserves existing Document Media LRU regression test in store.test.ts."
+    },
+    {
+      "control": "b13-sqlite-search",
+      "kind": "regression",
+      "reason": "Preserves existing B13 Space document metadata search regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s1-pins",
+      "kind": "regression",
+      "reason": "Preserves S1 Keep-offline pins regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s1-media",
+      "kind": "regression",
+      "reason": "Preserves S1 dual-root media migration regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s1-wipe",
+      "kind": "regression",
+      "reason": "Preserves S1 atomic wipe rollback regression test in store.test.ts."
+    },
+    {
+      "control": "b12-projects-snapshot",
+      "kind": "regression",
+      "reason": "Preserves existing App Group projects snapshot regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b12-queue-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing App Group queue drain idempotency regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-recent-projects-bounds",
+      "kind": "regression",
+      "reason": "Preserves existing recent Projects MRU cap regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-passage-project-drain",
+      "kind": "regression",
+      "reason": "Preserves existing passage Project drain regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-app-group-atomic-io",
+      "kind": "regression",
+      "reason": "Preserves existing iOS Share Extension atomic IO regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b14-share-queue",
+      "kind": "regression",
+      "reason": "Preserves existing staged share image queue regression test in share-queue.test.ts."
+    },
+    {
+      "control": "finalized-ack-restart",
+      "kind": "regression",
+      "reason": "Preserves S1 finalized ack restart regression test in share-queue.test.ts."
+    },
+    {
+      "control": "android-byte-limit",
+      "kind": "regression",
+      "reason": "Preserves S1 Android byte limit regression test in share-queue.test.ts."
+    },
+    {
+      "control": "android-write-order",
+      "kind": "regression",
+      "reason": "Preserves S1 Android write order regression test in share-queue.test.ts."
+    }
+  ]
+}
