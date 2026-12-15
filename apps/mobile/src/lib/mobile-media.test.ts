@@ -17534,4 +17534,301 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-5] sign-out and Space switch wait for startup media sweep and purge recovery without SQLITE_BUSY", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r32-signout-sweep-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const mediaRoot = join(tmpDir, "media");
+    const markerPath = join(tmpDir, "pending-purge.marker");
+    mkdirSync(mediaRoot, { recursive: true });
+
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const observer = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      const nowIso = "2026-12-15T12:00:00.000Z";
+      const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+      const imageHash = sha256BytesHex(imageBytes);
+
+      const seedSpace = (spaceId: string, docId: string): string => {
+        store.setActiveSpaceOwner(spaceId, USER_ID);
+        store.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: docId,
+              spaceId,
+              title: "Cached Document",
+              author: null,
+              canonicalUrl: `https://example.com/${docId}`,
+              kind: "article",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              syncXid: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "55555555-5555-4555-8555-555555555599",
+              spaceId,
+              documentId: docId,
+              markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+              contentHash: `snap-${docId}`,
+              extractedWith: "defuddle",
+              capturedAt: nowIso,
+              syncSeq: 1,
+              syncXid: 1,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+        const spaceDir = join(mediaRoot, spaceId);
+        mkdirSync(spaceDir, { recursive: true });
+        const filePath = join(spaceDir, `${imageHash}.png`);
+        writeFileSync(filePath, imageBytes);
+        store.upsertDocumentMediaCache({
+          documentId: docId,
+          mediaId: MEDIA_1,
+          spaceId,
+          localPath: filePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: imageBytes.byteLength,
+        });
+        return filePath;
+      };
+
+      const makeDiskBackend = (overrides: {
+        readonly onSweep?: (
+          livePaths: ReadonlySet<string>,
+        ) => Promise<readonly string[]>;
+        readonly onPurgeUnreferenced?: (
+          livePaths: ReadonlySet<string>,
+        ) => Promise<readonly string[]>;
+        readonly failPurgeAll?: boolean;
+      }): MobileMediaFileBackend => ({
+        ensureSpaceMediaDir: async (spaceId) => {
+          const dir = join(mediaRoot, spaceId);
+          mkdirSync(dir, { recursive: true });
+        },
+        mediaFilePath: (spaceId, contentHash, extension) =>
+          join(mediaRoot, spaceId, `${contentHash}.${extension}`),
+        fileExists: async (path) => existsSync(path),
+        readFileBytes: async (path) =>
+          existsSync(path) ? new Uint8Array(readFileSync(path)) : null,
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          if (existsSync(path)) {
+            unlinkSync(path);
+          }
+        },
+        sweepLeftoverMedia: async (livePaths) =>
+          overrides.onSweep !== undefined
+            ? await overrides.onSweep(livePaths)
+            : [],
+        purgeUnreferencedMedia: async (livePaths) =>
+          overrides.onPurgeUnreferenced !== undefined
+            ? await overrides.onPurgeUnreferenced(livePaths)
+            : [],
+        markPendingMediaPurge: async () => {
+          writeFileSync(markerPath, nowIso);
+        },
+        hasPendingMediaPurge: async () => existsSync(markerPath),
+        clearPendingMediaPurge: async () => {
+          if (existsSync(markerPath)) {
+            unlinkSync(markerPath);
+          }
+        },
+        purgeAllMedia: async () => {
+          if (overrides.failPurgeAll === true) {
+            throw new Error("Simulated purgeAllMedia failure");
+          }
+          rmSync(mediaRoot, { recursive: true, force: true });
+          mkdirSync(mediaRoot, { recursive: true });
+        },
+      });
+
+      const emptyStorage = {
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+        clearAll: async () => {},
+      };
+
+      const mediaPathA = seedSpace(SPACE_A, DOC_OLD);
+      const sweepState: {
+        livePaths: ReadonlySet<string> | null;
+        markEntered?: () => void;
+        release?: () => void;
+      } = { livePaths: null };
+      const sweepEntered = new Promise<void>((resolve) => {
+        sweepState.markEntered = resolve;
+      });
+      const sweepGate = new Promise<void>((resolve) => {
+        sweepState.release = resolve;
+      });
+      const signOutBackend = makeDiskBackend({
+        onSweep: async (livePaths) => {
+          sweepState.livePaths = livePaths;
+          sweepState.markEntered?.();
+          await sweepGate;
+          return [];
+        },
+      });
+
+      const recovery1 = recoverMediaStorageOnStartup({
+        getStore: () => store,
+        fileBackend: signOutBackend,
+      });
+      await sweepEntered;
+      expect(sweepState.livePaths?.has(mediaPathA)).toBe(true);
+
+      const signOutPromise = performMobileSignOut({
+        store,
+        storage: emptyStorage,
+        purgeLocalMedia: () => signOutBackend.purgeAllMedia(),
+        markPendingMediaPurge: () => signOutBackend.markPendingMediaPurge?.(),
+        clearPendingMediaPurge: () => signOutBackend.clearPendingMediaPurge?.(),
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+
+      let signOutSettledEarly = false;
+      void signOutPromise.then(
+        () => {
+          signOutSettledEarly = true;
+        },
+        () => {
+          signOutSettledEarly = true;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(signOutSettledEarly).toBe(false);
+
+      sweepState.release?.();
+      const [signOutOutcome] = await Promise.all([signOutPromise, recovery1]);
+      expect(signOutOutcome.status).toBe("signed_out");
+      expect(observer.listDocuments()).toEqual([]);
+      expect(observer.getActiveSpaceId()).toBeNull();
+      expect(observer.getVerifiedUserId()).toBeNull();
+      expect(existsSync(mediaPathA)).toBe(false);
+      expect(existsSync(markerPath)).toBe(false);
+
+      const mediaPathSwitch = seedSpace(SPACE_A, DOC_OLD);
+      const switchState: { markEntered?: () => void; release?: () => void } =
+        {};
+      const switchSweepEntered = new Promise<void>((resolve) => {
+        switchState.markEntered = resolve;
+      });
+      const switchSweepGate = new Promise<void>((resolve) => {
+        switchState.release = resolve;
+      });
+      const switchBackend = makeDiskBackend({
+        onSweep: async () => {
+          switchState.markEntered?.();
+          await switchSweepGate;
+          return [];
+        },
+      });
+
+      const recovery2 = recoverMediaStorageOnStartup({
+        getStore: () => store,
+        fileBackend: switchBackend,
+      });
+      await switchSweepEntered;
+
+      const switchPromise = performMobileSpaceSwitch({
+        store,
+        nextSpaceId: SPACE_B,
+        clearSessionKeys: false,
+        purgeLocalMedia: () => switchBackend.purgeAllMedia(),
+        markPendingMediaPurge: () => switchBackend.markPendingMediaPurge?.(),
+        clearPendingMediaPurge: () => switchBackend.clearPendingMediaPurge?.(),
+        clearProjectsSnapshot: async () => true,
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      switchState.release?.();
+      const [switchOutcome] = await Promise.all([switchPromise, recovery2]);
+      expect(switchOutcome.status).toBe("switched");
+      expect(observer.listDocuments()).toEqual([]);
+      expect(observer.getActiveSpaceId()).toBe(SPACE_B);
+      expect(observer.getVerifiedUserId()).toBeNull();
+      expect(existsSync(mediaPathSwitch)).toBe(false);
+      expect(existsSync(markerPath)).toBe(false);
+
+      const mediaPathPurge = seedSpace(SPACE_A, DOC_OLD);
+      writeFileSync(markerPath, nowIso);
+      const purgeState: { markEntered?: () => void; release?: () => void } = {};
+      const purgeEntered = new Promise<void>((resolve) => {
+        purgeState.markEntered = resolve;
+      });
+      const purgeGate = new Promise<void>((resolve) => {
+        purgeState.release = resolve;
+      });
+      let sweepCalledAfterInvalidatedPurge = false;
+      const pendingPurgeBackend = makeDiskBackend({
+        onPurgeUnreferenced: async () => {
+          purgeState.markEntered?.();
+          await purgeGate;
+          return [];
+        },
+        onSweep: async () => {
+          sweepCalledAfterInvalidatedPurge = true;
+          return [];
+        },
+        failPurgeAll: true,
+      });
+
+      const recovery3 = recoverMediaStorageOnStartup({
+        getStore: () => store,
+        fileBackend: pendingPurgeBackend,
+      });
+      await purgeEntered;
+
+      const signOutDuringPurgePromise = performMobileSignOut({
+        store,
+        storage: emptyStorage,
+        purgeLocalMedia: () => pendingPurgeBackend.purgeAllMedia(),
+        markPendingMediaPurge: () =>
+          pendingPurgeBackend.markPendingMediaPurge?.(),
+        clearPendingMediaPurge: () =>
+          pendingPurgeBackend.clearPendingMediaPurge?.(),
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      purgeState.release?.();
+      const [signOutDuringPurgeOutcome, recovery3Outcome] = await Promise.all([
+        signOutDuringPurgePromise,
+        recovery3,
+      ]);
+      expect(signOutDuringPurgeOutcome.status).toBe("signed_out");
+      expect(recovery3Outcome.recoveredPendingPurge).toBe(false);
+      expect(sweepCalledAfterInvalidatedPurge).toBe(false);
+      expect(observer.listDocuments()).toEqual([]);
+      expect(observer.getActiveSpaceId()).toBeNull();
+      expect(existsSync(mediaPathPurge)).toBe(true);
+      expect(existsSync(markerPath)).toBe(true);
+    } finally {
+      observer.close();
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

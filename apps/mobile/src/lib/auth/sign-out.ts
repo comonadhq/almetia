@@ -1,4 +1,7 @@
-import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
+import type {
+  LocalMediaWriteLockTx,
+  LocalSpaceStore,
+} from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
 import {
   type AppGroupFileBackend,
@@ -88,17 +91,25 @@ export async function performMobileLocalWipe(
     try {
       let markerWritten = false;
       let markerError: unknown = null;
-      if (params.markPendingMediaPurge !== undefined) {
+      const writeMarker = async (): Promise<void> => {
+        if (params.markPendingMediaPurge === undefined) {
+          return;
+        }
         try {
           await params.markPendingMediaPurge();
           markerWritten = true;
         } catch (error) {
           markerError = error;
         }
-      }
+      };
       const store = resolveWipeStore(params);
       if (store !== null) {
-        wipe(store);
+        await store.withMediaWriteLock(async (tx) => {
+          await writeMarker();
+          tx.wipe();
+        });
+      } else {
+        await writeMarker();
       }
       await params.deleteLocalDatabaseFile?.();
       let mediaPurgeError: unknown = null;
@@ -344,7 +355,47 @@ export type MobileSpaceSwitchResult =
 export async function performMobileSpaceSwitch(
   params: MobileSpaceSwitchParams,
 ): Promise<MobileSpaceSwitchResult> {
-  const cachedSpace = params.store.resolveCachedSpace();
+  const runLockedWrite = async <T>(
+    operation: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+  ): Promise<T> => {
+    if (params.signal?.aborted) {
+      throw new MobileSyncAbortedError();
+    }
+    const locked = params.store.withMediaWriteLock(async (tx) => {
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
+      return await operation(tx);
+    });
+    if (params.signal !== undefined) {
+      return await raceMobileSyncWithAbort(locked, params.signal);
+    }
+    return await locked;
+  };
+
+  const cachedSpace = await runLockedWrite((tx) => {
+    const resolved = tx.resolveCachedSpace();
+    switch (resolved.kind) {
+      case "assigned":
+        if (resolved.spaceId === params.nextSpaceId) {
+          tx.setActiveSpaceId(params.nextSpaceId);
+        } else {
+          tx.clearVerifiedUserId();
+        }
+        break;
+      case "ambiguous":
+      case "unowned_data":
+        tx.clearVerifiedUserId();
+        break;
+      case "empty":
+        break;
+      default: {
+        const unhandled: never = resolved;
+        return unhandled;
+      }
+    }
+    return resolved;
+  });
   switch (cachedSpace.kind) {
     case "empty": {
       const emptyAppGroupPromise =
@@ -359,7 +410,9 @@ export async function performMobileSpaceSwitch(
         throw new MobileSyncAbortedError();
       }
       if (emptyAppGroupPending === 0) {
-        params.store.setActiveSpaceId(params.nextSpaceId);
+        await runLockedWrite((tx) => {
+          tx.setActiveSpaceId(params.nextSpaceId);
+        });
         return {
           status: "unchanged",
           wiped: false,
@@ -367,11 +420,13 @@ export async function performMobileSpaceSwitch(
           warned: false,
         };
       }
+      await runLockedWrite((tx) => {
+        tx.clearVerifiedUserId();
+      });
       break;
     }
     case "assigned":
       if (cachedSpace.spaceId === params.nextSpaceId) {
-        params.store.setActiveSpaceId(params.nextSpaceId);
         return {
           status: "unchanged",
           wiped: false,
@@ -389,7 +444,6 @@ export async function performMobileSpaceSwitch(
     }
   }
 
-  params.store.clearVerifiedUserId();
   notifyMobileSpaceMismatch(
     params.signal !== undefined ? { keepSignal: params.signal } : undefined,
   );
@@ -447,18 +501,22 @@ export async function performMobileSpaceSwitch(
     throw new MobileSyncAbortedError();
   }
 
+  let startedWipe = false;
   try {
     let markerWritten = false;
     let markerError: unknown = null;
-    if (params.markPendingMediaPurge !== undefined) {
-      try {
-        await params.markPendingMediaPurge();
-        markerWritten = true;
-      } catch (error) {
-        markerError = error;
+    await runLockedWrite(async (tx) => {
+      startedWipe = true;
+      if (params.markPendingMediaPurge !== undefined) {
+        try {
+          await params.markPendingMediaPurge();
+          markerWritten = true;
+        } catch (error) {
+          markerError = error;
+        }
       }
-    }
-    wipe(params.store);
+      tx.wipe();
+    });
     await params.deleteLocalDatabaseFile?.();
     let mediaPurgeError: unknown = null;
     if (params.purgeLocalMedia !== undefined) {
@@ -481,19 +539,23 @@ export async function performMobileSpaceSwitch(
       throw markerError;
     }
   } finally {
-    try {
-      await params.clearShareKeys?.();
-    } finally {
+    if (startedWipe) {
       try {
-        await runAppGroupWipe(params.wipeAppGroup);
+        await params.clearShareKeys?.();
       } finally {
-        notifyMobileLocalDataCleared();
+        try {
+          await runAppGroupWipe(params.wipeAppGroup);
+        } finally {
+          notifyMobileLocalDataCleared();
+        }
       }
     }
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;
-  nextStore.setActiveSpaceId(params.nextSpaceId);
+  await nextStore.withMediaWriteLock((tx) => {
+    tx.setActiveSpaceId(params.nextSpaceId);
+  });
 
   return {
     status: "switched",

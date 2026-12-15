@@ -5157,76 +5157,153 @@ export async function recoverMediaStorageOnStartup(options: {
   readonly getStore: () => LocalSpaceStore;
   readonly fileBackend: MobileMediaFileBackend;
 }): Promise<RecoverMediaStorageResult> {
+  const startEpoch = getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(startEpoch)) {
+    return {
+      recoveredPendingPurge: false,
+      deletedPaths: [],
+      sweptPaths: [],
+    };
+  }
   flushPendingMediaWriteLeaseReleases();
   const store = options.getStore();
+  if (store.isClosed?.() === true) {
+    return {
+      recoveredPendingPurge: false,
+      deletedPaths: [],
+      sweptPaths: [],
+    };
+  }
   const pendingPurge =
     options.fileBackend.hasPendingMediaPurge !== undefined
       ? await options.fileBackend.hasPendingMediaPurge()
       : false;
+  if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
+    return {
+      recoveredPendingPurge: false,
+      deletedPaths: [],
+      sweptPaths: [],
+    };
+  }
   let recoveredPendingPurge = false;
   const sweptPaths: string[] = [];
   if (pendingPurge) {
-    await store.withMediaWriteLock(async (tx) => {
-      const activeSpaceId = tx.getActiveSpaceId();
-      const allLiveMediaPaths = tx.listAllLiveMediaPaths();
-      const currentSpacePendingPaths =
-        activeSpaceId === null
-          ? []
-          : tx
-              .listPendingMediaDeleteEntries()
-              .filter(
-                (entry) =>
-                  entry.space_id === activeSpaceId ||
-                  (entry.space_id === null && allLiveMediaPaths.length > 0),
-              )
-              .map((entry) => entry.local_path);
-      const livePaths = new Set([
-        ...allLiveMediaPaths,
-        ...currentSpacePendingPaths,
-        ...(await tx.listActiveMediaWriteLeasePaths(
-          getActiveMediaWriteLeaseCheckOptions(),
-        )),
-        ...listActiveMediaWritePaths(),
-      ]);
-      if (livePaths.size === 0) {
-        await options.fileBackend.purgeAllMedia();
-      } else if (options.fileBackend.purgeUnreferencedMedia !== undefined) {
-        sweptPaths.push(
-          ...(await options.fileBackend.purgeUnreferencedMedia(livePaths)),
-        );
-      } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
-        sweptPaths.push(
-          ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
-        );
-      } else {
-        throw new Error(
-          "Cannot safely recover pending media purge while live media paths exist.",
-        );
+    try {
+      await store.withMediaWriteLock(async (tx) => {
+        if (isMobileSyncInvalidated(startEpoch)) {
+          return;
+        }
+        const activeSpaceId = tx.getActiveSpaceId();
+        const allLiveMediaPaths = tx.listAllLiveMediaPaths();
+        const currentSpacePendingPaths =
+          activeSpaceId === null
+            ? []
+            : tx
+                .listPendingMediaDeleteEntries()
+                .filter(
+                  (entry) =>
+                    entry.space_id === activeSpaceId ||
+                    (entry.space_id === null && allLiveMediaPaths.length > 0),
+                )
+                .map((entry) => entry.local_path);
+        const livePaths = new Set([
+          ...allLiveMediaPaths,
+          ...currentSpacePendingPaths,
+          ...(await tx.listActiveMediaWriteLeasePaths(
+            getActiveMediaWriteLeaseCheckOptions(),
+          )),
+          ...listActiveMediaWritePaths(),
+        ]);
+        if (isMobileSyncInvalidated(startEpoch)) {
+          return;
+        }
+        if (livePaths.size === 0) {
+          await options.fileBackend.purgeAllMedia();
+        } else if (options.fileBackend.purgeUnreferencedMedia !== undefined) {
+          sweptPaths.push(
+            ...(await options.fileBackend.purgeUnreferencedMedia(livePaths)),
+          );
+        } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
+          sweptPaths.push(
+            ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
+          );
+        } else {
+          throw new Error(
+            "Cannot safely recover pending media purge while live media paths exist.",
+          );
+        }
+        if (isMobileSyncInvalidated(startEpoch)) {
+          return;
+        }
+        await options.fileBackend.clearPendingMediaPurge?.();
+        recoveredPendingPurge = true;
+      });
+    } catch (error) {
+      if (isMobileSyncInvalidated(startEpoch) && store.isClosed?.() === true) {
+        return {
+          recoveredPendingPurge,
+          deletedPaths: [],
+          sweptPaths,
+        };
       }
-      await options.fileBackend.clearPendingMediaPurge?.();
-      recoveredPendingPurge = true;
-    });
+      throw error;
+    }
+  }
+  if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
+    return {
+      recoveredPendingPurge,
+      deletedPaths: [],
+      sweptPaths,
+    };
   }
   const deletedPaths = await drainPendingMediaDeletes(
     store,
     options.fileBackend,
+    {
+      isStillValid: () =>
+        !isMobileSyncInvalidated(startEpoch) && store.isClosed?.() !== true,
+    },
   );
+  if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
+    return {
+      recoveredPendingPurge,
+      deletedPaths,
+      sweptPaths,
+    };
+  }
   if (
     !recoveredPendingPurge &&
     options.fileBackend.sweepLeftoverMedia !== undefined
   ) {
     const sweepLeftoverMedia = options.fileBackend.sweepLeftoverMedia;
-    await store.withMediaWriteLock(async (tx) => {
-      const livePaths = new Set([
-        ...tx.listAllLiveMediaPaths(),
-        ...tx.listPendingMediaDeletes(),
-        ...(await tx.listActiveMediaWriteLeasePaths(
-          getActiveMediaWriteLeaseCheckOptions(),
-        )),
-        ...listActiveMediaWritePaths(),
-      ]);
-      sweptPaths.push(...(await sweepLeftoverMedia(livePaths)));
-    });
+    try {
+      await store.withMediaWriteLock(async (tx) => {
+        if (isMobileSyncInvalidated(startEpoch)) {
+          return;
+        }
+        const livePaths = new Set([
+          ...tx.listAllLiveMediaPaths(),
+          ...tx.listPendingMediaDeletes(),
+          ...(await tx.listActiveMediaWriteLeasePaths(
+            getActiveMediaWriteLeaseCheckOptions(),
+          )),
+          ...listActiveMediaWritePaths(),
+        ]);
+        if (isMobileSyncInvalidated(startEpoch)) {
+          return;
+        }
+        sweptPaths.push(...(await sweepLeftoverMedia(livePaths)));
+      });
+    } catch (error) {
+      if (isMobileSyncInvalidated(startEpoch) && store.isClosed?.() === true) {
+        return {
+          recoveredPendingPurge,
+          deletedPaths,
+          sweptPaths,
+        };
+      }
+      throw error;
+    }
   }
   return {
     recoveredPendingPurge,

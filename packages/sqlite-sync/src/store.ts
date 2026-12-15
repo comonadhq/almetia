@@ -801,6 +801,11 @@ export interface LocalMediaWriteLockTx {
   readonly acknowledgeMediaDeletes: (
     paths: readonly MediaDeleteAcknowledgement[],
   ) => void;
+  readonly resolveCachedSpace: () => CachedSpaceState;
+  readonly setActiveSpaceId: (spaceId: string) => void;
+  readonly clearVerifiedUserId: () => void;
+  readonly wipe: () => void;
+  readonly closeAfterCommit: () => void;
 }
 
 export interface LocalSpaceStore {
@@ -3033,8 +3038,21 @@ export function createLocalSpaceStore(
     });
     await previous;
     try {
+      if (storeClosed) {
+        throw new Error("SQLITE_MISUSE: local space store is closed");
+      }
       rawDriver.exec("BEGIN IMMEDIATE");
       exclusiveAsyncWriteActive = true;
+      let wipedInTx = false;
+      let closeAfterCommitRequested = false;
+      const runInternalWrite = <R>(write: () => R): R => {
+        internalTxAccessDepth += 1;
+        try {
+          return write();
+        } finally {
+          internalTxAccessDepth -= 1;
+        }
+      };
       try {
         const tx: LocalMediaWriteLockTx = {
           getActiveSpaceId,
@@ -3066,16 +3084,41 @@ export function createLocalSpaceStore(
           listMediaRowsWithLiveSnapshotInSpace,
           acknowledgeMediaDeletes(paths) {
             if (paths.length === 0) return;
-            internalTxAccessDepth += 1;
-            try {
+            runInternalWrite(() => {
               acknowledgeMediaDeletesInTx(paths);
-            } finally {
-              internalTxAccessDepth -= 1;
-            }
+            });
+          },
+          resolveCachedSpace() {
+            return runInternalWrite(() => resolveCachedSpace());
+          },
+          setActiveSpaceId(spaceId) {
+            runInternalWrite(() => {
+              setActiveSpaceId(spaceId);
+            });
+          },
+          clearVerifiedUserId() {
+            runInternalWrite(() => {
+              clearVerifiedUserId();
+            });
+          },
+          wipe() {
+            runInternalWrite(() => {
+              wipeTablesInTx();
+            });
+            wipedInTx = true;
+          },
+          closeAfterCommit() {
+            closeAfterCommitRequested = true;
           },
         };
         const result = await fn(tx);
         rawDriver.exec("COMMIT");
+        if (wipedInTx) {
+          finalizeWipeMemoryState();
+        }
+        if (closeAfterCommitRequested) {
+          closeStoreNow();
+        }
         return result;
       } catch (error) {
         try {
@@ -6247,35 +6290,8 @@ export function createLocalSpaceStore(
       return CountRowSchema.parse(first).count;
     },
     wipe() {
-      driver.transaction(() => {
-        driver.run("delete from library_search_fts");
-        driver.run("delete from pinned_offline_documents");
-        driver.run("delete from documents");
-        driver.run("delete from document_snapshots");
-        driver.run("delete from evicted_snapshots");
-        driver.run("delete from document_media_cache");
-        driver.run("delete from pending_media_deletes");
-        driver.run("delete from media_path_commits");
-        driver.run("delete from media_write_leases");
-        driver.run("delete from highlights");
-        driver.run("delete from recall_cards");
-        driver.run("delete from notes");
-        driver.run("delete from knowledge_links");
-        driver.run("delete from projects");
-        driver.run("delete from project_items");
-        driver.run("delete from capture_events");
-        driver.run("delete from learning_enrolments");
-        driver.run("delete from review_events");
-        driver.run("delete from sync_meta");
-        driver.run("delete from sync_outbox");
-        driver.run("delete from acknowledged_reviews");
-        driver.run("delete from acknowledged_entity_revisions");
-      });
-      inFlightOutboxCounts.clear();
-      for (const leaseId of localLeaseSockets.keys()) {
-        releaseLocalLeaseSocket(leaseId);
-      }
-      pinnedDocumentId = null;
+      driver.transaction(wipeTablesInTx);
+      finalizeWipeMemoryState();
     },
     getStats,
     isClosed() {
@@ -6294,19 +6310,59 @@ export function createLocalSpaceStore(
       };
     },
     close() {
-      storeClosed = true;
-      const listeners = [...closeListeners];
-      closeListeners.clear();
-      for (const listener of listeners) {
-        try {
-          listener();
-        } catch {}
-      }
-      inFlightOutboxCounts.clear();
-      for (const leaseId of localLeaseSockets.keys()) {
-        releaseLocalLeaseSocket(leaseId);
-      }
-      driver.close();
+      closeStoreNow();
     },
   };
+
+  function wipeTablesInTx(): void {
+    driver.run("delete from library_search_fts");
+    driver.run("delete from pinned_offline_documents");
+    driver.run("delete from documents");
+    driver.run("delete from document_snapshots");
+    driver.run("delete from evicted_snapshots");
+    driver.run("delete from document_media_cache");
+    driver.run("delete from pending_media_deletes");
+    driver.run("delete from media_path_commits");
+    driver.run("delete from media_write_leases");
+    driver.run("delete from highlights");
+    driver.run("delete from recall_cards");
+    driver.run("delete from notes");
+    driver.run("delete from knowledge_links");
+    driver.run("delete from projects");
+    driver.run("delete from project_items");
+    driver.run("delete from capture_events");
+    driver.run("delete from learning_enrolments");
+    driver.run("delete from review_events");
+    driver.run("delete from sync_meta");
+    driver.run("delete from sync_outbox");
+    driver.run("delete from acknowledged_reviews");
+    driver.run("delete from acknowledged_entity_revisions");
+  }
+
+  function finalizeWipeMemoryState(): void {
+    inFlightOutboxCounts.clear();
+    for (const leaseId of localLeaseSockets.keys()) {
+      releaseLocalLeaseSocket(leaseId);
+    }
+    pinnedDocumentId = null;
+  }
+
+  function closeStoreNow(): void {
+    if (storeClosed) {
+      return;
+    }
+    storeClosed = true;
+    const listeners = [...closeListeners];
+    closeListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {}
+    }
+    inFlightOutboxCounts.clear();
+    for (const leaseId of localLeaseSockets.keys()) {
+      releaseLocalLeaseSocket(leaseId);
+    }
+    driver.close();
+  }
 }

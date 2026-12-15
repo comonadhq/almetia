@@ -31,11 +31,16 @@ export function getOpenMobileSpaceStore(): LocalSpaceStore | null {
   return singletonStore;
 }
 
-export function deleteMobileSpaceDatabase(): void {
+export async function deleteMobileSpaceDatabase(): Promise<void> {
   if (singletonStore !== null) {
-    singletonStore.wipe();
-    singletonStore.close();
+    const storeToClose = singletonStore;
     singletonStore = null;
+    if (storeToClose.isClosed?.() !== true) {
+      await storeToClose.withMediaWriteLock((tx) => {
+        tx.wipe();
+        tx.closeAfterCommit();
+      });
+    }
   }
   try {
     deleteDatabaseSync(MOBILE_SQLITE_DB_NAME);

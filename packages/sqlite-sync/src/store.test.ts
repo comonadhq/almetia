@@ -6827,4 +6827,95 @@ console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("withMediaWriteLock serializes tx.wipe, space metadata writes, rollback, and closeAfterCommit", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-store-lock-wipe-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const observer = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      const spaceA = "11111111-1111-4111-8111-111111111111";
+      const spaceB = "22222222-2222-4222-8222-222222222222";
+      store.setActiveSpaceOwner(spaceA, "user-1");
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: "33333333-3333-4333-8333-333333333333",
+            spaceId: spaceA,
+            kind: "web",
+            title: "Locked Wipe Doc",
+            author: null,
+            canonicalUrl: "https://example.com/locked-wipe",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-15T12:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      await expect(
+        store.withMediaWriteLock((tx) => {
+          tx.wipe();
+          tx.closeAfterCommit();
+          throw new Error("Simulated failure before commit");
+        }),
+      ).rejects.toThrow("Simulated failure before commit");
+
+      expect(store.isClosed?.()).toBe(false);
+      expect(observer.listDocuments().length).toBe(1);
+      expect(observer.getActiveSpaceId()).toBe(spaceA);
+      expect(observer.getVerifiedUserId()).toBe("user-1");
+
+      const gate: { release?: () => void } = {};
+      const firstGate = new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      const first = store.withMediaWriteLock(async () => {
+        await firstGate;
+      });
+      const second = store.withMediaWriteLock((tx) => {
+        const resolved = tx.resolveCachedSpace();
+        expect(resolved).toEqual({ kind: "assigned", spaceId: spaceA });
+        tx.clearVerifiedUserId();
+        tx.wipe();
+        tx.setActiveSpaceId(spaceB);
+      });
+      const third = store.withMediaWriteLock((tx) => {
+        tx.wipe();
+        tx.closeAfterCommit();
+      });
+      const fourth = store.withMediaWriteLock(() => "unreachable");
+
+      gate.release?.();
+      await first;
+      await second;
+      expect(observer.listDocuments()).toEqual([]);
+      expect(observer.getActiveSpaceId()).toBe(spaceB);
+      expect(observer.getVerifiedUserId()).toBeNull();
+
+      await third;
+      expect(store.isClosed?.()).toBe(true);
+      expect(observer.getActiveSpaceId()).toBeNull();
+      await expect(fourth).rejects.toThrow("local space store is closed");
+    } finally {
+      observer.close();
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
