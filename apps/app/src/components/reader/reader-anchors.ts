@@ -502,7 +502,7 @@ export function computeScrollProgress(
     return null;
   }
   const ratio = Math.min(1, Math.max(0, scrollTop / scrollable));
-  return Math.round(ratio * 10_000) / 10_000;
+  return Math.round(ratio * 1_000_000) / 1_000_000;
 }
 
 export function computeTargetScrollTop(
@@ -751,7 +751,7 @@ export function computePassageScrollProgress(input: {
     1,
     Math.max(0, topOffset / input.projection.plainText.length),
   );
-  return Math.round(ratio * 10_000) / 10_000;
+  return Math.round(ratio * 1_000_000) / 1_000_000;
 }
 
 export function computePassageTargetScrollY(input: {
@@ -775,10 +775,10 @@ export function computePassageTargetScrollY(input: {
   }
   const clamped = Math.min(1, Math.max(0, input.progress));
   const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
-  if (clamped <= 0.0001) {
+  if (clamped <= 0.000001) {
     return 0;
   }
-  if (clamped >= 0.9999) {
+  if (clamped >= 0.999999) {
     return maxScrollY;
   }
   if (input.progressUnit === "scroll") {
@@ -897,7 +897,7 @@ export function measurePassageProgressAtTargetScrollY(input: {
     1,
     Math.max(0, topOffset / input.projection.plainText.length),
   );
-  return Math.round(ratio * 10_000) / 10_000;
+  return Math.round(ratio * 1_000_000) / 1_000_000;
 }
 
 export interface VisibleBlockAnchor {

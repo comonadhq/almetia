@@ -842,6 +842,61 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(sample150?.passageVisibleInViewport).toBe(true);
   });
 
+  test("[criterion:READ-7] preserves short-paragraph precision within 2 paragraphs on a 581 KB book-length Document across float32 storage (D12)", () => {
+    const longChapters = Array.from(
+      { length: 256 },
+      (_, i) =>
+        `Chapter ${String(i)}. ` +
+        "The reader can follow the chapter at a different width. ".repeat(20),
+    );
+    const shortReplies = Array.from({ length: 160 }, (_, i) =>
+      i % 2 === 1 ? "No." : "Yes.",
+    );
+    const projection = projectMarkdownToReaderText(
+      [...longChapters, ...shortReplies, ...longChapters].join("\n\n"),
+    );
+    const block277 = projection.blocks[277];
+    expect(block277).toBeDefined();
+    if (block277 === undefined) return;
+    expect(projection.plainText.length).toBeGreaterThan(500_000);
+
+    const report = measureCrossDevicePassageDrift({
+      projection,
+      sourceDevice: {
+        widthPx: 375,
+        viewportHeightPx: 667,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      targetDevice: {
+        widthPx: 1024,
+        viewportHeightPx: 1366,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      sampleBlockIndices: [256, 277, 320, 415],
+    });
+
+    expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
+    expect(report.allPassagesVisibleInViewport).toBe(true);
+    const sample277 = report.samples.find((s) => s.sourceBlockIndex === 277);
+    expect(sample277).toBeDefined();
+    if (sample277 !== undefined) {
+      const float32Stored = Math.fround(sample277.fractionalProgress);
+      const restoredOffset = Math.round(
+        float32Stored * projection.plainText.length,
+      );
+      const restoredBlockIdx = projection.blocks.findIndex(
+        (b) => restoredOffset <= b.endOffset,
+      );
+      expect(Math.abs(restoredBlockIdx - 277)).toBeLessThanOrEqual(2);
+    }
+  });
+
   test("[criterion:READ-2] preserves latest queued progress across Document switch and unmount cleanup while an earlier commit is in flight", () => {
     const commits: {
       readonly documentId: string;

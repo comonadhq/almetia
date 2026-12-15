@@ -9,6 +9,7 @@ import {
 } from "./reader-anchors";
 import {
   canMoveResumeHere,
+  clampReadingProgress,
   createInitialDualProgressState,
   isResumeDiverged,
   projectMarkdownToReaderText,
@@ -591,10 +592,9 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
     if (block150 === undefined || block150Metric === undefined) {
       throw new Error("Expected block 150");
     }
-    const mobileBookmark =
-      Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+    const mobileBookmark = clampReadingProgress(
+      block150.startOffset / projection.plainText.length,
+    );
     expect(mobileBookmark).toBeCloseTo(0.1477, 3);
 
     const restoredScrollY = computePassageTargetScrollY({
@@ -702,10 +702,9 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
       Math.round(
         ((legacyScrollYAtBlock150 - contentTop) / scrollable) * 10_000,
       ) / 10_000;
-    const utf16Progress =
-      Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+    const utf16Progress = clampReadingProgress(
+      block150.startOffset / projection.plainText.length,
+    );
 
     const prose = document.createElement("div");
     for (const metric of blockMetrics) {
@@ -770,9 +769,9 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
 
     const block3 = projection.blocks[3];
     if (block3 === undefined) throw new Error("Expected block 3");
-    const expectedProgress =
-      Math.round((block3.startOffset / projection.plainText.length) * 10_000) /
-      10_000;
+    const expectedProgress = clampReadingProgress(
+      block3.startOffset / projection.plainText.length,
+    );
     expect(expectedProgress).toBeGreaterThan(0);
 
     const measured = computePassageScrollProgress({
@@ -856,10 +855,9 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
     const targetScrollYAtBlock150 = Math.round(
       block150Metric.docTop - anchorTopY,
     );
-    const expectedUtf16 =
-      Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+    const expectedUtf16 = clampReadingProgress(
+      block150.startOffset / projection.plainText.length,
+    );
 
     const prose = document.createElement("div");
     for (const metric of blockMetrics) {

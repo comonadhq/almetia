@@ -1152,6 +1152,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var lastReportedProgress = -1;
   var isScrolling = false;
   var scrollIdleTimer = null;
+  var lastScrollDirection = "forward";
   var hadSelectionAtPointerDown = false;
   var lastHandledRequestId = -1;
   var lastAnchoredOffset = 0;
@@ -1450,10 +1451,10 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       return { progress: 0, scrollable: false };
     }
     var clamped = Math.max(0, Math.min(1, scrollFraction));
-    if (clamped <= 0.0001) {
+    if (clamped <= 0.000001) {
       return { progress: 0, scrollable: true };
     }
-    if (clamped >= 0.9999) {
+    if (clamped >= 0.999999) {
       return { progress: 1, scrollable: true };
     }
     var raw;
@@ -1465,7 +1466,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     } else {
       raw = clamped;
     }
-    return { progress: Math.round(raw * 10000) / 10000, scrollable: true };
+    return { progress: Math.round(raw * 1000000) / 1000000, scrollable: true };
   }
 
   function scrollToUtf16Offset(targetOffset) {
@@ -1530,7 +1531,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     } else {
       raw = Math.max(0, Math.min(1, curY / maxScroll));
     }
-    return { progress: Math.round(raw * 10000) / 10000, scrollable: true };
+    return { progress: Math.round(raw * 1000000) / 1000000, scrollable: true };
   }
 
   function scrollToReadingProgress(targetProgress, progressUnit) {
@@ -1540,13 +1541,13 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       lastScrollY = window.scrollY || 0;
       return;
     }
-    if (clamped <= 0.0001) {
+    if (clamped <= 0.000001) {
       window.scrollTo({ top: 0, behavior: "auto" });
       lastScrollY = window.scrollY || 0;
       lastAnchoredOffset = 0;
       return;
     }
-    if (clamped >= 0.9999) {
+    if (clamped >= 0.999999) {
       window.scrollTo({ top: maxScroll, behavior: "auto" });
       lastScrollY = window.scrollY || 0;
       lastAnchoredOffset = captureTopVisibleOffset();
@@ -2157,16 +2158,31 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     if (scrollIdleTimer !== null) {
       clearTimeout(scrollIdleTimer);
     }
-    scrollIdleTimer = setTimeout(function() {
-      isScrolling = false;
-    }, 140);
     var curY = window.scrollY || 0;
     var direction = curY < lastScrollY ? "backward" : "forward";
+    lastScrollDirection = direction;
     lastScrollY = curY;
     lastAnchoredOffset = captureTopVisibleOffset();
     lastMediaAnchor = captureTopVisibleMediaAnchor();
     var measured = computeViewportReadingProgress();
     lastVisualProgress = measured.progress;
+    scrollIdleTimer = setTimeout(function() {
+      isScrolling = false;
+      if (reflowLock > 0 || !initialized) {
+        return;
+      }
+      var settled = computeViewportReadingProgress();
+      lastVisualProgress = settled.progress;
+      if (settled.scrollable && settled.progress !== lastReportedProgress) {
+        lastReportedProgress = settled.progress;
+        post({
+          type: "scroll_progress",
+          progress: settled.progress,
+          direction: lastScrollDirection,
+          scrollable: settled.scrollable
+        });
+      }
+    }, 140);
     if (Math.abs(measured.progress - lastReportedProgress) >= 0.002 || measured.progress === 0 || measured.progress === 1) {
       lastReportedProgress = measured.progress;
       post({

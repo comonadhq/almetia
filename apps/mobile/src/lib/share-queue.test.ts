@@ -1512,6 +1512,41 @@ assertEq(
   "reports canonical UTF-16 passage progress on scrollable prose"
 )
 
+var bookPrecision = ReaderScrollRestoreState()
+_ = bookPrecision.setDocumentKey("doc-book-581k")
+_ = bookPrecision.computePendingTargetY(boundsHeight: 667, attributedLength: 581266, contentHeight: 40000)
+let reported277 = bookPrecision.recordUserScroll(
+  contentOffsetY: 19000,
+  contentHeight: 40000,
+  boundsHeight: 667,
+  attributedLength: 581266,
+  topVisiblePlainOffset: 290310,
+  plainTextLength: 581266
+)
+assertEq(reported277, 0.499444, "preserves 6-decimal precision on 581 KB Documents")
+var restoreBook = ReaderScrollRestoreState()
+_ = restoreBook.setDocumentKey("doc-book-581k-tablet")
+_ = restoreBook.setInitialProgress(reported277)
+assertEq(
+  restoreBook.computePendingTargetPlainOffset(
+    boundsHeight: 1366,
+    attributedLength: 581266,
+    plainTextLength: 581266
+  ),
+  290310,
+  "restores exact block 277 UTF-16 offset on tablet without rounding drift"
+)
+let settledSmallDelta = bookPrecision.recordUserScroll(
+  contentOffsetY: 19010,
+  contentHeight: 40000,
+  boundsHeight: 667,
+  attributedLength: 581266,
+  topVisiblePlainOffset: 290360,
+  plainTextLength: 581266,
+  forceEmit: true
+)
+assertEq(settledSmallDelta, 0.49953, "emits exact resting progress when scroll settles within 0.002")
+
 var shortDoc = ReaderScrollRestoreState()
 _ = shortDoc.setDocumentKey("doc-short-bounce")
 _ = shortDoc.setInitialProgress(0.3)

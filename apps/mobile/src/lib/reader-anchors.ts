@@ -1745,18 +1745,15 @@ export function measureCrossDevicePassageDrift(params: {
     } else if (sourceScrollY >= sourceMaxScroll - 2) {
       progress = 1;
     } else if (plainLength > 0) {
-      progress =
-        Math.round(
-          clampReadingProgress(sourceBlock.startOffset / plainLength) * 10000,
-        ) / 10000;
+      progress = clampReadingProgress(sourceBlock.startOffset / plainLength);
     } else {
       progress = clampReadingProgress(sourceScrollY / sourceMaxScroll);
     }
 
     let targetScrollY: number;
-    if (progress <= 0.0001) {
+    if (progress <= 0.000001) {
       targetScrollY = 0;
-    } else if (progress >= 0.9999) {
+    } else if (progress >= 0.999999) {
       targetScrollY = targetMaxScroll;
     } else if (plainLength > 0) {
       const restoredOffset = Math.round(progress * plainLength);
@@ -1780,7 +1777,7 @@ export function measureCrossDevicePassageDrift(params: {
 
     let targetBlockIndex = sourceBlockIndex;
     if (
-      progress < 0.9999 &&
+      progress < 0.999999 &&
       (targetScrollY < targetMaxScroll - 2 || !passageVisibleInViewport)
     ) {
       const targetAnchorY = targetScrollY + 12;

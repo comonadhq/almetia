@@ -1,7 +1,7 @@
 export const RESUME_DIVERGENCE_PERCENT_POINTS = 5;
 export const PASSIVE_PERSIST_DELTA = 0.01;
 export const EXPLICIT_PERSIST_EPSILON = 0.0001;
-const PROGRESS_PRECISION_SCALE = 10_000;
+const PROGRESS_PRECISION_SCALE = 1_000_000;
 const PASSIVE_PERSIST_STEPS = Math.round(
   PASSIVE_PERSIST_DELTA * PROGRESS_PRECISION_SCALE,
 );
@@ -104,7 +104,7 @@ export function isMeaningfulPersistDelta(
     return stepDelta >= EXPLICIT_PERSIST_STEPS;
   }
   if (targetSteps === 0 || targetSteps === PROGRESS_PRECISION_SCALE) {
-    return stepDelta >= EXPLICIT_PERSIST_STEPS;
+    return stepDelta >= 1;
   }
   return stepDelta >= PASSIVE_PERSIST_STEPS;
 }

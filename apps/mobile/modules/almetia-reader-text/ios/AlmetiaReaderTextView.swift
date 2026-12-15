@@ -78,6 +78,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   private var maxContentWidth: CGFloat? = 680.0
   private var lastContentSizeCategory: UIContentSizeCategory? = nil
   private var lastObservedScrollOffsetY: CGFloat = 0.0
+  private var lastScrollDirection: String = "forward"
   private var textColor: UIColor = UIColor(red: 0.09, green: 0.09, blue: 0.09, alpha: 1.0)
   private var mutedColor: UIColor = UIColor(red: 0.40, green: 0.40, blue: 0.40, alpha: 1.0)
   private var surfaceBackgroundColor: UIColor = .clear
@@ -288,9 +289,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let rawProgress: Double
     if !scrollable {
       rawProgress = 0.0
-    } else if legacyFraction <= 0.0001 {
+    } else if legacyFraction <= 0.000001 {
       rawProgress = 0.0
-    } else if legacyFraction >= 0.9999 {
+    } else if legacyFraction >= 0.999999 {
       rawProgress = 1.0
     } else if plainLength > 0 {
       let targetY = scrollableHeight * CGFloat(legacyFraction)
@@ -307,7 +308,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     } else {
       rawProgress = max(0.0, min(1.0, legacyFraction))
     }
-    let rounded = (rawProgress * 10000.0).rounded() / 10000.0
+    let rounded = (rawProgress * 1000000.0).rounded() / 1000000.0
     onInitialProgressSettled([
       "progress": rounded,
       "scrollable": scrollable,
@@ -513,10 +514,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     if let progress = request.progress {
       let clamped = max(0.0, min(1.0, progress))
       let scrollableHeight = max(0.0, contentHeight - textView.bounds.height)
-      if clamped <= 0.0001 {
+      if clamped <= 0.000001 {
         textView.setContentOffset(CGPoint(x: 0.0, y: 0.0), animated: false)
         lastObservedScrollOffsetY = 0.0
-      } else if clamped >= 0.9999 {
+      } else if clamped >= 0.999999 {
         textView.setContentOffset(CGPoint(x: 0.0, y: scrollableHeight), animated: false)
         lastObservedScrollOffsetY = scrollableHeight
       } else if request.progressUnit != "scroll", plainLength > 0 {
@@ -998,6 +999,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     }
     let currentY = scrollView.contentOffset.y
     let direction = currentY < lastObservedScrollOffsetY ? "backward" : "forward"
+    lastScrollDirection = direction
     lastObservedScrollOffsetY = currentY
     let scrollable = (scrollView.contentSize.height - scrollView.bounds.height) > 1.0
     let plainLength = (plainText as NSString).length
@@ -1008,6 +1010,45 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       attributedLength: textView.attributedText.length,
       topVisiblePlainOffset: captureTopVisiblePlainOffset(),
       plainTextLength: plainLength
+    ) {
+      onScrollProgress([
+        "progress": rounded,
+        "direction": direction,
+        "scrollable": scrollable,
+      ])
+    }
+  }
+
+  public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+    if !decelerate {
+      emitSettledUserScroll(scrollView)
+    }
+  }
+
+  public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+    emitSettledUserScroll(scrollView)
+  }
+
+  private func emitSettledUserScroll(_ scrollView: UIScrollView) {
+    if isRenderingText || scrollRestore.isReflowInProgress { return }
+    let currentY = scrollView.contentOffset.y
+    let direction = currentY < lastObservedScrollOffsetY
+      ? "backward"
+      : currentY > lastObservedScrollOffsetY
+        ? "forward"
+        : lastScrollDirection
+    lastScrollDirection = direction
+    lastObservedScrollOffsetY = currentY
+    let scrollable = (scrollView.contentSize.height - scrollView.bounds.height) > 1.0
+    let plainLength = (plainText as NSString).length
+    if let rounded = scrollRestore.recordUserScroll(
+      contentOffsetY: Double(currentY),
+      contentHeight: Double(scrollView.contentSize.height),
+      boundsHeight: Double(scrollView.bounds.height),
+      attributedLength: textView.attributedText.length,
+      topVisiblePlainOffset: captureTopVisiblePlainOffset(),
+      plainTextLength: plainLength,
+      forceEmit: true
     ) {
       onScrollProgress([
         "progress": rounded,

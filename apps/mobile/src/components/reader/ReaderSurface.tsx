@@ -150,7 +150,7 @@ export function resolveFallbackProgressFromScrollY(params: {
           Math.min(1, block.startOffset / params.plainTextLength),
         );
         return {
-          progress: Math.round(ratio * 10_000) / 10_000,
+          progress: Math.round(ratio * 1_000_000) / 1_000_000,
           scrollable: true,
         };
       }
@@ -162,7 +162,7 @@ export function resolveFallbackProgressFromScrollY(params: {
       const offset = block.startOffset + Math.round(withinBlockRatio * span);
       const ratio = Math.max(0, Math.min(1, offset / params.plainTextLength));
       return {
-        progress: Math.round(ratio * 10_000) / 10_000,
+        progress: Math.round(ratio * 1_000_000) / 1_000_000,
         scrollable: true,
       };
     }
@@ -170,7 +170,7 @@ export function resolveFallbackProgressFromScrollY(params: {
   }
   const ratio = Math.max(0, Math.min(1, safeY / maxScroll));
   return {
-    progress: Math.round(ratio * 10_000) / 10_000,
+    progress: Math.round(ratio * 1_000_000) / 1_000_000,
     scrollable: true,
   };
 }
@@ -533,9 +533,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         const clamped = Math.max(0, Math.min(1, scrollRequest.progress));
         let targetY = maxScroll * clamped;
         let exact = true;
-        if (clamped <= 0.0001) {
+        if (clamped <= 0.000001) {
           targetY = 0;
-        } else if (clamped >= 0.9999) {
+        } else if (clamped >= 0.999999) {
           targetY = maxScroll;
         } else if (
           scrollRequest.progressUnit !== "scroll" &&
@@ -621,8 +621,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             : {
                 progress:
                   maxScroll > 1
-                    ? Math.round(Math.max(0, Math.min(1, clamped)) * 10000) /
-                      10000
+                    ? Math.round(
+                        Math.max(0, Math.min(1, clamped)) * 1_000_000,
+                      ) / 1_000_000
                     : 0,
                 scrollable: maxScroll > 1,
               };
@@ -703,11 +704,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       const clamped = Math.max(0, Math.min(1, initialProgress));
       let targetY = maxScroll * clamped;
       let exact = true;
-      if (clamped >= 0.9999) {
+      if (clamped >= 0.999999) {
         targetY = maxScroll;
       } else if (
         initialProgressUnit !== "scroll" &&
-        clamped > 0.0001 &&
+        clamped > 0.000001 &&
         plainText.length > 0
       ) {
         const offsetTarget = resolveFallbackScrollTargetY({

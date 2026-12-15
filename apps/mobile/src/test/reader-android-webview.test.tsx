@@ -1043,7 +1043,8 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       )
       .filter((msg) => msg !== null);
     const expectedHeadingProgress =
-      Math.round((headingStart / projection.plainText.length) * 10000) / 10000;
+      Math.round((headingStart / projection.plainText.length) * 1_000_000) /
+      1_000_000;
     expect(decoded.some((msg) => msg.type === "scroll_progress")).toBe(false);
     expect(decoded).toContainEqual({
       type: "jump_settled",
@@ -2424,8 +2425,8 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     }
     const targetProgress =
       Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+        (block150.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
     const viewportHeight = 667;
     const contentHeight = 19_487;
     const block150Y = 6_390;
@@ -2580,8 +2581,8 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       Math.round((block150Y / maxScroll) * 10_000) / 10_000;
     const expectedUtf16 =
       Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+        (block150.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
     const settledEvents: {
       readonly progress: number;
       readonly scrollable: boolean;
@@ -2673,8 +2674,8 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       Math.round((block150Y / maxScroll) * 10_000) / 10_000;
     const expectedUtf16 =
       Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+        (block150.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
     const jumpSettled: {
       readonly requestId: number;
       readonly progress: number;
@@ -3088,8 +3089,8 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       Math.round((block150Y / maxScroll) * 10_000) / 10_000;
     const expectedUtf16 =
       Math.round(
-        (block150.startOffset / projection.plainText.length) * 10_000,
-      ) / 10_000;
+        (block150.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
     const settledEvents: {
       readonly progress: number;
       readonly scrollable: boolean;

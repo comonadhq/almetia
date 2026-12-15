@@ -150,8 +150,8 @@ public struct ReaderScrollRestoreState: Equatable {
       boundsHeight > 1.0,
       attributedLength > 0,
       plainTextLength > 0,
-      initialProgress > 0.0001,
-      initialProgress < 0.9999
+      initialProgress > 0.000001,
+      initialProgress < 0.999999
     else {
       return nil
     }
@@ -235,7 +235,7 @@ public struct ReaderScrollRestoreState: Equatable {
     } else {
       rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
     }
-    let rounded = (rawProgress * 10000.0).rounded() / 10000.0
+    let rounded = (rawProgress * 1000000.0).rounded() / 1000000.0
     lastReportedProgress = rounded
     return SettledScrollProgress(progress: rounded, scrollable: scrollable)
   }
@@ -256,7 +256,8 @@ public struct ReaderScrollRestoreState: Equatable {
     boundsHeight: Double,
     attributedLength: Int,
     topVisiblePlainOffset: Int? = nil,
-    plainTextLength: Int = 0
+    plainTextLength: Int = 0,
+    forceEmit: Bool = false
   ) -> Double? {
     if pendingInitialProgressRestore || isReflowInProgress { return nil }
     hasUserScrolled = true
@@ -274,8 +275,14 @@ public struct ReaderScrollRestoreState: Equatable {
     } else {
       rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
     }
-    let rounded = (rawProgress * 10000.0).rounded() / 10000.0
-    if lastReportedProgress < 0 || abs(rounded - lastReportedProgress) >= 0.002 || rounded == 0.0 || rounded == 1.0 {
+    let rounded = (rawProgress * 1000000.0).rounded() / 1000000.0
+    if
+      lastReportedProgress < 0 ||
+      abs(rounded - lastReportedProgress) >= 0.002 ||
+      rounded == 0.0 ||
+      rounded == 1.0 ||
+      (forceEmit && rounded != lastReportedProgress)
+    {
       lastReportedProgress = rounded
       return rounded
     }
