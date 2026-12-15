@@ -506,15 +506,31 @@ export async function performMobileSpaceSwitch(
     let markerWritten = false;
     let markerError: unknown = null;
     await runLockedWrite(async (tx) => {
-      startedWipe = true;
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
       if (params.markPendingMediaPurge !== undefined) {
         try {
-          await params.markPendingMediaPurge();
+          const markPromise = Promise.resolve().then(() =>
+            params.markPendingMediaPurge?.(),
+          );
+          if (params.signal !== undefined) {
+            await raceMobileSyncWithAbort(markPromise, params.signal);
+          } else {
+            await markPromise;
+          }
           markerWritten = true;
         } catch (error) {
+          if (error instanceof MobileSyncAbortedError) {
+            throw error;
+          }
           markerError = error;
         }
       }
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
+      startedWipe = true;
       tx.wipe();
     });
     await params.deleteLocalDatabaseFile?.();

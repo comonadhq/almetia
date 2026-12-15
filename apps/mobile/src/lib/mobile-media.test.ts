@@ -55,7 +55,10 @@ import {
 import { syncMobileSpace } from "./mobile-sync";
 import { mapNativeSelection } from "./reader-anchors";
 import { sha256BytesHex } from "./share-intent-guard";
-import { invalidateMobileSyncForAuth } from "./sync-lifecycle";
+import {
+  invalidateMobileSyncForAuth,
+  MobileSyncAbortedError,
+} from "./sync-lifecycle";
 
 const USER_ID = "user-b13-media";
 const SPACE_A = "10000000-0000-4000-8000-000000000010";
@@ -17825,6 +17828,135 @@ try {
       expect(observer.getActiveSpaceId()).toBeNull();
       expect(existsSync(mediaPathPurge)).toBe(true);
       expect(existsSync(markerPath)).toBe(true);
+    } finally {
+      observer.close();
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-5] aborting performMobileSpaceSwitch during markPendingMediaPurge releases lock and preserves Space A SQLite and media", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r33-f1-abort-switch-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const mediaPath = join(tmpDir, "space-a.png");
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const observer = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      const nowIso = "2026-12-15T12:10:00.000Z";
+      const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+      writeFileSync(mediaPath, imageBytes);
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            title: "Space A Cached Doc",
+            author: null,
+            canonicalUrl: "https://example.com/r33-f1",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "55555555-5555-4555-8555-555555555601",
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r33-f1",
+            extractedWith: "defuddle",
+            capturedAt: nowIso,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      store.upsertDocumentMediaCache({
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: mediaPath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: imageBytes.byteLength,
+      });
+
+      const controller = new AbortController();
+      const markerGate: { entered?: () => void; release?: () => void } = {};
+      const markerEntered = new Promise<void>((resolve) => {
+        markerGate.entered = resolve;
+      });
+      const markerPending = new Promise<void>((resolve) => {
+        markerGate.release = resolve;
+      });
+      let clearedShareKeys = false;
+      let wipedAppGroup = false;
+
+      const switchPromise = performMobileSpaceSwitch({
+        store,
+        nextSpaceId: SPACE_B,
+        clearSessionKeys: false,
+        signal: controller.signal,
+        force: true,
+        clearProjectsSnapshot: async () => true,
+        markPendingMediaPurge: async () => {
+          markerGate.entered?.();
+          await markerPending;
+        },
+        purgeLocalMedia: async () => {
+          if (existsSync(mediaPath)) {
+            unlinkSync(mediaPath);
+          }
+        },
+        clearShareKeys: async () => {
+          clearedShareKeys = true;
+        },
+        wipeAppGroup: async () => {
+          wipedAppGroup = true;
+          return true;
+        },
+      });
+
+      await markerEntered;
+      controller.abort();
+      await expect(switchPromise).rejects.toBeInstanceOf(
+        MobileSyncAbortedError,
+      );
+
+      const lockAfterAbort = await Promise.race([
+        store.withMediaWriteLock((tx) => tx.getActiveSpaceId()),
+        new Promise<"timed_out">((resolve) => {
+          setTimeout(() => resolve("timed_out"), 200);
+        }),
+      ]);
+      expect(lockAfterAbort).toBe(SPACE_A);
+
+      markerGate.release?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(observer.listDocuments().map((doc) => doc.id)).toEqual([DOC_OLD]);
+      expect(observer.getActiveSpaceId()).toBe(SPACE_A);
+      expect(existsSync(mediaPath)).toBe(true);
+      expect(clearedShareKeys).toBe(false);
+      expect(wipedAppGroup).toBe(false);
     } finally {
       observer.close();
       store.close();
