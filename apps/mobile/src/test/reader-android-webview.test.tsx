@@ -3156,4 +3156,127 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       },
     ]);
   });
+
+  test("[criterion:READ-2] does not report 100% progress when scrolling onto an unmeasured block in React Native fallback", () => {
+    setTestPlatformOs("ios");
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const projection = projectMarkdownToReaderText(
+      [...longParagraphs, ...shortParagraphs].join("\n\n"),
+    );
+    const block18 = projection.blocks[18];
+    const block19 = projection.blocks[19];
+    const block23 = projection.blocks[23];
+    const block24 = projection.blocks[24];
+    if (
+      block18 === undefined ||
+      block19 === undefined ||
+      block23 === undefined ||
+      block24 === undefined
+    ) {
+      throw new Error("Expected blocks 18, 19, 23, and 24");
+    }
+    const viewportHeight = 600;
+    const contentHeight = 16_700;
+    const partialLayouts = new Map([
+      [block18.id, { y: 18 * 360, height: 360 }],
+      [block23.id, { y: 23 * 360, height: 360 }],
+    ]);
+
+    const pureResult = resolveFallbackProgressFromScrollY({
+      scrollY: 8_652,
+      plainTextLength: projection.plainText.length,
+      blocks: projection.blocks,
+      blockLayouts: partialLayouts,
+      contentHeight,
+      viewportHeight,
+      lineHeight: 28,
+    });
+    expect(pureResult.scrollable).toBe(true);
+    expect(pureResult.progress).toBeLessThan(0.9);
+
+    const scrollEvents: {
+      readonly progress: number;
+      readonly direction?: string;
+    }[] = [];
+
+    render(
+      <ReaderSurface
+        documentKey="doc-fallback-unmeasured-block24:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{ offset: block18.startOffset, requestId: 1 }}
+        initialProgress={0}
+        initialProgressUnit="utf16"
+        legacySavedProgress={0.5165}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress, meta) => {
+          scrollEvents.push({ progress, direction: meta?.direction });
+        }}
+      />,
+    );
+
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: viewportHeight });
+      triggerMockScrollViewContentSize(375, contentHeight);
+      triggerMockViewLayout(`reader-block-${block18.id}`, {
+        y: 18 * 360,
+        height: 360,
+      });
+      triggerMockViewLayout(`reader-block-${block19.id}`, {
+        y: 19 * 360,
+        height: 360,
+      });
+      triggerMockViewLayout(`reader-block-${block23.id}`, {
+        y: 23 * 360,
+        height: 360,
+      });
+    });
+
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 19 * 360 + 20,
+        contentHeight,
+        viewportHeight,
+      });
+    });
+    expect(scrollEvents.length).toBe(1);
+    expect(scrollEvents[0]?.progress).toBeLessThan(0.7);
+
+    act(() => {
+      triggerMockScrollViewScroll({
+        y: 8_652,
+        contentHeight,
+        viewportHeight,
+      });
+    });
+    expect(scrollEvents.length).toBe(1);
+    expect(scrollEvents.some((evt) => evt.progress >= 0.99)).toBe(false);
+
+    act(() => {
+      triggerMockViewLayout(`reader-block-${block24.id}`, {
+        y: 24 * 360,
+        height: 360,
+      });
+    });
+    expect(scrollEvents.length).toBe(2);
+    expect(scrollEvents[1]?.progress).toBeGreaterThan(0.74);
+    expect(scrollEvents[1]?.progress).toBeLessThan(0.84);
+  });
 });
