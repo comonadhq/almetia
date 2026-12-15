@@ -39,6 +39,227 @@ export interface FallbackBlockLayout {
 
 interface FallbackBlockLayoutEntry extends FallbackBlockLayout {
   readonly epoch: number;
+  readonly prevY?: number | undefined;
+  readonly prevHeight?: number | undefined;
+}
+
+interface FallbackFlowItem {
+  readonly kind: "block" | "media";
+  readonly id: string;
+}
+
+function fallbackFlowItemKey(item: FallbackFlowItem): string {
+  return `${item.kind}:${item.id}`;
+}
+
+function resolveConsistentFallbackLayouts(params: {
+  readonly orderedItems: readonly FallbackFlowItem[];
+  readonly blockLayouts: ReadonlyMap<string, FallbackBlockLayoutEntry>;
+  readonly mediaLayouts: ReadonlyMap<string, FallbackBlockLayoutEntry>;
+  readonly currentEpoch: number;
+  readonly observedContentHeight: number;
+  readonly epochStartContentHeight: number;
+  readonly expectsRelayout: boolean;
+  readonly requireEpochSignal: boolean;
+  readonly knownPairGaps: ReadonlyMap<string, number>;
+  readonly knownTailPadding: number | null;
+}): {
+  readonly blockLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+  readonly mediaLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+} {
+  if (params.currentEpoch <= 0) {
+    return {
+      blockLayouts: params.blockLayouts,
+      mediaLayouts: params.mediaLayouts,
+    };
+  }
+  const getEntry = (
+    item: FallbackFlowItem | undefined,
+  ): FallbackBlockLayoutEntry | undefined => {
+    if (item === undefined) {
+      return undefined;
+    }
+    return item.kind === "block"
+      ? params.blockLayouts.get(item.id)
+      : params.mediaLayouts.get(item.id);
+  };
+  let hasCurrentEpochItem = false;
+  let maxMeasuredEpoch = 0;
+  for (const item of params.orderedItems) {
+    const entry = getEntry(item);
+    if (entry === undefined) continue;
+    if (entry.epoch > maxMeasuredEpoch) {
+      maxMeasuredEpoch = entry.epoch;
+    }
+    if (entry.epoch >= params.currentEpoch) {
+      hasCurrentEpochItem = true;
+    }
+  }
+  let effectiveEpoch = params.currentEpoch;
+  if (!hasCurrentEpochItem) {
+    const contentHeightChanged =
+      params.epochStartContentHeight > 0 &&
+      params.observedContentHeight > 0 &&
+      Math.abs(params.observedContentHeight - params.epochStartContentHeight) >
+        0.5;
+    if (
+      params.requireEpochSignal ||
+      params.expectsRelayout ||
+      contentHeightChanged
+    ) {
+      return {
+        blockLayouts: new Map(),
+        mediaLayouts: new Map(),
+      };
+    }
+    if (maxMeasuredEpoch <= 0) {
+      return {
+        blockLayouts: params.blockLayouts,
+        mediaLayouts: params.mediaLayouts,
+      };
+    }
+    effectiveEpoch = maxMeasuredEpoch;
+  }
+
+  const validBlocks = new Map<string, FallbackBlockLayout>();
+  const validMedia = new Map<string, FallbackBlockLayout>();
+  const totalItems = params.orderedItems.length;
+  let index = 0;
+  while (index < totalItems) {
+    const item = params.orderedItems[index];
+    const entry = getEntry(item);
+    if (
+      item !== undefined &&
+      entry !== undefined &&
+      entry.epoch >= effectiveEpoch
+    ) {
+      if (item.kind === "block") {
+        validBlocks.set(item.id, entry);
+      } else {
+        validMedia.set(item.id, entry);
+      }
+      index += 1;
+      continue;
+    }
+    const runStart = index;
+    let runEnd = runStart;
+    while (runEnd + 1 < totalItems) {
+      const nextEntry = getEntry(params.orderedItems[runEnd + 1]);
+      if (nextEntry !== undefined && nextEntry.epoch >= effectiveEpoch) {
+        break;
+      }
+      runEnd += 1;
+    }
+
+    const leftItem =
+      runStart > 0 ? params.orderedItems[runStart - 1] : undefined;
+    const leftEntry = getEntry(leftItem);
+    const rightItem =
+      runEnd + 1 < totalItems ? params.orderedItems[runEnd + 1] : undefined;
+    const rightEntry = getEntry(rightItem);
+
+    let leftValid = runStart === 0;
+    if (leftItem !== undefined && leftEntry !== undefined) {
+      const leftBottom = leftEntry.y + leftEntry.height;
+      const leftDeltaZero =
+        leftEntry.prevY !== undefined &&
+        leftEntry.prevHeight !== undefined &&
+        Math.abs(leftBottom - (leftEntry.prevY + leftEntry.prevHeight)) <= 0.5;
+      const firstRunItem = params.orderedItems[runStart];
+      const firstRunEntry = getEntry(firstRunItem);
+      const knownLeftGap =
+        firstRunItem !== undefined
+          ? params.knownPairGaps.get(
+              `${fallbackFlowItemKey(leftItem)}|${fallbackFlowItemKey(firstRunItem)}`,
+            )
+          : undefined;
+      const leftGapMatches =
+        firstRunEntry !== undefined &&
+        knownLeftGap !== undefined &&
+        Math.abs(firstRunEntry.y - leftBottom - knownLeftGap) <= 0.5;
+      leftValid = leftDeltaZero || leftGapMatches;
+    }
+
+    let rightValid = false;
+    if (rightItem !== undefined && rightEntry !== undefined) {
+      const rightDeltaZero =
+        rightEntry.prevY !== undefined &&
+        Math.abs(rightEntry.y - rightEntry.prevY) <= 0.5;
+      const lastRunItem = params.orderedItems[runEnd];
+      const lastRunEntry = getEntry(lastRunItem);
+      const knownRightGap =
+        lastRunItem !== undefined
+          ? params.knownPairGaps.get(
+              `${fallbackFlowItemKey(lastRunItem)}|${fallbackFlowItemKey(rightItem)}`,
+            )
+          : undefined;
+      const rightGapMatches =
+        lastRunEntry !== undefined &&
+        knownRightGap !== undefined &&
+        Math.abs(
+          rightEntry.y - (lastRunEntry.y + lastRunEntry.height) - knownRightGap,
+        ) <= 0.5;
+      rightValid = rightDeltaZero || rightGapMatches;
+    } else if (runEnd === totalItems - 1) {
+      const contentHeightUnchanged =
+        params.epochStartContentHeight > 0 &&
+        params.observedContentHeight > 0 &&
+        Math.abs(
+          params.observedContentHeight - params.epochStartContentHeight,
+        ) <= 0.5;
+      const lastEntry = getEntry(params.orderedItems[totalItems - 1]);
+      const tailPaddingMatches =
+        lastEntry !== undefined &&
+        params.knownTailPadding !== null &&
+        params.observedContentHeight > 0 &&
+        Math.abs(
+          params.observedContentHeight -
+            (lastEntry.y + lastEntry.height) -
+            params.knownTailPadding,
+        ) <= 0.5;
+      rightValid = contentHeightUnchanged || tailPaddingMatches;
+    }
+
+    if (leftValid && rightValid) {
+      let monotonic = true;
+      let cursorBottom =
+        leftEntry !== undefined
+          ? leftEntry.y + leftEntry.height
+          : Number.NEGATIVE_INFINITY;
+      const upperBound =
+        rightEntry !== undefined ? rightEntry.y : Number.POSITIVE_INFINITY;
+      for (let cursor = runStart; cursor <= runEnd; cursor += 1) {
+        const runEntry = getEntry(params.orderedItems[cursor]);
+        if (runEntry === undefined) continue;
+        if (
+          runEntry.y < cursorBottom - 0.5 ||
+          runEntry.y + runEntry.height > upperBound + 0.5
+        ) {
+          monotonic = false;
+          break;
+        }
+        cursorBottom = runEntry.y + runEntry.height;
+      }
+      if (monotonic) {
+        for (let cursor = runStart; cursor <= runEnd; cursor += 1) {
+          const runItem = params.orderedItems[cursor];
+          const runEntry = getEntry(runItem);
+          if (runItem === undefined || runEntry === undefined) continue;
+          if (runItem.kind === "block") {
+            validBlocks.set(runItem.id, runEntry);
+          } else {
+            validMedia.set(runItem.id, runEntry);
+          }
+        }
+      }
+    }
+    index = runEnd + 1;
+  }
+
+  return {
+    blockLayouts: validBlocks,
+    mediaLayouts: validMedia,
+  };
 }
 
 type FallbackReflowAnchor =
@@ -514,12 +735,16 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   const fallbackLayoutEpochRef = useRef(0);
   const fallbackContentHeightEpochRef = useRef(0);
   const fallbackEpochStartContentHeightRef = useRef(0);
+  const fallbackEpochExpectsRelayoutRef = useRef(false);
+  const fallbackKnownPairGapsRef = useRef(new Map<string, number>());
+  const fallbackKnownTailPaddingRef = useRef<number | null>(null);
   const fallbackUserScrollingRef = useRef(false);
   const fallbackLastScrollYRef = useRef(0);
   const fallbackCurrentAnchorRef = useRef<FallbackReflowAnchor | null>(null);
   const fallbackPendingReflowRef = useRef<{
     readonly anchor: FallbackReflowAnchor;
     readonly targetEpoch: number;
+    readonly waitForLayoutSignal: boolean;
   } | null>(null);
   const fallbackPrevLayoutPropsRef = useRef<{
     readonly documentKey: string | undefined;
@@ -527,7 +752,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     readonly lineHeightMultiple: number;
     readonly fontFamily: string;
     readonly horizontalMargin: string;
-    readonly maxContentWidth: number;
   } | null>(null);
   const fallbackBlockLayoutsRef = useRef(
     new Map<string, FallbackBlockLayoutEntry>(),
@@ -552,6 +776,53 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     preferences.fontSize * preferences.lineHeightMultiple,
   );
 
+  const mediaById = useMemo(() => {
+    const map = new Map<string, NativeReaderMediaSlotProp>();
+    for (const item of media) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [media]);
+
+  const detachedMediaByBlockIndex = useMemo(() => {
+    const map = new Map<number, NativeReaderMediaSlotProp[]>();
+    for (const slot of mediaSlots) {
+      if (slot.blockId !== null) continue;
+      const item = mediaById.get(slot.id);
+      if (item === undefined) continue;
+      const list = map.get(slot.afterBlockIndex) ?? [];
+      list.push(item);
+      map.set(slot.afterBlockIndex, list);
+    }
+    return map;
+  }, [mediaById, mediaSlots]);
+
+  const orderedFlowItems = useMemo(() => {
+    const items: FallbackFlowItem[] = [];
+    for (const item of detachedMediaByBlockIndex.get(-1) ?? []) {
+      items.push({ kind: "media", id: item.id });
+    }
+    for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+      const block = blocks[blockIndex];
+      if (block === undefined) continue;
+      items.push({ kind: "block", id: block.id });
+      for (const item of detachedMediaByBlockIndex.get(blockIndex) ?? []) {
+        items.push({ kind: "media", id: item.id });
+      }
+    }
+    return items;
+  }, [blocks, detachedMediaByBlockIndex]);
+
+  const flowIndexByKey = useMemo(() => {
+    const indexMap = new Map<string, number>();
+    for (let idx = 0; idx < orderedFlowItems.length; idx += 1) {
+      const item = orderedFlowItems[idx];
+      if (item === undefined) continue;
+      indexMap.set(fallbackFlowItemKey(item), idx);
+    }
+    return indexMap;
+  }, [orderedFlowItems]);
+
   useEffect(() => {
     fallbackRestoredRef.current = false;
     fallbackInitialProportionalDoneRef.current = false;
@@ -562,6 +833,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackLayoutEpochRef.current = 0;
     fallbackContentHeightEpochRef.current = 0;
     fallbackEpochStartContentHeightRef.current = 0;
+    fallbackEpochExpectsRelayoutRef.current = false;
+    fallbackKnownPairGapsRef.current.clear();
+    fallbackKnownTailPaddingRef.current = null;
     fallbackCurrentAnchorRef.current = null;
     fallbackPendingReflowRef.current = null;
     fallbackBlockLayoutsRef.current.clear();
@@ -572,101 +846,126 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackPendingUserScrollRef.current = null;
   }, [documentKey, plainText]);
 
-  const getBlockLayoutsForEpoch = useCallback(
-    (minEpoch: number): ReadonlyMap<string, FallbackBlockLayout> => {
-      const all = fallbackBlockLayoutsRef.current;
-      if (minEpoch <= 0) {
-        return all;
+  const getConsistentFallbackLayouts = useCallback(
+    (
+      observedContentHeight: number,
+      requireEpochSignal: boolean,
+    ): {
+      readonly blockLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+      readonly mediaLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+    } =>
+      resolveConsistentFallbackLayouts({
+        orderedItems: orderedFlowItems,
+        blockLayouts: fallbackBlockLayoutsRef.current,
+        mediaLayouts: fallbackMediaLayoutsRef.current,
+        currentEpoch: fallbackLayoutEpochRef.current,
+        observedContentHeight,
+        epochStartContentHeight: fallbackEpochStartContentHeightRef.current,
+        expectsRelayout: fallbackEpochExpectsRelayoutRef.current,
+        requireEpochSignal,
+        knownPairGaps: fallbackKnownPairGapsRef.current,
+        knownTailPadding: fallbackKnownTailPaddingRef.current,
+      }),
+    [orderedFlowItems],
+  );
+
+  const recordFallbackItemLayout = useCallback(
+    (kind: "block" | "media", id: string, layout: FallbackBlockLayout) => {
+      const map =
+        kind === "block"
+          ? fallbackBlockLayoutsRef.current
+          : fallbackMediaLayoutsRef.current;
+      const currentEpoch = fallbackLayoutEpochRef.current;
+      const prev = map.get(id);
+      const nextEntry: FallbackBlockLayoutEntry =
+        prev !== undefined && prev.epoch < currentEpoch
+          ? {
+              y: layout.y,
+              height: layout.height,
+              epoch: currentEpoch,
+              prevY: prev.y,
+              prevHeight: prev.height,
+            }
+          : prev !== undefined && prev.epoch === currentEpoch
+            ? {
+                y: layout.y,
+                height: layout.height,
+                epoch: currentEpoch,
+                ...(prev.prevY !== undefined ? { prevY: prev.prevY } : {}),
+                ...(prev.prevHeight !== undefined
+                  ? { prevHeight: prev.prevHeight }
+                  : {}),
+              }
+            : {
+                y: layout.y,
+                height: layout.height,
+                epoch: currentEpoch,
+              };
+      map.set(id, nextEntry);
+
+      const itemKey = `${kind}:${id}`;
+      const idx = flowIndexByKey.get(itemKey);
+      if (idx === undefined) {
+        return;
       }
-      const filtered = new Map<string, FallbackBlockLayout>();
-      for (const [id, entry] of all) {
-        if (entry.epoch >= minEpoch) {
-          filtered.set(id, entry);
+      const getByItem = (
+        item: FallbackFlowItem | undefined,
+      ): FallbackBlockLayoutEntry | undefined => {
+        if (item === undefined) return undefined;
+        return item.kind === "block"
+          ? fallbackBlockLayoutsRef.current.get(item.id)
+          : fallbackMediaLayoutsRef.current.get(item.id);
+      };
+      if (idx > 0) {
+        const prevItem = orderedFlowItems[idx - 1];
+        const prevEntry = getByItem(prevItem);
+        if (
+          prevItem !== undefined &&
+          prevEntry !== undefined &&
+          prevEntry.epoch === currentEpoch &&
+          nextEntry.y >= prevEntry.y + prevEntry.height - 0.5
+        ) {
+          fallbackKnownPairGapsRef.current.set(
+            `${fallbackFlowItemKey(prevItem)}|${itemKey}`,
+            nextEntry.y - (prevEntry.y + prevEntry.height),
+          );
         }
       }
-      return filtered;
-    },
-    [],
-  );
-
-  const getMediaLayoutForEpoch = useCallback(
-    (slotId: string, minEpoch: number): FallbackBlockLayout | undefined => {
-      const entry = fallbackMediaLayoutsRef.current.get(slotId);
-      if (entry === undefined) {
-        return undefined;
+      if (idx + 1 < orderedFlowItems.length) {
+        const nextItem = orderedFlowItems[idx + 1];
+        const neighborEntry = getByItem(nextItem);
+        if (
+          nextItem !== undefined &&
+          neighborEntry !== undefined &&
+          neighborEntry.epoch === currentEpoch &&
+          neighborEntry.y >= nextEntry.y + nextEntry.height - 0.5
+        ) {
+          fallbackKnownPairGapsRef.current.set(
+            `${itemKey}|${fallbackFlowItemKey(nextItem)}`,
+            neighborEntry.y - (nextEntry.y + nextEntry.height),
+          );
+        }
       }
-      return entry.epoch >= minEpoch ? entry : undefined;
-    },
-    [],
-  );
-
-  const shouldRequireCurrentEpochLayouts = useCallback(
-    (observedContentHeight?: number): boolean => {
-      const currentEpoch = fallbackLayoutEpochRef.current;
-      if (currentEpoch <= 0) {
-        return false;
-      }
-      const effectiveContentHeight =
-        observedContentHeight ?? fallbackContentHeightRef.current;
       if (
-        fallbackEpochStartContentHeightRef.current > 0 &&
-        effectiveContentHeight > 0 &&
-        Math.abs(
-          effectiveContentHeight - fallbackEpochStartContentHeightRef.current,
-        ) > 0.5
+        idx === orderedFlowItems.length - 1 &&
+        fallbackContentHeightEpochRef.current === currentEpoch &&
+        fallbackContentHeightRef.current >= nextEntry.y + nextEntry.height - 0.5
       ) {
-        return true;
+        fallbackKnownTailPaddingRef.current =
+          fallbackContentHeightRef.current - (nextEntry.y + nextEntry.height);
       }
-      for (const entry of fallbackBlockLayoutsRef.current.values()) {
-        if (entry.epoch >= currentEpoch) {
-          return true;
-        }
-      }
-      for (const entry of fallbackMediaLayoutsRef.current.values()) {
-        if (entry.epoch >= currentEpoch) {
-          return true;
-        }
-      }
-      return false;
     },
-    [],
-  );
-
-  const getConsistentBlockLayouts = useCallback(
-    (
-      observedContentHeight?: number,
-    ): ReadonlyMap<string, FallbackBlockLayout> => {
-      if (shouldRequireCurrentEpochLayouts(observedContentHeight)) {
-        return getBlockLayoutsForEpoch(fallbackLayoutEpochRef.current);
-      }
-      return fallbackBlockLayoutsRef.current;
-    },
-    [getBlockLayoutsForEpoch, shouldRequireCurrentEpochLayouts],
-  );
-
-  const getConsistentMediaLayouts = useCallback(
-    (
-      observedContentHeight?: number,
-    ): ReadonlyMap<string, FallbackBlockLayout> => {
-      if (!shouldRequireCurrentEpochLayouts(observedContentHeight)) {
-        return fallbackMediaLayoutsRef.current;
-      }
-      const currentEpoch = fallbackLayoutEpochRef.current;
-      const filtered = new Map<string, FallbackBlockLayout>();
-      for (const [id, entry] of fallbackMediaLayoutsRef.current) {
-        if (entry.epoch >= currentEpoch) {
-          filtered.set(id, entry);
-        }
-      }
-      return filtered;
-    },
-    [shouldRequireCurrentEpochLayouts],
+    [flowIndexByKey, orderedFlowItems],
   );
 
   const beginFallbackReflow = useCallback(
-    (clearBlockLayouts: boolean, advanceEpoch: boolean) => {
+    (expectsRelayout: boolean, advanceEpoch: boolean) => {
       const prevViewportHeight = fallbackViewportHeightRef.current;
       const prevContentHeight = fallbackContentHeightRef.current;
+      const consistentLayouts = getConsistentFallbackLayouts(
+        prevContentHeight,
+        false,
+      );
       const anchor =
         fallbackCurrentAnchorRef.current ??
         (prevViewportHeight > 0 && prevContentHeight > 0
@@ -674,8 +973,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               scrollY: fallbackLastScrollYRef.current,
               plainTextLength: plainText.length,
               blocks,
-              blockLayouts: getConsistentBlockLayouts(prevContentHeight),
-              mediaLayouts: getConsistentMediaLayouts(prevContentHeight),
+              blockLayouts: consistentLayouts.blockLayouts,
+              mediaLayouts: consistentLayouts.mediaLayouts,
               contentHeight: prevContentHeight,
               viewportHeight: prevViewportHeight,
               lineHeight,
@@ -683,12 +982,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           : null);
       fallbackUserScrollingRef.current = false;
       fallbackPendingUserScrollRef.current = null;
-      if (clearBlockLayouts) {
-        fallbackBlockLayoutsRef.current.clear();
-        fallbackMediaLayoutsRef.current.clear();
-      }
-      if (advanceEpoch || clearBlockLayouts) {
+      const shouldAdvanceEpoch = advanceEpoch || expectsRelayout;
+      if (shouldAdvanceEpoch) {
         fallbackEpochStartContentHeightRef.current = prevContentHeight;
+        fallbackEpochExpectsRelayoutRef.current = expectsRelayout;
         fallbackLayoutEpochRef.current += 1;
       }
       if (fallbackRestoredRef.current && anchor !== null) {
@@ -696,16 +993,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackPendingReflowRef.current = {
           anchor,
           targetEpoch: fallbackLayoutEpochRef.current,
+          waitForLayoutSignal: shouldAdvanceEpoch,
         };
       }
     },
-    [
-      blocks,
-      getConsistentBlockLayouts,
-      getConsistentMediaLayouts,
-      lineHeight,
-      plainText.length,
-    ],
+    [blocks, getConsistentFallbackLayouts, lineHeight, plainText.length],
   );
 
   const applyFallbackScrollPosition = useCallback(() => {
@@ -714,8 +1006,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     if (viewportHeight <= 0 || contentHeight <= 0) {
       return;
     }
-    const activeBlockLayouts = getConsistentBlockLayouts(contentHeight);
-    const activeMediaLayouts = getConsistentMediaLayouts(contentHeight);
+    const {
+      blockLayouts: activeBlockLayouts,
+      mediaLayouts: activeMediaLayouts,
+    } = getConsistentFallbackLayouts(contentHeight, false);
     if (
       fallbackPendingLegacyJumpSettleRef.current !== null &&
       scrollRequest !== null &&
@@ -817,14 +1111,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     const pendingReflow = fallbackPendingReflowRef.current;
     if (!hasUnhandledScrollRequest && pendingReflow !== null) {
       const maxScroll = Math.max(0, contentHeight - viewportHeight);
-      const reflowBlockLayouts = getBlockLayoutsForEpoch(
-        pendingReflow.targetEpoch,
+      const reflowLayouts = getConsistentFallbackLayouts(
+        contentHeight,
+        pendingReflow.waitForLayoutSignal,
       );
       let targetY: number | null = null;
       if (pendingReflow.anchor.kind === "media") {
-        const mediaLayout = getMediaLayoutForEpoch(
+        const mediaLayout = reflowLayouts.mediaLayouts.get(
           pendingReflow.anchor.slotId,
-          pendingReflow.targetEpoch,
         );
         if (mediaLayout === undefined) {
           return;
@@ -841,7 +1135,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           offset: pendingReflow.anchor.offset,
           plainTextLength: plainText.length,
           blocks,
-          blockLayouts: reflowBlockLayouts,
+          blockLayouts: reflowLayouts.blockLayouts,
           contentHeight,
           viewportHeight,
           lineHeight,
@@ -1214,10 +1508,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackRestoredRef.current = true;
   }, [
     blocks,
-    getBlockLayoutsForEpoch,
-    getConsistentBlockLayouts,
-    getConsistentMediaLayouts,
-    getMediaLayoutForEpoch,
+    getConsistentFallbackLayouts,
     initialProgress,
     initialProgressUnit,
     legacySavedProgress,
@@ -1237,27 +1528,24 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       lineHeightMultiple: preferences.lineHeightMultiple,
       fontFamily: preferences.fontFamily,
       horizontalMargin: preferences.horizontalMargin,
-      maxContentWidth,
     };
     fallbackPrevLayoutPropsRef.current = next;
     if (prev === null || prev.documentKey !== documentKey) {
       return;
     }
-    const clearBlockLayouts =
+    const expectsRelayout =
       prev.fontSize !== next.fontSize ||
       prev.lineHeightMultiple !== next.lineHeightMultiple ||
-      prev.horizontalMargin !== next.horizontalMargin ||
-      prev.maxContentWidth !== next.maxContentWidth;
+      prev.horizontalMargin !== next.horizontalMargin;
     const familyChanged = prev.fontFamily !== next.fontFamily;
-    if (clearBlockLayouts || familyChanged) {
-      beginFallbackReflow(clearBlockLayouts, true);
+    if (expectsRelayout || familyChanged) {
+      beginFallbackReflow(expectsRelayout, true);
       applyFallbackScrollPosition();
     }
   }, [
     applyFallbackScrollPosition,
     beginFallbackReflow,
     documentKey,
-    maxContentWidth,
     preferences.fontFamily,
     preferences.fontSize,
     preferences.horizontalMargin,
@@ -1267,27 +1555,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   useEffect(() => {
     applyFallbackScrollPosition();
   }, [applyFallbackScrollPosition]);
-
-  const mediaById = useMemo(() => {
-    const map = new Map<string, NativeReaderMediaSlotProp>();
-    for (const item of media) {
-      map.set(item.id, item);
-    }
-    return map;
-  }, [media]);
-
-  const detachedMediaByBlockIndex = useMemo(() => {
-    const map = new Map<number, NativeReaderMediaSlotProp[]>();
-    for (const slot of mediaSlots) {
-      if (slot.blockId !== null) continue;
-      const item = mediaById.get(slot.id);
-      if (item === undefined) continue;
-      const list = map.get(slot.afterBlockIndex) ?? [];
-      list.push(item);
-      map.set(slot.afterBlockIndex, list);
-    }
-    return map;
-  }, [mediaById, mediaSlots]);
 
   const nativeBlocks = useMemo(
     () =>
@@ -1457,6 +1724,21 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       onContentSizeChange={(_width, contentHeight) => {
         fallbackContentHeightRef.current = contentHeight;
         fallbackContentHeightEpochRef.current = fallbackLayoutEpochRef.current;
+        const lastItem = orderedFlowItems[orderedFlowItems.length - 1];
+        if (lastItem !== undefined) {
+          const lastEntry =
+            lastItem.kind === "block"
+              ? fallbackBlockLayoutsRef.current.get(lastItem.id)
+              : fallbackMediaLayoutsRef.current.get(lastItem.id);
+          if (
+            lastEntry !== undefined &&
+            lastEntry.epoch === fallbackLayoutEpochRef.current &&
+            contentHeight >= lastEntry.y + lastEntry.height - 0.5
+          ) {
+            fallbackKnownTailPaddingRef.current =
+              contentHeight - (lastEntry.y + lastEntry.height);
+          }
+        }
         applyFallbackScrollPosition();
       }}
       onScrollBeginDrag={() => {
@@ -1487,12 +1769,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             ? "backward"
             : "forward";
         fallbackLastScrollYRef.current = contentOffset.y;
-        const activeBlockLayouts = getConsistentBlockLayouts(
-          contentSize.height,
-        );
-        const activeMediaLayouts = getConsistentMediaLayouts(
-          contentSize.height,
-        );
+        const {
+          blockLayouts: activeBlockLayouts,
+          mediaLayouts: activeMediaLayouts,
+        } = getConsistentFallbackLayouts(contentSize.height, false);
         if (
           !isFallbackScrollYMeasured({
             scrollY: contentOffset.y,
@@ -1546,10 +1826,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           palette={palette}
           testID={`reader-media-${item.id}`}
           onLayout={(layout) => {
-            fallbackMediaLayoutsRef.current.set(item.id, {
-              ...layout,
-              epoch: fallbackLayoutEpochRef.current,
-            });
+            recordFallbackItemLayout("media", item.id, layout);
             applyFallbackScrollPosition();
           }}
           onRetryMedia={onRetryMedia}
@@ -1567,10 +1844,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 testID={`reader-block-${block.id}`}
                 style={styles.fallbackBlock}
                 onLayout={(event) => {
-                  fallbackBlockLayoutsRef.current.set(block.id, {
+                  recordFallbackItemLayout("block", block.id, {
                     y: event.nativeEvent.layout.y,
                     height: event.nativeEvent.layout.height,
-                    epoch: fallbackLayoutEpochRef.current,
                   });
                   applyFallbackScrollPosition();
                 }}
@@ -1621,10 +1897,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                   palette={palette}
                   testID={`reader-media-${item.id}`}
                   onLayout={(layout) => {
-                    fallbackMediaLayoutsRef.current.set(item.id, {
-                      ...layout,
-                      epoch: fallbackLayoutEpochRef.current,
-                    });
+                    recordFallbackItemLayout("media", item.id, layout);
                     applyFallbackScrollPosition();
                   }}
                   onRetryMedia={onRetryMedia}
