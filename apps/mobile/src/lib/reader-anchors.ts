@@ -372,15 +372,20 @@ export function evaluateSelectionSubstrates(
 export interface ScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
+  readonly progress?: number | undefined;
 }
 
 export function createScrollJumpRequest(
   previous: ScrollJumpRequest | null,
   offset: number,
+  progress?: number | undefined,
 ): ScrollJumpRequest {
   return {
     offset: Math.max(0, Math.floor(offset)),
     requestId: (previous?.requestId ?? 0) + 1,
+    ...(progress !== undefined
+      ? { progress: clampReadingProgress(progress) }
+      : {}),
   };
 }
 
@@ -485,6 +490,7 @@ export function applyManualReaderScrollJump(
   input: {
     readonly documentKey: string;
     readonly offset: number;
+    readonly progress?: number | undefined;
   },
 ): ReaderScrollState {
   if (input.documentKey.length === 0) {
@@ -506,6 +512,7 @@ export function applyManualReaderScrollJump(
       ? { offset: 0, requestId: base.lastRequestId }
       : null,
     input.offset,
+    input.progress,
   );
   return {
     ...base,
@@ -1311,6 +1318,36 @@ export type ReaderChange =
       readonly documentId: string;
       readonly anchorOffset: number;
     };
+
+export function resolveQuietChromeVisible(input: {
+  readonly userChromeVisible: boolean;
+  readonly hasOpenDrawer: boolean;
+  readonly hasSelection: boolean;
+  readonly hasProjection: boolean;
+}): boolean {
+  return (
+    input.userChromeVisible ||
+    input.hasOpenDrawer ||
+    input.hasSelection ||
+    !input.hasProjection
+  );
+}
+
+export async function openDocumentSourceUrl(
+  rawUrl: string | null | undefined,
+  openBrowser: (url: string) => Promise<unknown>,
+): Promise<Result<string, "InvalidInput" | "TransportError">> {
+  const safeUrl = sanitizeOpenSourceUrl(rawUrl);
+  if (safeUrl === null) {
+    return { ok: false, error: "InvalidInput" };
+  }
+  try {
+    await openBrowser(safeUrl);
+    return { ok: true, value: safeUrl };
+  } catch {
+    return { ok: false, error: "TransportError" };
+  }
+}
 
 export function resolveReader(
   intent: ReaderIntent,

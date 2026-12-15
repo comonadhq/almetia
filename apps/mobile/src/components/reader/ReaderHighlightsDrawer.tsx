@@ -13,12 +13,14 @@ export interface ResolvedMobileHighlightItem {
 export interface ReaderHighlightsDrawerProps {
   readonly items: readonly ResolvedMobileHighlightItem[];
   readonly palette: GeistMobilePalette;
+  readonly focusedHighlightId?: string | null | undefined;
   readonly onSelectHighlight?: ((startOffset: number) => void) | undefined;
   readonly onClose?: (() => void) | undefined;
 }
 
 export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
-  const { items, palette, onSelectHighlight, onClose } = props;
+  const { items, palette, focusedHighlightId, onSelectHighlight, onClose } =
+    props;
 
   return (
     <View
@@ -57,6 +59,7 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
           {items.map((item) => {
             const canJump =
               item.startOffset !== null && onSelectHighlight !== undefined;
+            const isFocused = focusedHighlightId === item.id;
             return (
               <Pressable
                 key={item.id}
@@ -70,7 +73,7 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
                   styles.card,
                   {
                     backgroundColor: palette.background,
-                    borderColor: palette.border,
+                    borderColor: isFocused ? palette.accent : palette.border,
                   },
                 ]}
               >

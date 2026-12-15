@@ -5,6 +5,7 @@ import { JSDOM } from "jsdom";
 mock.module("expo", () => ({
   requireNativeView: () => null,
   requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
 }));
 
 import {

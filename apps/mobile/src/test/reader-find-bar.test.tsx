@@ -3,6 +3,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 mock.module("expo", () => ({
   requireNativeView: () => null,
   requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
 }));
 
 import {
