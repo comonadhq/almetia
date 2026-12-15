@@ -565,10 +565,38 @@ export function createShareIntentGuard<TPayload = unknown>(
           fingerprint === null
             ? null
             : pendingShareStorageKey(spaceId, storageFingerprint);
-        const pendingRecord =
+        const rawPendingRecord =
           pendingStorageKey === null
             ? null
             : readStoredShareRecord(storage, pendingStorageKey);
+        let pendingRecord = rawPendingRecord;
+        if (
+          pendingStorageKey !== null &&
+          pendingRecord !== null &&
+          pendingRecord.status === "pending" &&
+          fingerprint !== null
+        ) {
+          const pendingCompletedKey = completedShareStorageKey(
+            spaceId,
+            storageFingerprint,
+            extractProjectId(pendingRecord.payload),
+            pendingRecord.payloadSignature,
+          );
+          const pendingCompletedRecord = readStoredShareRecord(
+            storage,
+            pendingCompletedKey,
+          );
+          if (
+            pendingCompletedRecord !== null &&
+            pendingCompletedRecord.status === "succeeded" &&
+            pendingCompletedRecord.key === pendingRecord.key &&
+            pendingCompletedRecord.payloadSignature ===
+              pendingRecord.payloadSignature
+          ) {
+            clearStoredShareRecord(storage, pendingStorageKey);
+            pendingRecord = null;
+          }
+        }
 
         if (
           pendingRecord !== null &&
@@ -677,9 +705,6 @@ export function createShareIntentGuard<TPayload = unknown>(
       switch (outcome) {
         case "succeeded":
           if (submitted !== null) {
-            if (submitted.pendingStorageKey !== null) {
-              clearStoredShareRecord(storage, submitted.pendingStorageKey);
-            }
             if (submitted.completedStorageKey !== null) {
               storage.set(
                 submitted.completedStorageKey,
@@ -690,6 +715,9 @@ export function createShareIntentGuard<TPayload = unknown>(
                   payloadSignature: submitted.payloadSignature,
                 } satisfies StoredShareRecord),
               );
+            }
+            if (submitted.pendingStorageKey !== null) {
+              clearStoredShareRecord(storage, submitted.pendingStorageKey);
             }
           }
           activeSubmit = null;
