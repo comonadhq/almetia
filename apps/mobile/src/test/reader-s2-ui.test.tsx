@@ -1254,4 +1254,77 @@ console.log("reader-scroll-chrome-separate: ok");
     }
     expect(run.stdout).toContain("reader-scroll-chrome-separate: ok");
   });
+
+  test("[criterion:READ-6] scrolls focused Highlight row into view when ReaderHighlightsDrawer opens on row 40", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { GEIST_MOBILE_PALETTES } from "./src/components/reader/geist-theme";
+import {
+  cleanup,
+  getRecordedScrollCalls,
+  render,
+  triggerMockViewLayout,
+} from "./src/test/native";
+
+mock.module("expo-router", () => ({
+  useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
+}));
+mock.module("@/components/markdown/MobileMarkdownContent", () => ({
+  MobileMarkdownContent: () => null,
+}));
+
+const { ReaderHighlightsDrawer } = await import("./src/components/reader/ReaderHighlightsDrawer");
+
+const fortyItems = Array.from({ length: 40 }, (_, i) => ({
+  id: "hl-" + String(i + 1),
+  text: "Highlighted passage " + String(i + 1),
+  note: null,
+  status: "exact" as const,
+  startOffset: i * 40,
+}));
+
+const { rerender } = render(
+  React.createElement(ReaderHighlightsDrawer, {
+    items: fortyItems,
+    palette: GEIST_MOBILE_PALETTES.light,
+    focusedHighlightId: "hl-40",
+    onSelectHighlight: () => {},
+  }),
+);
+triggerMockViewLayout("reader-highlight-row-hl-40", { y: 2400, height: 60 });
+const callsAfterMount = getRecordedScrollCalls();
+if (!callsAfterMount.some((c) => c.y === 2392 && c.animated === false)) {
+  throw new Error("Expected scrollTo y=2392 for row 40, got " + JSON.stringify(callsAfterMount));
+}
+
+triggerMockViewLayout("reader-highlight-row-hl-10", { y: 600, height: 60 });
+rerender(
+  React.createElement(ReaderHighlightsDrawer, {
+    items: fortyItems,
+    palette: GEIST_MOBILE_PALETTES.light,
+    focusedHighlightId: "hl-10",
+    onSelectHighlight: () => {},
+  }),
+);
+const callsAfterSwitch = getRecordedScrollCalls();
+if (!callsAfterSwitch.some((c) => c.y === 592 && c.animated === false)) {
+  throw new Error("Expected scrollTo y=592 for row 10, got " + JSON.stringify(callsAfterSwitch));
+}
+
+cleanup();
+console.log("reader-highlights-drawer-scroll: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("reader-highlights-drawer-scroll: ok");
+  });
 });
