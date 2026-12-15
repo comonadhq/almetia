@@ -1,68 +1,7 @@
-import { existsSync, unlinkSync } from "node:fs";
-import { createConnection } from "node:net";
-import { dirname } from "node:path";
-import {
-  createBunRuntimeLeaseLiveness,
-  type SqliteDriver,
-  type SqliteLeaseLiveness,
-} from "./expo-driver";
+import { dirname, resolve } from "node:path";
+import { createRuntimeLeaseLiveness, type SqliteDriver } from "./expo-driver";
 
 export * from "./expo-driver";
-
-function createNodeLeaseProbe(): SqliteLeaseLiveness {
-  return {
-    acquire() {
-      return null;
-    },
-    release() {},
-    isAlive(socketPath) {
-      if (!existsSync(socketPath)) {
-        return Promise.resolve(false);
-      }
-      return new Promise<boolean>((resolve) => {
-        let settled = false;
-        const finish = (alive: boolean) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeoutId);
-          resolve(alive);
-        };
-        const timeoutId = setTimeout(() => {
-          finish(true);
-        }, 2_000);
-        timeoutId.unref();
-        try {
-          const client = createConnection(socketPath);
-          client.once("connect", () => {
-            client.destroy();
-            finish(true);
-          });
-          client.once("error", (error) => {
-            client.destroy();
-            const code =
-              typeof error === "object" && error !== null
-                ? Reflect.get(error, "code")
-                : undefined;
-            finish(code !== "ENOENT" && code !== "ECONNREFUSED");
-          });
-        } catch (error) {
-          const code =
-            typeof error === "object" && error !== null
-              ? Reflect.get(error, "code")
-              : undefined;
-          finish(code !== "ENOENT" && code !== "ECONNREFUSED");
-        }
-      });
-    },
-    cleanupDeadSocket(socketPath) {
-      try {
-        if (existsSync(socketPath)) {
-          unlinkSync(socketPath);
-        }
-      } catch {}
-    },
-  };
-}
 
 export async function openBunSqlite(filename: string): Promise<SqliteDriver> {
   const { Database } = await import("bun:sqlite");
@@ -71,7 +10,7 @@ export async function openBunSqlite(filename: string): Promise<SqliteDriver> {
   const leaseLiveness =
     filename === ":memory:"
       ? undefined
-      : createBunRuntimeLeaseLiveness(dirname(filename));
+      : createRuntimeLeaseLiveness(dirname(resolve(filename)));
   return {
     exec(sqlText) {
       db.exec(sqlText);
@@ -101,7 +40,9 @@ export async function openNodeSqlite(filename: string): Promise<SqliteDriver> {
   const db = new DatabaseSync(filename);
   db.exec("pragma journal_mode = WAL;");
   const leaseLiveness =
-    filename === ":memory:" ? undefined : createNodeLeaseProbe();
+    filename === ":memory:"
+      ? undefined
+      : createRuntimeLeaseLiveness(dirname(resolve(filename)));
   return {
     exec(sqlText) {
       db.exec(sqlText);

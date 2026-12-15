@@ -6486,4 +6486,138 @@ describe("Keep offline", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("openBunSqlite stores absolute lease socket paths for relative filenames, and Node liveness preserves live leases under wrapExpoSqlite and EACCES", async () => {
+    const tmpDir = mkdtempSync(join("/tmp", "almetia-r28-sock-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(tmpDir);
+      const relDriver = await openAutoSqlite("space.sqlite");
+      const relSocket = relDriver.leaseLiveness?.acquire("rel-lease") ?? null;
+      try {
+        expect(relSocket).not.toBeNull();
+        expect(relSocket?.startsWith("/")).toBe(true);
+      } finally {
+        if (relSocket !== null) {
+          relDriver.leaseLiveness?.release(relSocket);
+        }
+        relDriver.close();
+      }
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    const socketDir = mkdtempSync(join("/tmp", "almetia-r28-eacces-"));
+    const bunLiveness = createBunRuntimeLeaseLiveness(socketDir);
+    const liveSock = bunLiveness?.acquire("eacces-lease") ?? null;
+    expect(liveSock).not.toBeNull();
+    const driverModulePath = join(import.meta.dir, "driver.ts");
+    const expoModulePath = join(import.meta.dir, "expo-driver.ts");
+    const builtDriver = await Bun.build({
+      entrypoints: [driverModulePath],
+      outdir: tmpDir,
+      target: "node",
+      external: ["bun:sqlite"],
+      naming: "driver-node.mjs",
+    });
+    expect(builtDriver.success).toBe(true);
+    const builtDriverPath = join(tmpDir, "driver-node.mjs");
+    try {
+      if (liveSock === null) {
+        return;
+      }
+      chmodSync(socketDir, 0o600);
+      const nodeOwner = Bun.spawn(
+        [
+          "node",
+          "--input-type=module",
+          "-e",
+          `import { wrapExpoSqlite } from ${JSON.stringify(expoModulePath)};
+import { DatabaseSync } from "node:sqlite";
+
+const raw = new DatabaseSync(${JSON.stringify(dbPath)});
+const expoDriver = wrapExpoSqlite({
+  execSync(sql) { raw.exec(sql); },
+  runSync(sql, ...params) { return raw.prepare(sql).run(...params); },
+  getAllSync(sql, ...params) { return raw.prepare(sql).all(...params); },
+  withTransactionSync(fn) {
+    raw.exec("BEGIN");
+    try { fn(); raw.exec("COMMIT"); } catch (e) { try { raw.exec("ROLLBACK"); } catch {} throw e; }
+  },
+  closeSync() { raw.close(); },
+});
+const expoSock = expoDriver.leaseLiveness?.acquire("node-expo-lease") ?? null;
+console.log(JSON.stringify({ expoSock }));
+setInterval(() => {}, 10_000);`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      try {
+        const ownerChunk = await nodeOwner.stdout.getReader().read();
+        const ownerPayload = z
+          .object({ expoSock: z.string().nullable() })
+          .parse(JSON.parse(new TextDecoder().decode(ownerChunk.value).trim()));
+        expect(ownerPayload.expoSock).not.toBeNull();
+        expect(ownerPayload.expoSock?.startsWith("/")).toBe(true);
+        const ownerSock = ownerPayload.expoSock ?? "";
+
+        const runNodeProbe = (targetSock: string, cleanupDead: boolean) => {
+          const proc = Bun.spawnSync(
+            [
+              "node",
+              "--input-type=module",
+              "-e",
+              `import { openNodeSqlite } from ${JSON.stringify(builtDriverPath)};
+const nodeDriver = await openNodeSqlite(${JSON.stringify(dbPath)});
+const eaccesAlive = await nodeDriver.leaseLiveness?.isAlive(${JSON.stringify(liveSock)});
+const ownerAlive = await nodeDriver.leaseLiveness?.isAlive(${JSON.stringify(targetSock)});
+if (${JSON.stringify(cleanupDead)} && ownerAlive === false) {
+  await nodeDriver.leaseLiveness?.cleanupDeadSocket(${JSON.stringify(targetSock)});
+}
+nodeDriver.close();
+console.log(JSON.stringify({ eaccesAlive, ownerAlive }));`,
+            ],
+            { stdout: "pipe", stderr: "pipe" },
+          );
+          if (proc.exitCode !== 0) {
+            throw new Error(
+              `Node liveness check failed: ${new TextDecoder().decode(proc.stderr)}`,
+            );
+          }
+          return z
+            .object({
+              eaccesAlive: z.boolean().optional(),
+              ownerAlive: z.boolean().optional(),
+            })
+            .parse(JSON.parse(new TextDecoder().decode(proc.stdout).trim()));
+        };
+
+        const whileAlive = runNodeProbe(ownerSock, false);
+        expect(whileAlive.eaccesAlive).toBe(true);
+        expect(whileAlive.ownerAlive).toBe(true);
+
+        nodeOwner.kill(9);
+        await nodeOwner.exited;
+        expect(existsSync(ownerSock)).toBe(true);
+
+        const afterKill = runNodeProbe(ownerSock, true);
+        expect(afterKill.ownerAlive).toBe(false);
+        expect(existsSync(ownerSock)).toBe(false);
+      } finally {
+        try {
+          nodeOwner.kill(9);
+        } catch {}
+      }
+    } finally {
+      try {
+        chmodSync(socketDir, 0o700);
+      } catch {}
+      if (liveSock !== null) {
+        bunLiveness?.release(liveSock);
+      }
+      rmSync(socketDir, { recursive: true, force: true });
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

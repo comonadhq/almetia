@@ -98,12 +98,41 @@ function extractErrorCode(error: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
+function normalizeAbsolutePath(rawPath: string): string | null {
+  const parts = rawPath.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (part.length === 0 || part === ".") {
+      continue;
+    }
+    if (part === "..") {
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  return `/${stack.join("/")}`;
+}
+
 function normalizeDirPath(dir: string | null | undefined): string | null {
   if (dir === null || dir === undefined) {
     return null;
   }
   const trimmed = dir.trim().replace(/\/+$/, "");
-  return trimmed.length > 0 ? trimmed : null;
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith("/")) {
+    return normalizeAbsolutePath(trimmed);
+  }
+  if (typeof process === "undefined" || typeof process.cwd !== "function") {
+    return null;
+  }
+  const cwd = process.cwd();
+  if (!cwd.startsWith("/")) {
+    return null;
+  }
+  return normalizeAbsolutePath(`${cwd}/${trimmed}`);
 }
 
 function directoryOfFilePath(filePath: string): string | null {
@@ -236,8 +265,11 @@ export function createBunRuntimeLeaseLiveness(
       const candidateDirs = resolveCandidateSocketDirs(primaryDir);
 
       for (const dir of candidateDirs) {
-        const socketPath = `${dir}/${fileName}`;
-        if (utf8ByteLength(socketPath) > MAX_UNIX_SOCKET_PATH_BYTES) {
+        const socketPath = dir === "/" ? `/${fileName}` : `${dir}/${fileName}`;
+        if (
+          !socketPath.startsWith("/") ||
+          utf8ByteLength(socketPath) > MAX_UNIX_SOCKET_PATH_BYTES
+        ) {
           continue;
         }
         try {
@@ -304,8 +336,7 @@ export function createBunRuntimeLeaseLiveness(
         return false;
       }
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, LEASE_REFUSED_RECHECK_DELAY_MS);
-        unrefHandleIfSupported(timer);
+        setTimeout(resolve, LEASE_REFUSED_RECHECK_DELAY_MS);
       });
       if (activeRuntimeLeaseSockets.has(socketPath)) {
         return true;
@@ -324,11 +355,269 @@ export function createBunRuntimeLeaseLiveness(
   };
 }
 
+function getNodeBuiltinModule(name: string): Record<string, unknown> | null {
+  if (typeof process === "undefined") {
+    return null;
+  }
+  const getBuiltin = Reflect.get(process, "getBuiltinModule");
+  if (typeof getBuiltin !== "function") {
+    return null;
+  }
+  try {
+    const mod: unknown = Reflect.apply(getBuiltin, process, [name]);
+    if (typeof mod === "object" && mod !== null) {
+      return Object.fromEntries(
+        Object.entries(mod).filter(([key]) => key.length > 0),
+      );
+    }
+  } catch {}
+  return null;
+}
+
+function callObjectMethod(
+  target: unknown,
+  methodName: string,
+  args: readonly unknown[] = [],
+): unknown {
+  if (typeof target !== "object" || target === null) {
+    return undefined;
+  }
+  const method = Reflect.get(target, methodName);
+  if (typeof method !== "function") {
+    return undefined;
+  }
+  return Reflect.apply(method, target, args);
+}
+
+function probeNodeUnixSocketOnce(
+  netModule: Record<string, unknown>,
+  socketPath: string,
+): Promise<"alive" | "enoent" | "econnrefused" | "inconclusive"> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let client: unknown = null;
+    const finish = (
+      result: "alive" | "enoent" | "econnrefused" | "inconclusive",
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      resolve(result);
+    };
+    const timeoutId = setTimeout(() => {
+      try {
+        callObjectMethod(client, "destroy");
+      } catch {}
+      finish("inconclusive");
+    }, LEASE_PROBE_TIMEOUT_MS);
+    unrefHandleIfSupported(timeoutId);
+
+    const handleError = (error: unknown) => {
+      try {
+        callObjectMethod(client, "destroy");
+      } catch {}
+      const code = extractErrorCode(error);
+      if (code === "ENOENT") {
+        finish("enoent");
+        return;
+      }
+      if (code === "ECONNREFUSED") {
+        finish("econnrefused");
+        return;
+      }
+      finish("inconclusive");
+    };
+
+    try {
+      const createConnection = netModule.createConnection;
+      if (typeof createConnection !== "function") {
+        finish("inconclusive");
+        return;
+      }
+      client = Reflect.apply(createConnection, netModule, [socketPath]);
+      callObjectMethod(client, "once", [
+        "connect",
+        () => {
+          try {
+            callObjectMethod(client, "end");
+          } catch {}
+          finish("alive");
+        },
+      ]);
+      callObjectMethod(client, "once", ["error", handleError]);
+    } catch (error) {
+      handleError(error);
+    }
+  });
+}
+
+export function createNodeRuntimeLeaseLiveness(
+  primaryDir: string | null,
+): SqliteLeaseLiveness | undefined {
+  const netModule = getNodeBuiltinModule("net");
+  const fsModule = getNodeBuiltinModule("fs");
+  if (
+    netModule === null ||
+    fsModule === null ||
+    typeof netModule.createServer !== "function" ||
+    typeof netModule.createConnection !== "function" ||
+    typeof fsModule.unlinkSync !== "function"
+  ) {
+    return undefined;
+  }
+  const createServer = netModule.createServer;
+  const unlinkSync = fsModule.unlinkSync;
+
+  const tryUnlink = (socketPath: string): void => {
+    try {
+      Reflect.apply(unlinkSync, fsModule, [socketPath]);
+    } catch {}
+  };
+
+  return {
+    acquire(leaseId) {
+      runtimeLeaseSocketCounter += 1;
+      const pid =
+        typeof process !== "undefined" && typeof process.pid === "number"
+          ? process.pid
+          : 0;
+      const suffix = hashLeaseSuffix(
+        `${pid}:${runtimeLeaseSocketCounter}:${Date.now()}:${Math.random()}:${leaseId}`,
+      );
+      const fileName = `l-${suffix}.s`;
+      const candidateDirs = resolveCandidateSocketDirs(primaryDir);
+
+      for (const dir of candidateDirs) {
+        const socketPath = dir === "/" ? `/${fileName}` : `${dir}/${fileName}`;
+        if (
+          !socketPath.startsWith("/") ||
+          utf8ByteLength(socketPath) > MAX_UNIX_SOCKET_PATH_BYTES
+        ) {
+          continue;
+        }
+        try {
+          const acceptedSockets = new Set<unknown>();
+          const acceptedTimers = new Map<
+            unknown,
+            ReturnType<typeof setTimeout>
+          >();
+          const server: unknown = Reflect.apply(createServer, netModule, [
+            (socket: unknown) => {
+              acceptedSockets.add(socket);
+              const closeTimer = setTimeout(() => {
+                try {
+                  callObjectMethod(socket, "end");
+                } catch {}
+              }, LEASE_SERVER_IDLE_CLOSE_MS);
+              unrefHandleIfSupported(closeTimer);
+              acceptedTimers.set(socket, closeTimer);
+              callObjectMethod(socket, "once", [
+                "close",
+                () => {
+                  acceptedSockets.delete(socket);
+                  const timer = acceptedTimers.get(socket);
+                  if (timer !== undefined) {
+                    clearTimeout(timer);
+                    acceptedTimers.delete(socket);
+                  }
+                },
+              ]);
+              callObjectMethod(socket, "on", ["error", () => {}]);
+            },
+          ]);
+          callObjectMethod(server, "on", ["error", () => {}]);
+          callObjectMethod(server, "listen", [socketPath]);
+          if (
+            typeof server === "object" &&
+            server !== null &&
+            Reflect.get(server, "listening") === true
+          ) {
+            unrefHandleIfSupported(server);
+            activeRuntimeLeaseSockets.set(socketPath, {
+              stop() {
+                for (const timer of acceptedTimers.values()) {
+                  clearTimeout(timer);
+                }
+                acceptedTimers.clear();
+                for (const socket of acceptedSockets) {
+                  try {
+                    callObjectMethod(socket, "destroy");
+                  } catch {}
+                }
+                acceptedSockets.clear();
+                try {
+                  callObjectMethod(server, "close");
+                } catch {}
+                tryUnlink(socketPath);
+              },
+            });
+            registerRuntimeLeaseSocketExitCleanup();
+            return socketPath;
+          }
+          try {
+            callObjectMethod(server, "close");
+          } catch {}
+          tryUnlink(socketPath);
+        } catch {
+          tryUnlink(socketPath);
+        }
+      }
+      return null;
+    },
+    release(socketPath) {
+      const server = activeRuntimeLeaseSockets.get(socketPath);
+      if (server === undefined) {
+        return;
+      }
+      activeRuntimeLeaseSockets.delete(socketPath);
+      try {
+        server.stop(true);
+      } catch {}
+      tryUnlink(socketPath);
+    },
+    async isAlive(socketPath) {
+      if (activeRuntimeLeaseSockets.has(socketPath)) {
+        return true;
+      }
+      const first = await probeNodeUnixSocketOnce(netModule, socketPath);
+      if (first === "alive" || first === "inconclusive") {
+        return true;
+      }
+      if (first === "enoent") {
+        return false;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, LEASE_REFUSED_RECHECK_DELAY_MS);
+      });
+      if (activeRuntimeLeaseSockets.has(socketPath)) {
+        return true;
+      }
+      const second = await probeNodeUnixSocketOnce(netModule, socketPath);
+      return second === "alive" || second === "inconclusive";
+    },
+    cleanupDeadSocket(socketPath) {
+      if (activeRuntimeLeaseSockets.has(socketPath)) {
+        return;
+      }
+      tryUnlink(socketPath);
+    },
+  };
+}
+
+export function createRuntimeLeaseLiveness(
+  primaryDir: string | null,
+): SqliteLeaseLiveness | undefined {
+  return (
+    createBunRuntimeLeaseLiveness(primaryDir) ??
+    createNodeRuntimeLeaseLiveness(primaryDir)
+  );
+}
+
 export function wrapExpoSqlite(db: ExpoSqliteLike): SqliteDriver {
   db.execSync("pragma journal_mode = WAL;");
   const dbDir = resolveExpoMainDatabaseDir(db);
   const leaseLiveness =
-    dbDir !== null ? createBunRuntimeLeaseLiveness(dbDir) : undefined;
+    dbDir !== null ? createRuntimeLeaseLiveness(dbDir) : undefined;
   return {
     exec(sqlText) {
       db.execSync(sqlText);
