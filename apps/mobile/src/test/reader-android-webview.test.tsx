@@ -4163,4 +4163,161 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(getRecordedScrollCalls().at(-1)?.y).toBe(16);
     reopen.unmount();
   });
+
+  test("[criterion:READ-7] waits for post-reflow block layouts before re-anchoring after a fallback font family change", () => {
+    setTestPlatformOs("ios");
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const projection = projectMarkdownToReaderText(
+      [...longParagraphs, ...shortParagraphs].join("\n\n"),
+    );
+    const block18 = projection.blocks[18];
+    const block24 = projection.blocks[24];
+    const block25 = projection.blocks[25];
+    if (
+      block18 === undefined ||
+      block24 === undefined ||
+      block25 === undefined
+    ) {
+      throw new Error("Expected blocks 18, 24, and 25");
+    }
+
+    const scrollEvents: number[] = [];
+    const { rerender } = render(
+      <ReaderSurface
+        documentKey="doc-fallback-font-family-reflow:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{ offset: block18.startOffset, requestId: 1 }}
+        initialProgress={0}
+        initialProgressUnit="scroll"
+        legacySavedProgress={0.5165}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          scrollEvents.push(progress);
+        }}
+      />,
+    );
+
+    const serifHeight = 28 * 360 + 150 * 44;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, serifHeight);
+      let cursorY = 0;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i < 28 ? 360 : 44;
+        triggerMockViewLayout(`reader-block-${block.id}`, {
+          y: cursorY,
+          height,
+        });
+        cursorY += height;
+      }
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 24 * 360,
+        contentHeight: serifHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+
+    const eventsBeforeFont = scrollEvents.length;
+    const scrollCallsBeforeFont = getRecordedScrollCalls().length;
+    const monoHeight = 28 * 420 + 150 * 44;
+
+    rerender(
+      <ReaderSurface
+        documentKey="doc-fallback-font-family-reflow:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{ offset: block18.startOffset, requestId: 1 }}
+        initialProgress={0}
+        initialProgressUnit="scroll"
+        legacySavedProgress={0.5165}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          scrollEvents.push(progress);
+        }}
+      />,
+    );
+
+    act(() => {
+      let cursorY = 0;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i < 28 ? 420 : 44;
+        triggerMockViewLayout(`reader-block-${block.id}`, {
+          y: cursorY,
+          height,
+        });
+        cursorY += height;
+      }
+      triggerMockScrollViewContentSize(375, monoHeight);
+    });
+
+    const fontScrollCalls = getRecordedScrollCalls().slice(
+      scrollCallsBeforeFont,
+    );
+    expect(fontScrollCalls.length).toBeGreaterThanOrEqual(1);
+    expect(fontScrollCalls.at(-1)?.y).toBe(24 * 420);
+    expect(scrollEvents.length).toBe(eventsBeforeFont);
+
+    rerender(
+      <ReaderSurface
+        documentKey="doc-fallback-font-family-reflow:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{ offset: block18.startOffset, requestId: 1 }}
+        initialProgress={0}
+        initialProgressUnit="scroll"
+        legacySavedProgress={0.5165}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "sans" }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          scrollEvents.push(progress);
+        }}
+      />,
+    );
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 25 * 420,
+        contentHeight: monoHeight,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+    const expectedBlock25 =
+      Math.round(
+        (block25.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    expect(scrollEvents.at(-1)).toBe(expectedBlock25);
+  });
 });
