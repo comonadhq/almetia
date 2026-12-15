@@ -2288,6 +2288,146 @@ export async function migratePinnedDocumentMedia(
     );
   };
 
+  const recoverVanishedMigrationRow = async (params: {
+    readonly row: LocalDocumentMediaRow;
+    readonly sourcePath: string;
+    readonly expectedSize: number;
+    readonly targetPath: string;
+  }): Promise<
+    | { readonly kind: "cancelled" }
+    | { readonly kind: "durable"; readonly committedTarget: boolean }
+    | { readonly kind: "failed" }
+  > => {
+    const readRow = (): LocalDocumentMediaRow | undefined =>
+      options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (item) =>
+            item.media_id.toLowerCase() === params.row.media_id.toLowerCase(),
+        );
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const liveNow = readRow();
+      if (
+        liveNow === undefined ||
+        liveNow.evicted_at !== null ||
+        liveNow.local_path === null ||
+        liveNow.local_path === params.sourcePath
+      ) {
+        return { kind: "failed" };
+      }
+      const liveNowVerified = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: liveNow.local_path,
+        mimeType: liveNow.mime_type,
+        byteSize: liveNow.byte_size,
+      });
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      if (liveNowVerified) {
+        if (liveNow.storage_root === "document") {
+          const afterLiveCheck = readRow();
+          if (
+            afterLiveCheck !== undefined &&
+            afterLiveCheck.evicted_at === null &&
+            afterLiveCheck.local_path === liveNow.local_path &&
+            afterLiveCheck.storage_root === "document"
+          ) {
+            return {
+              kind: "durable",
+              committedTarget: liveNow.local_path === params.targetPath,
+            };
+          }
+          continue;
+        }
+        return { kind: "failed" };
+      }
+      const sourceStillValidNow = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: params.sourcePath,
+        mimeType: params.row.mime_type,
+        byteSize: params.expectedSize,
+      });
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      const beforeMutate = readRow();
+      if (
+        beforeMutate === undefined ||
+        beforeMutate.evicted_at !== null ||
+        beforeMutate.local_path === null ||
+        beforeMutate.local_path === params.sourcePath
+      ) {
+        return { kind: "failed" };
+      }
+      if (
+        beforeMutate.local_path !== liveNow.local_path ||
+        beforeMutate.revision !== liveNow.revision
+      ) {
+        continue;
+      }
+      const reverted = sourceStillValidNow
+        ? options.getStore().updateDocumentMediaPath({
+            documentId: options.documentId,
+            mediaId: params.row.media_id,
+            localPath: params.sourcePath,
+            storageRoot: "cache",
+            byteSize: params.expectedSize,
+            expectedLocalPath: liveNow.local_path,
+            expectedRevision: liveNow.revision,
+            allowDowngrade: true,
+            nowIso,
+          })
+        : false;
+      if (!reverted) {
+        options.getStore().markDocumentMediaMissingOnDisk(
+          options.documentId,
+          [
+            {
+              mediaId: params.row.media_id,
+              expectedLocalPath: liveNow.local_path,
+              expectedRevision: liveNow.revision,
+            },
+          ],
+          nowIso,
+        );
+      }
+      if (
+        liveNow.local_path !== params.targetPath &&
+        liveNow.local_path !== params.sourcePath
+      ) {
+        try {
+          await cleanupUnreferencedMediaCopyInSpace({
+            getStore: options.getStore,
+            fileBackend: options.fileBackend,
+            spaceId: options.spaceId,
+            sessionUserId: options.sessionUserId,
+            path: liveNow.local_path,
+          });
+        } catch {}
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+      }
+      if (!reverted && (await isAlreadyDurableOnDisk(params.row.media_id))) {
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        const finalRepaired = readRow();
+        return {
+          kind: "durable",
+          committedTarget: finalRepaired?.local_path === params.targetPath,
+        };
+      }
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      return { kind: "failed" };
+    }
+    return { kind: "failed" };
+  };
+
   for (const row of candidates) {
     if (!isStillValid()) {
       return { kind: "cancelled" };
@@ -2522,120 +2662,19 @@ export async function migratePinnedDocumentMedia(
           return { kind: "cancelled" };
         }
         if (!revertedToSource) {
-          const liveNow = options
-            .getStore()
-            .listDocumentMedia(options.documentId)
-            .find(
-              (item) =>
-                item.media_id.toLowerCase() === row.media_id.toLowerCase(),
-            );
-          if (
-            liveNow !== undefined &&
-            liveNow.evicted_at === null &&
-            liveNow.local_path !== null &&
-            liveNow.local_path !== sourcePath
-          ) {
-            const liveNowVerified = await isVerifiedLocalMediaFile({
-              fileBackend: options.fileBackend,
-              localPath: liveNow.local_path,
-              mimeType: liveNow.mime_type,
-              byteSize: liveNow.byte_size,
-            });
-            if (!isStillValid()) {
-              return { kind: "cancelled" };
-            }
-            if (liveNowVerified && liveNow.storage_root === "document") {
-              const afterLiveCheck = options
-                .getStore()
-                .listDocumentMedia(options.documentId)
-                .find(
-                  (item) =>
-                    item.media_id.toLowerCase() === row.media_id.toLowerCase(),
-                );
-              if (
-                afterLiveCheck !== undefined &&
-                afterLiveCheck.evicted_at === null &&
-                afterLiveCheck.local_path === liveNow.local_path &&
-                afterLiveCheck.storage_root === "document"
-              ) {
-                targetPathCommitted = liveNow.local_path === targetPath;
-                migratedCount += 1;
-                continue;
-              }
-            }
-            const sourceStillValidNow = sourceStillValid
-              ? await isVerifiedLocalMediaFile({
-                  fileBackend: options.fileBackend,
-                  localPath: sourcePath,
-                  mimeType: row.mime_type,
-                  byteSize: expectedSize,
-                })
-              : false;
-            if (!isStillValid()) {
-              return { kind: "cancelled" };
-            }
-            if (sourceStillValidNow) {
-              revertedToSource = options.getStore().updateDocumentMediaPath({
-                documentId: options.documentId,
-                mediaId: row.media_id,
-                localPath: sourcePath,
-                storageRoot: "cache",
-                byteSize: expectedSize,
-                expectedLocalPath: liveNow.local_path,
-                expectedRevision: liveNow.revision,
-                allowDowngrade: true,
-                nowIso,
-              });
-            }
-            if (!revertedToSource) {
-              options.getStore().markDocumentMediaMissingOnDisk(
-                options.documentId,
-                [
-                  {
-                    mediaId: row.media_id,
-                    expectedLocalPath: liveNow.local_path,
-                    expectedRevision: liveNow.revision,
-                  },
-                ],
-                nowIso,
-              );
-              if (
-                liveNow.local_path !== targetPath &&
-                liveNow.local_path !== sourcePath
-              ) {
-                try {
-                  await cleanupUnreferencedMediaCopyInSpace({
-                    getStore: options.getStore,
-                    fileBackend: options.fileBackend,
-                    spaceId: options.spaceId,
-                    sessionUserId: options.sessionUserId,
-                    path: liveNow.local_path,
-                  });
-                } catch {}
-                if (!isStillValid()) {
-                  return { kind: "cancelled" };
-                }
-              }
-              if (await isAlreadyDurableOnDisk(row.media_id)) {
-                if (!isStillValid()) {
-                  return { kind: "cancelled" };
-                }
-                const finalRepaired = options
-                  .getStore()
-                  .listDocumentMedia(options.documentId)
-                  .find(
-                    (item) =>
-                      item.media_id.toLowerCase() ===
-                      row.media_id.toLowerCase(),
-                  );
-                targetPathCommitted = finalRepaired?.local_path === targetPath;
-                migratedCount += 1;
-                continue;
-              }
-              if (!isStillValid()) {
-                return { kind: "cancelled" };
-              }
-            }
+          const recovered = await recoverVanishedMigrationRow({
+            row,
+            sourcePath,
+            expectedSize,
+            targetPath,
+          });
+          if (recovered.kind === "cancelled") {
+            return { kind: "cancelled" };
+          }
+          if (recovered.kind === "durable") {
+            targetPathCommitted = recovered.committedTarget;
+            migratedCount += 1;
+            continue;
           }
         }
         failedMediaIds.push(row.media_id);
@@ -2721,40 +2760,19 @@ export async function migratePinnedDocumentMedia(
           return { kind: "cancelled" };
         }
       }
-      const sourceStillValidFallback = await isVerifiedLocalMediaFile({
-        fileBackend: options.fileBackend,
-        localPath: sourcePath,
-        mimeType: row.mime_type,
-        byteSize: expectedSize,
+      const recoveredAfterSwitch = await recoverVanishedMigrationRow({
+        row,
+        sourcePath,
+        expectedSize,
+        targetPath,
       });
-      if (!isStillValid()) {
+      if (recoveredAfterSwitch.kind === "cancelled") {
         return { kind: "cancelled" };
       }
-      const revertedAfterSwitch = sourceStillValidFallback
-        ? options.getStore().updateDocumentMediaPath({
-            documentId: options.documentId,
-            mediaId: row.media_id,
-            localPath: sourcePath,
-            storageRoot: "cache",
-            byteSize: expectedSize,
-            expectedLocalPath: afterSwitchRow.local_path,
-            expectedRevision: afterSwitchRow.revision,
-            allowDowngrade: true,
-            nowIso,
-          })
-        : false;
-      if (!revertedAfterSwitch) {
-        options.getStore().markDocumentMediaMissingOnDisk(
-          options.documentId,
-          [
-            {
-              mediaId: row.media_id,
-              expectedLocalPath: afterSwitchRow.local_path,
-              expectedRevision: afterSwitchRow.revision,
-            },
-          ],
-          nowIso,
-        );
+      if (recoveredAfterSwitch.kind === "durable") {
+        targetPathCommitted = recoveredAfterSwitch.committedTarget;
+        migratedCount += 1;
+        continue;
       }
       if (afterSwitchRow.local_path !== sourcePath) {
         try {
