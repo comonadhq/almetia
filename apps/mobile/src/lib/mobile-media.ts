@@ -1999,12 +1999,16 @@ export async function migratePinnedDocumentMedia(
         .find(
           (item) => item.media_id.toLowerCase() === row.media_id.toLowerCase(),
         );
-      const targetExistsAfterSwitch =
-        await options.fileBackend.fileExists(targetPath);
+      const targetVerifiedAfterSwitch = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: targetPath,
+        mimeType: row.mime_type,
+        byteSize: verifiedSize,
+      });
       if (!isStillValid()) {
         return { kind: "cancelled" };
       }
-      if (!targetExistsAfterSwitch) {
+      if (!targetVerifiedAfterSwitch) {
         if (
           switchedRow !== undefined &&
           switchedRow.local_path === targetPath &&
@@ -2026,7 +2030,14 @@ export async function migratePinnedDocumentMedia(
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
-          targetPathCommitted = true;
+          const repairedRow = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (item) =>
+                item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+            );
+          targetPathCommitted = repairedRow?.local_path === targetPath;
           migratedCount += 1;
           continue;
         }
@@ -2034,7 +2045,8 @@ export async function migratePinnedDocumentMedia(
           return { kind: "cancelled" };
         }
         failedMediaIds.push(row.media_id);
-        failureReason = "Migrated media file disappeared before commit.";
+        failureReason =
+          "Migrated media file failed verification before commit.";
         continue;
       }
       targetPathCommitted = true;
