@@ -1330,7 +1330,9 @@ export function createLocalSpaceStore(
     );
   }
 
-  function assertNotMediaSweepLocked(): void {
+  function assertNotMediaSweepLocked(options?: {
+    readonly skipMetaRead?: boolean | undefined;
+  }): void {
     if (internalTxAccessDepth > 0) {
       return;
     }
@@ -1340,7 +1342,9 @@ export function createLocalSpaceStore(
       );
     }
     rawDriver.mediaSweepLock?.assertNotHeld();
-    assertNoExternalMediaSweepMetaInTx();
+    if (options?.skipMetaRead !== true) {
+      assertNoExternalMediaSweepMetaInTx();
+    }
   }
 
   function isTransientBusyError(error: unknown): boolean {
@@ -2932,7 +2936,7 @@ export function createLocalSpaceStore(
         : null;
     try {
       driver.transaction(() => {
-        assertNotMediaSweepLocked();
+        assertNotMediaSweepLocked({ skipMetaRead: true });
         driver.run(
           `insert into media_write_leases (
              lease_id, local_path, owner_pid, owner_instance_id, acquired_at, liveness_socket
@@ -2952,6 +2956,7 @@ export function createLocalSpaceStore(
             livenessSocket,
           ],
         );
+        assertNotMediaSweepLocked();
       });
     } catch (error) {
       if (livenessSocket !== null) {
@@ -4262,7 +4267,7 @@ export function createLocalSpaceStore(
       snap.deletedAt === null ? computeUtf8ByteLength(snap.markdownContent) : 0;
 
     return driver.transaction(() => {
-      assertNotMediaSweepLocked();
+      assertNotMediaSweepLocked({ skipMetaRead: true });
       driver.run(
         `insert into document_snapshots (
           id, space_id, document_id, markdown_content, extracted_with,
@@ -4300,6 +4305,7 @@ export function createLocalSpaceStore(
           snap.deletedAt,
         ],
       );
+      assertNotMediaSweepLocked();
       driver.run("delete from evicted_snapshots where document_id = ?", [
         snap.documentId,
       ]);
@@ -5264,18 +5270,19 @@ export function createLocalSpaceStore(
     },
     pinDocumentOffline(documentId, spaceId, nowIso) {
       driver.transaction(() => {
-        assertNotMediaSweepLocked();
+        assertNotMediaSweepLocked({ skipMetaRead: true });
         driver.run(
           `insert into pinned_offline_documents(document_id,space_id,pinned_at)
         select id,space_id,? from documents where id=? and space_id=? and deleted_at is null
         on conflict(document_id) do nothing`,
           [nowIso ?? new Date().toISOString(), documentId, spaceId],
         );
+        assertNotMediaSweepLocked();
       });
     },
     pinDocumentOfflineIfMediaDurable(documentId, spaceId, nowIso) {
       return driver.transaction(() => {
-        assertNotMediaSweepLocked();
+        assertNotMediaSweepLocked({ skipMetaRead: true });
         driver.run(
           `insert into pinned_offline_documents(document_id, space_id, pinned_at)
            select d.id, d.space_id, ?
@@ -5294,6 +5301,7 @@ export function createLocalSpaceStore(
            on conflict(document_id) do nothing`,
           [nowIso ?? new Date().toISOString(), documentId, spaceId],
         );
+        assertNotMediaSweepLocked();
         const [verifiedPin] = driver.all(
           `select 1 as found
            from pinned_offline_documents p
@@ -5318,10 +5326,11 @@ export function createLocalSpaceStore(
     },
     unpinDocumentOffline(documentId, nowIso) {
       return driver.transaction(() => {
-        assertNotMediaSweepLocked();
+        assertNotMediaSweepLocked({ skipMetaRead: true });
         driver.run("delete from pinned_offline_documents where document_id=?", [
           documentId,
         ]);
+        assertNotMediaSweepLocked();
         return evictSnapshotsToCapInTx({ nowIso });
       });
     },
