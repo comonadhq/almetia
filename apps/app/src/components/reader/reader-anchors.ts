@@ -542,6 +542,8 @@ function collectRenderedProjectedBlocks(
     blocksById.set(block.id, block);
   }
   const rendered: RenderedProjectedBlock[] = [];
+  let measuredNonEmptyCount = 0;
+  let unmeasuredNonEmptyCount = 0;
   const nodes = contentEl.querySelectorAll("[data-reader-block-id]");
   for (const node of nodes) {
     if (!(node instanceof HTMLElement)) {
@@ -553,10 +555,19 @@ function collectRenderedProjectedBlocks(
     }
     const block = blocksById.get(blockId);
     if (block !== undefined) {
+      if (block.endOffset > block.startOffset) {
+        if (node.getBoundingClientRect().height > 0) {
+          measuredNonEmptyCount += 1;
+        } else {
+          unmeasuredNonEmptyCount += 1;
+        }
+      }
       rendered.push({ el: node, block });
     }
   }
-  return rendered;
+  return measuredNonEmptyCount > 0 && unmeasuredNonEmptyCount === 0
+    ? rendered
+    : [];
 }
 
 function measureLocalOffsetClientTopInBlock(

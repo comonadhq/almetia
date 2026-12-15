@@ -620,5 +620,24 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
       anchorTopY: 12,
     });
     expect(imageOnlyFallback).toBe(1000);
+
+    const unmeasuredProse = document.createElement("div");
+    for (const block of projection.blocks.slice(0, 3)) {
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", block.id);
+      unmeasuredProse.appendChild(el);
+    }
+    expect(
+      computePassageTargetScrollY({
+        contentEl: unmeasuredProse,
+        projection,
+        progress: 0.2,
+        scrollY: 0,
+        contentTop: 0,
+        contentHeight: 2000,
+        viewportHeight: 1000,
+        anchorTopY: 140,
+      }),
+    ).toBe(200);
   });
 });
