@@ -1438,36 +1438,56 @@ export async function ensureDocumentMediaCached(
                     .listDocumentMedia(options.documentId)
                     .find((row) => row.media_id === normalizedMediaId);
                 };
-                let storedRow = commitDownloadedRow();
-                mediaCached =
-                  storedRow !== undefined &&
-                  storedRow.evicted_at === null &&
-                  storedRow.local_path !== null;
-                if (
-                  !mediaCached &&
-                  finalRoot !== "document" &&
-                  isDocumentPinRequestedOrPinned(
-                    options.getStore(),
-                    options.documentId,
-                  )
+                let storedRow: LocalDocumentMediaRow | undefined;
+                for (
+                  let commitAttempt = 0;
+                  commitAttempt < 2;
+                  commitAttempt += 1
                 ) {
-                  if ((await promoteDownloadedToDurable()) === "cancelled") {
-                    return { kind: "cancelled" };
+                  if (
+                    finalRoot !== "document" &&
+                    isDocumentPinRequestedOrPinned(
+                      options.getStore(),
+                      options.documentId,
+                    )
+                  ) {
+                    if ((await promoteDownloadedToDurable()) === "cancelled") {
+                      return { kind: "cancelled" };
+                    }
                   }
                   storedRow = commitDownloadedRow();
                   mediaCached =
                     storedRow !== undefined &&
                     storedRow.evicted_at === null &&
                     storedRow.local_path !== null;
-                }
-                if (
-                  mediaCached &&
-                  storedRow !== undefined &&
-                  storedRow.local_path !== null
-                ) {
+                  if (
+                    !mediaCached &&
+                    finalRoot !== "document" &&
+                    isDocumentPinRequestedOrPinned(
+                      options.getStore(),
+                      options.documentId,
+                    )
+                  ) {
+                    if ((await promoteDownloadedToDurable()) === "cancelled") {
+                      return { kind: "cancelled" };
+                    }
+                    storedRow = commitDownloadedRow();
+                    mediaCached =
+                      storedRow !== undefined &&
+                      storedRow.evicted_at === null &&
+                      storedRow.local_path !== null;
+                  }
+                  if (
+                    !mediaCached ||
+                    storedRow === undefined ||
+                    storedRow.local_path === null
+                  ) {
+                    break;
+                  }
+                  const storedPath = storedRow.local_path;
                   const storedVerified = await isVerifiedLocalMediaFile({
                     fileBackend: options.fileBackend,
-                    localPath: storedRow.local_path,
+                    localPath: storedPath,
                     mimeType: storedRow.mime_type,
                     byteSize: storedRow.byte_size,
                   });
@@ -1484,20 +1504,24 @@ export async function ensureDocumentMediaCached(
                   ) {
                     return { kind: "cancelled" };
                   }
-                  if (!storedVerified) {
-                    recheckStore.markDocumentMediaMissingOnDisk(
-                      options.documentId,
-                      [
-                        {
-                          mediaId: normalizedMediaId,
-                          expectedLocalPath: storedRow.local_path,
-                          expectedRevision: storedRow.revision,
-                        },
-                      ],
-                      nowIso,
-                    );
-                    notifyMobileSpaceViewChange();
-                    mediaCached = false;
+                  if (storedVerified) {
+                    break;
+                  }
+                  recheckStore.markDocumentMediaMissingOnDisk(
+                    options.documentId,
+                    [
+                      {
+                        mediaId: normalizedMediaId,
+                        expectedLocalPath: storedPath,
+                        expectedRevision: storedRow.revision,
+                      },
+                    ],
+                    nowIso,
+                  );
+                  notifyMobileSpaceViewChange();
+                  mediaCached = false;
+                  if (storedPath === finalPath) {
+                    break;
                   }
                 }
                 downloadPathStoredForDocument =
