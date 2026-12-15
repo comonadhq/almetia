@@ -10,8 +10,9 @@ import {
 } from "react";
 import { createApiClient, updateDocumentProgress } from "@/lib/api";
 import {
+  computePassageScrollProgress,
+  computePassageTargetScrollY,
   computeScrollProgress,
-  computeTargetScrollTop,
 } from "./reader-anchors";
 import {
   canMoveResumeHere,
@@ -20,6 +21,7 @@ import {
   type DualProgressAction,
   type DualReadingProgressState,
   isResumeDiverged,
+  type ReaderProjection,
   reduceDualProgress,
   type ScrollDirection,
 } from "@almetia/schemas";
@@ -126,6 +128,8 @@ export function syncReadingProgress({
   targetDocId,
   restoreTarget,
   contentRef,
+  projectionRef,
+  getAnchorTopYRef,
   debounceMs,
   activeDocIdRef,
   stateRef,
@@ -134,6 +138,8 @@ export function syncReadingProgress({
   readonly targetDocId: string;
   readonly restoreTarget: number;
   readonly contentRef?: RefObject<HTMLElement | null>;
+  readonly projectionRef?: RefObject<ReaderProjection | null>;
+  readonly getAnchorTopYRef?: RefObject<(() => number) | undefined>;
   readonly debounceMs: number;
   readonly activeDocIdRef: RefObject<string | null>;
   readonly stateRef: { current: DualReadingProgressState };
@@ -158,6 +164,40 @@ export function syncReadingProgress({
     lastScrollY = window.scrollY;
     lastScrollTop = geom.scrollTop;
     lastContentTop = geom.contentTop;
+  }
+
+  function resolveAnchorTopY(): number {
+    const custom = getAnchorTopYRef?.current?.();
+    return custom !== undefined && Number.isFinite(custom)
+      ? Math.max(0, custom)
+      : 12;
+  }
+
+  function measureProgress(geom: ProgressGeometry): number | null {
+    return computePassageScrollProgress({
+      contentEl: contentRef?.current ?? null,
+      projection: projectionRef?.current ?? null,
+      scrollTop: geom.scrollTop,
+      contentHeight: geom.contentHeight,
+      viewportHeight: geom.viewportHeight,
+      anchorTopY: resolveAnchorTopY(),
+    });
+  }
+
+  function resolveTargetScrollY(
+    progress: number,
+    geom: ProgressGeometry,
+  ): number | null {
+    return computePassageTargetScrollY({
+      contentEl: contentRef?.current ?? null,
+      projection: projectionRef?.current ?? null,
+      progress,
+      scrollY: window.scrollY,
+      contentTop: geom.contentTop,
+      contentHeight: geom.contentHeight,
+      viewportHeight: geom.viewportHeight,
+      anchorTopY: resolveAnchorTopY(),
+    });
   }
 
   const saver = createDebouncedProgressSaver(debounceMs);
@@ -268,11 +308,15 @@ export function syncReadingProgress({
       contentTopShift !== 0 ? window.scrollY + contentTopShift : null;
     programmaticAnchoredProgress =
       contentTopShift !== 0 && prevScrollTop !== null
-        ? computeScrollProgress(
-            prevScrollTop,
-            geom.contentHeight,
-            geom.viewportHeight,
-          )
+        ? projectionRef?.current !== null &&
+          projectionRef?.current !== undefined &&
+          projectionRef.current.plainText.length > 0
+          ? stateRef.current.currentProgress
+          : computeScrollProgress(
+              prevScrollTop,
+              geom.contentHeight,
+              geom.viewportHeight,
+            )
         : null;
     if (
       options?.expectedScrollY !== undefined &&
@@ -284,11 +328,7 @@ export function syncReadingProgress({
     } else {
       recordScrollBaseline(geom);
     }
-    const measured = computeScrollProgress(
-      geom.scrollTop,
-      geom.contentHeight,
-      geom.viewportHeight,
-    );
+    const measured = measureProgress(geom);
     const nextProgress =
       options?.expectedProgress ?? programmaticAnchoredProgress ?? measured;
     programmaticExpectedProgress = nextProgress;
@@ -322,16 +362,10 @@ export function syncReadingProgress({
       return;
     }
     const saved = stateRef.current.savedProgress;
-    const targetOffset = computeTargetScrollTop(
-      saved,
-      geom.contentHeight,
-      geom.viewportHeight,
-    );
-    if (targetOffset === null || typeof window.scrollTo !== "function") {
+    const targetTop = resolveTargetScrollY(saved, geom);
+    if (targetTop === null || typeof window.scrollTo !== "function") {
       return;
     }
-    const targetTop =
-      saved <= 0 ? 0 : Math.max(0, Math.round(geom.contentTop + targetOffset));
     runProgrammaticScroll(
       () => {
         window.scrollTo({ top: targetTop, behavior: "auto" });
@@ -356,11 +390,7 @@ export function syncReadingProgress({
     }
     const geom = readProgressGeometry(contentRef?.current ?? null);
     recordScrollBaseline(geom);
-    const measured = computeScrollProgress(
-      geom.scrollTop,
-      geom.contentHeight,
-      geom.viewportHeight,
-    );
+    const measured = measureProgress(geom);
     applyAction({
       kind: "set_scrollable",
       scrollable: geom.scrollable,
@@ -374,16 +404,8 @@ export function syncReadingProgress({
     }
     const geom = readProgressGeometry(contentRef?.current ?? null);
     if (geom.scrollable && restoreTarget > 0) {
-      const targetOffset = computeTargetScrollTop(
-        restoreTarget,
-        geom.contentHeight,
-        geom.viewportHeight,
-      );
-      if (targetOffset !== null && typeof window.scrollTo === "function") {
-        const targetTop = Math.max(
-          0,
-          Math.round(geom.contentTop + targetOffset),
-        );
+      const targetTop = resolveTargetScrollY(restoreTarget, geom);
+      if (targetTop !== null && typeof window.scrollTo === "function") {
         runProgrammaticScroll(
           () => {
             window.scrollTo({ top: targetTop, behavior: "auto" });
@@ -397,11 +419,7 @@ export function syncReadingProgress({
         currentProgress: restoreTarget,
       });
     } else {
-      const measured = computeScrollProgress(
-        geom.scrollTop,
-        geom.contentHeight,
-        geom.viewportHeight,
-      );
+      const measured = measureProgress(geom);
       recordScrollBaseline(geom);
       applyAction({
         kind: "set_scrollable",
@@ -421,11 +439,7 @@ export function syncReadingProgress({
     const prevScrollTop = lastScrollTop;
     const prevContentTop = lastContentTop;
     recordScrollBaseline(geom);
-    const next = computeScrollProgress(
-      geom.scrollTop,
-      geom.contentHeight,
-      geom.viewportHeight,
-    );
+    const next = measureProgress(geom);
     if (next === null) {
       if (stateRef.current.scrollable) {
         applyAction({ kind: "set_scrollable", scrollable: false });
@@ -572,12 +586,16 @@ export function useReadingProgressSync({
   initialProgress,
   ready,
   contentRef,
+  projection,
+  getAnchorTopY,
   debounceMs = DEFAULT_PROGRESS_DEBOUNCE_MS,
 }: {
   readonly documentId: string | null;
   readonly initialProgress: number | undefined;
   readonly ready: boolean;
   readonly contentRef?: RefObject<HTMLElement | null>;
+  readonly projection?: ReaderProjection | null;
+  readonly getAnchorTopY?: () => number;
   readonly debounceMs?: number;
 }): ReadingProgressSyncResult {
   const safeInitial = clampReadingProgress(initialProgress);
@@ -587,7 +605,17 @@ export function useReadingProgressSync({
   const stateRef = useRef<DualReadingProgressState>(state);
   const activeDocIdRef = useRef<string | null>(null);
   const initialProgressRef = useRef<number>(safeInitial);
+  const projectionRef = useRef<ReaderProjection | null>(projection ?? null);
+  const getAnchorTopYRef = useRef<(() => number) | undefined>(getAnchorTopY);
   const sessionActionsRef = useRef<SessionActions | null>(null);
+
+  useEffect(() => {
+    projectionRef.current = projection ?? null;
+  }, [projection]);
+
+  useEffect(() => {
+    getAnchorTopYRef.current = getAnchorTopY;
+  }, [getAnchorTopY]);
 
   useEffect(() => {
     initialProgressRef.current = safeInitial;
@@ -609,6 +637,8 @@ export function useReadingProgressSync({
       targetDocId: documentId,
       restoreTarget,
       contentRef,
+      projectionRef,
+      getAnchorTopYRef,
       debounceMs,
       activeDocIdRef,
       stateRef,

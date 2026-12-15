@@ -928,6 +928,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const readerProseRef = useRef<HTMLDivElement | null>(null);
   const dockHeightRef = useRef<number>(128);
   const pendingTypographyAnchorRef = useRef<VisibleBlockAnchor | null>(null);
+  const getReaderAnchorTopY = useCallback(() => dockHeightRef.current + 12, []);
   const {
     currentProgress,
     savedProgress,
@@ -943,6 +944,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     initialProgress: detail?.document.readingProgress,
     ready: detail !== null && detail.snapshot !== null,
     contentRef: readerProseRef,
+    projection,
+    getAnchorTopY: getReaderAnchorTopY,
   });
 
   useEffect(() => {

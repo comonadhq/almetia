@@ -3,11 +3,14 @@ import "../../test/setup";
 import {
   captureTopVisibleBlockAnchor,
   computeBlockAnchorScrollDelta,
+  computePassageScrollProgress,
+  computePassageTargetScrollY,
 } from "./reader-anchors";
 import {
   canMoveResumeHere,
   createInitialDualProgressState,
   isResumeDiverged,
+  projectMarkdownToReaderText,
   reduceDualProgress,
   toProgressPercent,
 } from "@almetia/schemas";
@@ -529,5 +532,93 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
     expect(
       captureTopVisibleBlockAnchor(document.createElement("div"), 80, 300),
     ).toBeNull();
+  });
+
+  test("encodes and restores canonical UTF-16 passage progress compatible with mobile Readers on uneven layouts", () => {
+    const shortParagraph = "A short field note.";
+    const longParagraph =
+      "Reading at a different screen width changes how many lines a paragraph occupies. "
+        .repeat(8)
+        .trim();
+    const markdown = [
+      ...Array.from({ length: 150 }, () => shortParagraph),
+      ...Array.from({ length: 28 }, () => longParagraph),
+    ].join("\n\n");
+    const projection = projectMarkdownToReaderText(markdown);
+
+    let scrollY = 0;
+    const blockMetrics: {
+      readonly id: string;
+      readonly docTop: number;
+      readonly height: number;
+    }[] = [];
+    let cursorY = 0;
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const height = i < 150 ? 42.6 : 467.75;
+      blockMetrics.push({ id: block.id, docTop: cursorY, height });
+      cursorY += height;
+    }
+    const contentHeight = Math.round(cursorY);
+    const viewportHeight = 667;
+    const anchorTopY = 12;
+
+    const prose = document.createElement("div");
+    for (const metric of blockMetrics) {
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", metric.id);
+      el.getBoundingClientRect = () =>
+        makeRect(metric.docTop - scrollY, metric.height);
+      prose.appendChild(el);
+    }
+
+    const block150 = projection.blocks[150];
+    const block150Metric = blockMetrics[150];
+    if (block150 === undefined || block150Metric === undefined) {
+      throw new Error("Expected block 150");
+    }
+    const mobileBookmark =
+      Math.round(
+        (block150.startOffset / projection.plainText.length) * 10_000,
+      ) / 10_000;
+    expect(mobileBookmark).toBeCloseTo(0.1477, 3);
+
+    const restoredScrollY = computePassageTargetScrollY({
+      contentEl: prose,
+      projection,
+      progress: mobileBookmark,
+      scrollY,
+      contentTop: 0,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(restoredScrollY).toBe(
+      Math.round(block150Metric.docTop - anchorTopY),
+    );
+
+    scrollY = restoredScrollY ?? 0;
+    const measuredFromWeb = computePassageScrollProgress({
+      contentEl: prose,
+      projection,
+      scrollTop: scrollY,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(measuredFromWeb).toBe(mobileBookmark);
+
+    const imageOnlyFallback = computePassageTargetScrollY({
+      contentEl: document.createElement("div"),
+      projection: projectMarkdownToReaderText(""),
+      progress: 0.5,
+      scrollY: 0,
+      contentTop: 0,
+      contentHeight: 2667,
+      viewportHeight: 667,
+      anchorTopY: 12,
+    });
+    expect(imageOnlyFallback).toBe(1000);
   });
 });

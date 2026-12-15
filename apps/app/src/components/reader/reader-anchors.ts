@@ -521,6 +521,298 @@ export function computeTargetScrollTop(
   return Math.round(clamped * scrollable);
 }
 
+interface RenderedProjectedBlock {
+  readonly el: HTMLElement;
+  readonly block: ReaderBlock;
+}
+
+function collectRenderedProjectedBlocks(
+  contentEl: HTMLElement | null,
+  projection: ReaderProjection | null,
+): readonly RenderedProjectedBlock[] {
+  if (
+    contentEl === null ||
+    projection === null ||
+    projection.plainText.length === 0
+  ) {
+    return [];
+  }
+  const blocksById = new Map<string, ReaderBlock>();
+  for (const block of projection.blocks) {
+    blocksById.set(block.id, block);
+  }
+  const rendered: RenderedProjectedBlock[] = [];
+  const nodes = contentEl.querySelectorAll("[data-reader-block-id]");
+  for (const node of nodes) {
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const blockId = node.getAttribute("data-reader-block-id");
+    if (blockId === null) {
+      continue;
+    }
+    const block = blocksById.get(blockId);
+    if (block !== undefined) {
+      rendered.push({ el: node, block });
+    }
+  }
+  return rendered;
+}
+
+function measureLocalOffsetClientTopInBlock(
+  blockEl: HTMLElement,
+  localOffset: number,
+): number | null {
+  let remaining = Math.max(0, Math.floor(localOffset));
+  let resolvedTop: number | null = null;
+
+  const measureNodeRect = (node: Node, offset: number): number | null => {
+    if (typeof document.createRange !== "function") {
+      return null;
+    }
+    try {
+      const range = document.createRange();
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = node.textContent?.length ?? 0;
+        const start = Math.max(0, Math.min(offset, len));
+        const end = start < len ? start + 1 : start;
+        range.setStart(node, start);
+        range.setEnd(node, end);
+      } else {
+        range.selectNode(node);
+      }
+      const rects = range.getClientRects();
+      const first = rects.length > 0 ? rects.item(0) : null;
+      if (first !== null && (first.height > 0 || first.width > 0)) {
+        return first.top;
+      }
+      const bound = range.getBoundingClientRect();
+      if (bound.height > 0 || bound.width > 0) {
+        return bound.top;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const walk = (node: Node): boolean => {
+    if (node instanceof Element) {
+      if (node.getAttribute("data-reader-non-text") === "true") {
+        return false;
+      }
+      const atomicLen = readAtomicLength(node);
+      if (atomicLen !== null) {
+        if (remaining <= atomicLen) {
+          const rect = node.getBoundingClientRect();
+          if (rect.height > 0 || rect.width > 0) {
+            resolvedTop = rect.top;
+          }
+          return true;
+        }
+        remaining -= atomicLen;
+        return false;
+      }
+      const children = node.childNodes;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child !== undefined && walk(child)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = node.textContent?.length ?? 0;
+      if (remaining <= len) {
+        resolvedTop = measureNodeRect(node, remaining);
+        return true;
+      }
+      remaining -= len;
+    }
+    return false;
+  };
+
+  walk(blockEl);
+  return resolvedTop;
+}
+
+function captureTopVisiblePassageOffset(
+  rendered: readonly RenderedProjectedBlock[],
+  anchorTopY: number,
+): number {
+  const safeAnchor = Number.isFinite(anchorTopY) ? Math.max(0, anchorTopY) : 0;
+  let lastEnd = 0;
+  for (const { el, block } of rendered) {
+    lastEnd = Math.max(lastEnd, block.endOffset);
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom <= safeAnchor + 1) {
+      continue;
+    }
+    const blockLength = Math.max(0, block.endOffset - block.startOffset);
+    if (rect.top >= safeAnchor || rect.height <= 1 || blockLength === 0) {
+      return block.startOffset;
+    }
+    const probeZero = measureLocalOffsetClientTopInBlock(el, 0);
+    if (probeZero !== null) {
+      let lo = 0;
+      let hi = blockLength;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const top = measureLocalOffsetClientTopInBlock(el, mid);
+        if (top !== null && top < safeAnchor - 1) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      return Math.max(
+        block.startOffset,
+        Math.min(block.endOffset, block.startOffset + lo),
+      );
+    }
+    const fraction = Math.min(
+      1,
+      Math.max(0, (safeAnchor - rect.top) / rect.height),
+    );
+    return Math.max(
+      block.startOffset,
+      Math.min(
+        block.endOffset,
+        block.startOffset + Math.round(fraction * blockLength),
+      ),
+    );
+  }
+  return lastEnd;
+}
+
+export function computePassageScrollProgress(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly projection: ReaderProjection | null;
+  readonly scrollTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    !Number.isFinite(input.scrollTop) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  if (input.scrollTop <= 1) {
+    return 0;
+  }
+  if (input.scrollTop >= scrollable - 2) {
+    return 1;
+  }
+  const rendered = collectRenderedProjectedBlocks(
+    input.contentEl,
+    input.projection,
+  );
+  if (
+    rendered.length === 0 ||
+    input.projection === null ||
+    input.projection.plainText.length === 0
+  ) {
+    return computeScrollProgress(
+      input.scrollTop,
+      input.contentHeight,
+      input.viewportHeight,
+    );
+  }
+  const topOffset = captureTopVisiblePassageOffset(rendered, input.anchorTopY);
+  const ratio = Math.min(
+    1,
+    Math.max(0, topOffset / input.projection.plainText.length),
+  );
+  return Math.round(ratio * 10_000) / 10_000;
+}
+
+export function computePassageTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly projection: ReaderProjection | null;
+  readonly progress: number;
+  readonly scrollY: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    !Number.isFinite(input.progress) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  const clamped = Math.min(1, Math.max(0, input.progress));
+  const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
+  if (clamped <= 0.0001) {
+    return 0;
+  }
+  if (clamped >= 0.9999) {
+    return maxScrollY;
+  }
+  const rendered = collectRenderedProjectedBlocks(
+    input.contentEl,
+    input.projection,
+  );
+  if (
+    rendered.length === 0 ||
+    input.projection === null ||
+    input.projection.plainText.length === 0
+  ) {
+    const offset = computeTargetScrollTop(
+      clamped,
+      input.contentHeight,
+      input.viewportHeight,
+    );
+    return offset === null
+      ? null
+      : Math.max(0, Math.round(input.contentTop + offset));
+  }
+  const targetOffset = Math.max(
+    0,
+    Math.min(
+      input.projection.plainText.length,
+      Math.round(clamped * input.projection.plainText.length),
+    ),
+  );
+  let chosen = rendered[rendered.length - 1];
+  for (const entry of rendered) {
+    if (targetOffset <= entry.block.endOffset) {
+      chosen = entry;
+      break;
+    }
+  }
+  if (chosen === undefined) {
+    return null;
+  }
+  const blockLength = Math.max(
+    1,
+    chosen.block.endOffset - chosen.block.startOffset,
+  );
+  const localOffset = Math.max(
+    0,
+    Math.min(blockLength, targetOffset - chosen.block.startOffset),
+  );
+  const exactTop = measureLocalOffsetClientTopInBlock(chosen.el, localOffset);
+  const rect = chosen.el.getBoundingClientRect();
+  const clientTop =
+    exactTop !== null
+      ? exactTop
+      : rect.top + (localOffset / blockLength) * rect.height;
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const rawScrollY = Math.round(input.scrollY + clientTop - safeAnchor);
+  return Math.max(0, Math.min(maxScrollY, rawScrollY));
+}
+
 export interface VisibleBlockAnchor {
   readonly blockId: string;
   readonly offsetFromViewportTop: number;
