@@ -775,7 +775,10 @@ export async function ensureDocumentMediaCached(
         if (!isContextStillValidSync()) {
           return "cancelled";
         }
-        if (!verifiedOnDisk) continue;
+        if (!verifiedOnDisk) {
+          sawVanishedCandidate = true;
+          continue;
+        }
         if (!(await isContextStillValidAsync())) {
           return "cancelled";
         }
