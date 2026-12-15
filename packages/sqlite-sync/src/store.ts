@@ -366,12 +366,16 @@ const HighlightRevisionStateRowSchema = z.object({
   sync_xid: z.number(),
   sync_seq: z.number(),
   deleted_at: z.string().nullable(),
+  updated_at: z.string(),
 });
 const HighlightUpdatedAtRowSchema = LocalHighlightRowSchema.extend({
   updated_at: z.string(),
 });
 const CanonicalProjectItemRowSchema = z.object({
   deleted_at: z.string().nullable(),
+  updated_at: z.string(),
+});
+const UpdatedAtRowSchema = z.object({
   updated_at: z.string(),
 });
 const ACTIVE_MEDIA_SWEEP_META_KEY = "active_media_sweep_lock";
@@ -761,14 +765,29 @@ export interface UpsertStandaloneHighlightParams {
   readonly updatedAt: string;
   readonly projectId?: string | null | undefined;
   readonly projectAttachedAt?: string | undefined;
+  readonly projectAllowAfterTombstone?: boolean | undefined;
   readonly requireActiveSpaceMatch?: boolean | undefined;
 }
 
+interface ProvisionalProjectAttachment {
+  readonly projectId: string;
+  readonly attachedAt: string;
+  readonly allowAfterTombstone: boolean;
+}
+
 interface PendingStandaloneHighlightEntry extends UpsertStandaloneHighlightParams {
-  readonly provisionalProjectIds: readonly string[];
+  readonly provisionalProjects: ReadonlyMap<
+    string,
+    ProvisionalProjectAttachment
+  >;
 }
 
 const PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX = "provisional:highlight:";
+
+function normalizeComparableIso(iso: string): string {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : iso;
+}
 
 function provisionalHighlightProjectItemId(
   projectId: string,
@@ -1515,30 +1534,76 @@ export function createLocalSpaceStore(
     }
   }
 
-  function mergeProvisionalProjectIds(
-    existing: readonly string[] | undefined,
-    projectId: string | null | undefined,
-  ): readonly string[] {
-    const ids = new Set<string>(existing ?? []);
+  function buildProvisionalProjectAttachment(
+    params: UpsertStandaloneHighlightParams,
+  ): ProvisionalProjectAttachment | null {
     if (
-      projectId !== undefined &&
-      projectId !== null &&
-      projectId.trim().length > 0
+      params.projectId === undefined ||
+      params.projectId === null ||
+      params.projectId.trim().length === 0
     ) {
-      ids.add(projectId.trim());
+      return null;
     }
-    return [...ids];
+    return {
+      projectId: params.projectId.trim(),
+      attachedAt: normalizeComparableIso(
+        params.projectAttachedAt ?? params.updatedAt,
+      ),
+      allowAfterTombstone: params.projectAllowAfterTombstone !== false,
+    };
+  }
+
+  function mergeProvisionalProjects(
+    existing: ReadonlyMap<string, ProvisionalProjectAttachment> | undefined,
+    next: ProvisionalProjectAttachment | null,
+  ): Map<string, ProvisionalProjectAttachment> {
+    const merged = new Map<string, ProvisionalProjectAttachment>(existing);
+    if (next === null) {
+      return merged;
+    }
+    const prior = merged.get(next.projectId);
+    if (prior === undefined) {
+      merged.set(next.projectId, next);
+      return merged;
+    }
+    if (prior.allowAfterTombstone && !next.allowAfterTombstone) {
+      return merged;
+    }
+    if (!prior.allowAfterTombstone && next.allowAfterTombstone) {
+      merged.set(next.projectId, next);
+      return merged;
+    }
+    merged.set(
+      next.projectId,
+      next.attachedAt >= prior.attachedAt ? next : prior,
+    );
+    return merged;
+  }
+
+  function shouldIncomingHighlightReplacePrior(
+    prior: UpsertStandaloneHighlightParams,
+    next: UpsertStandaloneHighlightParams,
+  ): boolean {
+    if (next.syncXid !== prior.syncXid) {
+      return next.syncXid > prior.syncXid;
+    }
+    if (next.syncSeq !== prior.syncSeq) {
+      return next.syncSeq > prior.syncSeq;
+    }
+    return (
+      normalizeComparableIso(next.updatedAt) >=
+      normalizeComparableIso(prior.updatedAt)
+    );
   }
 
   function isProjectEligibleForProvisionalHighlight(
     spaceId: string,
-    projectId: string,
+    attachment: ProvisionalProjectAttachment,
     highlightId: string,
-    attachedAt: string,
   ): boolean {
     const [liveProject] = rawDriver.all(
       "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",
-      [projectId, spaceId],
+      [attachment.projectId, spaceId],
     );
     if (liveProject === undefined) {
       return false;
@@ -1552,17 +1617,18 @@ export function createLocalSpaceStore(
          and id not like ?`,
       [
         spaceId,
-        projectId,
+        attachment.projectId,
         highlightId,
         `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
       ],
     );
+    const attachedAtIso = normalizeComparableIso(attachment.attachedAt);
     for (const row of canonicalRows) {
       const parsed = CanonicalProjectItemRowSchema.parse(row);
-      if (parsed.deleted_at === null) {
+      if (!attachment.allowAfterTombstone) {
         return false;
       }
-      if (parsed.updated_at >= attachedAt) {
+      if (normalizeComparableIso(parsed.updated_at) >= attachedAtIso) {
         return false;
       }
     }
@@ -1580,94 +1646,113 @@ export function createLocalSpaceStore(
     } else if (activeSpaceId !== null && activeSpaceId !== params.spaceId) {
       return false;
     }
-    driver.run(
-      `insert into highlights (
-         id, space_id, document_id, text, note, color,
-         location_start, provenance, attributed_to, attributed_work,
-         attributed_url, attributed_locator, converted_from_document_id,
-         anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-       ) values (?, ?, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, null, ?, ?, ?, ?, null)
-       on conflict(id) do update set
-         document_id = excluded.document_id,
-         text = excluded.text,
-         note = excluded.note,
-         color = excluded.color,
-         location_start = excluded.location_start,
-         provenance = excluded.provenance,
-         attributed_to = excluded.attributed_to,
-         attributed_work = excluded.attributed_work,
-         attributed_url = excluded.attributed_url,
-         attributed_locator = excluded.attributed_locator,
-         converted_from_document_id = excluded.converted_from_document_id,
-         anchor_json = excluded.anchor_json,
-         content_hash = excluded.content_hash,
-         sync_seq = excluded.sync_seq,
-         sync_xid = excluded.sync_xid,
-         updated_at = excluded.updated_at,
-         deleted_at = excluded.deleted_at
-       where highlights.space_id = excluded.space_id
-         and (
-           excluded.sync_xid > highlights.sync_xid
-           or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)
-         )
-         and (
-           highlights.deleted_at is null
-           or excluded.sync_xid > highlights.sync_xid
-           or excluded.sync_seq > highlights.sync_seq
-         )`,
-      [
-        params.id,
-        params.spaceId,
-        params.text,
-        params.note,
-        params.color,
-        params.provenance,
-        params.attributedTo,
-        params.attributedWork,
-        params.attributedUrl,
-        params.attributedLocator,
-        params.convertedFromDocumentId,
-        params.contentHash,
-        params.syncSeq,
-        params.syncXid,
-        params.updatedAt,
-      ],
-    );
-    refreshSearchIndexInTx(driver, { highlightIds: [params.id] });
-    if (params.provisionalProjectIds.length > 0) {
+    let wrote = false;
+    if (isPendingStandaloneHighlightEligible(params)) {
+      driver.run(
+        `insert into highlights (
+           id, space_id, document_id, text, note, color,
+           location_start, provenance, attributed_to, attributed_work,
+           attributed_url, attributed_locator, converted_from_document_id,
+           anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+         ) values (?, ?, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, null, ?, ?, ?, ?, null)
+         on conflict(id) do update set
+           document_id = excluded.document_id,
+           text = excluded.text,
+           note = excluded.note,
+           color = excluded.color,
+           location_start = excluded.location_start,
+           provenance = excluded.provenance,
+           attributed_to = excluded.attributed_to,
+           attributed_work = excluded.attributed_work,
+           attributed_url = excluded.attributed_url,
+           attributed_locator = excluded.attributed_locator,
+           converted_from_document_id = excluded.converted_from_document_id,
+           anchor_json = excluded.anchor_json,
+           content_hash = excluded.content_hash,
+           sync_seq = excluded.sync_seq,
+           sync_xid = excluded.sync_xid,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
+         where highlights.space_id = excluded.space_id
+           and (
+             excluded.sync_xid > highlights.sync_xid
+             or (
+               excluded.sync_xid = highlights.sync_xid
+               and excluded.sync_seq > highlights.sync_seq
+             )
+             or (
+               excluded.sync_xid = highlights.sync_xid
+               and excluded.sync_seq = highlights.sync_seq
+               and highlights.deleted_at is null
+               and (
+                 excluded.sync_xid > 0
+                 or excluded.sync_seq > 0
+                 or excluded.updated_at >= highlights.updated_at
+               )
+             )
+           )`,
+        [
+          params.id,
+          params.spaceId,
+          params.text,
+          params.note,
+          params.color,
+          params.provenance,
+          params.attributedTo,
+          params.attributedWork,
+          params.attributedUrl,
+          params.attributedLocator,
+          params.convertedFromDocumentId,
+          params.contentHash,
+          params.syncSeq,
+          params.syncXid,
+          normalizeComparableIso(params.updatedAt),
+        ],
+      );
+      refreshSearchIndexInTx(driver, { highlightIds: [params.id] });
+      wrote = true;
+    }
+    if (params.provisionalProjects.size > 0) {
       const [liveHighlight] = driver.all(
         "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
         [params.id, params.spaceId],
       );
       if (liveHighlight !== undefined) {
-        for (const projectId of params.provisionalProjectIds) {
+        for (const attachment of params.provisionalProjects.values()) {
           if (
             !isProjectEligibleForProvisionalHighlight(
               params.spaceId,
-              projectId,
+              attachment,
               params.id,
-              params.projectAttachedAt ?? params.updatedAt,
             )
           ) {
             continue;
           }
           driver.run(
-            `insert or ignore into project_items (
+            `insert into project_items (
                id, space_id, project_id, document_id, highlight_id, note_id,
                sync_seq, sync_xid, updated_at, deleted_at
-             ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)`,
+             ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+             on conflict(id) do update set
+               updated_at = excluded.updated_at,
+               deleted_at = null
+             where excluded.updated_at > project_items.updated_at`,
             [
-              provisionalHighlightProjectItemId(projectId, params.id),
+              provisionalHighlightProjectItemId(
+                attachment.projectId,
+                params.id,
+              ),
               params.spaceId,
-              projectId,
+              attachment.projectId,
               params.id,
-              params.updatedAt,
+              normalizeComparableIso(attachment.attachedAt),
             ],
           );
+          wrote = true;
         }
       }
     }
-    return true;
+    return wrote;
   }
 
   function isPendingStandaloneHighlightSpaceEligible(
@@ -1687,7 +1772,7 @@ export function createLocalSpaceStore(
       return false;
     }
     const existingRows = rawDriver.all(
-      "select space_id, sync_xid, sync_seq, deleted_at from highlights where id = ? limit 1",
+      "select space_id, sync_xid, sync_seq, deleted_at, updated_at from highlights where id = ? limit 1",
       [params.id],
     );
     const existing = existingRows[0];
@@ -1714,7 +1799,7 @@ export function createLocalSpaceStore(
       return false;
     }
     const existingRows = rawDriver.all(
-      "select space_id, sync_xid, sync_seq, deleted_at from highlights where id = ? limit 1",
+      "select space_id, sync_xid, sync_seq, deleted_at, updated_at from highlights where id = ? limit 1",
       [params.id],
     );
     const existing = existingRows[0];
@@ -1733,6 +1818,16 @@ export function createLocalSpaceStore(
       ) {
         return false;
       }
+      if (
+        parsed.sync_xid === 0 &&
+        parsed.sync_seq === 0 &&
+        params.syncXid === 0 &&
+        params.syncSeq === 0 &&
+        normalizeComparableIso(params.updatedAt) <
+          normalizeComparableIso(parsed.updated_at)
+      ) {
+        return false;
+      }
     }
     return true;
   }
@@ -1741,19 +1836,24 @@ export function createLocalSpaceStore(
     entry: PendingStandaloneHighlightEntry,
   ): readonly string[] {
     if (
-      entry.provisionalProjectIds.length === 0 ||
+      entry.provisionalProjects.size === 0 ||
       !isPendingStandaloneHighlightLiveOrAbsent(entry)
     ) {
       return [];
     }
-    return entry.provisionalProjectIds.filter((projectId) =>
-      isProjectEligibleForProvisionalHighlight(
-        entry.spaceId,
-        projectId,
-        entry.id,
-        entry.projectAttachedAt ?? entry.updatedAt,
-      ),
-    );
+    const eligible: string[] = [];
+    for (const attachment of entry.provisionalProjects.values()) {
+      if (
+        isProjectEligibleForProvisionalHighlight(
+          entry.spaceId,
+          attachment,
+          entry.id,
+        )
+      ) {
+        eligible.push(attachment.projectId);
+      }
+    }
+    return eligible;
   }
 
   function schedulePendingStandaloneFlush(): void {
@@ -5088,14 +5188,20 @@ export function createLocalSpaceStore(
           deletedAt: hl.deletedAt,
         });
         if (hl.deletedAt !== null) {
-          driver.run(
-            "delete from project_items where id like ? and space_id = ? and highlight_id = ?",
-            [
-              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
-              hl.spaceId,
-              hl.id,
-            ],
+          const [deletedHighlight] = driver.all(
+            "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is not null limit 1",
+            [hl.id, hl.spaceId],
           );
+          if (deletedHighlight !== undefined) {
+            driver.run(
+              "delete from project_items where id like ? and space_id = ? and highlight_id = ?",
+              [
+                `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                hl.spaceId,
+                hl.id,
+              ],
+            );
+          }
         }
       }
 
@@ -5305,29 +5411,41 @@ export function createLocalSpaceStore(
           deletedAt: project.deletedAt,
         });
         if (project.deletedAt !== null) {
-          driver.run(
-            "delete from project_items where id like ? and space_id = ? and project_id = ?",
-            [
-              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
-              project.spaceId,
-              project.id,
-            ],
+          const [deletedProject] = driver.all(
+            "select 1 as found from projects where id = ? and space_id = ? and deleted_at is not null limit 1",
+            [project.id, project.spaceId],
           );
+          if (deletedProject !== undefined) {
+            driver.run(
+              "delete from project_items where id like ? and space_id = ? and project_id = ?",
+              [
+                `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                project.spaceId,
+                project.id,
+              ],
+            );
+          }
         }
       }
 
+      const touchedHighlightProjectPairs = new Map<
+        string,
+        {
+          readonly spaceId: string;
+          readonly projectId: string;
+          readonly highlightId: string;
+        }
+      >();
       for (const item of payload.projectItems) {
         observedSpaceId ??= item.spaceId;
         if (item.highlightId !== null) {
-          driver.run(
-            "delete from project_items where id = ? and space_id = ?",
-            [
-              provisionalHighlightProjectItemId(
-                item.projectId,
-                item.highlightId,
-              ),
-              item.spaceId,
-            ],
+          touchedHighlightProjectPairs.set(
+            `${item.spaceId}:${item.projectId}:${item.highlightId}`,
+            {
+              spaceId: item.spaceId,
+              projectId: item.projectId,
+              highlightId: item.highlightId,
+            },
           );
         }
         driver.run(
@@ -5359,6 +5477,57 @@ export function createLocalSpaceStore(
             item.deletedAt,
           ],
         );
+      }
+      for (const pair of touchedHighlightProjectPairs.values()) {
+        const provisionalId = provisionalHighlightProjectItemId(
+          pair.projectId,
+          pair.highlightId,
+        );
+        const [provisionalRow] = driver.all(
+          "select updated_at from project_items where id = ? and space_id = ? limit 1",
+          [provisionalId, pair.spaceId],
+        );
+        if (provisionalRow === undefined) {
+          continue;
+        }
+        const provisionalUpdatedAt = normalizeComparableIso(
+          UpdatedAtRowSchema.parse(provisionalRow).updated_at,
+        );
+        const canonicalRows = driver
+          .all(
+            `select deleted_at, updated_at
+             from project_items
+             where space_id = ?
+               and project_id = ?
+               and highlight_id = ?
+               and id not like ?`,
+            [
+              pair.spaceId,
+              pair.projectId,
+              pair.highlightId,
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+            ],
+          )
+          .map((row) => CanonicalProjectItemRowSchema.parse(row));
+        let maxCanonicalUpdatedAt: string | null = null;
+        for (const row of canonicalRows) {
+          const normalized = normalizeComparableIso(row.updated_at);
+          if (
+            maxCanonicalUpdatedAt === null ||
+            normalized > maxCanonicalUpdatedAt
+          ) {
+            maxCanonicalUpdatedAt = normalized;
+          }
+        }
+        if (
+          maxCanonicalUpdatedAt !== null &&
+          provisionalUpdatedAt <= maxCanonicalUpdatedAt
+        ) {
+          driver.run(
+            "delete from project_items where id = ? and space_id = ?",
+            [provisionalId, pair.spaceId],
+          );
+        }
       }
 
       for (const ev of payload.captureEvents) {
@@ -6805,11 +6974,30 @@ export function createLocalSpaceStore(
       const parsedRows = rows.map((row) =>
         LocalProjectItemRowSchema.parse(row),
       );
+      const liveCanonicalHighlightPairs = new Set<string>();
+      for (const row of parsedRows) {
+        if (
+          row.highlight_id !== null &&
+          !row.id.startsWith(PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX)
+        ) {
+          liveCanonicalHighlightPairs.add(
+            `${row.project_id}:${row.highlight_id}`,
+          );
+        }
+      }
+      const deduplicatedRows = parsedRows.filter(
+        (row) =>
+          row.highlight_id === null ||
+          !row.id.startsWith(PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX) ||
+          !liveCanonicalHighlightPairs.has(
+            `${row.project_id}:${row.highlight_id}`,
+          ),
+      );
       if (pendingStandaloneHighlights.size === 0) {
-        return parsedRows;
+        return deduplicatedRows;
       }
       const existingPairKeys = new Set<string>();
-      for (const row of parsedRows) {
+      for (const row of deduplicatedRows) {
         if (row.highlight_id !== null) {
           existingPairKeys.add(`${row.project_id}:${row.highlight_id}`);
         }
@@ -6837,7 +7025,9 @@ export function createLocalSpaceStore(
           });
         }
       }
-      return extras.length === 0 ? parsedRows : [...extras, ...parsedRows];
+      return extras.length === 0
+        ? deduplicatedRows
+        : [...extras, ...deduplicatedRows];
     },
     listCaptureEvents(state) {
       const rows =
@@ -7329,13 +7519,25 @@ export function createLocalSpaceStore(
         return false;
       }
       const prior = pendingStandaloneHighlights.get(params.id);
+      const matchingPrior =
+        prior !== undefined && prior.spaceId === params.spaceId
+          ? prior
+          : undefined;
+      const winningHighlight =
+        matchingPrior !== undefined &&
+        !shouldIncomingHighlightReplacePrior(matchingPrior, params)
+          ? matchingPrior
+          : params;
+      const nextAttachment = buildProvisionalProjectAttachment(params);
       const entry: PendingStandaloneHighlightEntry = {
-        ...params,
-        provisionalProjectIds: mergeProvisionalProjectIds(
-          prior?.spaceId === params.spaceId
-            ? prior.provisionalProjectIds
-            : undefined,
-          params.projectId,
+        ...winningHighlight,
+        updatedAt: normalizeComparableIso(winningHighlight.updatedAt),
+        requireActiveSpaceMatch:
+          winningHighlight.requireActiveSpaceMatch === true ||
+          params.requireActiveSpaceMatch === true,
+        provisionalProjects: mergeProvisionalProjects(
+          matchingPrior?.provisionalProjects,
+          nextAttachment,
         ),
       };
       try {
@@ -7349,18 +7551,40 @@ export function createLocalSpaceStore(
         return applied;
       } catch (error) {
         if (isTransientBusyError(error)) {
-          let eligible = false;
+          const prunedProjects = new Map<
+            string,
+            ProvisionalProjectAttachment
+          >();
+          let overridesRow = false;
           try {
-            eligible =
-              isPendingStandaloneHighlightEligible(entry) ||
-              listEligibleProvisionalProjectIdsForEntry(entry).length > 0;
+            overridesRow = isPendingStandaloneHighlightEligible(entry);
+            if (isPendingStandaloneHighlightLiveOrAbsent(entry)) {
+              for (const [projectId, attachment] of entry.provisionalProjects) {
+                if (
+                  isProjectEligibleForProvisionalHighlight(
+                    entry.spaceId,
+                    attachment,
+                    entry.id,
+                  )
+                ) {
+                  prunedProjects.set(projectId, attachment);
+                }
+              }
+            }
           } catch {
-            eligible = false;
-          }
-          if (!eligible) {
             return false;
           }
-          pendingStandaloneHighlights.set(params.id, entry);
+          if (!overridesRow && prunedProjects.size === 0) {
+            pendingStandaloneHighlights.delete(params.id);
+            if (pendingStandaloneHighlights.size === 0) {
+              clearPendingStandaloneFlushTimer();
+            }
+            return false;
+          }
+          pendingStandaloneHighlights.set(params.id, {
+            ...entry,
+            provisionalProjects: prunedProjects,
+          });
           schedulePendingStandaloneFlush();
           return true;
         }

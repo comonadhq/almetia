@@ -780,12 +780,19 @@ export async function saveSharedContent(
                   contentHash: record?.contentHash ?? `ack:${highlightId}`,
                   syncSeq: record?.syncSeq ?? 0,
                   syncXid: record?.syncXid ?? 0,
-                  updatedAt: record?.updatedAt ?? record?.createdAt ?? nowIso,
+                  updatedAt: opResult.replayed
+                    ? (record?.updatedAt ??
+                      record?.createdAt ??
+                      "1970-01-01T00:00:00.000Z")
+                    : (record?.updatedAt ?? record?.createdAt ?? nowIso),
                   ...(syncOp.projectId !== undefined &&
                   opResult.resolvedToInbox !== true
                     ? {
                         projectId: syncOp.projectId,
-                        projectAttachedAt: nowIso,
+                        projectAttachedAt: opResult.replayed
+                          ? "1970-01-01T00:00:00.000Z"
+                          : nowIso,
+                        projectAllowAfterTombstone: !opResult.replayed,
                       }
                     : {}),
                   requireActiveSpaceMatch: true,

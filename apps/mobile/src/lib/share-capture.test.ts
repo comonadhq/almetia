@@ -1717,3 +1717,691 @@ test("[criterion:CAP-5] [criterion:SEARCH-4] hydrates provisional Project member
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("[criterion:CAP-5] [criterion:SEARCH-4] enforces per-Project attachment timestamps across replays, sibling Project saves, and out-of-order tombstones", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r37-project-order-"));
+  const dbPath = join(tmpDir, "space.sqlite");
+  const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  const rawWriter = new Database(dbPath);
+  rawWriter.exec("pragma journal_mode = WAL; pragma busy_timeout = 0;");
+  const writerStore = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  try {
+    const projectP = "77777777-7777-4777-8777-777777777711";
+    const projectQ = "77777777-7777-4777-8777-777777777712";
+    const highlight1 = "88888888-8888-4888-8888-8888888888c1";
+    const highlight2 = "88888888-8888-4888-8888-8888888888c2";
+    const highlight3 = "88888888-8888-4888-8888-8888888888c3";
+    const canonItem1 = "99999999-9999-4999-8999-9999999999c1";
+    const canonItem2 = "99999999-9999-4999-8999-9999999999c2";
+    const canonItem3Old = "99999999-9999-4999-8999-9999999999c3";
+    const canonItem3New = "99999999-9999-4999-8999-9999999999c4";
+
+    store1.initSchema();
+    store1.setActiveSpaceOwner(spaceId, "owner-r37");
+    markMobileSpaceVerified({
+      userId: "owner-r37",
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store: store1,
+    });
+    store1.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: projectP,
+          spaceId,
+          name: "Project P",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: projectQ,
+          spaceId,
+          name: "Project Q",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+
+    const savePassage = async (params: {
+      readonly opId: string;
+      readonly highlightId: string;
+      readonly text: string;
+      readonly projectId: string;
+      readonly nowIso: string;
+      readonly createdAt: string;
+      readonly replayed?: boolean;
+      readonly deduplicated?: boolean;
+    }) =>
+      capture.saveSharedContent({
+        payload: {
+          kind: "text",
+          rawText: params.text,
+          projectId: params.projectId,
+        },
+        idempotencyKey: params.opId,
+        store: store1,
+        apiBaseUrl: "https://api.example",
+        authToken: "token",
+        userId: "owner-r37",
+        spaceId,
+        nowIso: params.nowIso,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              results: [
+                {
+                  clientOpId: params.opId,
+                  kind: "highlight.standalone.create",
+                  status: "applied",
+                  replayed: params.replayed ?? false,
+                  entityId: params.highlightId,
+                  deduplicated: params.deduplicated ?? false,
+                  resolvedToInbox: false,
+                  serverRecord: {
+                    id: params.highlightId,
+                    documentId: null,
+                    text: params.text,
+                    note: null,
+                    color: "amber",
+                    locationStart: null,
+                    provenance: "unverified",
+                    attributedTo: null,
+                    attributedWork: null,
+                    attributedUrl: null,
+                    attributedLocator: null,
+                    convertedFromDocumentId: null,
+                    anchor: null,
+                    createdAt: params.createdAt,
+                  },
+                },
+              ],
+              serverTime: params.nowIso,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      });
+
+    expect(
+      (
+        await savePassage({
+          opId: "op-r37-1",
+          highlightId: highlight1,
+          text: "OrionReplayCase",
+          projectId: projectP,
+          nowIso: "2026-12-15T10:05:00.000Z",
+          createdAt: "2026-12-15T10:05:00.000Z",
+        })
+      ).mode,
+    ).toBe("uploaded");
+    store1.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 4,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: highlight1,
+          spaceId,
+          documentId: null,
+          text: "OrionReplayCase",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-r37-1",
+          syncSeq: 3,
+          syncXid: 2,
+          updatedAt: "2026-12-15T10:07:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem1,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight1,
+          noteId: null,
+          syncSeq: 4,
+          syncXid: 2,
+          updatedAt: "2026-12-15T10:07:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    store1.applyDelta({
+      cursorXid: 3,
+      cursorSeq: 5,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem1,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight1,
+          noteId: null,
+          syncSeq: 5,
+          syncXid: 3,
+          updatedAt: "2026-12-15T10:09:00.000Z",
+          deletedAt: "2026-12-15T10:09:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    rawWriter.exec("BEGIN IMMEDIATE");
+    expect(
+      (
+        await savePassage({
+          opId: "op-r37-1",
+          highlightId: highlight1,
+          text: "OrionReplayCase",
+          projectId: projectP,
+          nowIso: "2026-12-15T10:11:00.000Z",
+          createdAt: "2026-12-15T10:05:00.000Z",
+          replayed: true,
+        })
+      ).mode,
+    ).toBe("uploaded");
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionReplayCase",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      store1
+        .listProjectItems(projectP)
+        .filter((item) => item.highlight_id === highlight1),
+    ).toEqual([]);
+    rawWriter.exec("ROLLBACK");
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionReplayCase",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      writerStore
+        .listProjectItems(projectP)
+        .filter((item) => item.highlight_id === highlight1),
+    ).toEqual([]);
+
+    expect(
+      (
+        await savePassage({
+          opId: "op-r37-2a",
+          highlightId: highlight2,
+          text: "OrionSiblingCase",
+          projectId: projectP,
+          nowIso: "2026-12-15T10:05:00.000Z",
+          createdAt: "2026-12-15T10:05:00.000Z",
+        })
+      ).mode,
+    ).toBe("uploaded");
+    store1.applyDelta({
+      cursorXid: 4,
+      cursorSeq: 6,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem2,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight2,
+          noteId: null,
+          syncSeq: 6,
+          syncXid: 4,
+          updatedAt: "2026-12-15T10:07:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    store1.applyDelta({
+      cursorXid: 5,
+      cursorSeq: 7,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem2,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight2,
+          noteId: null,
+          syncSeq: 7,
+          syncXid: 5,
+          updatedAt: "2026-12-15T10:09:00.000Z",
+          deletedAt: "2026-12-15T10:09:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    rawWriter.exec("BEGIN IMMEDIATE");
+    await savePassage({
+      opId: "op-r37-2b",
+      highlightId: highlight2,
+      text: "OrionSiblingCase",
+      projectId: projectP,
+      nowIso: "2026-12-15T10:08:00.000Z",
+      createdAt: "2026-12-15T10:05:00.000Z",
+      deduplicated: true,
+    });
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionSiblingCase",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    await savePassage({
+      opId: "op-r37-2c",
+      highlightId: highlight2,
+      text: "OrionSiblingCase",
+      projectId: projectQ,
+      nowIso: "2026-12-15T10:10:00.000Z",
+      createdAt: "2026-12-15T10:05:00.000Z",
+      deduplicated: true,
+    });
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionSiblingCase",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "OrionSiblingCase",
+          types: ["highlight"],
+          projectIds: [projectQ],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlight2]);
+    rawWriter.exec("ROLLBACK");
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionSiblingCase",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      writerStore.searchLocalLibrary({
+        spaceId,
+        query: "OrionSiblingCase",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      writerStore
+        .searchLocalLibrary({
+          spaceId,
+          query: "OrionSiblingCase",
+          types: ["highlight"],
+          projectIds: [projectQ],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlight2]);
+
+    store1.applyDelta({
+      cursorXid: 6,
+      cursorSeq: 8,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: highlight3,
+          spaceId,
+          documentId: null,
+          text: "OrionDelayedTombstone",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-r37-3",
+          syncSeq: 8,
+          syncXid: 6,
+          updatedAt: "2026-12-15T10:07:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    await savePassage({
+      opId: "op-r37-3",
+      highlightId: highlight3,
+      text: "OrionDelayedTombstone",
+      projectId: projectP,
+      nowIso: "2026-12-15T10:11:00.000Z",
+      createdAt: "2026-12-15T10:07:00.000Z",
+      deduplicated: true,
+    });
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "OrionDelayedTombstone",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlight3]);
+    store1.applyDelta({
+      cursorXid: 7,
+      cursorSeq: 9,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem3Old,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight3,
+          noteId: null,
+          syncSeq: 9,
+          syncXid: 7,
+          updatedAt: "2026-12-15T10:09:00.000Z",
+          deletedAt: "2026-12-15T10:09:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "OrionDelayedTombstone",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlight3]);
+    expect(
+      writerStore
+        .searchLocalLibrary({
+          spaceId,
+          query: "OrionDelayedTombstone",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlight3]);
+    store1.applyDelta({
+      cursorXid: 8,
+      cursorSeq: 10,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem3New,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight3,
+          noteId: null,
+          syncSeq: 10,
+          syncXid: 8,
+          updatedAt: "2026-12-15T10:11:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(
+      store1
+        .listProjectItems(projectP)
+        .filter((item) => item.highlight_id === highlight3)
+        .map((item) => item.id),
+    ).toEqual([canonItem3New]);
+
+    await savePassage({
+      opId: "op-r37-3-reattach",
+      highlightId: highlight3,
+      text: "OrionDelayedTombstone",
+      projectId: projectP,
+      nowIso: "2026-12-15T10:14:00.000Z",
+      createdAt: "2026-12-15T10:07:00.000Z",
+      deduplicated: true,
+    });
+    expect(
+      store1
+        .listProjectItems(projectP)
+        .filter((item) => item.highlight_id === highlight3)
+        .map((item) => item.id),
+    ).toEqual([canonItem3New]);
+    store1.applyDelta({
+      cursorXid: 9,
+      cursorSeq: 11,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: canonItem3New,
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight3,
+          noteId: null,
+          syncSeq: 11,
+          syncXid: 9,
+          updatedAt: "2026-12-15T10:13:00.000Z",
+          deletedAt: "2026-12-15T10:13:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "OrionDelayedTombstone",
+          types: ["highlight"],
+          projectIds: [projectP],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toEqual([highlight3]);
+    store1.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 12,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: "019a0000-0000-7000-8000-0000000037c4",
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight3,
+          noteId: null,
+          syncSeq: 12,
+          syncXid: 10,
+          updatedAt: "2026-12-15T10:15:00.000Z",
+          deletedAt: "2026-12-15T10:15:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionDelayedTombstone",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+
+    const highlight4 = "019a0000-0000-7000-8000-000000003704";
+    await savePassage({
+      opId: "op-r37-4-replay-before-tombstone",
+      highlightId: highlight4,
+      text: "OrionReplayBeforeTombstone",
+      projectId: projectP,
+      nowIso: "2026-12-15T10:16:00.000Z",
+      createdAt: "2026-12-15T10:05:00.000Z",
+      replayed: true,
+    });
+    store1.applyDelta({
+      cursorXid: 11,
+      cursorSeq: 13,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [
+        {
+          id: "019a0000-0000-7000-8000-0000000037c5",
+          spaceId,
+          projectId: projectP,
+          documentId: null,
+          highlightId: highlight4,
+          noteId: null,
+          syncSeq: 13,
+          syncXid: 11,
+          updatedAt: "2026-12-15T10:09:00.000Z",
+          deletedAt: "2026-12-15T10:09:00.000Z",
+        },
+      ],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+    expect(
+      store1.searchLocalLibrary({
+        spaceId,
+        query: "OrionReplayBeforeTombstone",
+        types: ["highlight"],
+        projectIds: [projectP],
+        limit: 10,
+      }),
+    ).toEqual([]);
+  } finally {
+    try {
+      rawWriter.exec("ROLLBACK");
+    } catch {}
+    rawWriter.close();
+    writerStore.close();
+    store1.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
