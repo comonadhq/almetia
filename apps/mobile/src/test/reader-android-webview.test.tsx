@@ -1698,4 +1698,55 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     await Promise.resolve();
     expect(switchResolvers.length).toBe(1);
   });
+
+  test("[criterion:READ-4] [criterion:READ-5] renders standalone image caption once while preserving canonical offsets", () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const markdown = `![Photo](almetia-media:${MEDIA_BLOCK_UUID})`;
+    const projection = projectMarkdownToReaderText(markdown);
+    const slot = projection.media[0];
+    expect(slot).toBeDefined();
+    if (slot === undefined) return;
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-single-caption",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: slot.id,
+          mediaId: MEDIA_BLOCK_UUID,
+          anchorOffset: slot.anchorOffset,
+          alt: slot.alt,
+          placement: slot.placement,
+          localPath: "file:///cache/photo.png",
+          width: 400,
+          height: 300,
+          state: "cached",
+        },
+      ],
+      mediaDataUris: new Map([[MEDIA_BLOCK_UUID, validUri]]),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    const dom = new JSDOM(built.html);
+    const prose = dom.window.document.getElementById("reader-prose");
+    const visibleText = prose?.textContent ?? "";
+    expect(visibleText.match(/Photo/g)?.length).toBe(1);
+    expect(dom.window.document.querySelectorAll("figcaption").length).toBe(0);
+    const blockEl = dom.window.document.querySelector("[data-reader-block-id]");
+    expect(blockEl?.textContent).toBe("Photo");
+    expect(blockEl?.getAttribute("data-reader-block-start")).toBe("0");
+    expect(blockEl?.getAttribute("data-reader-block-end")).toBe("5");
+    dom.window.close();
+  });
 });

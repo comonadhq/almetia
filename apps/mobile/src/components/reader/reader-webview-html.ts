@@ -609,6 +609,7 @@ function renderMediaSlotHtml(params: {
   readonly dataUri: string | null;
   readonly placeholderHeight: number;
   readonly inline: boolean;
+  readonly includeCaption?: boolean | undefined;
   readonly atomicLength?: number | undefined;
   readonly atomicText?: string | undefined;
 }): string {
@@ -637,7 +638,7 @@ function renderMediaSlotHtml(params: {
 
   if (safeDataUri !== null) {
     const caption =
-      params.mediaItem.alt.trim().length > 0
+      params.includeCaption !== false && params.mediaItem.alt.trim().length > 0
         ? `<figcaption class="reader-media-caption">${safeAlt}</figcaption>`
         : "";
     return `<figure class="reader-media-figure" data-reader-media-slot="true" data-reader-non-text="true" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}"><img src="${safeDataUri}" alt="${safeAlt}" />${caption}</figure>`;
@@ -814,6 +815,7 @@ export function buildReaderProseHtml(input: BuildReaderProseHtmlInput): {
             dataUri: input.mediaDataUris.get(item.mediaId) ?? null,
             placeholderHeight: height,
             inline: false,
+            includeCaption: false,
           });
         });
         parts.push(
