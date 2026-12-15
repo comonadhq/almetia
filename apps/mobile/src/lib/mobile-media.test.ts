@@ -24,12 +24,14 @@ import {
   type LocalSpaceStore,
   openAutoSqlite,
   type SqliteParam,
+  type SyncFetch,
   wrapExpoSqlite,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
   createChunkedSecureStorage,
   performMobileLocalWipe,
+  performMobileSignOut,
   performMobileSpaceSwitch,
   type SecureStoreBackend,
 } from "./auth/sign-out";
@@ -17306,6 +17308,229 @@ try {
     } finally {
       storeB.close();
       storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-5] cleans up a late non-atomic Space A download after sign-out and Space B activation even with prior path commits", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r31-f3-nonatomic-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const nowIso = "2026-12-15T12:00:00.000Z";
+      const docA = "11111111-1111-4111-8111-111111119951";
+      const mediaA = "22222222-2222-4222-8222-222222229951";
+      const bytesA = new Uint8Array([137, 80, 78, 71, 7, 8, 9, 10]);
+      const hashA = sha256BytesHex(bytesA);
+      const pathA = `file:///document/${SPACE_A}/${hashA}.png`;
+      const pathB = `file:///document/${SPACE_B}/${hashA}.png`;
+
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: docA,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Pinned Space A Non-Atomic",
+            author: null,
+            canonicalUrl: "https://example.com/r31-f3",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339951",
+            documentId: docA,
+            spaceId: SPACE_A,
+            markdownContent: `![Img](almetia-media:${mediaA})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r31-f3",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      store.upsertDocumentMediaCache(
+        {
+          documentId: docA,
+          mediaId: mediaA,
+          spaceId: SPACE_A,
+          localPath: pathA,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: bytesA.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T12:00:01.000Z" },
+      );
+      const revBeforeMissing = store.listDocumentMedia(docA)[0]?.revision ?? 1;
+      store.markDocumentMediaMissingOnDisk(
+        docA,
+        [
+          {
+            mediaId: mediaA,
+            expectedLocalPath: pathA,
+            expectedRevision: revBeforeMissing,
+          },
+        ],
+        "2026-12-15T12:00:02.000Z",
+      );
+      store.pinDocumentOffline(docA, SPACE_A, "2026-12-15T12:00:03.000Z");
+      expect(store.getMediaPathCommitSeq(pathA)).toBeGreaterThan(0);
+
+      const files = new Map<string, Uint8Array>();
+      let markDownloadEntered: (() => void) | null = null;
+      const downloadEntered = new Promise<void>((resolve) => {
+        markDownloadEntered = resolve;
+      });
+      const gate: { release: (() => void) | null } = { release: null };
+
+      const nonAtomicBackend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => files.get(path) ?? null,
+        downloadToPath: async (_url, targetPath) => {
+          markDownloadEntered?.();
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+          files.set(targetPath, new Uint8Array(bytesA));
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const fetchFn: SyncFetch = async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: SPACE_A }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/v1/sync/pull")) {
+          return new Response(
+            JSON.stringify({
+              cursorXid: 1,
+              cursorSeq: 2,
+              hasMore: false,
+              documents: [],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+              projects: [],
+              projectItems: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/media/resolve")) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: mediaA,
+                  url: "https://media.example.com/r31-f3.png",
+                  expiresAt: "2026-12-15T16:00:00.000Z",
+                  mimeType: "image/png",
+                  byteSize: bytesA.byteLength,
+                  contentHash: hashA,
+                  width: 10,
+                  height: 10,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const syncPromise = syncMobileSpace({
+        store,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        userId: USER_ID,
+        fetchFn,
+        nowIso,
+        hydratePinnedDocumentMedia: async ({
+          documentId,
+          spaceId,
+          markdownContent,
+          authToken,
+          userId,
+          signal,
+        }) => {
+          if (userId === undefined || userId.length === 0) return;
+          await ensureDocumentMediaCached({
+            apiBaseUrl: "https://api.example.com",
+            authToken,
+            sessionUserId: userId,
+            spaceId,
+            documentId,
+            mediaSlots: projectMarkdownToReaderText(markdownContent).media,
+            getStore: () => store,
+            fileBackend: nonAtomicBackend,
+            fetchFn,
+            signal,
+          });
+        },
+      });
+
+      await downloadEntered;
+
+      const signOutOutcome = await performMobileSignOut({
+        store,
+        storage: {
+          getItem: async () => null,
+          setItem: async () => {},
+          removeItem: async () => {},
+          clearAll: async () => {},
+        },
+        purgeLocalMedia: () => nonAtomicBackend.purgeAllMedia(),
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+      expect(signOutOutcome.status).toBe("signed_out");
+
+      const syncOutcome = await syncPromise;
+      expect(syncOutcome.cancelled).toBe(true);
+
+      store.setActiveSpaceOwner(SPACE_B, "user-space-b");
+      files.set(pathB, new Uint8Array(bytesA));
+
+      gate.release?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(files.has(pathA)).toBe(false);
+      expect(files.has(pathB)).toBe(true);
+    } finally {
+      store.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

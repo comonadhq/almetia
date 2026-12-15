@@ -688,6 +688,7 @@ async function downloadMediaPathShared(params: {
         ? [params.ownerLeaseId]
         : [],
     );
+    const startSyncEpoch = getMobileSyncEpoch();
     const startSpaceId = (() => {
       try {
         return params.getStore().getActiveSpaceId();
@@ -724,16 +725,17 @@ async function downloadMediaPathShared(params: {
           return;
         }
         await store.withMediaWriteLock(async (tx) => {
-          const activeSpaceId = tx.getActiveSpaceId();
-          if (
-            allowDeleteVerifiedOnAbort &&
-            startSpaceId !== null &&
-            activeSpaceId !== null &&
-            activeSpaceId !== startSpaceId
-          ) {
-            return;
-          }
           const liveEntry = map.get(targetPath);
+          const currentCommitSeq = tx.getMediaPathCommitSeq(targetPath);
+          const activeSpaceId = tx.getActiveSpaceId();
+          const wipedOrSwitchedSpace =
+            isMobileSyncInvalidated(startSyncEpoch) ||
+            (startSpaceId !== null && activeSpaceId !== startSpaceId);
+          const commitSeqMatches =
+            currentCommitSeq === baselineCommitSeq ||
+            (allowDeleteVerifiedOnAbort &&
+              wipedOrSwitchedSpace &&
+              currentCommitSeq === 0);
           if (
             (liveEntry !== undefined &&
               liveEntry !== createdEntry &&
@@ -743,7 +745,7 @@ async function downloadMediaPathShared(params: {
               getActiveMediaWriteLeaseCheckOptions(ownerLeaseIds),
             )) ||
             tx.getMediaPathDeleteGuardState(targetPath).kind !== "untracked" ||
-            tx.getMediaPathCommitSeq(targetPath) !== baselineCommitSeq
+            !commitSeqMatches
           ) {
             return;
           }
