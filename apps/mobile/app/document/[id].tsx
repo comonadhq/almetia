@@ -10,7 +10,14 @@ import {
 } from "@almetia/schemas";
 import { createClientOpId } from "@almetia/sqlite-sync";
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -877,6 +884,7 @@ export default function MobileDocumentReaderScreen() {
   const hasOpenDrawer = showPrefs || showFind || showToc || showHighlights;
 
   const activeScrollRequestIdRef = useRef<number | null>(null);
+  const activeSurfaceKeyRef = useRef<string>("");
 
   const handleScrollProgress = useCallback(
     (nextProgress: number, meta?: ReaderScrollProgressMeta) => {
@@ -999,16 +1007,19 @@ export default function MobileDocumentReaderScreen() {
   const effectiveInitialProgress =
     routeScrollRequest !== null ? 0 : initialProgress;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeSurfaceKeyRef.current = readerDocumentKey;
     activeScrollRequestIdRef.current = activeScrollRequestId;
-  }, [activeScrollRequestId]);
+  }, [activeScrollRequestId, readerDocumentKey]);
 
   const handleScrollJumpSettled = useCallback(
     (settled: NativeScrollJumpSettledPayload) => {
       if (
         documentId === null ||
         !view.authorized ||
+        activeSurfaceKeyRef.current !== readerDocumentKey ||
         activeScrollRequestId === null ||
+        activeScrollRequestIdRef.current !== settled.requestId ||
         activeScrollRequestId !== settled.requestId ||
         userScrolledAfterRequestIdRef.current === settled.requestId
       ) {
@@ -1023,6 +1034,7 @@ export default function MobileDocumentReaderScreen() {
       activeScrollRequestHasProgress,
       activeScrollRequestId,
       documentId,
+      readerDocumentKey,
       view.authorized,
     ],
   );
@@ -1457,11 +1469,23 @@ export default function MobileDocumentReaderScreen() {
               snapshotId: activeSnapshotId,
             });
           }}
-          onScrollProgress={handleScrollProgress}
+          onScrollProgress={(nextProgress, meta) => {
+            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            handleScrollProgress(nextProgress, meta);
+          }}
           onScrollJumpSettled={handleScrollJumpSettled}
-          onRetryMedia={handleRetryMedia}
-          onHighlightTap={handleHighlightTap}
-          onBackgroundTap={handleBackgroundTap}
+          onRetryMedia={(mediaId) => {
+            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            handleRetryMedia(mediaId);
+          }}
+          onHighlightTap={(tap) => {
+            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            handleHighlightTap(tap);
+          }}
+          onBackgroundTap={() => {
+            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
+            handleBackgroundTap();
+          }}
         />
       ) : (
         <View style={styles.offlineContainer}>

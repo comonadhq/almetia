@@ -1327,4 +1327,245 @@ console.log("reader-highlights-drawer-scroll: ok");
     }
     expect(run.stdout).toContain("reader-highlights-drawer-scroll: ok");
   });
+
+  test("[criterion:READ-2] ignores a delayed jump_settled callback retained from Document A after switching to Document B", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "./src/test/native";
+
+const DOC_A = "11111111-1111-4111-8111-111111111111";
+const DOC_B = "11111111-1111-4111-8111-111111111112";
+const SNAP_A = "22222222-2222-4222-8222-222222222221";
+const SNAP_B = "22222222-2222-4222-8222-222222222222";
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+
+let currentRouteId = DOC_A;
+let retainedSurfaceProps: {
+  onScrollJumpSettled?: (payload: { requestId: number; progress: number; scrollable: boolean }) => void;
+  scrollRequest?: { requestId: number; offset: number; progress?: number } | null;
+} | null = null;
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useLocalSearchParams: () => ({ id: currentRouteId }),
+  useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props: {
+    documentKey?: string;
+    onScrollJumpSettled?: (payload: { requestId: number; progress: number; scrollable: boolean }) => void;
+    scrollRequest?: { requestId: number; offset: number; progress?: number } | null;
+  }) => {
+    if (props.documentKey?.startsWith(DOC_A)) {
+      retainedSurfaceProps = {
+        onScrollJumpSettled: props.onScrollJumpSettled,
+        scrollRequest: props.scrollRequest,
+      };
+    }
+    return React.createElement("div", { "data-testid": "mock-surface", "data-doc-key": props.documentKey ?? "" });
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.setReaderPreferences(DEFAULT_READER_PREFERENCES);
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 2,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_A,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Doc A",
+      author: "Author",
+      canonicalUrl: "https://example.com/a",
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0,
+      activeSnapshotId: SNAP_A,
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: DOC_B,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Doc B",
+      author: "Author",
+      canonicalUrl: "https://example.com/b",
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0.1,
+      activeSnapshotId: SNAP_B,
+      syncSeq: 2,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_A,
+      spaceId: SPACE_ID,
+      documentId: DOC_A,
+      markdownContent: "Opening text.\\n\\nTarget needle in Document A.\\n\\nSecond needle in Document A.",
+      extractedWith: "defuddle",
+      contentHash: "hash-a",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: SNAP_B,
+      spaceId: SPACE_ID,
+      documentId: DOC_B,
+      markdownContent: "Opening text for Document B.\\n\\nAnother passage in Document B.",
+      extractedWith: "defuddle",
+      contentHash: "hash-b",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 2,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+const { rerender } = render(React.createElement(DocumentReaderScreen));
+
+await waitFor(() => {
+  screen.getByLabelText("Find in Document");
+});
+fireEvent.click(screen.getByLabelText("Find in Document"));
+const findInput = screen.getByPlaceholderText("Find in Document...");
+fireEvent.change(findInput, { target: { value: "needle" } });
+fireEvent.click(screen.getByLabelText("Next match"));
+
+await waitFor(() => {
+  if (!retainedSurfaceProps?.scrollRequest) {
+    throw new Error("Expected Find scrollRequest on Document A");
+  }
+});
+const retainedFromA = retainedSurfaceProps;
+
+currentRouteId = DOC_B;
+rerender(React.createElement(DocumentReaderScreen));
+
+await waitFor(() => {
+  const el = screen.getByTestId("mock-surface");
+  if (!el.getAttribute("data-doc-key")?.startsWith(DOC_B)) {
+    throw new Error("Expected Document B mounted");
+  }
+});
+
+act(() => {
+  retainedFromA?.onScrollJumpSettled?.({
+    requestId: retainedFromA.scrollRequest?.requestId ?? 1,
+    progress: 0.73,
+    scrollable: true,
+  });
+});
+
+if (screen.queryByLabelText("Set saved position here") !== null) {
+  throw new Error("Delayed jump_settled from Document A leaked into Document B and showed Set here");
+}
+const outboxB = store.listOutbox().filter((row) => row.kind === "document.progress");
+if (outboxB.length !== 0) {
+  throw new Error("Unexpected progress outbox rows: " + JSON.stringify(outboxB));
+}
+
+cleanup();
+store.close();
+console.log("delayed-jump-settled-isolated: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("delayed-jump-settled-isolated: ok");
+  }, 15_000);
 });
