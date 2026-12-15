@@ -1,0 +1,1565 @@
+import {
+  type ReaderBlock,
+  type ReaderMediaSlot,
+  segmentReaderBlock,
+} from "@almetia/schemas";
+import { z } from "zod";
+import { computeAspectPlaceholderHeight } from "@/lib/mobile-media";
+import type {
+  NativeBackgroundTapPayload,
+  NativeHighlightTapPayload,
+  NativeReaderHighlightSpanProp,
+  NativeReaderMatchSpanProp,
+  NativeReaderMediaSlotProp,
+  NativeScrollJumpRequest,
+  NativeSelectionPayload,
+} from "../../../modules/almetia-reader-text/src";
+import {
+  type GeistMobilePalette,
+  READER_MARGIN_POINTS,
+  type ReaderPreferences,
+} from "./geist-theme";
+
+export const MAX_WEBVIEW_MEDIA_DATA_URI_BYTES = 2 * 1024 * 1024;
+export const MAX_WEBVIEW_TOTAL_MEDIA_DATA_URI_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_READER_MAX_CONTENT_WIDTH = 680;
+
+const SAFE_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const SAFE_DATA_IMAGE_URI_RE =
+  /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/;
+
+export interface ReaderScrollProgressMeta {
+  readonly direction?: "forward" | "backward" | undefined;
+  readonly scrollable?: boolean | undefined;
+}
+
+export interface ReaderSurfaceProps {
+  readonly documentKey?: string | undefined;
+  readonly plainText: string;
+  readonly blocks: readonly ReaderBlock[];
+  readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
+  readonly mediaSlots?: readonly ReaderMediaSlot[] | undefined;
+  readonly highlights: readonly NativeReaderHighlightSpanProp[];
+  readonly matches: readonly NativeReaderMatchSpanProp[];
+  readonly scrollRequest: NativeScrollJumpRequest | null;
+  readonly initialProgress: number;
+  readonly preferences: ReaderPreferences;
+  readonly palette: GeistMobilePalette;
+  readonly maxContentWidth?: number | undefined;
+  readonly onSelectionChange: (selection: NativeSelectionPayload) => void;
+  readonly onHighlightAction: (selection: NativeSelectionPayload) => void;
+  readonly onScrollProgress: (
+    progress: number,
+    meta?: ReaderScrollProgressMeta,
+  ) => void;
+  readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
+  readonly onHighlightTap?:
+    ((payload: NativeHighlightTapPayload) => void) | undefined;
+  readonly onBackgroundTap?:
+    ((payload: NativeBackgroundTapPayload) => void) | undefined;
+  readonly readMediaAsDataUri?:
+    ((localPath: string) => Promise<string | null>) | undefined;
+}
+
+export type ReaderWebViewTapAction =
+  | { readonly kind: "none" }
+  | { readonly kind: "retry_media"; readonly mediaId: string }
+  | {
+      readonly kind: "highlight_tap";
+      readonly highlightId: string;
+      readonly startOffset: number;
+      readonly endOffset: number;
+    }
+  | { readonly kind: "background_tap" };
+
+export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("ready"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+  }),
+  z.object({
+    type: z.literal("selection"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    startOffset: z.number().int().min(0),
+    endOffset: z.number().int().min(0),
+    exact: z.string(),
+  }),
+  z.object({
+    type: z.literal("highlight_action"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    startOffset: z.number().int().min(0),
+    endOffset: z.number().int().min(1),
+    exact: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("scroll_progress"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    progress: z.number().finite().min(0).max(1),
+    direction: z.enum(["forward", "backward"]),
+    scrollable: z.boolean(),
+  }),
+  z.object({
+    type: z.literal("retry_media"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    mediaId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("highlight_tap"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    highlightId: z.string().min(1),
+    startOffset: z.number().int().min(0),
+    endOffset: z.number().int().min(1),
+  }),
+  z.object({
+    type: z.literal("background_tap"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    x: z.number().finite(),
+    y: z.number().finite(),
+  }),
+  z.object({
+    type: z.literal("reflow_done"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    anchorOffset: z.number().int().min(0),
+  }),
+]);
+
+export type ReaderWebViewBridgeMessage = z.infer<
+  typeof ReaderWebViewBridgeMessageSchema
+>;
+
+export function generateReaderWebViewNonce(): string {
+  const bytes = new Uint8Array(16);
+  const cryptoObj = globalThis.crypto;
+  if (
+    typeof cryptoObj === "object" &&
+    cryptoObj !== null &&
+    typeof cryptoObj.getRandomValues === "function"
+  ) {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+export function shouldAllowReaderWebViewNavigation(rawUrl: string): boolean {
+  const normalized = rawUrl.trim().toLowerCase();
+  return normalized === "about:blank" || normalized === "about:srcdoc";
+}
+
+export function detectSafeWebViewImageMime(
+  bytes: Uint8Array,
+):
+  | "image/png"
+  | "image/jpeg"
+  | "image/gif"
+  | "image/webp"
+  | "image/avif"
+  | null {
+  if (bytes.byteLength < 12) {
+    return null;
+  }
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    bytes[8] === 0x61 &&
+    bytes[9] === 0x76 &&
+    bytes[10] === 0x69 &&
+    (bytes[11] === 0x66 || bytes[11] === 0x73)
+  ) {
+    return "image/avif";
+  }
+  return null;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    let chunk = "";
+    for (const byte of slice) {
+      chunk += String.fromCharCode(byte);
+    }
+    binary += chunk;
+  }
+  return btoa(binary);
+}
+
+export function encodeBoundedMediaDataUri(
+  bytes: Uint8Array,
+  maxBytes: number = MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
+): string | null {
+  if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+    return null;
+  }
+  const mime = detectSafeWebViewImageMime(bytes);
+  if (mime === null) {
+    return null;
+  }
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
+export function isSafeWebViewDataImageUri(raw: string): boolean {
+  return (
+    raw.length <= Math.ceil((MAX_WEBVIEW_MEDIA_DATA_URI_BYTES * 4) / 3) + 64 &&
+    SAFE_DATA_IMAGE_URI_RE.test(raw)
+  );
+}
+
+export function resolveWebViewTapAction(input: {
+  readonly hasActiveSelection: boolean;
+  readonly hadSelectionAtPointerDown: boolean;
+  readonly isScrolling: boolean;
+  readonly retryMediaId: string | null;
+  readonly highlightTarget: {
+    readonly id: string;
+    readonly startOffset: number;
+    readonly endOffset: number;
+  } | null;
+}): ReaderWebViewTapAction {
+  if (
+    input.hasActiveSelection ||
+    input.hadSelectionAtPointerDown ||
+    input.isScrolling
+  ) {
+    return { kind: "none" };
+  }
+  if (input.retryMediaId !== null && input.retryMediaId.length > 0) {
+    return { kind: "retry_media", mediaId: input.retryMediaId };
+  }
+  if (
+    input.highlightTarget !== null &&
+    input.highlightTarget.id.length > 0 &&
+    input.highlightTarget.endOffset > input.highlightTarget.startOffset
+  ) {
+    return {
+      kind: "highlight_tap",
+      highlightId: input.highlightTarget.id,
+      startOffset: input.highlightTarget.startOffset,
+      endOffset: input.highlightTarget.endOffset,
+    };
+  }
+  return { kind: "background_tap" };
+}
+
+export function parseReaderWebViewMessage(
+  rawData: string,
+  expected: {
+    readonly expectedDocumentKey: string;
+    readonly expectedNonce: string;
+    readonly plainText: string;
+  },
+): ReaderWebViewBridgeMessage | null {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawData);
+  } catch {
+    return null;
+  }
+  const parsed = ReaderWebViewBridgeMessageSchema.safeParse(decoded);
+  if (!parsed.success) {
+    return null;
+  }
+  const message = parsed.data;
+  if (
+    message.nonce !== expected.expectedNonce ||
+    message.documentKey !== expected.expectedDocumentKey
+  ) {
+    return null;
+  }
+  const maxLen = expected.plainText.length;
+  switch (message.type) {
+    case "selection": {
+      if (
+        message.startOffset === 0 &&
+        message.endOffset === 0 &&
+        message.exact === ""
+      ) {
+        return message;
+      }
+      if (
+        message.endOffset <= message.startOffset ||
+        message.endOffset > maxLen
+      ) {
+        return null;
+      }
+      if (
+        expected.plainText.slice(message.startOffset, message.endOffset) !==
+        message.exact
+      ) {
+        return null;
+      }
+      return message;
+    }
+    case "highlight_action": {
+      if (
+        message.endOffset <= message.startOffset ||
+        message.endOffset > maxLen
+      ) {
+        return null;
+      }
+      if (
+        expected.plainText.slice(message.startOffset, message.endOffset) !==
+        message.exact
+      ) {
+        return null;
+      }
+      return message;
+    }
+    case "highlight_tap": {
+      if (
+        message.endOffset <= message.startOffset ||
+        message.endOffset > maxLen
+      ) {
+        return null;
+      }
+      return message;
+    }
+    case "scroll_progress":
+    case "retry_media":
+    case "background_tap":
+    case "reflow_done":
+    case "ready":
+      return message;
+    default: {
+      const exhaustive: never = message;
+      return exhaustive;
+    }
+  }
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function escapeScriptJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+function escapeCssAttrValue(raw: string): string {
+  return raw.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+function cssFontFamilyForPreference(
+  family: ReaderPreferences["fontFamily"],
+): string {
+  switch (family) {
+    case "mono":
+      return 'ui-monospace, "Roboto Mono", monospace';
+    case "sans":
+      return '-apple-system, BlinkMacSystemFont, "Roboto", sans-serif';
+    case "serif":
+      return 'Georgia, "Noto Serif", serif';
+    default: {
+      const exhaustive: never = family;
+      return exhaustive;
+    }
+  }
+}
+
+function renderInlineDecorations(
+  escapedText: string,
+  span: {
+    readonly bold: boolean;
+    readonly italic: boolean;
+    readonly strike: boolean;
+    readonly code: boolean;
+    readonly sup: boolean;
+    readonly sub: boolean;
+  },
+): string {
+  let out = escapedText;
+  if (span.code) out = `<code class="reader-inline-code">${out}</code>`;
+  if (span.sup) out = `<sup>${out}</sup>`;
+  if (span.sub) out = `<sub>${out}</sub>`;
+  if (span.strike) out = `<del>${out}</del>`;
+  if (span.italic) out = `<em>${out}</em>`;
+  if (span.bold) out = `<strong>${out}</strong>`;
+  return out;
+}
+
+interface TextSliceSpec {
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly text: string;
+  readonly highlight: NativeReaderHighlightSpanProp | null;
+  readonly matchIndex: number | null;
+  readonly matchActive: boolean;
+  readonly bold: boolean;
+  readonly italic: boolean;
+  readonly strike: boolean;
+  readonly code: boolean;
+  readonly sup: boolean;
+  readonly sub: boolean;
+}
+
+function splitTextSlices(
+  block: ReaderBlock,
+  sliceStart: number,
+  sliceEnd: number,
+  highlights: readonly NativeReaderHighlightSpanProp[],
+  matches: readonly NativeReaderMatchSpanProp[],
+): readonly TextSliceSpec[] {
+  const points = new Set<number>([sliceStart, sliceEnd]);
+  const overlappingHighlights = highlights.filter(
+    (h) => h.startOffset < sliceEnd && h.endOffset > sliceStart,
+  );
+  for (const h of overlappingHighlights) {
+    points.add(Math.max(sliceStart, h.startOffset));
+    points.add(Math.min(sliceEnd, h.endOffset));
+  }
+  const indexedMatches: {
+    readonly index: number;
+    readonly span: NativeReaderMatchSpanProp;
+  }[] = [];
+  for (let idx = 0; idx < matches.length; idx += 1) {
+    const m = matches[idx];
+    if (
+      m !== undefined &&
+      m.startOffset < sliceEnd &&
+      m.endOffset > sliceStart
+    ) {
+      indexedMatches.push({ index: idx, span: m });
+      points.add(Math.max(sliceStart, m.startOffset));
+      points.add(Math.min(sliceEnd, m.endOffset));
+    }
+  }
+  const inlineSpans = (block.inlineSpans ?? []).filter(
+    (span) => span.startOffset < sliceEnd && span.endOffset > sliceStart,
+  );
+  for (const span of inlineSpans) {
+    points.add(Math.max(sliceStart, span.startOffset));
+    points.add(Math.min(sliceEnd, span.endOffset));
+  }
+
+  const sorted = Array.from(points).sort((a, b) => a - b);
+  const out: TextSliceSpec[] = [];
+  for (let i = 0; i < sorted.length - 1; i += 1) {
+    const start = sorted[i];
+    const end = sorted[i + 1];
+    if (start === undefined || end === undefined || start >= end) {
+      continue;
+    }
+    const text = block.text.slice(
+      start - block.startOffset,
+      end - block.startOffset,
+    );
+    const highlight =
+      overlappingHighlights.find(
+        (h) => h.startOffset <= start && h.endOffset >= end,
+      ) ?? null;
+    let activeMatch:
+      | { readonly index: number; readonly span: NativeReaderMatchSpanProp }
+      | undefined;
+    for (const candidate of indexedMatches) {
+      if (
+        candidate.span.startOffset <= start &&
+        candidate.span.endOffset >= end
+      ) {
+        if (activeMatch === undefined || candidate.span.active) {
+          activeMatch = candidate;
+        }
+        if (candidate.span.active) {
+          break;
+        }
+      }
+    }
+    let bold = false;
+    let italic = false;
+    let strike = false;
+    let code = false;
+    let sup = false;
+    let sub = false;
+    for (const span of inlineSpans) {
+      if (span.startOffset <= start && span.endOffset >= end) {
+        if (span.bold === true) bold = true;
+        if (span.italic === true) italic = true;
+        if (span.strike === true) strike = true;
+        if (span.code === true) code = true;
+        if (span.sup === true) sup = true;
+        if (span.sub === true) sub = true;
+      }
+    }
+    out.push({
+      startOffset: start,
+      endOffset: end,
+      text,
+      highlight,
+      matchIndex: activeMatch?.index ?? null,
+      matchActive: activeMatch?.span.active ?? false,
+      bold,
+      italic,
+      strike,
+      code,
+      sup,
+      sub,
+    });
+  }
+  return out;
+}
+
+function renderMediaSlotHtml(params: {
+  readonly slotId: string;
+  readonly mediaItem: NativeReaderMediaSlotProp;
+  readonly dataUri: string | null;
+  readonly placeholderHeight: number;
+  readonly inline: boolean;
+  readonly atomicLength?: number | undefined;
+  readonly atomicText?: string | undefined;
+}): string {
+  const safeSlotId = escapeHtml(params.slotId);
+  const safeMediaId = escapeHtml(params.mediaItem.mediaId);
+  const safeAlt = escapeHtml(params.mediaItem.alt.trim() || "Image");
+  const safeAtomicText = escapeHtml(params.atomicText ?? "");
+  const safeDataUri =
+    params.mediaItem.state === "cached" &&
+    params.dataUri !== null &&
+    isSafeWebViewDataImageUri(params.dataUri)
+      ? params.dataUri
+      : null;
+
+  if (params.inline) {
+    const atomicLen = Math.max(0, params.atomicLength ?? 0);
+    if (safeDataUri !== null) {
+      return `<span class="reader-inline-media" data-reader-media-slot="true" data-reader-atomic-length="${atomicLen}" data-reader-atomic-text="${safeAtomicText}" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}"><img src="${safeDataUri}" alt="${safeAlt}" /></span>`;
+    }
+    const label =
+      params.mediaItem.state === "loading"
+        ? "Downloading…"
+        : `${safeAlt} · Tap to retry`;
+    return `<span class="reader-inline-media reader-inline-media-missing" data-reader-media-slot="true" data-reader-atomic-length="${atomicLen}" data-reader-atomic-text="${safeAtomicText}" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}"><button type="button" class="reader-retry-btn" data-retry-media-id="${safeMediaId}">${label}</button></span>`;
+  }
+
+  if (safeDataUri !== null) {
+    const caption =
+      params.mediaItem.alt.trim().length > 0
+        ? `<figcaption class="reader-media-caption">${safeAlt}</figcaption>`
+        : "";
+    return `<figure class="reader-media-figure" data-reader-media-slot="true" data-reader-non-text="true" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}"><img src="${safeDataUri}" alt="${safeAlt}" />${caption}</figure>`;
+  }
+
+  const subtitle =
+    params.mediaItem.state === "loading"
+      ? "Downloading image…"
+      : "Image unavailable offline";
+  const retryControl =
+    params.mediaItem.state === "loading"
+      ? ""
+      : `<button type="button" class="reader-retry-btn" data-retry-media-id="${safeMediaId}">Tap to retry</button>`;
+  return `<figure class="reader-media-figure reader-media-placeholder" data-reader-media-slot="true" data-reader-non-text="true" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}"><div class="reader-media-title">${safeAlt}</div><div class="reader-media-sub">${subtitle}</div>${retryControl}</figure>`;
+}
+
+export interface BuildReaderProseHtmlInput {
+  readonly plainText: string;
+  readonly blocks: readonly ReaderBlock[];
+  readonly mediaSlots: readonly ReaderMediaSlot[];
+  readonly media: readonly NativeReaderMediaSlotProp[];
+  readonly mediaDataUris: ReadonlyMap<string, string>;
+  readonly highlights: readonly NativeReaderHighlightSpanProp[];
+  readonly matches: readonly NativeReaderMatchSpanProp[];
+  readonly containerWidth?: number | undefined;
+}
+
+export function buildReaderProseHtml(input: BuildReaderProseHtmlInput): {
+  readonly proseHtml: string;
+  readonly slotDimensionCss: string;
+} {
+  const containerWidth = Math.max(160, input.containerWidth ?? 340);
+  const mediaById = new Map<string, NativeReaderMediaSlotProp>();
+  for (const item of input.media) {
+    mediaById.set(item.id, item);
+  }
+  const detachedByBlockIndex = new Map<number, NativeReaderMediaSlotProp[]>();
+  const standaloneByBlockId = new Map<string, NativeReaderMediaSlotProp[]>();
+  const inlineSlots: ReaderMediaSlot[] = [];
+  for (const slot of input.mediaSlots) {
+    if (slot.blockId === null) {
+      const item = mediaById.get(slot.id);
+      if (item !== undefined) {
+        const list = detachedByBlockIndex.get(slot.afterBlockIndex) ?? [];
+        list.push(item);
+        detachedByBlockIndex.set(slot.afterBlockIndex, list);
+      }
+    } else if (slot.placement === "block") {
+      const item = mediaById.get(slot.id);
+      if (item !== undefined) {
+        const list = standaloneByBlockId.get(slot.blockId) ?? [];
+        list.push(item);
+        standaloneByBlockId.set(slot.blockId, list);
+      }
+    } else {
+      inlineSlots.push(slot);
+    }
+  }
+
+  const cssRules: string[] = [];
+  const renderedSlotHeights = new Set<string>();
+  const registerSlotHeight = (
+    slotId: string,
+    item: NativeReaderMediaSlotProp,
+  ): number => {
+    const height = computeAspectPlaceholderHeight(
+      item.width,
+      item.height,
+      containerWidth,
+    );
+    if (!renderedSlotHeights.has(slotId)) {
+      renderedSlotHeights.add(slotId);
+      const safeCssId = escapeCssAttrValue(slotId);
+      cssRules.push(
+        `figure[data-slot-id="${safeCssId}"]{min-height:${height}px;}figure[data-slot-id="${safeCssId}"] img{max-height:${height}px;}`,
+      );
+    }
+    return height;
+  };
+
+  const parts: string[] = [];
+  for (const item of detachedByBlockIndex.get(-1) ?? []) {
+    const height = registerSlotHeight(item.id, item);
+    parts.push(
+      renderMediaSlotHtml({
+        slotId: item.id,
+        mediaItem: item,
+        dataUri: input.mediaDataUris.get(item.mediaId) ?? null,
+        placeholderHeight: height,
+        inline: false,
+      }),
+    );
+  }
+
+  if (input.blocks.length === 0) {
+    parts.push(
+      `<p class="reader-block reader-paragraph" data-reader-block-id="plain-0" data-reader-block-kind="paragraph" data-reader-block-start="0" data-reader-block-end="${input.plainText.length}">${escapeHtml(input.plainText)}</p>`,
+    );
+  } else {
+    for (
+      let blockIndex = 0;
+      blockIndex < input.blocks.length;
+      blockIndex += 1
+    ) {
+      const block = input.blocks[blockIndex];
+      if (block === undefined) continue;
+      const standaloneItems = standaloneByBlockId.get(block.id) ?? [];
+      const segments = segmentReaderBlock(block, inlineSlots);
+      const innerParts: string[] = [];
+      for (const seg of segments) {
+        if (seg.kind === "media") {
+          const item = mediaById.get(seg.slot.id);
+          const atomicText = block.text.slice(
+            seg.startOffset - block.startOffset,
+            seg.endOffset - block.startOffset,
+          );
+          if (item !== undefined) {
+            innerParts.push(
+              renderMediaSlotHtml({
+                slotId: seg.slot.id,
+                mediaItem: item,
+                dataUri: input.mediaDataUris.get(item.mediaId) ?? null,
+                placeholderHeight: 40,
+                inline: true,
+                atomicLength: seg.endOffset - seg.startOffset,
+                atomicText,
+              }),
+            );
+          } else {
+            innerParts.push(
+              `<span data-reader-atomic-length="${seg.endOffset - seg.startOffset}" data-reader-atomic-text="${escapeHtml(atomicText)}">${escapeHtml(seg.slot.alt)}</span>`,
+            );
+          }
+          continue;
+        }
+        const slices = splitTextSlices(
+          block,
+          seg.startOffset,
+          seg.endOffset,
+          input.highlights,
+          input.matches,
+        );
+        for (const slice of slices) {
+          const styled = renderInlineDecorations(escapeHtml(slice.text), slice);
+          if (slice.matchIndex !== null) {
+            const hlColor = escapeHtml(slice.highlight?.color ?? "amber");
+            const hlAttrs =
+              slice.highlight !== null
+                ? ` data-highlight-id="${escapeHtml(slice.highlight.id ?? "")}" data-highlight-start="${slice.highlight.startOffset}" data-highlight-end="${slice.highlight.endOffset}" data-highlight-color="${hlColor}"`
+                : "";
+            innerParts.push(
+              `<mark class="reader-find-match${slice.matchActive ? " reader-find-match-active" : ""}" data-find-match-index="${slice.matchIndex}" data-active="${slice.matchActive ? "true" : "false"}"${hlAttrs}>${styled}</mark>`,
+            );
+          } else if (slice.highlight !== null) {
+            const hlId = escapeHtml(slice.highlight.id ?? "");
+            const hlColor = escapeHtml(slice.highlight.color ?? "amber");
+            innerParts.push(
+              `<mark class="reader-highlight reader-hl-${hlColor}" data-highlight-id="${hlId}" data-highlight-start="${slice.highlight.startOffset}" data-highlight-end="${slice.highlight.endOffset}" data-highlight-color="${hlColor}">${styled}</mark>`,
+            );
+          } else {
+            innerParts.push(styled);
+          }
+        }
+      }
+
+      const attrs = `data-reader-block-id="${escapeHtml(block.id)}" data-reader-block-kind="${escapeHtml(block.kind)}" data-reader-block-start="${block.startOffset}" data-reader-block-end="${block.endOffset}"`;
+      const content = innerParts.join("");
+      if (block.kind === "paragraph" && standaloneItems.length > 0) {
+        const figureParts = standaloneItems.map((item) => {
+          const height = registerSlotHeight(item.id, item);
+          return renderMediaSlotHtml({
+            slotId: item.id,
+            mediaItem: item,
+            dataUri: input.mediaDataUris.get(item.mediaId) ?? null,
+            placeholderHeight: height,
+            inline: false,
+          });
+        });
+        parts.push(
+          `<div class="reader-media-block">${figureParts.join("")}<p class="reader-block reader-media-caption" ${attrs}>${content}</p></div>`,
+        );
+      } else {
+        switch (block.kind) {
+          case "heading": {
+            const level = Math.max(1, Math.min(6, block.level ?? 2));
+            parts.push(
+              `<h${level} class="reader-block reader-heading reader-h${level}" ${attrs} data-reader-heading-level="${level}">${content}</h${level}>`,
+            );
+            break;
+          }
+          case "blockquote":
+            parts.push(
+              `<blockquote class="reader-block reader-blockquote" ${attrs}>${content}</blockquote>`,
+            );
+            break;
+          case "code":
+            parts.push(
+              `<pre class="reader-block reader-code" ${attrs}><code>${content}</code></pre>`,
+            );
+            break;
+          case "math":
+            parts.push(
+              `<pre class="reader-block reader-code reader-math" ${attrs}><code>${content}</code></pre>`,
+            );
+            break;
+          case "list_item":
+            parts.push(
+              `<div class="reader-block reader-list-item" ${attrs}>${content}</div>`,
+            );
+            break;
+          case "paragraph":
+            parts.push(
+              `<p class="reader-block reader-paragraph" ${attrs}>${content}</p>`,
+            );
+            break;
+          default: {
+            const exhaustive: never = block.kind;
+            parts.push(`<p class="reader-block" ${attrs}>${exhaustive}</p>`);
+          }
+        }
+      }
+
+      for (const item of detachedByBlockIndex.get(blockIndex) ?? []) {
+        const height = registerSlotHeight(item.id, item);
+        parts.push(
+          renderMediaSlotHtml({
+            slotId: item.id,
+            mediaItem: item,
+            dataUri: input.mediaDataUris.get(item.mediaId) ?? null,
+            placeholderHeight: height,
+            inline: false,
+          }),
+        );
+      }
+    }
+  }
+
+  return {
+    proseHtml: parts.join(""),
+    slotDimensionCss: cssRules.join(""),
+  };
+}
+
+export interface BuildReaderWebViewHtmlInput extends BuildReaderProseHtmlInput {
+  readonly documentKey: string;
+  readonly nonce?: string | undefined;
+  readonly initialProgress: number;
+  readonly preferences: ReaderPreferences;
+  readonly palette: GeistMobilePalette;
+  readonly maxContentWidth?: number | undefined;
+}
+
+export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
+  readonly html: string;
+  readonly nonce: string;
+} {
+  const nonce =
+    input.nonce !== undefined && SAFE_NONCE_RE.test(input.nonce)
+      ? input.nonce
+      : generateReaderWebViewNonce();
+  const horizontalMarginPx =
+    READER_MARGIN_POINTS[input.preferences.horizontalMargin];
+  const maxContentWidthPx = Math.max(
+    240,
+    input.maxContentWidth ?? DEFAULT_READER_MAX_CONTENT_WIDTH,
+  );
+  const { proseHtml, slotDimensionCss } = buildReaderProseHtml(input);
+  const csp = `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src data:; base-uri 'none'; form-action 'none';`;
+  const bootConfig = escapeScriptJson({
+    nonce,
+    documentKey: input.documentKey,
+    initialProgress: Math.max(0, Math.min(1, input.initialProgress)),
+  });
+
+  const css = [
+    `:root{--reader-font-size:${input.preferences.fontSize}px;--reader-line-height:${input.preferences.lineHeightMultiple};--reader-font-family:${cssFontFamilyForPreference(input.preferences.fontFamily)};--reader-margin-x:${horizontalMarginPx}px;--reader-max-width:${maxContentWidthPx}px;--reader-text:${input.palette.text};--reader-muted:${input.palette.textMuted};--reader-bg:${input.palette.background};--reader-surface:${input.palette.surface};--reader-border:${input.palette.border};--reader-accent:${input.palette.accent};}`,
+    `*{box-sizing:border-box;}html,body{margin:0;padding:0;background:var(--reader-bg);color:var(--reader-text);font-family:var(--reader-font-family);font-size:var(--reader-font-size);line-height:var(--reader-line-height);-webkit-text-size-adjust:100%;}`,
+    `#reader-prose{max-width:var(--reader-max-width);margin:0 auto;padding:16px var(--reader-margin-x) 128px var(--reader-margin-x);word-wrap:break-word;overflow-wrap:anywhere;}`,
+    `.reader-block{margin:0 0 0.85em 0;}.reader-heading{font-weight:700;line-height:1.25;margin-top:1.15em;margin-bottom:0.45em;}.reader-h1{font-size:1.48em;}.reader-h2{font-size:1.28em;}.reader-h3{font-size:1.14em;}`,
+    `.reader-blockquote{border-left:3px solid var(--reader-border);padding-left:14px;color:var(--reader-muted);}.reader-code{background:var(--reader-surface);border:1px solid var(--reader-border);border-radius:8px;padding:12px;overflow-x:auto;font-family:ui-monospace,"Roboto Mono",monospace;font-size:0.86em;line-height:1.45;}.reader-inline-code{background:var(--reader-surface);border-radius:4px;padding:1px 4px;font-family:ui-monospace,"Roboto Mono",monospace;font-size:0.88em;}.reader-list-item{padding-left:14px;}`,
+    `.reader-highlight{border-radius:3px;padding:0 1px;color:inherit;}.reader-hl-amber{background:rgba(245,184,30,0.32);}.reader-hl-blue{background:rgba(0,112,243,0.24);}.reader-hl-green{background:rgba(46,166,77,0.24);}.reader-hl-pink{background:rgba(224,61,143,0.24);}`,
+    `.reader-find-match{border-radius:3px;background:rgba(0,117,245,0.20);color:inherit;}.reader-find-match-active{background:rgba(0,117,245,0.42);outline:1px solid var(--reader-accent);}`,
+    `.reader-media-figure{margin:16px 0;padding:8px;border:1px solid var(--reader-border);border-radius:10px;background:var(--reader-surface);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;user-select:none;-webkit-user-select:none;}.reader-media-figure img{max-width:100%;height:auto;border-radius:6px;display:block;}.reader-media-caption,.reader-media-sub{font-size:12px;color:var(--reader-muted);text-align:center;}.reader-media-title{font-size:13px;font-weight:600;color:var(--reader-text);text-align:center;}`,
+    `.reader-retry-btn{appearance:none;border:1px solid var(--reader-border);background:var(--reader-bg);color:var(--reader-accent);border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer;user-select:none;-webkit-user-select:none;}`,
+    `.reader-inline-media{display:inline-flex;align-items:center;vertical-align:middle;margin:0 2px;user-select:none;-webkit-user-select:none;}.reader-inline-media img{max-height:1.4em;width:auto;display:inline-block;}`,
+  ].join("");
+
+  const inlineScript = `
+(function() {
+  var cfg = ${bootConfig};
+  var prose = document.getElementById("reader-prose");
+  var reflowLock = 0;
+  var initialized = false;
+  var lastScrollY = 0;
+  var lastReportedProgress = -1;
+  var isScrolling = false;
+  var scrollIdleTimer = null;
+  var hadSelectionAtPointerDown = false;
+  var lastHandledRequestId = -1;
+  var lastAnchoredOffset = 0;
+  var hasAppliedInitialRestore = false;
+
+  function post(payload) {
+    if (!window.ReactNativeWebView || typeof window.ReactNativeWebView.postMessage !== "function") {
+      return;
+    }
+    payload.nonce = cfg.nonce;
+    payload.documentKey = cfg.documentKey;
+    window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+  }
+
+  function hasNonCollapsedSelection() {
+    var sel = window.getSelection ? window.getSelection() : null;
+    return !!(sel && !sel.isCollapsed && String(sel.toString() || "").length > 0);
+  }
+
+  function readAtomicLength(el) {
+    var raw = el.getAttribute("data-reader-atomic-length");
+    if (raw === null) return null;
+    var parsed = parseInt(raw, 10);
+    return isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  function findEnclosingBlock(node) {
+    var cur = node && node.nodeType === 1 ? node : node ? node.parentElement : null;
+    while (cur && cur !== prose) {
+      if (cur.hasAttribute && cur.hasAttribute("data-reader-block-id")) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function measureLocalOffset(blockEl, container, offset, edge) {
+    if (!blockEl.contains(container)) return null;
+    var total = 0;
+    function walk(node) {
+      if (node.nodeType === 1) {
+        if (node.getAttribute("data-reader-non-text") === "true") {
+          return node === container || node.contains(container) ? total : null;
+        }
+        var atomicLen = readAtomicLength(node);
+        if (atomicLen !== null) {
+          if (node === container) {
+            return offset <= 0 ? total : total + atomicLen;
+          }
+          if (node.contains(container)) {
+            return edge === "start" ? total : total + atomicLen;
+          }
+          total += atomicLen;
+          return null;
+        }
+        var children = node.childNodes;
+        if (node === container) {
+          var clamped = Math.max(0, Math.min(offset, children.length));
+          for (var i = 0; i < clamped; i += 1) {
+            walk(children[i]);
+          }
+          return total;
+        }
+        for (var j = 0; j < children.length; j += 1) {
+          var found = walk(children[j]);
+          if (found !== null) return found;
+        }
+        return null;
+      }
+      if (node.nodeType === 3) {
+        var len = node.textContent ? node.textContent.length : 0;
+        if (node === container) {
+          return total + Math.max(0, Math.min(offset, len));
+        }
+        total += len;
+        return null;
+      }
+      return null;
+    }
+    return walk(blockEl);
+  }
+
+  function resolvePointOffset(node, offset, edge) {
+    if (!prose || !prose.contains(node)) return null;
+    var blockEl = findEnclosingBlock(node);
+    if (!blockEl) return null;
+    var blockStart = parseInt(blockEl.getAttribute("data-reader-block-start") || "0", 10);
+    var blockEnd = parseInt(blockEl.getAttribute("data-reader-block-end") || "0", 10);
+    var local = measureLocalOffset(blockEl, node, offset, edge);
+    if (local === null) return null;
+    return blockStart + Math.min(local, Math.max(0, blockEnd - blockStart));
+  }
+
+  function collectBlockCanonicalText(blockEl) {
+    var out = "";
+    function walk(node) {
+      if (node.nodeType === 1) {
+        if (node.getAttribute("data-reader-non-text") === "true") return;
+        var atomicLen = readAtomicLength(node);
+        if (atomicLen !== null) {
+          out += node.getAttribute("data-reader-atomic-text") || "";
+          return;
+        }
+        var children = node.childNodes;
+        for (var i = 0; i < children.length; i += 1) {
+          walk(children[i]);
+        }
+        return;
+      }
+      if (node.nodeType === 3) {
+        out += node.textContent || "";
+      }
+    }
+    walk(blockEl);
+    return out;
+  }
+
+  function extractCanonicalRangeText(startOffset, endOffset) {
+    if (!prose) return "";
+    var blocks = prose.querySelectorAll("[data-reader-block-id]");
+    var pieces = [];
+    var prevEnd = null;
+    for (var i = 0; i < blocks.length; i += 1) {
+      var el = blocks[i];
+      var bStart = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
+      var bEnd = parseInt(el.getAttribute("data-reader-block-end") || "0", 10);
+      if (bEnd <= startOffset || bStart >= endOffset) continue;
+      if (prevEnd !== null && bStart > prevEnd) {
+        var gap = bStart - prevEnd;
+        pieces.push(gap === 2 ? "\\n\\n" : "\\n".repeat(gap));
+      }
+      var text = collectBlockCanonicalText(el);
+      var s = Math.max(0, startOffset - bStart);
+      var e = Math.min(text.length, endOffset - bStart);
+      pieces.push(text.slice(s, e));
+      prevEnd = bEnd;
+    }
+    return pieces.join("");
+  }
+
+  function resolveCurrentSelection() {
+    var sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      return null;
+    }
+    var range = sel.getRangeAt(0);
+    var start = resolvePointOffset(range.startContainer, range.startOffset, "start");
+    var end = resolvePointOffset(range.endContainer, range.endOffset, "end");
+    if (start === null || end === null || end <= start) {
+      return null;
+    }
+    var exact = extractCanonicalRangeText(start, end);
+    if (!exact) return null;
+    return { startOffset: start, endOffset: end, exact: exact };
+  }
+
+  function captureTopVisibleOffset() {
+    if (!prose) return lastAnchoredOffset;
+    var blocks = prose.querySelectorAll("[data-reader-block-id]");
+    for (var i = 0; i < blocks.length; i += 1) {
+      var el = blocks[i];
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!rect || rect.bottom > 4) {
+        var start = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
+        var end = parseInt(el.getAttribute("data-reader-block-end") || String(start), 10);
+        if (rect && rect.height > 1 && rect.top < 0 && end > start) {
+          var frac = Math.max(0, Math.min(1, -rect.top / rect.height));
+          return start + Math.floor(frac * (end - start));
+        }
+        return start;
+      }
+    }
+    return lastAnchoredOffset;
+  }
+
+  function scrollToUtf16Offset(targetOffset) {
+    if (!prose) return;
+    var blocks = prose.querySelectorAll("[data-reader-block-id]");
+    var chosen = null;
+    for (var i = 0; i < blocks.length; i += 1) {
+      var el = blocks[i];
+      var start = parseInt(el.getAttribute("data-reader-block-start") || "0", 10);
+      var end = parseInt(el.getAttribute("data-reader-block-end") || String(start), 10);
+      if (targetOffset >= start && targetOffset <= end) {
+        chosen = { el: el, start: start, end: end };
+        break;
+      }
+      if (end >= targetOffset) {
+        chosen = { el: el, start: start, end: end };
+        break;
+      }
+    }
+    if (!chosen && blocks.length > 0) {
+      var last = blocks[blocks.length - 1];
+      chosen = {
+        el: last,
+        start: parseInt(last.getAttribute("data-reader-block-start") || "0", 10),
+        end: parseInt(last.getAttribute("data-reader-block-end") || "0", 10)
+      };
+    }
+    if (!chosen) return;
+    var rect = chosen.el.getBoundingClientRect ? chosen.el.getBoundingClientRect() : { top: 0, height: 0 };
+    var span = Math.max(1, chosen.end - chosen.start);
+    var ratio = Math.max(0, Math.min(1, (targetOffset - chosen.start) / span));
+    var docTop = (window.scrollY || 0) + rect.top + ratio * Math.max(0, rect.height - 24);
+    window.scrollTo({ top: Math.max(0, docTop - 12), behavior: "auto" });
+    lastScrollY = window.scrollY || 0;
+  }
+
+  function releaseReflowSoon() {
+    setTimeout(function() {
+      reflowLock = Math.max(0, reflowLock - 1);
+      lastScrollY = window.scrollY || 0;
+    }, 32);
+  }
+
+  function applyReflowWithAnchor(mutateFn) {
+    var anchor = captureTopVisibleOffset();
+    lastAnchoredOffset = anchor;
+    reflowLock += 1;
+    try {
+      mutateFn();
+      scrollToUtf16Offset(anchor);
+      post({ type: "reflow_done", anchorOffset: anchor });
+    } finally {
+      releaseReflowSoon();
+    }
+  }
+
+  function fontFamilyCss(family) {
+    if (family === "mono") return 'ui-monospace, "Roboto Mono", monospace';
+    if (family === "sans") return '-apple-system, BlinkMacSystemFont, "Roboto", sans-serif';
+    return 'Georgia, "Noto Serif", serif';
+  }
+
+  window.__almetiaReader = {
+    applyUpdate: function(payload) {
+      if (!payload || typeof payload !== "object") return;
+      applyReflowWithAnchor(function() {
+        var root = document.documentElement;
+        if (typeof payload.fontSize === "number") {
+          root.style.setProperty("--reader-font-size", payload.fontSize + "px");
+        }
+        if (typeof payload.lineHeightMultiple === "number") {
+          root.style.setProperty("--reader-line-height", String(payload.lineHeightMultiple));
+        }
+        if (typeof payload.fontFamily === "string") {
+          root.style.setProperty("--reader-font-family", fontFamilyCss(payload.fontFamily));
+        }
+        if (typeof payload.horizontalMargin === "number") {
+          root.style.setProperty("--reader-margin-x", payload.horizontalMargin + "px");
+        }
+        if (typeof payload.maxContentWidth === "number") {
+          root.style.setProperty("--reader-max-width", payload.maxContentWidth + "px");
+        }
+        if (typeof payload.textColor === "string") {
+          root.style.setProperty("--reader-text", payload.textColor);
+        }
+        if (typeof payload.mutedColor === "string") {
+          root.style.setProperty("--reader-muted", payload.mutedColor);
+        }
+        if (typeof payload.backgroundColor === "string") {
+          root.style.setProperty("--reader-bg", payload.backgroundColor);
+        }
+        if (typeof payload.surfaceColor === "string") {
+          root.style.setProperty("--reader-surface", payload.surfaceColor);
+        }
+        if (typeof payload.borderColor === "string") {
+          root.style.setProperty("--reader-border", payload.borderColor);
+        }
+        if (typeof payload.accentColor === "string") {
+          root.style.setProperty("--reader-accent", payload.accentColor);
+        }
+        if (typeof payload.slotDimensionCss === "string") {
+          var mediaCssEl = document.getElementById("reader-media-css");
+          if (mediaCssEl) {
+            mediaCssEl.textContent = payload.slotDimensionCss;
+          }
+        }
+        if (typeof payload.proseHtml === "string" && prose) {
+          prose.innerHTML = payload.proseHtml;
+        }
+      });
+    },
+    jumpTo: function(request) {
+      if (!request || typeof request !== "object") return;
+      if (typeof request.requestId === "number" && request.requestId === lastHandledRequestId) {
+        return;
+      }
+      if (typeof request.requestId === "number") {
+        lastHandledRequestId = request.requestId;
+      }
+      hasAppliedInitialRestore = true;
+      reflowLock += 1;
+      try {
+        if (typeof request.progress === "number" && isFinite(request.progress)) {
+          var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          var clamped = Math.max(0, Math.min(1, request.progress));
+          window.scrollTo({ top: maxScroll * clamped, behavior: "auto" });
+          lastScrollY = window.scrollY || 0;
+          lastAnchoredOffset = captureTopVisibleOffset();
+        } else if (typeof request.offset === "number" && isFinite(request.offset)) {
+          lastAnchoredOffset = Math.max(0, Math.floor(request.offset));
+          scrollToUtf16Offset(lastAnchoredOffset);
+        }
+      } finally {
+        releaseReflowSoon();
+      }
+    }
+  };
+
+  document.addEventListener("pointerdown", function() {
+    hadSelectionAtPointerDown = hasNonCollapsedSelection();
+  }, true);
+
+  document.addEventListener("touchstart", function() {
+    hadSelectionAtPointerDown = hasNonCollapsedSelection();
+  }, { capture: true, passive: true });
+
+  document.addEventListener("selectionchange", function() {
+    if (reflowLock > 0) return;
+    var resolved = resolveCurrentSelection();
+    if (resolved) {
+      post({
+        type: "selection",
+        startOffset: resolved.startOffset,
+        endOffset: resolved.endOffset,
+        exact: resolved.exact
+      });
+    } else {
+      post({ type: "selection", startOffset: 0, endOffset: 0, exact: "" });
+    }
+  });
+
+  document.addEventListener("click", function(event) {
+    var target = event.target;
+    if (target && target.closest) {
+      var link = target.closest("a");
+      if (link) {
+        event.preventDefault();
+      }
+    }
+    var activeSel = hasNonCollapsedSelection();
+    var dismissedSel = hadSelectionAtPointerDown;
+    hadSelectionAtPointerDown = false;
+    if (activeSel || dismissedSel || isScrolling) {
+      return;
+    }
+    if (target && target.closest) {
+      var retryEl = target.closest("[data-retry-media-id]");
+      if (retryEl) {
+        var mediaId = retryEl.getAttribute("data-retry-media-id");
+        if (mediaId) {
+          event.stopPropagation();
+          post({ type: "retry_media", mediaId: mediaId });
+          return;
+        }
+      }
+      var hlEl = target.closest("mark[data-highlight-id]");
+      if (hlEl) {
+        var hlId = hlEl.getAttribute("data-highlight-id");
+        var hlStart = parseInt(hlEl.getAttribute("data-highlight-start") || "0", 10);
+        var hlEnd = parseInt(hlEl.getAttribute("data-highlight-end") || "0", 10);
+        if (hlId && hlEnd > hlStart) {
+          event.stopPropagation();
+          post({
+            type: "highlight_tap",
+            highlightId: hlId,
+            startOffset: hlStart,
+            endOffset: hlEnd
+          });
+          return;
+        }
+      }
+    }
+    post({
+      type: "background_tap",
+      x: typeof event.clientX === "number" ? event.clientX : 0,
+      y: typeof event.clientY === "number" ? event.clientY : 0
+    });
+  }, false);
+
+  window.addEventListener("resize", function() {
+    applyReflowWithAnchor(function() {});
+  });
+
+  window.addEventListener("scroll", function() {
+    if (reflowLock > 0 || !initialized) {
+      return;
+    }
+    isScrolling = true;
+    if (scrollIdleTimer !== null) {
+      clearTimeout(scrollIdleTimer);
+    }
+    scrollIdleTimer = setTimeout(function() {
+      isScrolling = false;
+    }, 140);
+    var curY = window.scrollY || 0;
+    var direction = curY < lastScrollY ? "backward" : "forward";
+    lastScrollY = curY;
+    lastAnchoredOffset = captureTopVisibleOffset();
+    var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    var scrollable = maxScroll > 1;
+    var raw = scrollable ? Math.max(0, Math.min(1, curY / maxScroll)) : 0;
+    var rounded = Math.round(raw * 10000) / 10000;
+    if (Math.abs(rounded - lastReportedProgress) >= 0.002 || rounded === 0 || rounded === 1) {
+      lastReportedProgress = rounded;
+      post({
+        type: "scroll_progress",
+        progress: rounded,
+        direction: direction,
+        scrollable: scrollable
+      });
+    }
+  }, { passive: true });
+
+  function finishBoot() {
+    if (!hasAppliedInitialRestore && cfg.initialProgress > 0) {
+      hasAppliedInitialRestore = true;
+      reflowLock += 1;
+      try {
+        var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        if (maxScroll > 1) {
+          window.scrollTo({ top: maxScroll * cfg.initialProgress, behavior: "auto" });
+        }
+        lastScrollY = window.scrollY || 0;
+        lastReportedProgress = Math.round(cfg.initialProgress * 10000) / 10000;
+        lastAnchoredOffset = captureTopVisibleOffset();
+      } finally {
+        releaseReflowSoon();
+      }
+    }
+    initialized = true;
+    post({ type: "ready" });
+  }
+
+  if (document.readyState === "complete") {
+    finishBoot();
+  } else {
+    window.addEventListener("load", finishBoot, { once: true });
+    finishBoot();
+  }
+})();
+`;
+
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><meta http-equiv="Content-Security-Policy" content="${csp}"><style nonce="${nonce}">${css}</style><style id="reader-media-css" nonce="${nonce}">${slotDimensionCss}</style></head><body><article id="reader-prose">${proseHtml}</article><script nonce="${nonce}">${inlineScript}</script></body></html>`;
+
+  return { html, nonce };
+}
+
+function isDomElement(node: Node): node is Element {
+  return (
+    node.nodeType === 1 &&
+    "getAttribute" in node &&
+    typeof node.getAttribute === "function" &&
+    "hasAttribute" in node &&
+    typeof node.hasAttribute === "function"
+  );
+}
+
+function readAtomicLengthDom(node: Element): number | null {
+  const raw = node.getAttribute("data-reader-atomic-length");
+  if (raw === null) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function findEnclosingBlockDom(proseRoot: Element, node: Node): Element | null {
+  let cur: Node | null = node;
+  while (cur !== null && cur !== proseRoot) {
+    if (isDomElement(cur) && cur.hasAttribute("data-reader-block-id")) {
+      return cur;
+    }
+    cur = cur.parentNode;
+  }
+  return null;
+}
+
+function measureLocalOffsetDom(
+  blockEl: Element,
+  container: Node,
+  offset: number,
+  edge: "start" | "end",
+): number | null {
+  if (!blockEl.contains(container)) {
+    return null;
+  }
+  let total = 0;
+  const walk = (node: Node): number | null => {
+    if (isDomElement(node)) {
+      if (node.getAttribute("data-reader-non-text") === "true") {
+        if (node === container || node.contains(container)) {
+          return total;
+        }
+        return null;
+      }
+      const atomicLen = readAtomicLengthDom(node);
+      if (atomicLen !== null) {
+        if (node === container) {
+          return offset <= 0 ? total : total + atomicLen;
+        }
+        if (node.contains(container)) {
+          return edge === "start" ? total : total + atomicLen;
+        }
+        total += atomicLen;
+        return null;
+      }
+      const children = node.childNodes;
+      if (node === container) {
+        const clamped = Math.max(0, Math.min(offset, children.length));
+        for (let i = 0; i < clamped; i += 1) {
+          const child = children[i];
+          if (child !== undefined) {
+            walk(child);
+          }
+        }
+        return total;
+      }
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child !== undefined) {
+          const found = walk(child);
+          if (found !== null) {
+            return found;
+          }
+        }
+      }
+      return null;
+    }
+    if (node.nodeType === 3) {
+      const len = node.textContent?.length ?? 0;
+      if (node === container) {
+        return total + Math.max(0, Math.min(offset, len));
+      }
+      total += len;
+      return null;
+    }
+    return null;
+  };
+  return walk(blockEl);
+}
+
+export interface ReaderWebViewUpdatePayload {
+  readonly fontSize: number;
+  readonly lineHeightMultiple: number;
+  readonly fontFamily: ReaderPreferences["fontFamily"];
+  readonly horizontalMargin: number;
+  readonly maxContentWidth: number;
+  readonly textColor: string;
+  readonly mutedColor: string;
+  readonly backgroundColor: string;
+  readonly surfaceColor: string;
+  readonly borderColor: string;
+  readonly accentColor: string;
+  readonly proseHtml?: string | undefined;
+  readonly slotDimensionCss?: string | undefined;
+}
+
+export function buildReaderWebViewUpdateScript(
+  payload: ReaderWebViewUpdatePayload,
+): string {
+  return `(function(){if(window.__almetiaReader&&typeof window.__almetiaReader.applyUpdate==="function"){window.__almetiaReader.applyUpdate(${escapeScriptJson(payload)});}})();true;`;
+}
+
+export function buildReaderWebViewJumpScript(
+  request: NativeScrollJumpRequest,
+): string {
+  return `(function(){if(window.__almetiaReader&&typeof window.__almetiaReader.jumpTo==="function"){window.__almetiaReader.jumpTo(${escapeScriptJson(request)});}})();true;`;
+}
+
+export async function loadBoundedWebViewMediaDataUris(
+  media: readonly NativeReaderMediaSlotProp[],
+  readMediaAsDataUri: (localPath: string) => Promise<string | null>,
+  maxTotalBytes: number = MAX_WEBVIEW_TOTAL_MEDIA_DATA_URI_BYTES,
+): Promise<ReadonlyMap<string, string>> {
+  const uniqueCached: {
+    readonly mediaId: string;
+    readonly localPath: string;
+  }[] = [];
+  const seen = new Set<string>();
+  for (const item of media) {
+    if (
+      item.state !== "cached" ||
+      item.localPath === null ||
+      item.localPath.length === 0 ||
+      seen.has(item.mediaId)
+    ) {
+      continue;
+    }
+    seen.add(item.mediaId);
+    uniqueCached.push({ mediaId: item.mediaId, localPath: item.localPath });
+  }
+  const loaded = await Promise.all(
+    uniqueCached.map(async (entry) => ({
+      mediaId: entry.mediaId,
+      dataUri: await readMediaAsDataUri(entry.localPath),
+    })),
+  );
+  const result = new Map<string, string>();
+  let totalEncodedChars = 0;
+  const maxTotalChars = Math.ceil((maxTotalBytes * 4) / 3);
+  for (const entry of loaded) {
+    if (entry.dataUri === null || !isSafeWebViewDataImageUri(entry.dataUri)) {
+      continue;
+    }
+    if (totalEncodedChars + entry.dataUri.length > maxTotalChars) {
+      continue;
+    }
+    totalEncodedChars += entry.dataUri.length;
+    result.set(entry.mediaId, entry.dataUri);
+  }
+  return result;
+}
+
+export function resolveWebViewRangeOffsets(
+  proseRoot: Element,
+  range: Range,
+  blocks: readonly ReaderBlock[],
+): NativeSelectionPayload | null {
+  if (range.collapsed) {
+    return null;
+  }
+  const blocksById = new Map(blocks.map((block) => [block.id, block]));
+  const resolvePoint = (
+    node: Node,
+    offset: number,
+    edge: "start" | "end",
+  ): number | null => {
+    if (!proseRoot.contains(node)) return null;
+    const blockEl = findEnclosingBlockDom(proseRoot, node);
+    if (blockEl === null) return null;
+    const blockId = blockEl.getAttribute("data-reader-block-id");
+    if (blockId === null) return null;
+    const block = blocksById.get(blockId);
+    if (block === undefined) return null;
+    const local = measureLocalOffsetDom(blockEl, node, offset, edge);
+    if (local === null) return null;
+    return block.startOffset + Math.min(local, block.text.length);
+  };
+  const startOffset = resolvePoint(
+    range.startContainer,
+    range.startOffset,
+    "start",
+  );
+  const endOffset = resolvePoint(range.endContainer, range.endOffset, "end");
+  if (startOffset === null || endOffset === null || endOffset <= startOffset) {
+    return null;
+  }
+  const pieces: string[] = [];
+  let prevEnd: number | null = null;
+  for (const block of blocks) {
+    if (block.endOffset <= startOffset || block.startOffset >= endOffset) {
+      continue;
+    }
+    if (prevEnd !== null && block.startOffset > prevEnd) {
+      pieces.push("\n".repeat(block.startOffset - prevEnd));
+    }
+    const localStart = Math.max(0, startOffset - block.startOffset);
+    const localEnd = Math.min(block.text.length, endOffset - block.startOffset);
+    pieces.push(block.text.slice(localStart, localEnd));
+    prevEnd = block.endOffset;
+  }
+  const exact = pieces.join("");
+  if (exact.length === 0) {
+    return null;
+  }
+  return { startOffset, endOffset, exact };
+}

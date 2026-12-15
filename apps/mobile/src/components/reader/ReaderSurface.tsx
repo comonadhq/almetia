@@ -1,8 +1,4 @@
-import {
-  type ReaderBlock,
-  type ReaderMediaSlot,
-  segmentReaderBlock,
-} from "@almetia/schemas";
+import { type ReaderBlock, segmentReaderBlock } from "@almetia/schemas";
 import {
   type ComponentRef,
   useCallback,
@@ -13,6 +9,7 @@ import {
 } from "react";
 import {
   Image,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -22,33 +19,17 @@ import {
 import { computeAspectPlaceholderHeight } from "@/lib/mobile-media";
 import {
   getNativeReaderTextView,
-  type NativeReaderHighlightSpanProp,
-  type NativeReaderMatchSpanProp,
   type NativeReaderMediaSlotProp,
-  type NativeScrollJumpRequest,
-  type NativeSelectionPayload,
 } from "../../../modules/almetia-reader-text/src";
-import type { GeistMobilePalette, ReaderPreferences } from "./geist-theme";
+import { type GeistMobilePalette, READER_MARGIN_POINTS } from "./geist-theme";
+import { ReaderSurface as AndroidWebViewReaderSurface } from "./ReaderSurface.android";
+import {
+  DEFAULT_READER_MAX_CONTENT_WIDTH,
+  type ReaderSurfaceProps,
+} from "./reader-webview-html";
 
+export type { ReaderSurfaceProps } from "./reader-webview-html";
 export const MAX_NATIVE_RETRY_BAR_HEIGHT = 112;
-
-export interface ReaderSurfaceProps {
-  readonly documentKey?: string | undefined;
-  readonly plainText: string;
-  readonly blocks: readonly ReaderBlock[];
-  readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
-  readonly mediaSlots?: readonly ReaderMediaSlot[] | undefined;
-  readonly highlights: readonly NativeReaderHighlightSpanProp[];
-  readonly matches: readonly NativeReaderMatchSpanProp[];
-  readonly scrollRequest: NativeScrollJumpRequest | null;
-  readonly initialProgress: number;
-  readonly preferences: ReaderPreferences;
-  readonly palette: GeistMobilePalette;
-  readonly onSelectionChange: (selection: NativeSelectionPayload) => void;
-  readonly onHighlightAction: (selection: NativeSelectionPayload) => void;
-  readonly onScrollProgress: (progress: number) => void;
-  readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
-}
 
 export interface FallbackBlockLayout {
   readonly y: number;
@@ -216,6 +197,13 @@ function FallbackMediaCard({
 }
 
 export function ReaderSurface(props: ReaderSurfaceProps) {
+  if (Platform.OS === "android") {
+    return <AndroidWebViewReaderSurface {...props} />;
+  }
+  return <IosOrFallbackReaderSurface {...props} />;
+}
+
+function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   const {
     documentKey,
     plainText,
@@ -228,10 +216,13 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     initialProgress,
     preferences,
     palette,
+    maxContentWidth = DEFAULT_READER_MAX_CONTENT_WIDTH,
     onSelectionChange,
     onHighlightAction,
     onScrollProgress,
     onRetryMedia,
+    onHighlightTap,
+    onBackgroundTap,
   } = props;
 
   const fallbackScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(
@@ -270,6 +261,17 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       if (
         fallbackHandledExactRequestIdRef.current === scrollRequest.requestId
       ) {
+        return;
+      }
+      if (scrollRequest.progress !== undefined) {
+        const maxScroll = Math.max(0, contentHeight - viewportHeight);
+        const clamped = Math.max(0, Math.min(1, scrollRequest.progress));
+        fallbackScrollRef.current?.scrollTo({
+          y: maxScroll * clamped,
+          animated: false,
+        });
+        fallbackRestoredRef.current = true;
+        fallbackHandledExactRequestIdRef.current = scrollRequest.requestId;
         return;
       }
       const resolved = resolveFallbackScrollTargetY({
@@ -437,17 +439,32 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
           fontSize={preferences.fontSize}
           lineHeightMultiple={preferences.lineHeightMultiple}
           fontFamily={preferences.fontFamily}
+          horizontalMargin={READER_MARGIN_POINTS[preferences.horizontalMargin]}
+          maxContentWidth={maxContentWidth}
           textColor={palette.text}
           mutedColor={palette.textMuted}
           backgroundColorHex={palette.background}
           onSelectionChange={(event) => onSelectionChange(event.nativeEvent)}
           onHighlightAction={(event) => onHighlightAction(event.nativeEvent)}
           onScrollProgress={(event) =>
-            onScrollProgress(event.nativeEvent.progress)
+            onScrollProgress(event.nativeEvent.progress, {
+              direction: event.nativeEvent.direction,
+              scrollable: event.nativeEvent.scrollable,
+            })
           }
           onRetryMedia={
             onRetryMedia !== undefined
               ? (event) => onRetryMedia(event.nativeEvent.mediaId)
+              : undefined
+          }
+          onHighlightTap={
+            onHighlightTap !== undefined
+              ? (event) => onHighlightTap(event.nativeEvent)
+              : undefined
+          }
+          onBackgroundTap={
+            onBackgroundTap !== undefined
+              ? (event) => onBackgroundTap(event.nativeEvent)
               : undefined
           }
         />

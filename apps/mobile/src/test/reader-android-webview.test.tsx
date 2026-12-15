@@ -1,0 +1,871 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { JSDOM } from "jsdom";
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+}));
+
+import {
+  act,
+  cleanup,
+  getActiveMockWebView,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setTestPlatformOs,
+  waitFor,
+} from "./native";
+
+const { DEFAULT_READER_PREFERENCES, GEIST_MOBILE_PALETTES } =
+  await import("../components/reader/geist-theme");
+const {
+  buildReaderWebViewHtml,
+  encodeBoundedMediaDataUri,
+  loadBoundedWebViewMediaDataUris,
+  MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
+  parseReaderWebViewMessage,
+  resolveWebViewRangeOffsets,
+  resolveWebViewTapAction,
+  shouldAllowReaderWebViewNavigation,
+} = await import("../components/reader/reader-webview-html");
+const { ReaderSurface } = await import("../components/reader/ReaderSurface");
+
+const MEDIA_BLOCK_UUID = "11111111-1111-4111-8111-111111111111";
+const MEDIA_INLINE_UUID = "22222222-2222-4222-8222-222222222222";
+const MEDIA_RETRY_UUID = "33333333-3333-4333-8333-333333333333";
+
+const VALID_PNG_BYTES = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+  0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02,
+  0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+]);
+
+afterEach(() => {
+  cleanup();
+  resetMobileTestHarness();
+});
+
+function toRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    out[key] = entry;
+  }
+  return out;
+}
+
+function createJsdomForWebView(html: string): {
+  readonly dom: JSDOM;
+  readonly messages: Record<string, unknown>[];
+} {
+  const messages: Record<string, unknown>[] = [];
+  const dom = new JSDOM(html, {
+    url: "about:blank",
+    runScripts: "dangerously",
+    beforeParse(win) {
+      Object.defineProperty(win, "ReactNativeWebView", {
+        value: {
+          postMessage(raw: string) {
+            const parsed: unknown = JSON.parse(raw);
+            const record = toRecord(parsed);
+            if (record !== null) {
+              messages.push(record);
+            }
+          },
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollTo", {
+        value(xOrOpts: number | ScrollToOptions, y?: number) {
+          const nextY =
+            typeof xOrOpts === "object" && xOrOpts !== null
+              ? (xOrOpts.top ?? 0)
+              : (y ?? 0);
+          Object.defineProperty(win, "scrollY", {
+            value: nextY,
+            configurable: true,
+          });
+        },
+        configurable: true,
+      });
+    },
+  });
+  return { dom, messages };
+}
+
+describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4] [criterion:READ-5] [criterion:READ-6] [criterion:READ-7]", () => {
+  test("[criterion:READ-3] [control:reading-s2-android-csp] generates nonced CSP HTML from ReaderProjection, escapes raw HTML, blocks external navigation, and validates bridge payloads", () => {
+    const markdown = [
+      "# Unsafe <script>alert(1)</script> Heading",
+      "",
+      'Body with <img src=x onerror="alert(2)"> and [link](https://evil.example).',
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(markdown);
+
+    const builtA = buildReaderWebViewHtml({
+      documentKey: "doc-1:snap-1",
+      nonce: "nonce-alpha-123",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+    });
+    const builtB = buildReaderWebViewHtml({
+      documentKey: "doc-1:snap-1",
+      nonce: "nonce-beta-456",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+    });
+
+    expect(builtA.nonce).toBe("nonce-alpha-123");
+    expect(builtB.nonce).toBe("nonce-beta-456");
+    expect(builtA.html).toContain(
+      `default-src 'none'; script-src 'nonce-nonce-alpha-123'; style-src 'nonce-nonce-alpha-123'; img-src data:; base-uri 'none'; form-action 'none';`,
+    );
+    expect(builtA.html).toContain('<style nonce="nonce-alpha-123">');
+    expect(builtA.html).toContain('<script nonce="nonce-alpha-123">');
+    expect(builtA.html).not.toMatch(/\sstyle="/);
+
+    const dom = new JSDOM(builtA.html);
+    expect(dom.window.document.querySelectorAll("script").length).toBe(1);
+    expect(dom.window.document.querySelectorAll("img").length).toBe(0);
+    expect(dom.window.document.querySelectorAll("a[href]").length).toBe(0);
+    expect(dom.window.document.body.textContent).toContain(
+      "<script>alert(1)</script>",
+    );
+
+    expect(shouldAllowReaderWebViewNavigation("about:blank")).toBe(true);
+    expect(shouldAllowReaderWebViewNavigation("about:srcdoc")).toBe(true);
+    expect(shouldAllowReaderWebViewNavigation("https://example.com")).toBe(
+      false,
+    );
+    expect(shouldAllowReaderWebViewNavigation("http://example.com")).toBe(
+      false,
+    );
+    expect(shouldAllowReaderWebViewNavigation("file:///etc/passwd")).toBe(
+      false,
+    );
+    expect(shouldAllowReaderWebViewNavigation("javascript:alert(1)")).toBe(
+      false,
+    );
+    expect(shouldAllowReaderWebViewNavigation("intent://scan")).toBe(false);
+    expect(
+      shouldAllowReaderWebViewNavigation("data:text/html,<script>1</script>"),
+    ).toBe(false);
+
+    expect(
+      parseReaderWebViewMessage("not-json", {
+        expectedDocumentKey: "doc-1:snap-1",
+        expectedNonce: "nonce-alpha-123",
+        plainText: projection.plainText,
+      }),
+    ).toBeNull();
+    expect(
+      parseReaderWebViewMessage(
+        JSON.stringify({
+          type: "background_tap",
+          nonce: "wrong-nonce",
+          documentKey: "doc-1:snap-1",
+          x: 10,
+          y: 20,
+        }),
+        {
+          expectedDocumentKey: "doc-1:snap-1",
+          expectedNonce: "nonce-alpha-123",
+          plainText: projection.plainText,
+        },
+      ),
+    ).toBeNull();
+    expect(
+      parseReaderWebViewMessage(
+        JSON.stringify({
+          type: "selection",
+          nonce: "nonce-alpha-123",
+          documentKey: "doc-1:snap-1",
+          startOffset: 0,
+          endOffset: 5,
+          exact: "STALE",
+        }),
+        {
+          expectedDocumentKey: "doc-1:snap-1",
+          expectedNonce: "nonce-alpha-123",
+          plainText: projection.plainText,
+        },
+      ),
+    ).toBeNull();
+  });
+
+  test("[criterion:READ-4] [control:reading-s2-android-media] bounds embedded data URIs, rejects SVG/oversized media, and keeps almetia-media slots outside canonical offsets with stable placeholder dimensions", async () => {
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).toStartWith("data:image/png;base64,");
+
+    const svgBytes = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    );
+    expect(encodeBoundedMediaDataUri(svgBytes)).toBeNull();
+
+    const oversized = new Uint8Array(MAX_WEBVIEW_MEDIA_DATA_URI_BYTES + 16);
+    oversized.set(VALID_PNG_BYTES, 0);
+    expect(encodeBoundedMediaDataUri(oversized)).toBeNull();
+
+    const markdown = [
+      "First paragraph before image.",
+      "",
+      `![System diagram](almetia-media:${MEDIA_BLOCK_UUID})`,
+      "",
+      "Second paragraph after image.",
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    const blockSlot = projection.media[0];
+    expect(blockSlot).toBeDefined();
+
+    const missingHtml = buildReaderWebViewHtml({
+      documentKey: "doc-media",
+      nonce: "nonce-media-1",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: blockSlot?.id ?? "slot-1",
+          mediaId: MEDIA_BLOCK_UUID,
+          anchorOffset: blockSlot?.anchorOffset ?? 0,
+          alt: "System diagram",
+          placement: "block",
+          localPath: null,
+          width: 800,
+          height: 400,
+          state: "missing",
+        },
+      ],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 360,
+    });
+
+    const cachedHtml = buildReaderWebViewHtml({
+      documentKey: "doc-media",
+      nonce: "nonce-media-1",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: blockSlot?.id ?? "slot-1",
+          mediaId: MEDIA_BLOCK_UUID,
+          anchorOffset: blockSlot?.anchorOffset ?? 0,
+          alt: "System diagram",
+          placement: "block",
+          localPath: "file:///cache/diagram.png",
+          width: 800,
+          height: 400,
+          state: "cached",
+        },
+      ],
+      mediaDataUris: new Map([[MEDIA_BLOCK_UUID, validUri ?? ""]]),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 360,
+    });
+
+    const missingDom = new JSDOM(missingHtml.html);
+    const cachedDom = new JSDOM(cachedHtml.html);
+    const missingFigure = missingDom.window.document.querySelector(
+      `figure[data-reader-media-slot="true"][data-media-id="${MEDIA_BLOCK_UUID}"]`,
+    );
+    const cachedFigure = cachedDom.window.document.querySelector(
+      `figure[data-reader-media-slot="true"][data-media-id="${MEDIA_BLOCK_UUID}"]`,
+    );
+    expect(missingFigure?.getAttribute("data-reader-non-text")).toBe("true");
+    expect(cachedFigure?.getAttribute("data-reader-non-text")).toBe("true");
+    expect(missingFigure?.getAttribute("data-placeholder-height")).toBe(
+      cachedFigure?.getAttribute("data-placeholder-height"),
+    );
+    expect(
+      missingFigure?.querySelector(
+        `[data-retry-media-id="${MEDIA_BLOCK_UUID}"]`,
+      ),
+    ).not.toBeNull();
+    const img = cachedFigure?.querySelector("img");
+    expect(img?.getAttribute("src")).toStartWith("data:image/png;base64,");
+    expect(cachedHtml.html).not.toContain("file:///cache/diagram.png");
+
+    const bounded = await loadBoundedWebViewMediaDataUris(
+      [
+        {
+          id: "s-a",
+          mediaId: "m-a",
+          anchorOffset: 0,
+          alt: "A",
+          placement: "block",
+          localPath: "file:///a.png",
+          width: 100,
+          height: 100,
+          state: "cached",
+        },
+        {
+          id: "s-b",
+          mediaId: "m-b",
+          anchorOffset: 10,
+          alt: "B",
+          placement: "block",
+          localPath: "file:///b.png",
+          width: 100,
+          height: 100,
+          state: "cached",
+        },
+      ],
+      async () => validUri,
+      70,
+    );
+    expect(bounded.size).toBe(1);
+    expect(bounded.has("m-a")).toBe(true);
+    expect(bounded.has("m-b")).toBe(false);
+  });
+
+  test("[criterion:READ-5] [control:reading-s2-utf16] preserves exact UTF-16 offsets across emoji, ZWJ families, inline and block media, Highlights, Find matches, and TOC headings", () => {
+    const markdown = [
+      "## Section 🚀 Launch",
+      "",
+      `Alpha 👨‍👩‍👧‍👦 inline ![badge](almetia-media:${MEDIA_INLINE_UUID}) omega café.`,
+      "",
+      `![Architecture](almetia-media:${MEDIA_BLOCK_UUID})`,
+      "",
+      "Final target word appears here.",
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    const omegaStart = projection.plainText.indexOf("omega");
+    const omegaEnd = omegaStart + "omega café".length;
+    const targetStart = projection.plainText.indexOf("target");
+    const targetEnd = targetStart + "target".length;
+    const inlineSlot = projection.media.find(
+      (slot) => slot.mediaId === MEDIA_INLINE_UUID,
+    );
+    const blockSlot = projection.media.find(
+      (slot) => slot.mediaId === MEDIA_BLOCK_UUID,
+    );
+    expect(inlineSlot).toBeDefined();
+    expect(blockSlot).toBeDefined();
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-utf16",
+      nonce: "nonce-utf16",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        ...(inlineSlot !== undefined
+          ? [
+              {
+                id: inlineSlot.id,
+                mediaId: inlineSlot.mediaId,
+                anchorOffset: inlineSlot.anchorOffset,
+                alt: inlineSlot.alt,
+                placement: inlineSlot.placement,
+                localPath: null,
+                width: 64,
+                height: 64,
+                state: "missing" as const,
+              },
+            ]
+          : []),
+        ...(blockSlot !== undefined
+          ? [
+              {
+                id: blockSlot.id,
+                mediaId: blockSlot.mediaId,
+                anchorOffset: blockSlot.anchorOffset,
+                alt: blockSlot.alt,
+                placement: blockSlot.placement,
+                localPath: null,
+                width: 640,
+                height: 360,
+                state: "missing" as const,
+              },
+            ]
+          : []),
+      ],
+      mediaDataUris: new Map(),
+      highlights: [
+        {
+          id: "hl-1",
+          startOffset: omegaStart,
+          endOffset: omegaEnd,
+          color: "amber",
+        },
+      ],
+      matches: [
+        {
+          startOffset: targetStart,
+          endOffset: targetEnd,
+          active: true,
+        },
+      ],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+    });
+
+    const dom = new JSDOM(built.html);
+    const proseRoot = dom.window.document.getElementById("reader-prose");
+    expect(proseRoot).not.toBeNull();
+
+    const headingEl = proseRoot?.querySelector(
+      '[data-reader-block-kind="heading"]',
+    );
+    expect(headingEl?.textContent).toContain("Section 🚀 Launch");
+
+    const hlMark = proseRoot?.querySelector('mark[data-highlight-id="hl-1"]');
+    expect(hlMark?.textContent).toBe("omega café");
+    const rangeHl = dom.window.document.createRange();
+    if (hlMark !== null && hlMark !== undefined && proseRoot !== null) {
+      rangeHl.selectNodeContents(hlMark);
+      const resolved = resolveWebViewRangeOffsets(
+        proseRoot,
+        rangeHl,
+        projection.blocks,
+      );
+      expect(resolved).toEqual({
+        startOffset: omegaStart,
+        endOffset: omegaEnd,
+        exact: "omega café",
+      });
+      expect(
+        projection.plainText.slice(resolved?.startOffset, resolved?.endOffset),
+      ).toBe("omega café");
+    }
+
+    const matchMark = proseRoot?.querySelector(
+      'mark[data-find-match-index="0"][data-active="true"]',
+    );
+    expect(matchMark?.textContent).toBe("target");
+    if (matchMark !== null && matchMark !== undefined && proseRoot !== null) {
+      const rangeMatch = dom.window.document.createRange();
+      rangeMatch.selectNodeContents(matchMark);
+      const resolvedMatch = resolveWebViewRangeOffsets(
+        proseRoot,
+        rangeMatch,
+        projection.blocks,
+      );
+      expect(resolvedMatch).toEqual({
+        startOffset: targetStart,
+        endOffset: targetEnd,
+        exact: "target",
+      });
+    }
+
+    if (proseRoot !== null) {
+      const blockEls = proseRoot.querySelectorAll("[data-reader-block-id]");
+      const p1 = blockEls[1];
+      const p2 = blockEls[2];
+      if (p1 !== undefined && p2 !== undefined) {
+        const acrossMedia = dom.window.document.createRange();
+        acrossMedia.setStart(p1, 0);
+        acrossMedia.setEnd(p2, p2.childNodes.length);
+        const resolvedAcross = resolveWebViewRangeOffsets(
+          proseRoot,
+          acrossMedia,
+          projection.blocks,
+        );
+        expect(resolvedAcross).not.toBeNull();
+        if (resolvedAcross !== null) {
+          expect(
+            projection.plainText.slice(
+              resolvedAcross.startOffset,
+              resolvedAcross.endOffset,
+            ),
+          ).toBe(resolvedAcross.exact);
+          expect(resolvedAcross.exact).not.toContain("Tap to retry");
+        }
+      }
+    }
+  });
+
+  test("[criterion:READ-6] [criterion:READ-7] [control:reading-s2-gestures] [control:reading-s2-android-reflow] enforces 1 action per gesture and locks visible passage across reflow with zero progress writes", () => {
+    expect(
+      resolveWebViewTapAction({
+        hasActiveSelection: true,
+        hadSelectionAtPointerDown: false,
+        isScrolling: false,
+        retryMediaId: "m1",
+        highlightTarget: { id: "hl-1", startOffset: 0, endOffset: 5 },
+      }),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolveWebViewTapAction({
+        hasActiveSelection: false,
+        hadSelectionAtPointerDown: true,
+        isScrolling: false,
+        retryMediaId: null,
+        highlightTarget: null,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolveWebViewTapAction({
+        hasActiveSelection: false,
+        hadSelectionAtPointerDown: false,
+        isScrolling: true,
+        retryMediaId: null,
+        highlightTarget: null,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolveWebViewTapAction({
+        hasActiveSelection: false,
+        hadSelectionAtPointerDown: false,
+        isScrolling: false,
+        retryMediaId: "m1",
+        highlightTarget: { id: "hl-1", startOffset: 0, endOffset: 5 },
+      }),
+    ).toEqual({ kind: "retry_media", mediaId: "m1" });
+    expect(
+      resolveWebViewTapAction({
+        hasActiveSelection: false,
+        hadSelectionAtPointerDown: false,
+        isScrolling: false,
+        retryMediaId: null,
+        highlightTarget: { id: "hl-1", startOffset: 0, endOffset: 5 },
+      }),
+    ).toEqual({
+      kind: "highlight_tap",
+      highlightId: "hl-1",
+      startOffset: 0,
+      endOffset: 5,
+    });
+    expect(
+      resolveWebViewTapAction({
+        hasActiveSelection: false,
+        hadSelectionAtPointerDown: false,
+        isScrolling: false,
+        retryMediaId: null,
+        highlightTarget: null,
+      }),
+    ).toEqual({ kind: "background_tap" });
+
+    const markdown = [
+      "First paragraph with highlight target here.",
+      "",
+      `![Chart](almetia-media:${MEDIA_RETRY_UUID})`,
+      "",
+      "Second paragraph after the chart.",
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    const hlStart = projection.plainText.indexOf("highlight target");
+    const hlEnd = hlStart + "highlight target".length;
+    const slot = projection.media[0];
+    expect(slot).toBeDefined();
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-gesture",
+      nonce: "nonce-gesture",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: slot?.id ?? "s1",
+          mediaId: MEDIA_RETRY_UUID,
+          anchorOffset: slot?.anchorOffset ?? 0,
+          alt: "Chart",
+          placement: "block",
+          localPath: null,
+          width: 400,
+          height: 220,
+          state: "missing",
+        },
+      ],
+      mediaDataUris: new Map(),
+      highlights: [
+        {
+          id: "hl-g1",
+          startOffset: hlStart,
+          endOffset: hlEnd,
+          color: "amber",
+        },
+      ],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+    });
+
+    const { dom, messages } = createJsdomForWebView(built.html);
+    const doc = dom.window.document;
+    expect(messages.some((msg) => msg.type === "ready")).toBe(true);
+    messages.length = 0;
+
+    const retryBtn = doc.querySelector<HTMLElement>(
+      `[data-retry-media-id="${MEDIA_RETRY_UUID}"]`,
+    );
+    expect(retryBtn).not.toBeNull();
+    retryBtn?.click();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.type).toBe("retry_media");
+    expect(messages[0]?.mediaId).toBe(MEDIA_RETRY_UUID);
+
+    messages.length = 0;
+    const hlMark = doc.querySelector<HTMLElement>(
+      'mark[data-highlight-id="hl-g1"]',
+    );
+    expect(hlMark).not.toBeNull();
+    hlMark?.click();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.type).toBe("highlight_tap");
+    expect(messages[0]?.highlightId).toBe("hl-g1");
+
+    messages.length = 0;
+    const secondBlock = doc.querySelectorAll<HTMLElement>(
+      "[data-reader-block-id]",
+    )[1];
+    secondBlock?.click();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.type).toBe("background_tap");
+
+    messages.length = 0;
+    const readerApi = Reflect.get(dom.window, "__almetiaReader");
+    const applyUpdate =
+      typeof readerApi === "object" && readerApi !== null
+        ? Reflect.get(readerApi, "applyUpdate")
+        : undefined;
+    expect(typeof applyUpdate).toBe("function");
+    if (typeof applyUpdate === "function") {
+      applyUpdate({
+        fontSize: 22,
+        lineHeightMultiple: 1.8,
+        fontFamily: "sans",
+        horizontalMargin: 32,
+        textColor: "#111111",
+        mutedColor: "#666666",
+        backgroundColor: "#ffffff",
+      });
+    }
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    const progressWrites = messages.filter(
+      (msg) => msg.type === "scroll_progress",
+    );
+    expect(progressWrites).toHaveLength(0);
+    expect(messages.some((msg) => msg.type === "reflow_done")).toBe(true);
+  });
+
+  test("[criterion:READ-3] [criterion:READ-5] [criterion:READ-6] [criterion:READ-7] mounts sandboxed ReaderSurface on Android, injects updates without reloading HTML, and routes validated events", async () => {
+    setTestPlatformOs("android");
+    const markdown =
+      "Hello 🚀 Android WebView world.\n\nSecond paragraph for Highlight.";
+    const projection = projectMarkdownToReaderText(markdown);
+    const hlStart = projection.plainText.indexOf("Android WebView");
+    const hlEnd = hlStart + "Android WebView".length;
+
+    const selections: {
+      startOffset: number;
+      endOffset: number;
+      exact: string;
+    }[] = [];
+    const progressEvents: number[] = [];
+    const highlightTaps: string[] = [];
+    let backgroundTaps = 0;
+    const retried: string[] = [];
+
+    const { rerender } = render(
+      <ReaderSurface
+        documentKey="doc-android-1:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        mediaSlots={projection.media}
+        media={[]}
+        highlights={[
+          {
+            id: "hl-a1",
+            startOffset: hlStart,
+            endOffset: hlEnd,
+            color: "amber",
+          },
+        ]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0.25}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={(sel) => {
+          selections.push(sel);
+        }}
+        onHighlightAction={() => {}}
+        onScrollProgress={(p) => {
+          progressEvents.push(p);
+        }}
+        onHighlightTap={(tap) => {
+          highlightTaps.push(tap.highlightId);
+        }}
+        onBackgroundTap={() => {
+          backgroundTaps += 1;
+        }}
+        onRetryMedia={(mediaId) => {
+          retried.push(mediaId);
+        }}
+        readMediaAsDataUri={async () => null}
+      />,
+    );
+
+    expect(screen.getByTestId("android-reader-webview")).toBeDefined();
+    const wv = getActiveMockWebView();
+    expect(wv).not.toBeNull();
+    expect(wv?.props.allowFileAccess).toBe(false);
+    expect(wv?.props.allowUniversalAccessFromFileURLs).toBe(false);
+    expect(wv?.props.domStorageEnabled).toBe(false);
+    expect(wv?.props.mixedContentMode).toBe("never");
+    expect(wv?.props.originWhitelist).toEqual(["about:blank", "about:srcdoc"]);
+    expect(wv?.checkNavigation("about:blank")).toBe(true);
+    expect(wv?.checkNavigation("https://attacker.example")).toBe(false);
+
+    const initialSource = toRecord(wv?.props.source);
+    const initialHtml =
+      typeof initialSource?.html === "string" ? initialSource.html : undefined;
+    expect(typeof initialHtml).toBe("string");
+    const nonceMatch = initialHtml?.match(/script-src 'nonce-([^']+)'/);
+    const nonce = nonceMatch?.[1] ?? "";
+    expect(nonce.length).toBeGreaterThanOrEqual(16);
+
+    act(() => {
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "selection",
+          nonce,
+          documentKey: "doc-android-1:snap-1",
+          startOffset: hlStart,
+          endOffset: hlEnd,
+          exact: "Android WebView",
+        }),
+      );
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "selection",
+          nonce,
+          documentKey: "doc-android-1:snap-1",
+          startOffset: hlStart,
+          endOffset: hlEnd,
+          exact: "STALE TEXT",
+        }),
+      );
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "highlight_tap",
+          nonce,
+          documentKey: "doc-android-1:snap-1",
+          highlightId: "hl-a1",
+          startOffset: hlStart,
+          endOffset: hlEnd,
+        }),
+      );
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "background_tap",
+          nonce,
+          documentKey: "doc-android-1:snap-1",
+          x: 100,
+          y: 200,
+        }),
+      );
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "retry_media",
+          nonce,
+          documentKey: "doc-android-1:snap-1",
+          mediaId: "m-retry-9",
+        }),
+      );
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "scroll_progress",
+          nonce,
+          documentKey: "doc-android-1:snap-1",
+          progress: 0.42,
+          direction: "forward",
+          scrollable: true,
+        }),
+      );
+    });
+
+    expect(selections).toEqual([
+      {
+        startOffset: hlStart,
+        endOffset: hlEnd,
+        exact: "Android WebView",
+      },
+    ]);
+    expect(highlightTaps).toEqual(["hl-a1"]);
+    expect(backgroundTaps).toBe(1);
+    expect(retried).toEqual(["m-retry-9"]);
+    expect(progressEvents).toEqual([0.42]);
+
+    rerender(
+      <ReaderSurface
+        documentKey="doc-android-1:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        mediaSlots={projection.media}
+        media={[]}
+        highlights={[
+          {
+            id: "hl-a1",
+            startOffset: hlStart,
+            endOffset: hlEnd,
+            color: "amber",
+          },
+        ]}
+        matches={[]}
+        scrollRequest={{ offset: hlStart, requestId: 1 }}
+        initialProgress={0.25}
+        preferences={{
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 21,
+          horizontalMargin: "wide",
+        }}
+        palette={GEIST_MOBILE_PALETTES.sepia}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        readMediaAsDataUri={async () => null}
+      />,
+    );
+
+    await waitFor(() => {
+      const updatedWv = getActiveMockWebView();
+      const afterSource = toRecord(updatedWv?.props.source);
+      const afterHtml =
+        typeof afterSource?.html === "string" ? afterSource.html : undefined;
+      expect(afterHtml).toBe(initialHtml);
+      expect(
+        updatedWv?.injectedScripts.some((s) => s.includes("applyUpdate")),
+      ).toBe(true);
+      expect(updatedWv?.injectedScripts.some((s) => s.includes("jumpTo"))).toBe(
+        true,
+      );
+    });
+  });
+});

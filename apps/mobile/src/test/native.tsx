@@ -55,6 +55,13 @@ let activeScrollViewLayoutHandler:
   | undefined;
 let activeScrollViewContentSizeHandler:
   ((width: number, height: number) => void) | undefined;
+export interface RecordedWebViewInstance {
+  readonly props: Record<string, unknown>;
+  readonly injectedScripts: string[];
+  readonly sendMessage: (data: string) => void;
+  readonly checkNavigation: (url: string) => boolean;
+}
+let activeWebViewInstance: RecordedWebViewInstance | null = null;
 const viewLayoutHandlers = new Map<
   string,
   (event: {
@@ -144,6 +151,10 @@ export function getRecordedAlerts(): readonly RecordedAlert[] {
   return recordedAlerts;
 }
 
+export function getActiveMockWebView(): RecordedWebViewInstance | null {
+  return activeWebViewInstance;
+}
+
 export function resetMobileTestHarness(): void {
   testPlatformOs = "ios";
   testColorScheme = "light";
@@ -158,6 +169,7 @@ export function resetMobileTestHarness(): void {
   recordedScrollCalls.length = 0;
   activeScrollViewLayoutHandler = undefined;
   activeScrollViewContentSizeHandler = undefined;
+  activeWebViewInstance = null;
   viewLayoutHandlers.clear();
 }
 
@@ -695,6 +707,64 @@ mock.module("react-native", () => ({
     share: async () => ({ action: "sharedAction" }),
   },
 }));
+
+mock.module("react-native-webview", () => {
+  interface MockWebViewProps extends NativeCommonProps {
+    readonly source?: { readonly html?: string; readonly uri?: string };
+    readonly originWhitelist?: readonly string[];
+    readonly allowFileAccess?: boolean;
+    readonly allowFileAccessFromFileURLs?: boolean;
+    readonly allowUniversalAccessFromFileURLs?: boolean;
+    readonly domStorageEnabled?: boolean;
+    readonly mixedContentMode?: string;
+    readonly javaScriptEnabled?: boolean;
+    readonly javaScriptCanOpenWindowsAutomatically?: boolean;
+    readonly setSupportMultipleWindows?: boolean;
+    readonly onMessage?: (event: {
+      readonly nativeEvent: { readonly data: string };
+    }) => void;
+    readonly onShouldStartLoadWithRequest?: (request: {
+      readonly url: string;
+    }) => boolean;
+    readonly onLoadEnd?: () => void;
+  }
+
+  const MockWebView = React.forwardRef<
+    { readonly injectJavaScript: (script: string) => void },
+    MockWebViewProps
+  >(function MockWebView(props, ref) {
+    const scriptsRef = React.useRef<string[]>([]);
+
+    React.useImperativeHandle(ref, () => ({
+      injectJavaScript(script: string) {
+        scriptsRef.current.push(script);
+      },
+    }));
+
+    activeWebViewInstance = {
+      props: { ...props },
+      injectedScripts: scriptsRef.current,
+      sendMessage(data: string) {
+        props.onMessage?.({ nativeEvent: { data } });
+      },
+      checkNavigation(url: string) {
+        return props.onShouldStartLoadWithRequest?.({ url }) ?? true;
+      },
+    };
+
+    return React.createElement("div", {
+      ...mapAccessibilityProps(props),
+      "data-webview": "true",
+      "data-has-html":
+        typeof props.source?.html === "string" ? "true" : "false",
+    });
+  });
+
+  return {
+    WebView: MockWebView,
+    default: MockWebView,
+  };
+});
 
 const testingLibrary = await import("@testing-library/react/pure");
 
