@@ -838,7 +838,16 @@ export interface LocalSpaceStore {
     spaceId: string,
     mediaId: string,
   ) => readonly LocalPendingMediaDeleteRow[];
-  readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
+  readonly acknowledgeMediaDeletes: (
+    paths: readonly (
+      | string
+      | {
+          readonly localPath: string;
+          readonly expectedEntrySeq?: number | undefined;
+          readonly onlyIfLive?: boolean | undefined;
+        }
+    )[],
+  ) => void;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
@@ -1168,6 +1177,7 @@ export function createLocalSpaceStore(
       }
       const pendingDeleteCols = readTableColumns("pending_media_deletes");
       for (const [col, def] of [
+        ["entry_seq", "integer not null default 0"],
         ["space_id", "text"],
         ["document_id", "text"],
         ["media_id", "text"],
@@ -2315,20 +2325,57 @@ export function createLocalSpaceStore(
     readonly height: number | null;
   }
 
+  function nextPendingMediaDeleteSeqInTx(): number {
+    const metaRow = driver.all(
+      "select value from sync_meta where key = 'pending_media_delete_seq' limit 1",
+    )[0];
+    const parsedMeta =
+      metaRow !== undefined &&
+      typeof metaRow === "object" &&
+      metaRow !== null &&
+      "value" in metaRow &&
+      typeof metaRow.value === "string"
+        ? Number.parseInt(metaRow.value, 10)
+        : 0;
+    const currentMeta =
+      Number.isFinite(parsedMeta) && parsedMeta > 0 ? parsedMeta : 0;
+    const maxRow = driver.all(
+      "select coalesce(max(entry_seq), 0) as max_seq from pending_media_deletes",
+    )[0];
+    const currentMax =
+      maxRow !== undefined &&
+      typeof maxRow === "object" &&
+      maxRow !== null &&
+      "max_seq" in maxRow &&
+      typeof maxRow.max_seq === "number" &&
+      Number.isFinite(maxRow.max_seq)
+        ? maxRow.max_seq
+        : 0;
+    const nextSeq = Math.max(currentMeta, currentMax) + 1;
+    driver.run(
+      `insert into sync_meta (key, value) values ('pending_media_delete_seq', ?)
+       on conflict(key) do update set value = excluded.value`,
+      [String(nextSeq)],
+    );
+    return nextSeq;
+  }
+
   function queueUnreferencedMediaInTx(
     localPath: string,
     queuedAt: string,
     provenance?: PendingMediaDeleteProvenance,
   ): boolean {
     if (hasLiveMediaPathReference(localPath)) return false;
+    const entrySeq = nextPendingMediaDeleteSeqInTx();
     driver.run(
       `insert into pending_media_deletes (
-         local_path, queued_at, space_id, document_id, media_id,
+         local_path, queued_at, entry_seq, space_id, document_id, media_id,
          storage_root, mime_type, byte_size, width, height
        )
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        on conflict(local_path) do update set
          queued_at = excluded.queued_at,
+         entry_seq = excluded.entry_seq,
          space_id = coalesce(excluded.space_id, pending_media_deletes.space_id),
          document_id = coalesce(excluded.document_id, pending_media_deletes.document_id),
          media_id = coalesce(excluded.media_id, pending_media_deletes.media_id),
@@ -2340,6 +2387,7 @@ export function createLocalSpaceStore(
       [
         localPath,
         queuedAt,
+        entrySeq,
         provenance?.spaceId ?? null,
         provenance?.documentId ?? null,
         provenance?.mediaId ?? null,
@@ -2367,7 +2415,7 @@ export function createLocalSpaceStore(
   function listPendingMediaDeleteEntries(): readonly LocalPendingMediaDeleteRow[] {
     return driver
       .all(
-        `select p.local_path, p.queued_at, p.space_id, p.document_id, p.media_id,
+        `select p.local_path, p.queued_at, p.entry_seq, p.space_id, p.document_id, p.media_id,
                 p.storage_root, p.mime_type, p.byte_size, p.width, p.height
          from pending_media_deletes p
          where not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
@@ -2382,7 +2430,7 @@ export function createLocalSpaceStore(
   ): readonly LocalPendingMediaDeleteRow[] {
     return driver
       .all(
-        `select p.local_path, p.queued_at, p.space_id, p.document_id, p.media_id,
+        `select p.local_path, p.queued_at, p.entry_seq, p.space_id, p.document_id, p.media_id,
                 p.storage_root, p.mime_type, p.byte_size, p.width, p.height
          from pending_media_deletes p
          where p.space_id = ?
@@ -2395,14 +2443,43 @@ export function createLocalSpaceStore(
       .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
   }
 
-  function acknowledgeMediaDeletes(paths: readonly string[]): void {
-    const unique = [...new Set(paths)];
-    if (unique.length === 0) return;
+  function acknowledgeMediaDeletes(
+    paths: readonly (
+      | string
+      | {
+          readonly localPath: string;
+          readonly expectedEntrySeq?: number | undefined;
+          readonly onlyIfLive?: boolean | undefined;
+        }
+    )[],
+  ): void {
+    if (paths.length === 0) return;
     driver.transaction(() => {
-      for (const localPath of unique) {
-        driver.run("delete from pending_media_deletes where local_path = ?", [
-          localPath,
-        ]);
+      for (const entry of paths) {
+        if (typeof entry === "string") {
+          driver.run("delete from pending_media_deletes where local_path = ?", [
+            entry,
+          ]);
+          continue;
+        }
+        if (entry.expectedEntrySeq !== undefined && entry.onlyIfLive === true) {
+          driver.run(
+            `delete from pending_media_deletes
+             where local_path = ?
+               and entry_seq = ?
+               and exists (select 1 from (${liveMedia}) m where m.local_path = pending_media_deletes.local_path)`,
+            [entry.localPath, entry.expectedEntrySeq],
+          );
+        } else if (entry.expectedEntrySeq !== undefined) {
+          driver.run(
+            "delete from pending_media_deletes where local_path = ? and entry_seq = ?",
+            [entry.localPath, entry.expectedEntrySeq],
+          );
+        } else {
+          driver.run("delete from pending_media_deletes where local_path = ?", [
+            entry.localPath,
+          ]);
+        }
       }
     });
   }

@@ -11135,4 +11135,232 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] drainPendingMediaDeletes never acknowledges a newer pending delete entry for the same path", async () => {
+    const bytes1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7, 1, 7, 1]);
+    const bytes2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 8, 2, 8, 2]);
+    const hash1 = createHash("sha256").update(bytes1).digest("hex");
+    const hash2 = createHash("sha256").update(bytes2).digest("hex");
+    const cachePath1 = `file:///cache/${SPACE_A}/${hash1}.png`;
+    const durablePath1 = `file:///document/${SPACE_A}/${hash1}.png`;
+    const cachePath2 = `file:///cache/${SPACE_A}/${hash2}.png`;
+    const durablePath2 = `file:///document/${SPACE_A}/${hash2}.png`;
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r18-f2-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      storeA.applyDelta({
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            title: "Doc A",
+            author: null,
+            canonicalUrl: "https://example.com/r18-f2-a",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          {
+            id: DOC_NEW,
+            spaceId: SPACE_A,
+            title: "Doc B",
+            author: null,
+            canonicalUrl: "https://example.com/r18-f2-b",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "55555555-5555-4555-8555-555555555572",
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            markdownContent: `![1](almetia-media:${MEDIA_1})\n\n![2](almetia-media:${MEDIA_2})`,
+            contentHash: "snap-r18-f2-a",
+            extractedWith: "defuddle",
+            capturedAt: NOW_ISO,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+          {
+            id: "55555555-5555-4555-8555-555555555573",
+            spaceId: SPACE_A,
+            documentId: DOC_NEW,
+            markdownContent: `![1](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r18-f2-b",
+            extractedWith: "defuddle",
+            capturedAt: NOW_ISO,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+
+      const files = new Map<string, Uint8Array>([
+        [cachePath1, new Uint8Array(bytes1)],
+        [durablePath1, new Uint8Array(bytes1)],
+        [cachePath2, new Uint8Array(bytes2)],
+        [durablePath2, new Uint8Array(bytes2)],
+      ]);
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath1,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: bytes1.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T00:00:01.000Z" },
+      );
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_2,
+          spaceId: SPACE_A,
+          localPath: cachePath2,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: bytes2.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T00:00:02.000Z" },
+      );
+      storeA.updateDocumentMediaPath({
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        localPath: durablePath1,
+        storageRoot: "document",
+        byteSize: bytes1.byteLength,
+        nowIso: "2026-12-15T00:00:03.000Z",
+      });
+      storeA.updateDocumentMediaPath({
+        documentId: DOC_OLD,
+        mediaId: MEDIA_2,
+        localPath: durablePath2,
+        storageRoot: "document",
+        byteSize: bytes2.byteLength,
+        nowIso: "2026-12-15T00:00:04.000Z",
+      });
+
+      let adoptedDuringRead1 = false;
+      let switchedDuringRead2 = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (!adoptedDuringRead1 && path === durablePath1) {
+            adoptedDuringRead1 = true;
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_NEW,
+                mediaId: MEDIA_1,
+                spaceId: SPACE_A,
+                localPath: cachePath1,
+                storageRoot: "cache",
+                mimeType: "image/png",
+                byteSize: bytes1.byteLength,
+                width: 10,
+                height: 10,
+              },
+              { nowIso: "2026-12-15T00:00:05.000Z" },
+            );
+          } else if (
+            adoptedDuringRead1 &&
+            !switchedDuringRead2 &&
+            path === durablePath2
+          ) {
+            switchedDuringRead2 = true;
+            storeB.updateDocumentMediaPath({
+              documentId: DOC_NEW,
+              mediaId: MEDIA_1,
+              localPath: durablePath1,
+              storageRoot: "document",
+              byteSize: bytes1.byteLength,
+              nowIso: "2026-12-15T00:00:06.000Z",
+            });
+            files.delete(durablePath1);
+          }
+          return snapshot;
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        sweepLeftoverMedia: async (livePaths) => {
+          const swept: string[] = [];
+          for (const path of Array.from(files.keys())) {
+            if (!livePaths.has(path)) {
+              files.delete(path);
+              swept.push(path);
+            }
+          }
+          return swept;
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const removed = await drainPendingMediaDeletes(storeA, backend);
+      expect(adoptedDuringRead1).toBe(true);
+      expect(switchedDuringRead2).toBe(true);
+      expect(removed).toEqual([cachePath2]);
+      expect(storeA.listPendingMediaDeletes()).toContain(cachePath1);
+      expect(files.has(cachePath1)).toBe(true);
+
+      const startup = await recoverMediaStorageOnStartup({
+        getStore: () => storeA,
+        fileBackend: backend,
+      });
+      expect(startup.deletedPaths).not.toContain(cachePath1);
+      expect(startup.sweptPaths).not.toContain(cachePath1);
+      expect(files.has(cachePath1)).toBe(true);
+      expect(files.get(cachePath1)).toEqual(bytes1);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

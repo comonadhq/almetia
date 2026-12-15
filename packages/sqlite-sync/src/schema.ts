@@ -82,6 +82,7 @@ export const localDocumentMedia = sqliteTable("document_media_cache", {
 export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
   localPath: text("local_path").primaryKey(),
   queuedAt: text("queued_at").notNull(),
+  entrySeq: integer("entry_seq").notNull().default(0),
   spaceId: text("space_id"),
   documentId: text("document_id"),
   mediaId: text("media_id"),
@@ -95,6 +96,7 @@ export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
 export const LocalPendingMediaDeleteRowSchema = z.object({
   local_path: z.string().min(1),
   queued_at: z.string(),
+  entry_seq: z.number().int().nonnegative().default(0),
   space_id: z.string().nullable().optional().default(null),
   document_id: z.string().nullable().optional().default(null),
   media_id: z.string().nullable().optional().default(null),
@@ -631,6 +633,7 @@ create index if not exists idx_document_media_cache_media_id
 create table if not exists pending_media_deletes (
   local_path text primary key,
   queued_at text not null,
+  entry_seq integer not null default 0,
   space_id text,
   document_id text,
   media_id text,

@@ -445,14 +445,22 @@ export async function drainPendingMediaDeletes(
     return [];
   }
   const removed: string[] = [];
-  const skippedLive: string[] = [];
+  const acknowledged: {
+    readonly localPath: string;
+    readonly expectedEntrySeq: number;
+    readonly onlyIfLive?: boolean;
+  }[] = [];
   for (const entry of pending) {
     const path = entry.local_path;
     if (isStillValid !== undefined && !isStillValid()) {
       return removed;
     }
     if (store.hasLiveMediaPathReference(path)) {
-      skippedLive.push(path);
+      acknowledged.push({
+        localPath: path,
+        expectedEntrySeq: entry.entry_seq,
+        onlyIfLive: true,
+      });
       continue;
     }
     if (isActiveMediaWritePath(path)) {
@@ -534,7 +542,11 @@ export async function drainPendingMediaDeletes(
           break;
         }
         if (store.hasLiveMediaPathReference(path)) {
-          skippedLive.push(path);
+          acknowledged.push({
+            localPath: path,
+            expectedEntrySeq: entry.entry_seq,
+            onlyIfLive: true,
+          });
           skipDelete = true;
           break;
         }
@@ -594,7 +606,11 @@ export async function drainPendingMediaDeletes(
       }
     }
     if (store.hasLiveMediaPathReference(path)) {
-      skippedLive.push(path);
+      acknowledged.push({
+        localPath: path,
+        expectedEntrySeq: entry.entry_seq,
+        onlyIfLive: true,
+      });
       continue;
     }
     if (isActiveMediaWritePath(path)) {
@@ -606,12 +622,15 @@ export async function drainPendingMediaDeletes(
         return removed;
       }
       removed.push(path);
+      acknowledged.push({
+        localPath: path,
+        expectedEntrySeq: entry.entry_seq,
+      });
     } catch {}
   }
   if (isStillValid !== undefined && !isStillValid()) {
     return removed;
   }
-  const acknowledged = [...removed, ...skippedLive];
   if (acknowledged.length > 0) {
     store.acknowledgeMediaDeletes(acknowledged);
   }
