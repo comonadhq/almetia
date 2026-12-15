@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decodeBase64UrlUtf8, encodeBase64UrlUtf8 } from "./cursor";
 
 export const LibrarySearchEntityKindSchema = z.enum([
   "document",
@@ -25,24 +26,19 @@ export type LibrarySearchCursor = z.infer<
 >;
 
 export function encodeLibrarySearchCursor(cursor: LibrarySearchCursor): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(cursor));
-  return btoa(String.fromCharCode(...bytes))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replace(/=+$/, "");
+  return encodeBase64UrlUtf8(JSON.stringify(cursor));
 }
 
 export function decodeLibrarySearchCursor(
   raw: string,
 ): LibrarySearchCursor | null {
+  const decoded = decodeBase64UrlUtf8(raw);
+  if (decoded === null) {
+    return null;
+  }
   let payload: unknown;
   try {
-    const normalized = raw.replaceAll("-", "+").replaceAll("_", "/");
-    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-    const bytes = Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
-    payload = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    );
+    payload = JSON.parse(decoded);
   } catch {
     return null;
   }

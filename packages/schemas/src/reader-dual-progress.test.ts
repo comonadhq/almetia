@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { decodeTimestampIdCursor, encodeTimestampIdCursor } from "./cursor";
 import {
   buildAttachmentOffsetMap,
   canMoveResumeHere,
@@ -18,6 +19,10 @@ import {
   segmentReaderBlock,
   toProgressPercent,
 } from "./index";
+import {
+  decodeLibrarySearchCursor,
+  encodeLibrarySearchCursor,
+} from "./search-cursor";
 
 describe("shared dual reading progress [criterion:READ-1] [control:reading-s2-shared-dual]", () => {
   test("exports dual-progress reducer and helpers from @almetia/schemas with zero DOM dependencies", () => {
@@ -85,5 +90,36 @@ describe("shared dual reading progress [criterion:READ-1] [control:reading-s2-sh
     }
     const map = buildAttachmentOffsetMap(20, [10, 2]);
     expect(map.plainOffsetToNative(5)).toBe(6);
+  });
+
+  test("[criterion:READ-1] encodes and decodes cursors without DOM btoa or atob globals", () => {
+    const cursorSource = readFileSync(
+      path.resolve(import.meta.dir, "./cursor.ts"),
+      "utf8",
+    );
+    const searchCursorSource = readFileSync(
+      path.resolve(import.meta.dir, "./search-cursor.ts"),
+      "utf8",
+    );
+    expect(cursorSource).not.toMatch(/\b(?:btoa|atob)\(/);
+    expect(searchCursorSource).not.toMatch(/\b(?:btoa|atob)\(/);
+
+    const id = "11111111-1111-4111-8111-111111111111";
+    const encodedTs = encodeTimestampIdCursor("2026-12-15T10:00:00Z", id);
+    expect(decodeTimestampIdCursor(encodedTs)).toEqual([
+      "2026-12-15T10:00:00Z",
+      id,
+    ]);
+
+    const searchPayload = {
+      version: 1 as const,
+      fingerprint: "fp-café-🚀",
+      effectiveMode: "hybrid" as const,
+      score: 0.9125,
+      kind: "document" as const,
+      id,
+    };
+    const encodedSearch = encodeLibrarySearchCursor(searchPayload);
+    expect(decodeLibrarySearchCursor(encodedSearch)).toEqual(searchPayload);
   });
 });
