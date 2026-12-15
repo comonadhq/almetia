@@ -6,6 +6,7 @@ import {
   findReaderMatches,
   HighlightAnchorSchema,
   projectMarkdownToReaderText,
+  type ReadingProgressUnit,
   type TriageState,
 } from "@almetia/schemas";
 import { createClientOpId } from "@almetia/sqlite-sync";
@@ -97,6 +98,7 @@ import {
 import { useMobileTheme } from "@/theme/theme-context";
 import type {
   NativeHighlightTapPayload,
+  NativeInitialProgressSettledPayload,
   NativeReaderHighlightSpanProp,
   NativeScrollJumpSettledPayload,
   NativeSelectionPayload,
@@ -208,6 +210,8 @@ export default function MobileDocumentReaderScreen() {
   );
   const [progressExplicitError, setProgressExplicitError] = useState(false);
   const [initialProgress, setInitialProgress] = useState(0);
+  const [initialProgressUnit, setInitialProgressUnit] =
+    useState<ReadingProgressUnit>("scroll");
   const [isFocused, setIsFocused] = useState(false);
   const [fallbackAnchorTick, setFallbackAnchorTick] = useState(0);
   const [seenRouteHighlightKey, setSeenRouteHighlightKey] = useState<
@@ -216,6 +220,7 @@ export default function MobileDocumentReaderScreen() {
 
   const schemeRef = useRef(scheme);
   const initializedProgressDocRef = useRef<string | null>(null);
+  const savedProgressUnitRef = useRef<ReadingProgressUnit>("scroll");
   const progressControllerRef = useRef<DocumentBoundProgressController | null>(
     null,
   );
@@ -266,6 +271,7 @@ export default function MobileDocumentReaderScreen() {
           const queued = queueReadingProgress(store, {
             documentId: targetDocId,
             readingProgress: nextProgress,
+            readingProgressUnit: "utf16",
             sessionUserId: activeUserId,
             authorizeSpace: () =>
               resolveAuthorizedMobileSpaceId({
@@ -321,6 +327,8 @@ export default function MobileDocumentReaderScreen() {
       if (initializedProgressDocRef.current !== next.document.id) {
         initializedProgressDocRef.current = next.document.id;
         setInitialProgress(next.document.reading_progress);
+        setInitialProgressUnit(next.document.reading_progress_unit);
+        savedProgressUnitRef.current = next.document.reading_progress_unit;
         setChromeVisible(true);
         setFocusedHighlightId(null);
         setBoundSelection(null);
@@ -329,7 +337,9 @@ export default function MobileDocumentReaderScreen() {
     } else if (!next.authorized) {
       progressControllerRef.current?.cancelPending();
       initializedProgressDocRef.current = null;
+      savedProgressUnitRef.current = "scroll";
       setInitialProgress(0);
+      setInitialProgressUnit("scroll");
       setDualProgress(createInitialDualProgressState(0, true));
       setProgressExplicitError(false);
       setScrollState(clearReaderScrollRequests);
@@ -906,7 +916,18 @@ export default function MobileDocumentReaderScreen() {
       if (meta?.scrollable !== undefined) {
         progressControllerRef.current?.setScrollable(meta.scrollable);
       }
-      progressControllerRef.current?.handleUserScroll(clamped, meta?.direction);
+      const prevSaved = progressControllerRef.current?.getState().savedProgress;
+      const transition = progressControllerRef.current?.handleUserScroll(
+        clamped,
+        meta?.direction,
+      );
+      if (
+        transition !== undefined &&
+        prevSaved !== undefined &&
+        transition.state.savedProgress !== prevSaved
+      ) {
+        savedProgressUnitRef.current = "utf16";
+      }
     },
     [documentId, view.authorized],
   );
@@ -1016,8 +1037,11 @@ export default function MobileDocumentReaderScreen() {
   const activeScrollRequestId = activeScrollRequest?.requestId ?? null;
   const activeScrollRequestHasProgress =
     activeScrollRequest?.progress !== undefined;
+  const activeScrollRequestProgressUnit = activeScrollRequest?.progressUnit;
   const effectiveInitialProgress =
     routeScrollRequest !== null ? 0 : initialProgress;
+  const effectiveInitialProgressUnit: ReadingProgressUnit =
+    routeScrollRequest !== null ? "utf16" : initialProgressUnit;
 
   useLayoutEffect(() => {
     activeSurfaceKeyRef.current = readerDocumentKey;
@@ -1045,17 +1069,49 @@ export default function MobileDocumentReaderScreen() {
         return;
       }
       progressControllerRef.current?.setScrollable(settled.scrollable);
-      if (!activeScrollRequestHasProgress) {
+      if (
+        activeScrollRequestProgressUnit === "scroll" &&
+        savedProgressUnitRef.current === "scroll"
+      ) {
+        savedProgressUnitRef.current = "utf16";
+        progressControllerRef.current?.rebaseBaseline(
+          settled.progress,
+          settled.scrollable,
+        );
+      } else if (!activeScrollRequestHasProgress) {
         progressControllerRef.current?.handleProgrammaticJump(settled.progress);
       }
     },
     [
       activeScrollRequestHasProgress,
       activeScrollRequestId,
+      activeScrollRequestProgressUnit,
       documentId,
       readerDocumentKey,
       view.authorized,
     ],
+  );
+
+  const handleInitialProgressSettled = useCallback(
+    (settled: NativeInitialProgressSettledPayload) => {
+      if (
+        documentId === null ||
+        !view.authorized ||
+        activeSurfaceKeyRef.current !== readerDocumentKey
+      ) {
+        return;
+      }
+      if (savedProgressUnitRef.current === "scroll") {
+        savedProgressUnitRef.current = "utf16";
+        progressControllerRef.current?.rebaseBaseline(
+          settled.progress,
+          settled.scrollable,
+        );
+      } else {
+        progressControllerRef.current?.setScrollable(settled.scrollable);
+      }
+    },
+    [documentId, readerDocumentKey, view.authorized],
   );
 
   useEffect(() => {
@@ -1099,7 +1155,10 @@ export default function MobileDocumentReaderScreen() {
   const handleReturnToSaved = useCallback(() => {
     if (readerDocumentKey.length === 0) return;
     const saved = dualProgress.savedProgress;
-    progressControllerRef.current?.handleProgrammaticJump(saved);
+    const savedUnit = savedProgressUnitRef.current;
+    if (savedUnit !== "scroll") {
+      progressControllerRef.current?.handleProgrammaticJump(saved);
+    }
     setScrollState((prev) =>
       applyManualReaderScrollJump(
         reconcileReaderScrollState(prev, {
@@ -1107,7 +1166,12 @@ export default function MobileDocumentReaderScreen() {
           routeKey: routeScrollKey,
           routeJumpOffset,
         }),
-        { documentKey: readerDocumentKey, offset: 0, progress: saved },
+        {
+          documentKey: readerDocumentKey,
+          offset: 0,
+          progress: saved,
+          progressUnit: savedUnit,
+        },
       ),
     );
   }, [
@@ -1118,6 +1182,7 @@ export default function MobileDocumentReaderScreen() {
   ]);
 
   const handleSetSavedHere = useCallback(() => {
+    savedProgressUnitRef.current = "utf16";
     progressControllerRef.current?.setSavedHere();
   }, []);
 
@@ -1464,6 +1529,7 @@ export default function MobileDocumentReaderScreen() {
           matches={matchSpans}
           scrollRequest={activeScrollRequest}
           initialProgress={effectiveInitialProgress}
+          initialProgressUnit={effectiveInitialProgressUnit}
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {
@@ -1495,6 +1561,7 @@ export default function MobileDocumentReaderScreen() {
             handleScrollProgress(nextProgress, meta);
           }}
           onScrollJumpSettled={handleScrollJumpSettled}
+          onInitialProgressSettled={handleInitialProgressSettled}
           onRetryMedia={(mediaId) => {
             if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
             handleRetryMedia(mediaId);

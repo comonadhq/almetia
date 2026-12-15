@@ -1,6 +1,7 @@
 import {
   ExposureSurfaceSchema,
   LearningEnrolmentStatusSchema,
+  ReadingProgressUnitSchema,
   ReviewModeSchema,
   ReviewRatingSchema,
   SyncCaptureEventSchema,
@@ -21,6 +22,9 @@ export const localDocuments = sqliteTable("documents", {
   brainStatus: text("brain_status").notNull(),
   fetchStatus: text("fetch_status").notNull(),
   readingProgress: real("reading_progress").notNull().default(0),
+  readingProgressUnit: text("reading_progress_unit")
+    .notNull()
+    .default("scroll"),
   syncSeq: integer("sync_seq").notNull(),
   syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
@@ -401,6 +405,7 @@ export const SyncDocumentSchema = z.object({
   brainStatus: z.string(),
   fetchStatus: z.string(),
   readingProgress: z.number(),
+  readingProgressUnit: ReadingProgressUnitSchema.optional().default("scroll"),
   syncSeq: z.number().int().nonnegative(),
   syncXid: z.number().int().nonnegative().default(0),
   updatedAt: z.string(),
@@ -588,6 +593,7 @@ create table if not exists documents (
   brain_status text not null,
   fetch_status text not null,
   reading_progress real not null default 0,
+  reading_progress_unit text not null default 'scroll',
   sync_seq integer not null,
   sync_xid integer not null default 0,
   updated_at text not null,

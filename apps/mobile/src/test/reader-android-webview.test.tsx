@@ -2313,4 +2313,84 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     });
     expect(retryCallbacks).toEqual([MEDIA_BLOCK_UUID]);
   });
+
+  test("[criterion:READ-2] restores legacy scroll-fraction bookmarks via scroll height and emits settled utf16 progress on Android WebView", () => {
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+
+    const legacyBuilt = buildReaderWebViewHtml({
+      documentKey: "doc-legacy-scroll:snap-1",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0.5165,
+      initialProgressUnit: "scroll",
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    const posted: string[] = [];
+    const scrollCalls: number[] = [];
+    let curY = 0;
+    const dom = new JSDOM(legacyBuilt.html, {
+      runScripts: "dangerously",
+      beforeParse(win) {
+        Object.defineProperty(win, "innerHeight", {
+          configurable: true,
+          value: 800,
+        });
+        Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+          configurable: true,
+          get: () => 12_480,
+        });
+        Object.defineProperty(win, "scrollY", {
+          configurable: true,
+          get: () => curY,
+        });
+        Reflect.set(win, "scrollTo", (opts: { readonly top?: number }) => {
+          curY = opts?.top ?? 0;
+          scrollCalls.push(curY);
+        });
+        Reflect.set(win, "ReactNativeWebView", {
+          postMessage(msg: string) {
+            posted.push(msg);
+          },
+        });
+      },
+    });
+
+    expect(scrollCalls[0]).toBeCloseTo((12_480 - 800) * 0.5165, 1);
+    const readyMessages = posted
+      .map((raw) =>
+        parseReaderWebViewMessage(raw, {
+          expectedDocumentKey: "doc-legacy-scroll:snap-1",
+          expectedNonce: legacyBuilt.nonce,
+          plainText: projection.plainText,
+        }),
+      )
+      .filter((msg) => msg !== null && msg.type === "ready");
+    expect(readyMessages.length).toBe(1);
+    expect(readyMessages[0]?.scrollable).toBe(true);
+    expect(typeof readyMessages[0]?.progress).toBe("number");
+    dom.window.close();
+  });
 });

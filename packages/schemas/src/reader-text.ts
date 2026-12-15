@@ -118,9 +118,31 @@ export type ResolvedHighlightAnchor =
       readonly exact: string;
     };
 
+export const ReadingProgressUnitSchema = z.enum(["scroll", "utf16"]);
+export type ReadingProgressUnit = z.infer<typeof ReadingProgressUnitSchema>;
+
+export function readReadingProgressUnitFromMetadata(
+  metadata: unknown,
+): ReadingProgressUnit {
+  if (
+    metadata !== null &&
+    typeof metadata === "object" &&
+    !Array.isArray(metadata)
+  ) {
+    const parsed = ReadingProgressUnitSchema.safeParse(
+      Reflect.get(metadata, "readingProgressUnit"),
+    );
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  return "scroll";
+}
+
 export const DocumentProgressUpdateInputSchema = z.strictObject({
   documentId: z.uuid(),
   readingProgress: z.number().finite().min(0).max(1),
+  readingProgressUnit: ReadingProgressUnitSchema.optional(),
 });
 export type DocumentProgressUpdateInput = z.infer<
   typeof DocumentProgressUpdateInputSchema

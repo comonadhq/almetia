@@ -758,6 +758,7 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
             kind: "document.update_progress",
             documentId: doc.id,
             readingProgress: 0.65,
+            readingProgressUnit: "utf16",
             baseSyncSeq: doc.syncSeq,
           },
           {
@@ -777,10 +778,17 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       "applied",
       "applied",
     ]);
+    if (res.results[0]?.status === "applied") {
+      expect(res.results[0].serverRecord?.readingProgressUnit).toBe("scroll");
+    }
+    if (res.results[1]?.status === "applied") {
+      expect(res.results[1].serverRecord?.readingProgressUnit).toBe("utf16");
+    }
 
     const [updatedDoc] = await spaceDb.db
       .select({
         readingProgress: documents.readingProgress,
+        metadata: documents.metadata,
         readingStatus: documents.readingStatus,
         brainStatus: documents.brainStatus,
         syncSeq: documents.syncSeq,
@@ -788,6 +796,9 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       .from(documents)
       .where(eq(documents.id, doc.id));
     expect(updatedDoc?.readingProgress).toBeCloseTo(0.65, 5);
+    expect(updatedDoc?.metadata).toMatchObject({
+      readingProgressUnit: "utf16",
+    });
     expect(updatedDoc?.readingStatus).toBe("later");
     expect(updatedDoc?.brainStatus).toBe("evergreen");
 

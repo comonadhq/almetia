@@ -15,6 +15,7 @@ import {
   NoteSlugSchema,
 } from "./notes";
 import { ProjectStatusSchema } from "./projects";
+import { ReadingProgressUnitSchema } from "./reader-text";
 import {
   LearningEnrolmentStatusSchema,
   ReviewEventInputSchema,
@@ -163,7 +164,9 @@ export const DocumentTriageSyncOpSchema = z
   })
   .refine(
     (op) => op.readingStatus !== undefined || op.brainStatus !== undefined,
-    { message: "Provide readingStatus or brainStatus" },
+    {
+      message: "Provide readingStatus or brainStatus",
+    },
   );
 
 export const DocumentUpdateProgressSyncOpSchema = z.strictObject({
@@ -171,6 +174,7 @@ export const DocumentUpdateProgressSyncOpSchema = z.strictObject({
   kind: z.literal("document.update_progress"),
   documentId: z.uuid(),
   readingProgress: z.number().min(0).max(1),
+  readingProgressUnit: ReadingProgressUnitSchema.optional(),
   baseUpdatedAt: BaseUpdatedAtSchema,
   baseSyncSeq: BaseSyncSeqSchema,
 });

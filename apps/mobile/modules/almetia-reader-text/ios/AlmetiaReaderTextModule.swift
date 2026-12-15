@@ -43,7 +43,8 @@ public final class AlmetiaReaderTextModule: Module {
         "onRetryMedia",
         "onHighlightTap",
         "onBackgroundTap",
-        "onScrollJumpSettled"
+        "onScrollJumpSettled",
+        "onInitialProgressSettled"
       )
 
       Prop("documentKey") { (view: AlmetiaReaderTextView, value: String?) in
@@ -76,6 +77,10 @@ public final class AlmetiaReaderTextModule: Module {
 
       Prop("initialProgress") { (view: AlmetiaReaderTextView, value: Double?) in
         view.setInitialProgress(value)
+      }
+
+      Prop("initialProgressUnit") { (view: AlmetiaReaderTextView, value: String?) in
+        view.setInitialProgressUnit(value)
       }
 
       Prop("fontSize") { (view: AlmetiaReaderTextView, value: Double) in

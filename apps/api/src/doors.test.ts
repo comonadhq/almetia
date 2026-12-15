@@ -522,7 +522,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     };
     expect(
       JSON.parse(mcpGetBody.result.content[0]?.text ?? "{}"),
-    ).toMatchObject({ project: { id: projectId, name: "Doors Project" } });
+    ).toMatchObject({
+      project: { id: projectId, name: "Doors Project" },
+    });
 
     const brainOnlySearch = await app.request(
       `/v1/library/search?query=doors&projectIds=${projectId}`,
@@ -606,10 +608,32 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         authorization: `Bearer ${jwt1}`,
       },
       body: JSON.stringify({
-        json: { documentId: docRow.id, readingProgress: 0.65 },
+        json: {
+          documentId: docRow.id,
+          readingProgress: 0.65,
+          readingProgressUnit: "utf16",
+        },
       }),
     });
     expect(trpcPatch.status).toBe(200);
+    const trpcPatchBody = z
+      .object({
+        result: z.object({
+          data: z.object({
+            json: z.object({
+              document: z.object({
+                id: z.uuid(),
+                readingProgress: z.number(),
+                readingProgressUnit: z.enum(["scroll", "utf16"]),
+              }),
+            }),
+          }),
+        }),
+      })
+      .parse(await trpcPatch.json());
+    expect(trpcPatchBody.result.data.json.document.readingProgressUnit).toBe(
+      "utf16",
+    );
 
     const mcpPatch = await app.request("/mcp", {
       method: "POST",
@@ -623,7 +647,11 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         method: "tools/call",
         params: {
           name: "documents_update_progress",
-          arguments: { documentId: docRow.id, readingProgress: 0.85 },
+          arguments: {
+            documentId: docRow.id,
+            readingProgress: 0.85,
+            readingProgressUnit: "utf16",
+          },
         },
       }),
     });
@@ -631,12 +659,18 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
     const detailResp = await app.request(
       `/v1/documents/detail?documentId=${docRow.id}`,
-      { headers: { authorization: `Bearer ${jwt1}` } },
+      {
+        headers: { authorization: `Bearer ${jwt1}` },
+      },
     );
     expect(detailResp.status).toBe(200);
     const detail = z
       .object({
-        document: z.object({ id: z.uuid(), readingProgress: z.number() }),
+        document: z.object({
+          id: z.uuid(),
+          readingProgress: z.number(),
+          readingProgressUnit: z.enum(["scroll", "utf16"]),
+        }),
         snapshot: z.object({
           id: z.uuid(),
           sanitizedHtml: z.string().nullable(),
@@ -648,6 +682,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .parse(await detailResp.json());
     expect(detail.document.id).toBe(docRow.id);
     expect(detail.document.readingProgress).toBe(0.85);
+    expect(detail.document.readingProgressUnit).toBe("utf16");
     expect(detail.snapshot.id).toBe(snapRow.id);
     expect(detail.snapshot.sanitizedHtml).toBe("<p>Repeated passage here.</p>");
     expect(detail.snapshot.contentHash).toBe("reader-progress-snap-hash");
@@ -840,7 +875,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
     const projDetailResp = await app.request(
       `/v1/projects/detail?id=${projectId}`,
-      { headers: { authorization: `Bearer ${jwt1}` } },
+      {
+        headers: { authorization: `Bearer ${jwt1}` },
+      },
     );
     expect(projDetailResp.status).toBe(200);
     const projDetail = z
@@ -1448,7 +1485,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
     const detailResp = await app.request(
       `/v1/documents/detail?documentId=${saved.document.id}`,
-      { headers: { authorization: `Bearer ${jwt1}` } },
+      {
+        headers: { authorization: `Bearer ${jwt1}` },
+      },
     );
     expect(detailResp.status).toBe(200);
     const detail = z
@@ -2066,7 +2105,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     ).toString("base64url");
     const impossibleCursorResp = await app.request(
       `/v1/documents?cursor=${impossibleDateCursor}`,
-      { headers: { authorization: `Bearer ${jwtLibrary}` } },
+      {
+        headers: { authorization: `Bearer ${jwtLibrary}` },
+      },
     );
     expect(impossibleCursorResp.status).toBe(400);
 
@@ -2147,7 +2188,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
     const pdfResp = await app.request(
       "/v1/documents?excludeDiscarded=true&kind=pdf&limit=25",
-      { headers: { authorization: `Bearer ${jwtLibrary}` } },
+      {
+        headers: { authorization: `Bearer ${jwtLibrary}` },
+      },
     );
     expect(pdfResp.status).toBe(200);
     const pdfPage = PageSchema.parse(await pdfResp.json());
@@ -2383,7 +2426,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
     const badCursorResp = await app.request(
       "/v1/highlights?cursor=not-a-cursor",
-      { headers: { authorization: `Bearer ${jwtHl}` } },
+      {
+        headers: { authorization: `Bearer ${jwtHl}` },
+      },
     );
     expect(badCursorResp.status).toBe(400);
 
@@ -2424,9 +2469,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(mcpSeen).toEqual(expectedDescIds);
 
     const trpcPage1Resp = await app.request(
-      `/trpc/highlights.list?input=${encodeURIComponent(
-        JSON.stringify({ json: { limit: 60 } }),
-      )}`,
+      `/trpc/highlights.list?input=${encodeURIComponent(JSON.stringify({ json: { limit: 60 } }))}`,
       { headers: { authorization: `Bearer ${jwtHl}` } },
     );
     expect(trpcPage1Resp.status).toBe(200);
@@ -2780,12 +2823,16 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       const docGated = await seedDocWithExternalImage("Gated Backfill Doc");
       const roGet = await app.request(
         `/v1/documents/detail?documentId=${docGated.documentId}`,
-        { headers: { authorization: `Bearer ${readOnlyPat}` } },
+        {
+          headers: { authorization: `Bearer ${readOnlyPat}` },
+        },
       );
       expect(roGet.status).toBe(200);
       const agentGet = await app.request(
         `/v1/documents/detail?documentId=${docGated.documentId}`,
-        { headers: { authorization: `Bearer ${agentPat}` } },
+        {
+          headers: { authorization: `Bearer ${agentPat}` },
+        },
       );
       expect(agentGet.status).toBe(200);
       expect(
@@ -3607,7 +3654,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       );
       const trpcHit = await app.request(
         `/trpc/documents.list?input=${trpcInput}`,
-        { headers: { authorization: `Bearer ${jwt}` } },
+        {
+          headers: { authorization: `Bearer ${jwt}` },
+        },
       );
       expect(trpcHit.status).toBe(200);
       const trpcBody = z
@@ -3731,7 +3780,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(initialRest.status).toBe(200);
       expect(
         z.object({ quote: z.null() }).parse(await initialRest.json()),
-      ).toEqual({ quote: null });
+      ).toEqual({
+        quote: null,
+      });
 
       const pinRest = await app.request("/v1/today/quote", {
         method: "POST",
@@ -4048,7 +4099,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(nextDayRest.status).toBe(200);
       expect(
         z.object({ quote: z.null() }).parse(await nextDayRest.json()),
-      ).toEqual({ quote: null });
+      ).toEqual({
+        quote: null,
+      });
 
       const repinWithPat = await app.request("/v1/today/quote", {
         method: "POST",
@@ -4137,7 +4190,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(clearRest.status).toBe(200);
       expect(
         z.object({ cleared: z.literal(true) }).parse(await clearRest.json()),
-      ).toEqual({ cleared: true });
+      ).toEqual({
+        cleared: true,
+      });
 
       const mcpClearAgain = await app.request("/mcp", {
         method: "POST",
@@ -4422,7 +4477,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
       const docsOnlyRes = await app.request(
         "/v1/library/search?query=zenith&limit=10",
-        { headers: { authorization: `Bearer ${patDocsOnly}` } },
+        {
+          headers: { authorization: `Bearer ${patDocsOnly}` },
+        },
       );
       expect(docsOnlyRes.status).toBe(200);
       expect(
@@ -4431,7 +4488,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
       const docsOnlyTitle = await app.request(
         "/v1/library/search?query=astrolabe&limit=10",
-        { headers: { authorization: `Bearer ${patDocsOnly}` } },
+        {
+          headers: { authorization: `Bearer ${patDocsOnly}` },
+        },
       );
       expect(docsOnlyTitle.status).toBe(200);
       const docsOnlyBody = LibrarySearchOutputSchema.parse(
@@ -4449,7 +4508,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
       const hlSourceRes = await app.request(
         "/v1/library/search?query=astrolabe&limit=10",
-        { headers: { authorization: `Bearer ${patHlSource}` } },
+        {
+          headers: { authorization: `Bearer ${patHlSource}` },
+        },
       );
       expect(hlSourceRes.status).toBe(200);
       const hlSourceBody = LibrarySearchOutputSchema.parse(
@@ -4469,7 +4530,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
       const sourceOnlyRest = await app.request(
         "/v1/library/search?query=astrolabe",
-        { headers: { authorization: `Bearer ${patSourceOnly}` } },
+        {
+          headers: { authorization: `Bearer ${patSourceOnly}` },
+        },
       );
       expect(sourceOnlyRest.status).toBe(403);
 
@@ -4656,7 +4719,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
       const byParentAuthor = await app.request(
         "/v1/highlights?query=Archimedes&limit=5",
-        { headers: { authorization: `Bearer ${jwtOwner}` } },
+        {
+          headers: { authorization: `Bearer ${jwtOwner}` },
+        },
       );
       expect(byParentAuthor.status).toBe(200);
       expect(
@@ -4709,7 +4774,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       `;
       const hlOnlyList = await app.request(
         "/v1/highlights?query=fulcrum&limit=2",
-        { headers: { authorization: `Bearer ${patHlOnly}` } },
+        {
+          headers: { authorization: `Bearer ${patHlOnly}` },
+        },
       );
       expect(hlOnlyList.status).toBe(200);
       const hlOnlyItems = HighlightPageSchema.parse(
@@ -4734,7 +4801,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       });
       const notesBySlug = await app.request(
         "/v1/notes?query=euclid-postulate-slug&limit=10",
-        { headers: { authorization: `Bearer ${jwtOwner}` } },
+        {
+          headers: { authorization: `Bearer ${jwtOwner}` },
+        },
       );
       expect(notesBySlug.status).toBe(200);
       expect(

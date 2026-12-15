@@ -1,6 +1,7 @@
 import {
   type ReaderBlock,
   type ReaderMediaSlot,
+  type ReadingProgressUnit,
   segmentReaderBlock,
 } from "@almetia/schemas";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import { computeAspectPlaceholderHeight } from "@/lib/mobile-media";
 import type {
   NativeBackgroundTapPayload,
   NativeHighlightTapPayload,
+  NativeInitialProgressSettledPayload,
   NativeReaderHighlightSpanProp,
   NativeReaderMatchSpanProp,
   NativeReaderMediaSlotProp,
@@ -57,6 +59,7 @@ export interface ReaderSurfaceProps {
   readonly matches: readonly NativeReaderMatchSpanProp[];
   readonly scrollRequest: NativeScrollJumpRequest | null;
   readonly initialProgress: number;
+  readonly initialProgressUnit?: ReadingProgressUnit | undefined;
   readonly preferences: ReaderPreferences;
   readonly palette: GeistMobilePalette;
   readonly maxContentWidth?: number | undefined;
@@ -73,6 +76,8 @@ export interface ReaderSurfaceProps {
     ((payload: NativeBackgroundTapPayload) => void) | undefined;
   readonly onScrollJumpSettled?:
     ((payload: NativeScrollJumpSettledPayload) => void) | undefined;
+  readonly onInitialProgressSettled?:
+    ((payload: NativeInitialProgressSettledPayload) => void) | undefined;
   readonly readMediaAsDataUri?:
     | ((
         localPath: string,
@@ -97,6 +102,8 @@ export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("ready"),
     nonce: z.string().min(1),
     documentKey: z.string(),
+    progress: z.number().finite().min(0).max(1).optional(),
+    scrollable: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("selection"),
@@ -1072,6 +1079,7 @@ export interface BuildReaderWebViewHtmlInput extends BuildReaderProseHtmlInput {
   readonly documentKey: string;
   readonly nonce?: string | undefined;
   readonly initialProgress: number;
+  readonly initialProgressUnit?: ReadingProgressUnit | undefined;
   readonly preferences: ReaderPreferences;
   readonly palette: GeistMobilePalette;
   readonly maxContentWidth?: number | undefined;
@@ -1110,6 +1118,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     nonce,
     documentKey: input.documentKey,
     initialProgress: Math.max(0, Math.min(1, input.initialProgress)),
+    initialProgressUnit: input.initialProgressUnit ?? "utf16",
     plainTextLength: input.plainText.length,
     proseHtmlSignature: hashProseSignature(proseHtml),
   });
@@ -1487,7 +1496,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     return { progress: Math.round(raw * 10000) / 10000, scrollable: true };
   }
 
-  function scrollToReadingProgress(targetProgress) {
+  function scrollToReadingProgress(targetProgress, progressUnit) {
     var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     var clamped = Math.max(0, Math.min(1, targetProgress));
     if (maxScroll <= 1) {
@@ -1506,7 +1515,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       lastAnchoredOffset = captureTopVisibleOffset();
       return;
     }
-    if (cfg.plainTextLength > 0) {
+    if (progressUnit !== "scroll" && cfg.plainTextLength > 0) {
       lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
       scrollToUtf16Offset(lastAnchoredOffset);
       return;
@@ -1903,7 +1912,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       reflowLock += 1;
       try {
         if (typeof request.progress === "number" && isFinite(request.progress)) {
-          scrollToReadingProgress(request.progress);
+          scrollToReadingProgress(request.progress, request.progressUnit);
         } else if (typeof request.offset === "number" && isFinite(request.offset)) {
           lastAnchoredOffset = Math.max(0, Math.floor(request.offset));
           scrollToUtf16Offset(lastAnchoredOffset);
@@ -2021,19 +2030,29 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     if (initialized) {
       return;
     }
+    var initialSettled = null;
     if (!hasAppliedInitialRestore && cfg.initialProgress > 0) {
       hasAppliedInitialRestore = true;
       reflowLock += 1;
       try {
-        scrollToReadingProgress(cfg.initialProgress);
-        lastReportedProgress = Math.round(cfg.initialProgress * 10000) / 10000;
+        scrollToReadingProgress(cfg.initialProgress, cfg.initialProgressUnit);
+        initialSettled = computeViewportReadingProgress();
+        lastReportedProgress = initialSettled.progress;
       } finally {
         releaseReflowSoon();
       }
     }
     watchMediaImages();
     initialized = true;
-    post({ type: "ready" });
+    if (initialSettled !== null) {
+      post({
+        type: "ready",
+        progress: initialSettled.progress,
+        scrollable: initialSettled.scrollable
+      });
+    } else {
+      post({ type: "ready" });
+    }
   }
 
   if (document.readyState === "complete") {

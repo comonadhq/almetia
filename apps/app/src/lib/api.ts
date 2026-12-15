@@ -83,6 +83,8 @@ import {
   type ProjectRoutingSuggestion,
   type ProjectStatus,
   ProjectStatusSchema,
+  type ReadingProgressUnit,
+  ReadingProgressUnitSchema,
   RecallModeSchema,
   type ResolvePendingAgentReviewInput,
   type ReviewEventInput,
@@ -182,6 +184,7 @@ export const DocumentItemSchema = z.object({
   fetchError: z.string().nullable().optional(),
   fetchAttempts: z.number().int().nonnegative().optional(),
   readingProgress: z.number().optional(),
+  readingProgressUnit: ReadingProgressUnitSchema.optional(),
   aiSummary: z.string().nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional().default({}),
   createdAt: z.string(),
@@ -411,6 +414,7 @@ export const ReadingProgressResultSchema = z.object({
   document: z.object({
     id: z.string(),
     readingProgress: z.number().min(0).max(1),
+    readingProgressUnit: ReadingProgressUnitSchema.optional(),
     syncSeq: z.number().int().nonnegative(),
     syncXid: z.number().int().nonnegative(),
     updatedAt: z.string(),
@@ -421,6 +425,7 @@ export type ReadingProgressResult = z.infer<typeof ReadingProgressResultSchema>;
 export interface ReadingProgressInput {
   readonly documentId: string;
   readonly readingProgress: number;
+  readonly readingProgressUnit?: ReadingProgressUnit | undefined;
 }
 
 export const RecallCardItemSchema = z.object({
@@ -646,7 +651,9 @@ async function resolveBearerToken(params: {
     throw new ApiClientError(
       401,
       "Authenticated account changed before this request completed.",
-      { reason: "owner_changed" },
+      {
+        reason: "owner_changed",
+      },
     );
   }
   if (params.token.length > 0) {

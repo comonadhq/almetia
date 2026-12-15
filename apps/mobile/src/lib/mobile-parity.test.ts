@@ -433,6 +433,7 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
       brain_status: "reference",
       fetch_status: "ready",
       reading_progress: 0,
+      reading_progress_unit: "scroll" as const,
       download_state: "downloaded" as const,
       updated_at: NOW_ISO,
       sync_seq: idx + 1,

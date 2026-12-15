@@ -154,6 +154,8 @@ import {
   ProjectSetLearningPausedInputSchema,
   ProjectStatusSchema,
   ProjectUpdateInputSchema,
+  type ReadingProgressUnit,
+  readReadingProgressUnitFromMetadata,
   RecallReviewInputSchema,
   RecordReviewEventsInputSchema,
   ResolvePendingAgentReviewInputSchema,
@@ -951,7 +953,9 @@ async function runCapturedImport(input: {
             transport,
             "document.rehost_media",
             rehostPayload,
-            { retryNonce: rehostPayload.claimToken },
+            {
+              retryNonce: rehostPayload.claimToken,
+            },
           );
           return res.ok;
         },
@@ -2356,6 +2360,9 @@ export const appRouter = createTRPCRouter({
                   fetchError: doc.fetchError,
                   fetchAttempts: doc.fetchAttempts,
                   readingProgress: doc.readingProgress,
+                  readingProgressUnit: readReadingProgressUnitFromMetadata(
+                    doc.metadata,
+                  ),
                   aiSummary: doc.aiSummary,
                   metadata: (() => {
                     const parsedMeta = z
@@ -3325,10 +3332,13 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(async () => {
+              const readingProgressUnit: ReadingProgressUnit =
+                input.readingProgressUnit ?? "scroll";
               const updatedRows = await tx
                 .update(documents)
                 .set({
                   readingProgress: input.readingProgress,
+                  metadata: sql`case when jsonb_typeof(${documents.metadata}) = 'object' then ${documents.metadata} else '{}'::jsonb end || jsonb_build_object('readingProgressUnit', ${readingProgressUnit}::text)`,
                   ...(input.readingProgress > 0
                     ? { lastReadAt: new Date() }
                     : {}),
@@ -3343,6 +3353,7 @@ export const appRouter = createTRPCRouter({
                 .returning({
                   id: documents.id,
                   readingProgress: documents.readingProgress,
+                  metadata: documents.metadata,
                   syncSeq: documents.syncSeq,
                   syncXid: documents.syncXid,
                   updatedAt: documents.updatedAt,
@@ -3353,6 +3364,9 @@ export const appRouter = createTRPCRouter({
                 document: {
                   id: updated.id,
                   readingProgress: updated.readingProgress,
+                  readingProgressUnit: readReadingProgressUnitFromMetadata(
+                    updated.metadata,
+                  ),
                   syncSeq: updated.syncSeq,
                   syncXid: updated.syncXid,
                   updatedAt: updated.updatedAt.toISOString(),
@@ -5771,7 +5785,9 @@ export const appRouter = createTRPCRouter({
               const citations = await resolveVisibleCitations(
                 tx,
                 ctx.principal.spaceId,
-                { noteIds: [outcome.value.note.id] },
+                {
+                  noteIds: [outcome.value.note.id],
+                },
               );
               const citation =
                 citations.notes.get(outcome.value.note.id) ??
@@ -6077,7 +6093,9 @@ export const appRouter = createTRPCRouter({
                 ctx.principal.spaceId,
                 input.limit,
                 new Date(),
-                { isAgent: ctx.principal.grantId !== undefined },
+                {
+                  isAgent: ctx.principal.grantId !== undefined,
+                },
               ),
             ),
           ),
@@ -6430,7 +6448,10 @@ export const appRouter = createTRPCRouter({
               const citations = await resolveVisibleCitations(
                 tx,
                 ctx.principal.spaceId,
-                { highlightIds, noteIds },
+                {
+                  highlightIds,
+                  noteIds,
+                },
               );
               const subjectCitation = (
                 subject:
@@ -8026,7 +8047,10 @@ export const appRouter = createTRPCRouter({
           ctx.principal,
           ctx.jobTransport,
           input,
-          { feedFetcher: ctx.feedFetcher, nowMs: ctx.nowMs },
+          {
+            feedFetcher: ctx.feedFetcher,
+            nowMs: ctx.nowMs,
+          },
         );
         switch (outcome.kind) {
           case "ok":
@@ -8160,7 +8184,10 @@ export const appRouter = createTRPCRouter({
           ctx.principal,
           ctx.jobTransport,
           input,
-          { feedFetcher: ctx.feedFetcher, nowMs: ctx.nowMs },
+          {
+            feedFetcher: ctx.feedFetcher,
+            nowMs: ctx.nowMs,
+          },
         );
         switch (outcome.kind) {
           case "ok":

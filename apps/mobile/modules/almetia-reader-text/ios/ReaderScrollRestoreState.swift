@@ -11,11 +11,13 @@ public struct PendingScrollRequest: Equatable {
   public let requestId: Int
   public let offset: Int?
   public let progress: Double?
+  public let progressUnit: String?
 
-  public init(requestId: Int, offset: Int?, progress: Double?) {
+  public init(requestId: Int, offset: Int?, progress: Double?, progressUnit: String? = nil) {
     self.requestId = requestId
     self.offset = offset
     self.progress = progress
+    self.progressUnit = progressUnit
   }
 }
 
@@ -32,6 +34,7 @@ public struct SettledScrollProgress: Equatable {
 public struct ReaderScrollRestoreState: Equatable {
   public private(set) var documentKey: String? = nil
   public private(set) var initialProgress: Double = 0.0
+  public private(set) var initialProgressUnit: String = "utf16"
   public private(set) var pendingInitialProgressRestore: Bool = true
   public private(set) var hasUserScrolled: Bool = false
   public private(set) var lastScrollRequestId: Int = -1
@@ -99,6 +102,17 @@ public struct ReaderScrollRestoreState: Equatable {
     return false
   }
 
+  public mutating func setInitialProgressUnit(_ value: String?) -> Bool {
+    let normalized = value == "scroll" ? "scroll" : "utf16"
+    if normalized == initialProgressUnit { return false }
+    initialProgressUnit = normalized
+    if !hasUserScrolled {
+      pendingInitialProgressRestore = true
+      return true
+    }
+    return false
+  }
+
   public mutating func computePendingTargetPlainOffset(
     boundsHeight: Double,
     attributedLength: Int,
@@ -106,6 +120,7 @@ public struct ReaderScrollRestoreState: Equatable {
   ) -> Int? {
     guard
       pendingInitialProgressRestore,
+      initialProgressUnit != "scroll",
       boundsHeight > 1.0,
       attributedLength > 0,
       plainTextLength > 0,
@@ -138,13 +153,15 @@ public struct ReaderScrollRestoreState: Equatable {
   public mutating func enqueueScrollRequest(
     requestId: Int,
     offset: Int?,
-    progress: Double?
+    progress: Double?,
+    progressUnit: String? = nil
   ) -> Bool {
     if requestId == lastScrollRequestId { return false }
     pendingScrollRequest = PendingScrollRequest(
       requestId: requestId,
       offset: offset,
-      progress: progress
+      progress: progress,
+      progressUnit: progressUnit
     )
     return true
   }

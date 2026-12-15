@@ -6,6 +6,7 @@ import {
   type ReaderInlineStyleSpan,
   type ReaderProjection,
   type ReaderTextMatch,
+  type ReadingProgressUnit,
   type ResolvedHighlightAnchor,
   type Result,
   resolveHighlightAnchor,
@@ -746,6 +747,7 @@ export function computePassageTargetScrollY(input: {
   readonly contentEl: HTMLElement | null;
   readonly projection: ReaderProjection | null;
   readonly progress: number;
+  readonly progressUnit?: ReadingProgressUnit;
   readonly scrollY: number;
   readonly contentTop: number;
   readonly contentHeight: number;
@@ -767,6 +769,19 @@ export function computePassageTargetScrollY(input: {
   }
   if (clamped >= 0.9999) {
     return maxScrollY;
+  }
+  if (input.progressUnit === "scroll") {
+    const offset = computeTargetScrollTop(
+      clamped,
+      input.contentHeight,
+      input.viewportHeight,
+    );
+    return offset === null
+      ? null
+      : Math.max(
+          0,
+          Math.min(maxScrollY, Math.round(input.contentTop + offset)),
+        );
   }
   const rendered = collectRenderedProjectedBlocks(
     input.contentEl,
@@ -822,6 +837,56 @@ export function computePassageTargetScrollY(input: {
     : 0;
   const rawScrollY = Math.round(input.scrollY + clientTop - safeAnchor);
   return Math.max(0, Math.min(maxScrollY, rawScrollY));
+}
+
+export function measurePassageProgressAtTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly projection: ReaderProjection | null;
+  readonly targetScrollY: number;
+  readonly currentScrollY: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    !Number.isFinite(input.targetScrollY) ||
+    !Number.isFinite(input.currentScrollY) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
+  if (input.targetScrollY <= 1) {
+    return 0;
+  }
+  if (input.targetScrollY >= maxScrollY - 2) {
+    return 1;
+  }
+  const rendered = collectRenderedProjectedBlocks(
+    input.contentEl,
+    input.projection,
+  );
+  if (
+    rendered.length === 0 ||
+    input.projection === null ||
+    input.projection.plainText.length === 0
+  ) {
+    return null;
+  }
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const effectiveAnchorY =
+    safeAnchor + (input.targetScrollY - input.currentScrollY);
+  const topOffset = captureTopVisiblePassageOffset(rendered, effectiveAnchorY);
+  const ratio = Math.min(
+    1,
+    Math.max(0, topOffset / input.projection.plainText.length),
+  );
+  return Math.round(ratio * 10_000) / 10_000;
 }
 
 export interface VisibleBlockAnchor {

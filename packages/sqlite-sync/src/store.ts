@@ -3,6 +3,7 @@ import {
   fromSubjectColumns,
   type ItemSubject,
   NoteUpsertSyncOpSchema,
+  ReadingProgressUnitSchema,
   resolveProjectHighlights,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
@@ -90,6 +91,7 @@ const LocalDocRowSchema = z.object({
   brain_status: z.string(),
   fetch_status: z.string(),
   reading_progress: z.number(),
+  reading_progress_unit: ReadingProgressUnitSchema.default("scroll"),
   sync_seq: z.number(),
   updated_at: z.string(),
   download_state: DocumentDownloadStateSchema,
@@ -483,6 +485,7 @@ const DocumentProjectionPatchSchema = z.object({
   brainStatus: z.string().optional(),
   fetchStatus: z.string().optional(),
   readingProgress: z.number().finite().optional(),
+  readingProgressUnit: ReadingProgressUnitSchema.optional(),
 });
 const ProjectProjectionPatchSchema = z.object({
   name: z.string().optional(),
@@ -2075,6 +2078,11 @@ export function createLocalSpaceStore(
           "alter table documents add column reading_progress real not null default 0",
         );
       }
+      if (!docCols.has("reading_progress_unit")) {
+        driver.exec(
+          "alter table documents add column reading_progress_unit text not null default 'scroll'",
+        );
+      }
       const projectCols = readTableColumns("projects");
       if (!projectCols.has("learning_paused")) {
         driver.exec(
@@ -2787,6 +2795,10 @@ export function createLocalSpaceStore(
           if (patch.data.readingProgress !== undefined) {
             updates.push("reading_progress = ?");
             updateParams.push(patch.data.readingProgress);
+          }
+          if (patch.data.readingProgressUnit !== undefined) {
+            updates.push("reading_progress_unit = ?");
+            updateParams.push(patch.data.readingProgressUnit);
           }
         }
         updateParams.push(localRow.id);
@@ -4966,8 +4978,8 @@ export function createLocalSpaceStore(
           `insert into documents (
             id, space_id, kind, title, author, canonical_url,
             reading_status, brain_status, fetch_status, reading_progress,
-            sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            reading_progress_unit, sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             title = excluded.title,
             author = excluded.author,
@@ -4976,6 +4988,7 @@ export function createLocalSpaceStore(
             brain_status = excluded.brain_status,
             fetch_status = excluded.fetch_status,
             reading_progress = excluded.reading_progress,
+            reading_progress_unit = excluded.reading_progress_unit,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
@@ -4993,6 +5006,7 @@ export function createLocalSpaceStore(
             doc.brainStatus,
             doc.fetchStatus,
             doc.readingProgress,
+            doc.readingProgressUnit,
             doc.syncSeq,
             doc.syncXid,
             doc.updatedAt,
@@ -6065,7 +6079,7 @@ export function createLocalSpaceStore(
           `select
              d.id, d.kind, d.title, d.author, d.canonical_url,
              d.reading_status, d.brain_status, d.fetch_status,
-             d.reading_progress, d.sync_seq, d.updated_at,
+             d.reading_progress, d.reading_progress_unit, d.sync_seq, d.updated_at,
              case
                when exists (
                  select 1 from document_snapshots ds
@@ -6088,7 +6102,7 @@ export function createLocalSpaceStore(
         `select
            d.id, d.kind, d.title, d.author, d.canonical_url,
            d.reading_status, d.brain_status, d.fetch_status,
-           d.reading_progress, d.sync_seq, d.updated_at,
+           d.reading_progress, d.reading_progress_unit, d.sync_seq, d.updated_at,
            case
              when exists (
                select 1 from document_snapshots ds
@@ -6856,7 +6870,7 @@ export function createLocalSpaceStore(
           `select
              d.id, d.kind, d.title, d.author, d.canonical_url,
              d.reading_status, d.brain_status, d.fetch_status,
-             d.reading_progress, d.sync_seq, d.updated_at,
+             d.reading_progress, d.reading_progress_unit, d.sync_seq, d.updated_at,
              case
                when exists (
                  select 1 from document_snapshots ds

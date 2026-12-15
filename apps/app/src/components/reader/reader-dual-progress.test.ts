@@ -57,7 +57,10 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
 
     const forwardJump = reduceDualProgress(
       createInitialDualProgressState(0.2, true),
-      { kind: "programmatic_scroll", progress: 0.7 },
+      {
+        kind: "programmatic_scroll",
+        progress: 0.7,
+      },
     );
     expect(forwardJump.state.currentProgress).toBe(0.7);
     expect(forwardJump.state.savedProgress).toBe(0.2);
@@ -192,7 +195,10 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(forwardAfterExplicit.state.pendingTarget).toBe(0.4);
     const onResolveThenForward = reduceDualProgress(
       forwardAfterExplicit.state,
-      { kind: "write_succeeded", target: 0.8 },
+      {
+        kind: "write_succeeded",
+        target: 0.8,
+      },
     );
     expect(onResolveThenForward.state.pendingTarget).toBe(0.4);
     expect(onResolveThenForward.flushMode).toBe("immediate");
@@ -241,7 +247,10 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
       reduceDualProgress(
         reduceDualProgress(start, { kind: "user_scroll", progress: 0.15 })
           .state,
-        { kind: "explicit_resume", progress: 0.15 },
+        {
+          kind: "explicit_resume",
+          progress: 0.15,
+        },
       ).state,
       { kind: "write_started", target: 0.15 },
     ).state;
@@ -430,7 +439,10 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
 
     const halfPercentGap = reduceDualProgress(
       createInitialDualProgressState(0.565, true),
-      { kind: "user_scroll", progress: 0.515 },
+      {
+        kind: "user_scroll",
+        progress: 0.515,
+      },
     ).state;
     expect(isResumeDiverged(halfPercentGap)).toBe(true);
     expect(canMoveResumeHere(halfPercentGap)).toBe(true);
@@ -639,5 +651,93 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
         anchorTopY: 140,
       }),
     ).toBe(200);
+  });
+
+  test("preserves legacy pixel-fraction web bookmarks while restoring UTF-16 passage bookmarks at the exact same block", () => {
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+
+    const contentTop = 428;
+    const viewportHeight = 800;
+    const anchorTopY = 140;
+    let cursorY = 0;
+    const blockMetrics: {
+      readonly id: string;
+      readonly docTop: number;
+      readonly height: number;
+    }[] = [];
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const height = i < 150 ? 44 : 210;
+      blockMetrics.push({ id: block.id, docTop: contentTop + cursorY, height });
+      cursorY += height;
+    }
+    const contentHeight = cursorY;
+    const scrollable = contentHeight - viewportHeight;
+    const block150Metric = blockMetrics[150];
+    const block150 = projection.blocks[150];
+    if (block150Metric === undefined || block150 === undefined) {
+      throw new Error("Expected block 150");
+    }
+
+    const legacyScrollYAtBlock150 = Math.round(
+      block150Metric.docTop - anchorTopY,
+    );
+    const legacyScrollProgress =
+      Math.round(
+        ((legacyScrollYAtBlock150 - contentTop) / scrollable) * 10_000,
+      ) / 10_000;
+    const utf16Progress =
+      Math.round(
+        (block150.startOffset / projection.plainText.length) * 10_000,
+      ) / 10_000;
+
+    const prose = document.createElement("div");
+    for (const metric of blockMetrics) {
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", metric.id);
+      el.getBoundingClientRect = () => makeRect(metric.docTop, metric.height);
+      prose.appendChild(el);
+    }
+
+    const restoredLegacyScrollY = computePassageTargetScrollY({
+      contentEl: prose,
+      projection,
+      progress: legacyScrollProgress,
+      progressUnit: "scroll",
+      scrollY: 0,
+      contentTop,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(restoredLegacyScrollY).toBe(legacyScrollYAtBlock150);
+
+    const restoredUtf16ScrollY = computePassageTargetScrollY({
+      contentEl: prose,
+      projection,
+      progress: utf16Progress,
+      progressUnit: "utf16",
+      scrollY: 0,
+      contentTop,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(restoredUtf16ScrollY).toBe(legacyScrollYAtBlock150);
   });
 });

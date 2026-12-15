@@ -13,6 +13,7 @@ import {
   type ProgressWriteSource,
   type ReaderBlock,
   type ReaderProjection,
+  type ReadingProgressUnit,
   type ResolvedHighlightAnchor,
   type Result,
   reduceDualProgress,
@@ -373,18 +374,23 @@ export interface ScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
   readonly progress?: number | undefined;
+  readonly progressUnit?: ReadingProgressUnit | undefined;
 }
 
 export function createScrollJumpRequest(
   previous: ScrollJumpRequest | null,
   offset: number,
   progress?: number | undefined,
+  progressUnit?: ReadingProgressUnit | undefined,
 ): ScrollJumpRequest {
   return {
     offset: Math.max(0, Math.floor(offset)),
     requestId: (previous?.requestId ?? 0) + 1,
     ...(progress !== undefined
       ? { progress: clampReadingProgress(progress) }
+      : {}),
+    ...(progress !== undefined && progressUnit !== undefined
+      ? { progressUnit }
       : {}),
   };
 }
@@ -491,6 +497,7 @@ export function applyManualReaderScrollJump(
     readonly documentKey: string;
     readonly offset: number;
     readonly progress?: number | undefined;
+    readonly progressUnit?: ReadingProgressUnit | undefined;
   },
 ): ReaderScrollState {
   if (input.documentKey.length === 0) {
@@ -513,6 +520,7 @@ export function applyManualReaderScrollJump(
       : null,
     input.offset,
     input.progress,
+    input.progressUnit,
   );
   return {
     ...base,
@@ -973,7 +981,9 @@ export function resolveMobileHighlightAnchor(
     anchor,
     activeSnapshotId,
     resolutionIndex,
-    { requireUnambiguous: true },
+    {
+      requireUnambiguous: true,
+    },
   );
 }
 
@@ -999,6 +1009,10 @@ export interface DocumentBoundProgressController {
   readonly setScrollable: (
     scrollable: boolean,
     currentProgress?: number,
+  ) => DualReadingProgressState;
+  readonly rebaseBaseline: (
+    progress: number,
+    scrollable?: boolean,
   ) => DualReadingProgressState;
   readonly handleUserScroll: (
     progress: number,
@@ -1241,6 +1255,16 @@ export function createDocumentBoundProgressController(options: {
         kind: "set_scrollable",
         scrollable,
         ...(currentProgress !== undefined ? { currentProgress } : {}),
+      });
+      state = transition.state;
+      notify();
+      return state;
+    },
+    rebaseBaseline(progress, scrollable) {
+      const transition = reduceDualProgress(state, {
+        kind: "rebase_baseline",
+        progress: clampReadingProgress(progress),
+        ...(scrollable !== undefined ? { scrollable } : {}),
       });
       state = transition.state;
       notify();

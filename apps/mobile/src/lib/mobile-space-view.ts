@@ -2,6 +2,7 @@ import {
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
   projectMarkdownToReaderText,
+  type ReadingProgressUnit,
   type Result,
 } from "@almetia/schemas";
 import {
@@ -318,8 +319,20 @@ export function withAuthorizedMobileSpaceSnapshot<TUnauthorized, TAuthorized>(
 function readPendingDocumentProgressMap(
   store: LocalSpaceStore,
   spaceId: string,
-): ReadonlyMap<string, number> {
-  const byDocId = new Map<string, number>();
+): ReadonlyMap<
+  string,
+  {
+    readonly readingProgress: number;
+    readonly readingProgressUnit: ReadingProgressUnit;
+  }
+> {
+  const byDocId = new Map<
+    string,
+    {
+      readonly readingProgress: number;
+      readonly readingProgressUnit: ReadingProgressUnit;
+    }
+  >();
   for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
     if (outboxItem.kind !== "document.update_progress") continue;
     try {
@@ -327,7 +340,10 @@ function readPendingDocumentProgressMap(
         JSON.parse(outboxItem.payload_json),
       );
       if (parsed.success) {
-        byDocId.set(parsed.data.documentId, parsed.data.readingProgress);
+        byDocId.set(parsed.data.documentId, {
+          readingProgress: parsed.data.readingProgress,
+          readingProgressUnit: parsed.data.readingProgressUnit ?? "scroll",
+        });
       }
     } catch {}
   }
@@ -348,7 +364,11 @@ export function readVerifiedLibraryView(params: {
       const docs = store.listDocuments().map((doc) => {
         const pending = pendingProgress.get(doc.id);
         return pending !== undefined
-          ? { ...doc, reading_progress: pending }
+          ? {
+              ...doc,
+              reading_progress: pending.readingProgress,
+              reading_progress_unit: pending.readingProgressUnit,
+            }
           : doc;
       });
       return {
@@ -464,7 +484,11 @@ export function readVerifiedDocumentReaderView(params: {
       ).get(documentId);
       const document =
         rawDocument !== null && pendingProgress !== undefined
-          ? { ...rawDocument, reading_progress: pendingProgress }
+          ? {
+              ...rawDocument,
+              reading_progress: pendingProgress.readingProgress,
+              reading_progress_unit: pendingProgress.readingProgressUnit,
+            }
           : rawDocument;
       const snapshot = store.getLatestSnapshot(documentId);
       const syncedHighlights: readonly DocumentReaderHighlightRow[] =

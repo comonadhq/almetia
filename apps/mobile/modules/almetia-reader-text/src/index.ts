@@ -65,10 +65,16 @@ export interface NativeScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
   readonly progress?: number | undefined;
+  readonly progressUnit?: "scroll" | "utf16" | undefined;
 }
 
 export interface NativeScrollJumpSettledPayload {
   readonly requestId: number;
+  readonly progress: number;
+  readonly scrollable: boolean;
+}
+
+export interface NativeInitialProgressSettledPayload {
   readonly progress: number;
   readonly scrollable: boolean;
 }
@@ -82,6 +88,7 @@ export interface AlmetiaReaderTextViewProps {
   readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
   readonly scrollRequest?: NativeScrollJumpRequest | null | undefined;
   readonly initialProgress?: number | undefined;
+  readonly initialProgressUnit?: "scroll" | "utf16" | undefined;
   readonly fontSize?: number | undefined;
   readonly lineHeightMultiple?: number | undefined;
   readonly fontFamily?: "sans" | "serif" | "mono" | undefined;
@@ -112,6 +119,11 @@ export interface AlmetiaReaderTextViewProps {
   readonly onScrollJumpSettled?:
     | ((event: {
         readonly nativeEvent: NativeScrollJumpSettledPayload;
+      }) => void)
+    | undefined;
+  readonly onInitialProgressSettled?:
+    | ((event: {
+        readonly nativeEvent: NativeInitialProgressSettledPayload;
       }) => void)
     | undefined;
 }

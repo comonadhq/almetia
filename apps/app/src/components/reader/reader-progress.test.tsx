@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { useRef } from "react";
 import { z } from "zod";
 import {
@@ -798,5 +799,208 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(writes).toEqual([1]);
     expect(screen.getByTestId("saved").textContent).toBe("0.6");
+  });
+
+  test("restores a legacy scroll-fraction web bookmark at block 150 with zero writes and upgrades later saves to utf16", async () => {
+    const user = userEvent.setup();
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+
+    const contentTop = 428;
+    const viewportHeight = 800;
+    const anchorTopY = 140;
+    let cursorY = 0;
+    const blockMetrics: {
+      readonly id: string;
+      readonly docTop: number;
+      readonly height: number;
+    }[] = [];
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const height = i < 150 ? 44 : 210;
+      blockMetrics.push({ id: block.id, docTop: contentTop + cursorY, height });
+      cursorY += height;
+    }
+    const contentHeight = cursorY;
+    const scrollable = contentHeight - viewportHeight;
+    const block150Metric = blockMetrics[150];
+    const block150 = projection.blocks[150];
+    if (block150Metric === undefined || block150 === undefined) {
+      throw new Error("Expected block 150");
+    }
+
+    const legacyScrollYAtBlock150 = Math.round(
+      block150Metric.docTop - anchorTopY,
+    );
+    const legacyProgress =
+      Math.round(
+        ((legacyScrollYAtBlock150 - contentTop) / scrollable) * 10_000,
+      ) / 10_000;
+    const expectedUtf16Progress =
+      Math.round(
+        (block150.startOffset / projection.plainText.length) * 10_000,
+      ) / 10_000;
+
+    let currentScrollY = 0;
+    const scrollCalls: number[] = [];
+    const writes: {
+      readonly readingProgress: number;
+      readonly readingProgressUnit?: string | undefined;
+    }[] = [];
+
+    const applyScrollY = (nextY: number) => {
+      currentScrollY = nextY;
+      setScrollMetrics({
+        scrollY: nextY,
+        scrollHeight: contentTop + contentHeight,
+        innerHeight: viewportHeight,
+      });
+    };
+    applyScrollY(0);
+
+    Reflect.set(
+      window,
+      "scrollTo",
+      (options?: ScrollToOptions | number, y?: number) => {
+        const nextY =
+          typeof options === "number" ? (y ?? 0) : (options?.top ?? 0);
+        scrollCalls.push(nextY);
+        applyScrollY(nextY);
+      },
+    );
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({
+            readingProgress: z.number(),
+            readingProgressUnit: z.enum(["scroll", "utf16"]).optional(),
+          })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: parsed.readingProgressUnit ?? "scroll",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-04-06T00:00:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    function LegacyWebHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: legacyProgress,
+        initialProgressUnit: "scroll",
+        ready: true,
+        contentRef,
+        projection,
+        getAnchorTopY: () => anchorTopY,
+        debounceMs: 30,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="legacy-prose">
+            {projection.blocks.map((block) => (
+              <p key={block.id} data-reader-block-id={block.id}>
+                {block.text}
+              </p>
+            ))}
+          </div>
+          <output data-testid="legacy-current">{sync.currentProgress}</output>
+          <output data-testid="legacy-saved">{sync.savedProgress}</output>
+          <output data-testid="legacy-diverged">
+            {String(sync.isDiverged)}
+          </output>
+          <Button type="button" onClick={sync.jumpToSaved}>
+            Return legacy
+          </Button>
+          <Button type="button" onClick={sync.setSavedHere}>
+            Set here legacy
+          </Button>
+        </div>
+      );
+    }
+
+    render(<LegacyWebHarness />);
+    const proseEl = screen.getByTestId("legacy-prose");
+    proseEl.getBoundingClientRect = () => ({
+      top: contentTop - currentScrollY,
+      bottom: contentTop + contentHeight - currentScrollY,
+      height: contentHeight,
+      left: 0,
+      right: 680,
+      width: 680,
+      x: 0,
+      y: contentTop - currentScrollY,
+      toJSON: () => ({}),
+    });
+    const blockEls = proseEl.querySelectorAll("[data-reader-block-id]");
+    blockEls.forEach((node, idx) => {
+      const metric = blockMetrics[idx];
+      if (metric === undefined) return;
+      node.getBoundingClientRect = () => ({
+        top: metric.docTop - currentScrollY,
+        bottom: metric.docTop + metric.height - currentScrollY,
+        height: metric.height,
+        left: 0,
+        right: 680,
+        width: 680,
+        x: 0,
+        y: metric.docTop - currentScrollY,
+        toJSON: () => ({}),
+      });
+    });
+
+    await waitFor(() => {
+      expect(scrollCalls).toEqual([legacyScrollYAtBlock150]);
+    });
+    expect(Number(screen.getByTestId("legacy-saved").textContent)).toBeCloseTo(
+      expectedUtf16Progress,
+      4,
+    );
+    expect(
+      Number(screen.getByTestId("legacy-current").textContent),
+    ).toBeCloseTo(expectedUtf16Progress, 4);
+    expect(screen.getByTestId("legacy-diverged").textContent).toBe("false");
+    expect(writes).toEqual([]);
+
+    const block10Metric = blockMetrics[10];
+    if (block10Metric === undefined) throw new Error("Expected block 10");
+    applyScrollY(Math.round(block10Metric.docTop - anchorTopY));
+    fireEvent.scroll(window);
+    expect(screen.getByTestId("legacy-diverged").textContent).toBe("true");
+    expect(writes).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Return legacy" }));
+    expect(scrollCalls.at(-1)).toBe(legacyScrollYAtBlock150);
+
+    applyScrollY(Math.round(block10Metric.docTop - anchorTopY));
+    fireEvent.scroll(window);
+    await user.click(screen.getByRole("button", { name: "Set here legacy" }));
+    await waitFor(() => {
+      expect(writes.length).toBe(1);
+    });
+    expect(writes[0]?.readingProgressUnit).toBe("utf16");
   });
 });

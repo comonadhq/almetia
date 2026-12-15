@@ -37,6 +37,11 @@ export type DualProgressAction =
       readonly scrollable: boolean;
       readonly currentProgress?: number;
     }
+  | {
+      readonly kind: "rebase_baseline";
+      readonly progress: number;
+      readonly scrollable?: boolean;
+    }
   | { readonly kind: "write_started"; readonly target: number }
   | { readonly kind: "write_succeeded"; readonly target: number }
   | { readonly kind: "write_failed"; readonly target: number };
@@ -261,6 +266,33 @@ export function reduceDualProgress(
             action.scrollable && nextCurrent === 1
               ? state.endpointRetryPending
               : false,
+        },
+        flushMode: "none",
+        notifyExplicitError: false,
+      };
+    }
+
+    case "rebase_baseline": {
+      const next = clampReadingProgress(action.progress);
+      const nextScrollable = action.scrollable ?? state.scrollable;
+      if (state.inFlightTarget !== null || state.pendingTarget !== null) {
+        return {
+          state: {
+            ...state,
+            scrollable: nextScrollable,
+          },
+          flushMode: "none",
+          notifyExplicitError: false,
+        };
+      }
+      return {
+        state: {
+          ...state,
+          currentProgress: next,
+          savedProgress: next,
+          persistedProgress: next,
+          scrollable: nextScrollable,
+          endpointRetryPending: false,
         },
         flushMode: "none",
         notifyExplicitError: false,

@@ -98,6 +98,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
     matches,
     scrollRequest,
     initialProgress,
+    initialProgressUnit = "utf16",
     preferences,
     palette,
     maxContentWidth = DEFAULT_READER_MAX_CONTENT_WIDTH,
@@ -108,6 +109,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
     onHighlightTap,
     onBackgroundTap,
     onScrollJumpSettled,
+    onInitialProgressSettled,
     readMediaAsDataUri,
   } = props;
 
@@ -138,6 +140,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
       highlights,
       matches,
       initialProgress,
+      initialProgressUnit,
       preferences,
       palette,
       containerWidth,
@@ -271,6 +274,15 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
       }
       switch (parsed.type) {
         case "ready": {
+          if (
+            parsed.progress !== undefined &&
+            parsed.scrollable !== undefined
+          ) {
+            onInitialProgressSettled?.({
+              progress: parsed.progress,
+              scrollable: parsed.scrollable,
+            });
+          }
           if (hasPendingUpdateAfterBootRef.current) {
             hasPendingUpdateAfterBootRef.current = false;
             webViewRef.current?.injectJavaScript(latestUpdateScriptRef.current);
@@ -336,6 +348,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
       onBackgroundTap,
       onHighlightAction,
       onHighlightTap,
+      onInitialProgressSettled,
       onRetryMedia,
       onScrollJumpSettled,
       onScrollProgress,

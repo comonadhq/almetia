@@ -4,6 +4,7 @@ import {
   HighlightAnchorSchema,
   type ItemSubject,
   type ProjectStatus,
+  type ReadingProgressUnit,
   type Result,
   type ReviewRating,
   type SyncPushOpInput,
@@ -360,6 +361,7 @@ export function queueOfflineDocumentProgress(
     readonly id: string;
     readonly documentId: string;
     readonly readingProgress: number;
+    readonly readingProgressUnit?: ReadingProgressUnit;
     readonly baseUpdatedAt?: string;
     readonly baseSyncSeq?: number;
     readonly spaceId?: string;
@@ -421,6 +423,9 @@ export function queueOfflineDocumentProgress(
     kind: "document.update_progress",
     documentId: input.documentId,
     readingProgress: input.readingProgress,
+    ...(input.readingProgressUnit !== undefined
+      ? { readingProgressUnit: input.readingProgressUnit }
+      : {}),
     ...(effectiveBaseUpdatedAt !== undefined
       ? { baseUpdatedAt: effectiveBaseUpdatedAt }
       : {}),
@@ -638,6 +643,7 @@ export interface QueueReadingProgressInput {
   readonly id?: string | undefined;
   readonly documentId: string;
   readonly readingProgress: number;
+  readonly readingProgressUnit?: ReadingProgressUnit | undefined;
   readonly baseUpdatedAt?: string | undefined;
   readonly baseSyncSeq?: number | undefined;
   readonly sessionUserId?: string | null | undefined;
@@ -649,6 +655,7 @@ export interface QueueReadingProgressInput {
 export interface QueuedReadingProgress {
   readonly outboxId: string;
   readonly readingProgress: number;
+  readonly readingProgressUnit: ReadingProgressUnit;
   readonly spaceId: string;
 }
 
@@ -664,6 +671,7 @@ export function queueReadingProgress(
     return { ok: false, error: "unauthorized_space" };
   }
   const clamped = Math.max(0, Math.min(1, input.readingProgress));
+  const unit: ReadingProgressUnit = input.readingProgressUnit ?? "utf16";
   const localDoc = store.getDocumentById(input.documentId);
   const baseSyncSeq = input.baseSyncSeq ?? localDoc?.sync_seq;
   const baseUpdatedAt = input.baseUpdatedAt ?? localDoc?.updated_at;
@@ -673,6 +681,7 @@ export function queueReadingProgress(
     id: outboxId,
     documentId: input.documentId,
     readingProgress: clamped,
+    readingProgressUnit: unit,
     ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
     ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
     ...(spaceId.length > 0 ? { spaceId } : {}),
@@ -683,6 +692,7 @@ export function queueReadingProgress(
     value: {
       outboxId,
       readingProgress: clamped,
+      readingProgressUnit: unit,
       spaceId,
     },
   };
