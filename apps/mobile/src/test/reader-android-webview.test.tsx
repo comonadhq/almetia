@@ -9714,4 +9714,185 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       }
     }
   });
+
+  test("[criterion:READ-2] [criterion:READ-7] keeps completed fraction anchors aligned to maxScroll across multi-pass fallback reflows", async () => {
+    const paragraphs = Array.from(
+      { length: 60 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const buildUniformFrames = (rowHeight: number) => {
+      const frames = new Map<
+        string,
+        { readonly y: number; readonly height: number }
+      >();
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        frames.set(`reader-block-${block.id}`, {
+          y: i * rowHeight,
+          height: rowHeight,
+        });
+      }
+      return frames;
+    };
+
+    const initialFrames = buildUniformFrames(38);
+    const directions = [
+      {
+        name: "shrink-then-grow",
+        pass1RowHeight: 35,
+        pass1Height: 2220,
+        pass2RowHeight: 43,
+        pass2Height: 2700,
+        expectedPass1Y: 1620,
+        expectedPass2Y: 2100,
+      },
+      {
+        name: "grow-then-shrink",
+        pass1RowHeight: 43,
+        pass1Height: 2700,
+        pass2RowHeight: 35,
+        pass2Height: 2220,
+        expectedPass1Y: 2100,
+        expectedPass2Y: 1620,
+      },
+    ] as const;
+
+    for (const dir of directions) {
+      const pass1Frames = buildUniformFrames(dir.pass1RowHeight);
+      const pass2Frames = buildUniformFrames(dir.pass2RowHeight);
+      for (const withNativeMeasure of [false, true] as const) {
+        for (const pass2Order of [
+          "framesBeforeSize",
+          "sizeBeforeFrames",
+        ] as const) {
+          resetMobileTestHarness();
+          setTestPlatformOs("ios");
+          let activeFrames = initialFrames;
+          let activeHeight = 2400;
+          if (withNativeMeasure) {
+            setMockMeasureLayoutResolver(
+              (testID) => activeFrames.get(testID) ?? null,
+            );
+            setMockInnerViewMeasureResolver((cb) => {
+              cb(0, 0, 375, activeHeight, 0, 0);
+            });
+          }
+          const progressEvents: number[] = [];
+          const docKey = `doc-r22-completed-two-pass-${dir.name}-${String(withNativeMeasure)}-${pass2Order}:snap-1`;
+          const view = render(
+            <ReaderSurface
+              documentKey={docKey}
+              plainText={projection.plainText}
+              blocks={projection.blocks}
+              highlights={[]}
+              matches={[]}
+              scrollRequest={null}
+              initialProgress={1}
+              initialProgressUnit="utf16"
+              preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 17 }}
+              palette={GEIST_MOBILE_PALETTES.light}
+              onSelectionChange={() => {}}
+              onHighlightAction={() => {}}
+              onScrollProgress={(progress) => {
+                progressEvents.push(progress);
+              }}
+            />,
+          );
+          act(() => {
+            triggerMockScrollViewLayout({ width: 375, height: 600 });
+            triggerMockScrollViewContentSize(375, 2400);
+            for (const [testID, frame] of initialFrames) {
+              triggerMockViewLayout(testID, frame);
+            }
+          });
+          expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(1800, 1);
+
+          view.rerender(
+            <ReaderSurface
+              documentKey={docKey}
+              plainText={projection.plainText}
+              blocks={projection.blocks}
+              highlights={[]}
+              matches={[]}
+              scrollRequest={null}
+              initialProgress={1}
+              initialProgressUnit="utf16"
+              preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 16 }}
+              palette={GEIST_MOBILE_PALETTES.light}
+              onSelectionChange={() => {}}
+              onHighlightAction={() => {}}
+              onScrollProgress={(progress) => {
+                progressEvents.push(progress);
+              }}
+            />,
+          );
+          view.rerender(
+            <ReaderSurface
+              documentKey={docKey}
+              plainText={projection.plainText}
+              blocks={projection.blocks}
+              highlights={[]}
+              matches={[]}
+              scrollRequest={null}
+              initialProgress={1}
+              initialProgressUnit="utf16"
+              preferences={{
+                ...DEFAULT_READER_PREFERENCES,
+                fontSize: 16,
+                fontFamily: "mono",
+              }}
+              palette={GEIST_MOBILE_PALETTES.light}
+              onSelectionChange={() => {}}
+              onHighlightAction={() => {}}
+              onScrollProgress={(progress) => {
+                progressEvents.push(progress);
+              }}
+            />,
+          );
+
+          activeFrames = pass1Frames;
+          activeHeight = dir.pass1Height;
+          act(() => {
+            for (const [testID, frame] of pass1Frames) {
+              triggerMockViewLayout(testID, frame);
+            }
+            triggerMockScrollViewContentSize(375, dir.pass1Height);
+          });
+          expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(
+            dir.expectedPass1Y,
+            1,
+          );
+
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+          });
+
+          activeFrames = pass2Frames;
+          activeHeight = dir.pass2Height;
+          act(() => {
+            if (pass2Order === "sizeBeforeFrames") {
+              triggerMockScrollViewContentSize(375, dir.pass2Height);
+              for (const [testID, frame] of pass2Frames) {
+                triggerMockViewLayout(testID, frame);
+              }
+            } else {
+              for (const [testID, frame] of pass2Frames) {
+                triggerMockViewLayout(testID, frame);
+              }
+              triggerMockScrollViewContentSize(375, dir.pass2Height);
+            }
+          });
+          expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(
+            dir.expectedPass2Y,
+            1,
+          );
+          expect(progressEvents).toEqual([]);
+          view.unmount();
+        }
+      }
+    }
+  });
 });

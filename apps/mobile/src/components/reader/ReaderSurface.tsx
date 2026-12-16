@@ -1729,13 +1729,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       blockLayouts: confirmedBlockLayouts,
       mediaLayouts: confirmedMediaLayouts,
     } = getConsistentFallbackLayouts(contentHeight, false, false);
-    const reconcilePostReflowAnchor = (): void => {
+    const reconcilePostReflowAnchor = (): number | null => {
       const anchor = fallbackCurrentAnchorRef.current;
-      if (
-        anchor === null ||
-        (anchor.kind !== "utf16" && anchor.kind !== "media")
-      ) {
-        return;
+      if (anchor === null) {
+        return null;
       }
       const maxScroll = Math.max(0, contentHeight - viewportHeight);
       let nextAnchorY: number | null = null;
@@ -1750,19 +1747,28 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             ),
           );
         }
-      } else if (plainText.length > 0 && blocks.length > 0) {
-        const resolvedAnchor = resolveFallbackScrollTargetY({
-          offset: anchor.offset,
-          plainTextLength: plainText.length,
-          blocks,
-          blockLayouts: confirmedBlockLayouts,
-          contentHeight,
-          viewportHeight,
-          lineHeight,
-        });
-        if (resolvedAnchor !== null && resolvedAnchor.exact) {
-          nextAnchorY = resolvedAnchor.targetY;
+      } else if (anchor.kind === "utf16") {
+        if (plainText.length > 0 && blocks.length > 0) {
+          const resolvedAnchor = resolveFallbackScrollTargetY({
+            offset: anchor.offset,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: confirmedBlockLayouts,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          });
+          if (resolvedAnchor !== null && resolvedAnchor.exact) {
+            nextAnchorY = resolvedAnchor.targetY;
+          }
         }
+      } else {
+        nextAnchorY =
+          anchor.scrollY !== undefined &&
+          anchor.contentHeight !== undefined &&
+          Math.abs(contentHeight - anchor.contentHeight) <= 1
+            ? Math.max(0, Math.min(maxScroll, anchor.scrollY))
+            : maxScroll * Math.max(0, Math.min(1, anchor.fraction));
       }
       if (
         nextAnchorY !== null &&
@@ -1774,6 +1780,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         });
         fallbackLastScrollYRef.current = nextAnchorY;
       }
+      return nextAnchorY;
     };
     if (
       fallbackPendingLegacyJumpSettleRef.current !== null &&
@@ -2335,12 +2342,17 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         } else if (
           !fallbackUserScrollingRef.current &&
           fallbackLayoutEpochRef.current > 0 &&
-          fallbackContentHeightEpochRef.current >=
-            fallbackLayoutEpochRef.current &&
           fallbackTentativeReflowRef.current === null &&
           fallbackPendingReflowRef.current === null
         ) {
-          reconcilePostReflowAnchor();
+          if (
+            fallbackContentHeightEpochRef.current <
+            fallbackLayoutEpochRef.current
+          ) {
+            confirmFallbackContentHeight();
+          } else {
+            reconcilePostReflowAnchor();
+          }
         }
         return;
       }
@@ -2799,8 +2811,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       if (
         !fallbackUserScrollingRef.current &&
         fallbackLayoutEpochRef.current > 0 &&
-        fallbackContentHeightEpochRef.current >=
-          fallbackLayoutEpochRef.current &&
         fallbackTentativeReflowRef.current === null &&
         fallbackPendingReflowRef.current === null &&
         !(
@@ -2810,7 +2820,13 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           fallbackSettledInitialLegacyRef.current.shouldScrollViewport
         )
       ) {
-        reconcilePostReflowAnchor();
+        if (
+          fallbackContentHeightEpochRef.current < fallbackLayoutEpochRef.current
+        ) {
+          confirmFallbackContentHeight();
+        } else {
+          reconcilePostReflowAnchor();
+        }
       }
       return;
     }
