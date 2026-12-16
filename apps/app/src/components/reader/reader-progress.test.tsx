@@ -1450,4 +1450,347 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     expect(writes).toEqual([]);
     shortView.unmount();
   });
+
+  test("preserves UTF-16 and completed web bookmarks across viewport height resizes without passive writes", async () => {
+    const writes: {
+      readonly readingProgress: number;
+      readonly readingProgressUnit?: string | undefined;
+    }[] = [];
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({
+            readingProgress: z.number(),
+            readingProgressUnit: z.enum(["scroll", "utf16"]).optional(),
+          })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: parsed.readingProgressUnit ?? "utf16",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-12-16T05:40:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    const waitTwoFrames = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    };
+
+    const runShortResizeCase = async (
+      docId: string,
+      savedBookmark: number,
+      initialHeight: number,
+      sequence: readonly number[],
+      doFindAndReturn: boolean,
+    ) => {
+      writes.length = 0;
+      const paragraphs = Array.from(
+        { length: 12 },
+        (_, idx) =>
+          `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+      );
+      const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+      const rowHeight = 44;
+      const contentTop = 140;
+      const anchorTopY = 140;
+      const contentHeight = projection.blocks.length * rowHeight + 120;
+      let viewportHeight = initialHeight;
+      let currentScrollY = 0;
+      const maxScroll = () =>
+        Math.max(0, contentTop + contentHeight - viewportHeight);
+      const syncMetrics = (nextY: number) => {
+        currentScrollY = Math.max(0, Math.min(maxScroll(), nextY));
+        setScrollMetrics({
+          scrollY: currentScrollY,
+          scrollHeight: contentTop + contentHeight,
+          innerHeight: viewportHeight,
+        });
+      };
+      syncMetrics(0);
+      Object.defineProperty(window, "scrollTo", {
+        configurable: true,
+        writable: true,
+        value: (options: ScrollToOptions | number, y?: number) => {
+          const nextY =
+            typeof options === "number" ? (y ?? 0) : (options.top ?? 0);
+          syncMetrics(nextY);
+        },
+      });
+
+      function ResizeHarness() {
+        const contentRef = useRef<HTMLDivElement | null>(null);
+        const sync = useReadingProgressSync({
+          documentId: docId,
+          initialProgress: savedBookmark,
+          initialProgressUnit: "utf16",
+          ready: true,
+          contentRef,
+          projection,
+          getAnchorTopY: () => anchorTopY,
+          debounceMs: 30,
+        });
+        return (
+          <div>
+            <div ref={contentRef} data-testid="resize-prose">
+              {projection.blocks.map((block) => (
+                <p key={block.id} data-reader-block-id={block.id}>
+                  {block.text}
+                </p>
+              ))}
+            </div>
+            <output data-testid="resize-current">{sync.currentProgress}</output>
+            <output data-testid="resize-saved">{sync.savedProgress}</output>
+            <output data-testid="resize-diverged">
+              {String(sync.isDiverged)}
+            </output>
+            <Button
+              type="button"
+              onClick={() =>
+                sync.runProgrammaticScroll(
+                  () => {
+                    window.scrollTo({ top: 0, behavior: "auto" });
+                  },
+                  { preserveGeometryAnchor: false },
+                )
+              }
+            >
+              Find first
+            </Button>
+            <Button type="button" onClick={sync.jumpToSaved}>
+              Return bookmark
+            </Button>
+          </div>
+        );
+      }
+
+      const view = render(<ResizeHarness />);
+      const prose = screen.getByTestId("resize-prose");
+      prose.getBoundingClientRect = () => ({
+        top: contentTop - currentScrollY,
+        bottom: contentTop + contentHeight - currentScrollY,
+        height: contentHeight,
+        left: 0,
+        right: 1024,
+        width: 1024,
+        x: 0,
+        y: contentTop - currentScrollY,
+        toJSON: () => ({}),
+      });
+      prose.querySelectorAll("[data-reader-block-id]").forEach((node, idx) => {
+        const docTop = contentTop + idx * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - currentScrollY,
+          bottom: docTop + 24 - currentScrollY,
+          height: 24,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - currentScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+      await waitTwoFrames();
+      if (doFindAndReturn) {
+        fireEvent.click(screen.getByRole("button", { name: "Find first" }));
+        fireEvent.click(
+          screen.getByRole("button", { name: "Return bookmark" }),
+        );
+        await waitTwoFrames();
+      }
+      expect(Number(screen.getByTestId("resize-current").textContent)).toBe(
+        savedBookmark,
+      );
+      expect(screen.getByTestId("resize-diverged").textContent).toBe("false");
+
+      for (const nextHeight of sequence) {
+        viewportHeight = nextHeight;
+        syncMetrics(currentScrollY);
+        fireEvent(window, new Event("resize"));
+        await waitTwoFrames();
+        expect(Number(screen.getByTestId("resize-current").textContent)).toBe(
+          savedBookmark,
+        );
+        expect(screen.getByTestId("resize-diverged").textContent).toBe("false");
+        if (savedBookmark === 1 && contentHeight - nextHeight > 1) {
+          expect(currentScrollY).toBe(maxScroll());
+        }
+      }
+      expect(writes).toEqual([]);
+      view.unmount();
+    };
+
+    await runShortResizeCase(DOC_A, 0.41, 380, [340], true);
+    await runShortResizeCase(DOC_B, 0.07, 380, [340], true);
+    await runShortResizeCase(DOC_A, 1, 1600, [380, 1600, 380], false);
+
+    writes.length = 0;
+    const longParagraphs = Array.from({ length: 60 }, (_, idx) =>
+      idx === 49
+        ? "# Chapter Ten"
+        : `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const longProjection = projectMarkdownToReaderText(
+      longParagraphs.join("\n\n"),
+    );
+    const rowHeight = 44;
+    const contentTop = 140;
+    const anchorTopY = 140;
+    const longContentHeight = longProjection.blocks.length * rowHeight + 120;
+    let longViewportHeight = 900;
+    let longScrollY = 0;
+    const longMaxScroll = () =>
+      Math.max(0, contentTop + longContentHeight - longViewportHeight);
+    const syncLongMetrics = (nextY: number) => {
+      longScrollY = Math.max(0, Math.min(longMaxScroll(), nextY));
+      setScrollMetrics({
+        scrollY: longScrollY,
+        scrollHeight: contentTop + longContentHeight,
+        innerHeight: longViewportHeight,
+      });
+    };
+    syncLongMetrics(0);
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number, y?: number) => {
+        const nextY =
+          typeof options === "number" ? (y ?? 0) : (options.top ?? 0);
+        syncLongMetrics(nextY);
+      },
+    });
+
+    function LongResizeHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_B,
+        initialProgress: 0.85,
+        initialProgressUnit: "utf16",
+        ready: true,
+        contentRef,
+        projection: longProjection,
+        getAnchorTopY: () => anchorTopY,
+        debounceMs: 30,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="long-resize-prose">
+            {longProjection.blocks.map((block) => (
+              <p key={block.id} data-reader-block-id={block.id}>
+                {block.text}
+              </p>
+            ))}
+          </div>
+          <output data-testid="long-resize-current">
+            {sync.currentProgress}
+          </output>
+          <output data-testid="long-resize-diverged">
+            {String(sync.isDiverged)}
+          </output>
+          <Button
+            type="button"
+            onClick={() =>
+              sync.runProgrammaticScroll(
+                () => {
+                  window.scrollTo({ top: longMaxScroll(), behavior: "auto" });
+                },
+                { preserveGeometryAnchor: false },
+              )
+            }
+          >
+            Find last
+          </Button>
+          <Button type="button" onClick={sync.jumpToSaved}>
+            Return long
+          </Button>
+        </div>
+      );
+    }
+
+    const longView = render(<LongResizeHarness />);
+    const longProse = screen.getByTestId("long-resize-prose");
+    longProse.getBoundingClientRect = () => ({
+      top: contentTop - longScrollY,
+      bottom: contentTop + longContentHeight - longScrollY,
+      height: longContentHeight,
+      left: 0,
+      right: 1024,
+      width: 1024,
+      x: 0,
+      y: contentTop - longScrollY,
+      toJSON: () => ({}),
+    });
+    longProse
+      .querySelectorAll("[data-reader-block-id]")
+      .forEach((node, idx) => {
+        const docTop = contentTop + idx * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - longScrollY,
+          bottom: docTop + 24 - longScrollY,
+          height: 24,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - longScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+    await waitTwoFrames();
+    expect(Number(screen.getByTestId("long-resize-current").textContent)).toBe(
+      1,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Find last" }));
+    fireEvent.click(screen.getByRole("button", { name: "Return long" }));
+    await waitTwoFrames();
+    expect(Number(screen.getByTestId("long-resize-current").textContent)).toBe(
+      1,
+    );
+
+    const scrollAt900 = longScrollY;
+    longViewportHeight = 240;
+    syncLongMetrics(longScrollY);
+    fireEvent(window, new Event("resize"));
+    await waitTwoFrames();
+    expect(longScrollY).toBeGreaterThan(scrollAt900);
+    expect(Number(screen.getByTestId("long-resize-current").textContent)).toBe(
+      0.85,
+    );
+    expect(screen.getByTestId("long-resize-diverged").textContent).toBe(
+      "false",
+    );
+
+    longViewportHeight = 900;
+    syncLongMetrics(longScrollY);
+    fireEvent.scroll(window);
+    fireEvent(window, new Event("resize"));
+    await waitTwoFrames();
+    expect(Number(screen.getByTestId("long-resize-current").textContent)).toBe(
+      1,
+    );
+    expect(screen.getByTestId("long-resize-diverged").textContent).toBe("true");
+
+    longViewportHeight = 240;
+    syncLongMetrics(longScrollY);
+    fireEvent(window, new Event("resize"));
+    await waitTwoFrames();
+    expect(Number(screen.getByTestId("long-resize-current").textContent)).toBe(
+      0.85,
+    );
+    expect(screen.getByTestId("long-resize-diverged").textContent).toBe(
+      "false",
+    );
+    expect(writes).toEqual([]);
+    longView.unmount();
+  });
 });

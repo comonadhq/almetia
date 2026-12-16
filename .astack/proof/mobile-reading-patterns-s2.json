@@ -84,6 +84,10 @@
       "obligation": "READ-1"
     },
     {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "READ-1"
+    },
+    {
       "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
       "obligation": "READ-1"
     },

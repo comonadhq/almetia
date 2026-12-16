@@ -721,7 +721,11 @@ export function ReaderSurface({
           window.scrollTo({ top: nextTop, behavior: "auto" });
         };
         if (onProgrammaticScroll !== undefined) {
-          onProgrammaticScroll(performScroll, { expectedScrollY: nextTop });
+          onProgrammaticScroll(performScroll, {
+            expectedScrollY: nextTop,
+            preserveGeometryAnchor: true,
+            skipNextRemeasureScroll: true,
+          });
         } else {
           performScroll();
         }
@@ -729,7 +733,7 @@ export function ReaderSurface({
       }
     }
     if (!scrolled) {
-      onProgrammaticScroll?.(() => {});
+      onProgrammaticScroll?.(() => {}, { preserveGeometryAnchor: true });
     }
     onTypographyReflow?.();
   }, [
@@ -946,7 +950,7 @@ export function ReaderSurface({
         matchNode.scrollIntoView({ block: "center" });
       };
       if (onProgrammaticScroll !== undefined) {
-        onProgrammaticScroll(scrollToMatch);
+        onProgrammaticScroll(scrollToMatch, { preserveGeometryAnchor: false });
       } else {
         scrollToMatch();
       }
@@ -978,7 +982,9 @@ export function ReaderSurface({
         hlNode.scrollIntoView({ block: "center" });
       };
       if (onProgrammaticScroll !== undefined) {
-        onProgrammaticScroll(scrollToHighlight);
+        onProgrammaticScroll(scrollToHighlight, {
+          preserveGeometryAnchor: false,
+        });
       } else {
         scrollToHighlight();
       }

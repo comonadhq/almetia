@@ -43,7 +43,13 @@ const SCROLL_NAV_KEYS = new Set([
 export interface ProgrammaticScrollOptions {
   readonly expectedScrollY?: number;
   readonly expectedProgress?: number;
+  readonly preserveGeometryAnchor?: boolean;
+  readonly skipNextRemeasureScroll?: boolean;
 }
+
+type WebGeometryAnchor =
+  | { readonly kind: "bottom" }
+  | { readonly kind: "utf16_pinned"; readonly progress: number };
 
 export interface ReadingProgressSyncResult {
   readonly currentProgress: number;
@@ -162,14 +168,20 @@ export function syncReadingProgress({
   let programmaticAnchoredProgress: number | null = null;
   let programmaticRaf1: number | null = null;
   let programmaticRaf2: number | null = null;
+  let geometryAnchor: WebGeometryAnchor | null = null;
+  let skipNextRemeasureScroll = false;
   let lastScrollY: number | null = null;
   let lastScrollTop: number | null = null;
   let lastContentTop: number | null = null;
+  let lastViewportHeight: number | null = null;
+  let lastViewportWidth: number | null = null;
 
   function recordScrollBaseline(geom: ProgressGeometry) {
     lastScrollY = window.scrollY;
     lastScrollTop = geom.scrollTop;
     lastContentTop = geom.contentTop;
+    lastViewportHeight = geom.viewportHeight;
+    lastViewportWidth = window.innerWidth;
   }
 
   function resolveAnchorTopY(): number {
@@ -248,6 +260,20 @@ export function syncReadingProgress({
       return 1;
     }
     return Math.min(0.999998, Math.round(clamped * 1_000_000) / 1_000_000);
+  }
+
+  function resolveGeometryAnchorForBookmark(
+    progress: number,
+    unit: ReadingProgressUnit,
+  ): WebGeometryAnchor | null {
+    const clamped = clampReadingProgress(progress);
+    if (clamped >= 0.999999) {
+      return { kind: "bottom" };
+    }
+    if (unit !== "scroll" && clamped > 0.000001) {
+      return { kind: "utf16_pinned", progress: clamped };
+    }
+    return null;
   }
 
   const saver = createDebouncedProgressSaver(debounceMs);
@@ -354,6 +380,15 @@ export function syncReadingProgress({
     if (!isSessionLive()) {
       return;
     }
+    if (
+      options?.preserveGeometryAnchor === false ||
+      (options?.preserveGeometryAnchor !== true &&
+        (Math.abs(window.scrollY - scrollYBeforeAction) > 1 ||
+          options?.expectedScrollY !== undefined))
+    ) {
+      geometryAnchor = null;
+    }
+    skipNextRemeasureScroll = options?.skipNextRemeasureScroll === true;
     programmaticExpectedY = options?.expectedScrollY ?? window.scrollY;
     const geom = readProgressGeometry(contentRef?.current ?? null);
     const contentTopShift =
@@ -385,6 +420,8 @@ export function syncReadingProgress({
       lastScrollY = options.expectedScrollY;
       lastScrollTop = options.expectedScrollY - geom.contentTop;
       lastContentTop = geom.contentTop;
+      lastViewportHeight = geom.viewportHeight;
+      lastViewportWidth = window.innerWidth;
     } else {
       recordScrollBaseline(geom);
     }
@@ -433,11 +470,16 @@ export function syncReadingProgress({
       jumpUnit === "scroll" && saved > 0
         ? convertLegacyTargetToPassageProgress(targetTop, geom, saved)
         : resolveUtf16SettledProgress(targetTop, geom, saved);
+    geometryAnchor = resolveGeometryAnchorForBookmark(saved, jumpUnit);
     runProgrammaticScroll(
       () => {
         window.scrollTo({ top: targetTop, behavior: "auto" });
       },
-      { expectedScrollY: targetTop, expectedProgress: effectiveProgress },
+      {
+        expectedScrollY: targetTop,
+        expectedProgress: effectiveProgress,
+        preserveGeometryAnchor: true,
+      },
     );
     if (jumpUnit === "scroll" && saved > 0) {
       savedProgressUnit = "utf16";
@@ -453,6 +495,9 @@ export function syncReadingProgress({
     if (!isSessionLive() || !stateRef.current.scrollable) {
       return;
     }
+    if (stateRef.current.currentProgress >= 0.999999) {
+      geometryAnchor = { kind: "bottom" };
+    }
     applyAction({
       kind: "explicit_resume",
       progress: stateRef.current.currentProgress,
@@ -463,7 +508,103 @@ export function syncReadingProgress({
     if (!isSessionLive()) {
       return;
     }
+    const skipAnchorScroll = skipNextRemeasureScroll;
+    skipNextRemeasureScroll = false;
     const geom = readProgressGeometry(contentRef?.current ?? null);
+    if (geometryAnchor !== null) {
+      if (!geom.scrollable) {
+        if (!skipAnchorScroll) {
+          runProgrammaticScroll(() => {}, { preserveGeometryAnchor: true });
+        }
+        applyAction({ kind: "set_scrollable", scrollable: false });
+        return;
+      }
+      if (skipAnchorScroll) {
+        recordScrollBaseline(geom);
+        const effective =
+          geometryAnchor.kind === "bottom"
+            ? 1
+            : resolveUtf16SettledProgress(
+                window.scrollY,
+                geom,
+                geometryAnchor.progress,
+              );
+        applyAction({
+          kind: "set_scrollable",
+          scrollable: true,
+          currentProgress: effective,
+        });
+        return;
+      }
+      switch (geometryAnchor.kind) {
+        case "bottom": {
+          const scrollable = geom.contentHeight - geom.viewportHeight;
+          const maxScrollY = Math.max(
+            0,
+            Math.round(geom.contentTop + scrollable),
+          );
+          if (typeof window.scrollTo === "function") {
+            runProgrammaticScroll(
+              () => {
+                window.scrollTo({ top: maxScrollY, behavior: "auto" });
+              },
+              {
+                expectedScrollY: maxScrollY,
+                expectedProgress: 1,
+                preserveGeometryAnchor: true,
+              },
+            );
+          } else {
+            recordScrollBaseline(geom);
+          }
+          applyAction({
+            kind: "set_scrollable",
+            scrollable: true,
+            currentProgress: 1,
+          });
+          return;
+        }
+        case "utf16_pinned": {
+          const targetTop = resolveTargetScrollY(
+            geometryAnchor.progress,
+            geom,
+            "utf16",
+          );
+          if (targetTop !== null) {
+            const effective = resolveUtf16SettledProgress(
+              targetTop,
+              geom,
+              geometryAnchor.progress,
+            );
+            if (typeof window.scrollTo === "function") {
+              runProgrammaticScroll(
+                () => {
+                  window.scrollTo({ top: targetTop, behavior: "auto" });
+                },
+                {
+                  expectedScrollY: targetTop,
+                  expectedProgress: effective,
+                  preserveGeometryAnchor: true,
+                },
+              );
+            } else {
+              recordScrollBaseline(geom);
+            }
+            applyAction({
+              kind: "set_scrollable",
+              scrollable: true,
+              currentProgress: effective,
+            });
+            return;
+          }
+          break;
+        }
+        default: {
+          const exhaustive: never = geometryAnchor;
+          return exhaustive;
+        }
+      }
+    }
     recordScrollBaseline(geom);
     const measured = measureProgress(geom);
     applyAction({
@@ -491,6 +632,10 @@ export function syncReadingProgress({
                 restoreTarget,
               )
             : resolveUtf16SettledProgress(targetTop, geom, restoreTarget);
+      geometryAnchor = resolveGeometryAnchorForBookmark(
+        restoreTarget,
+        restoreUnit,
+      );
       if (targetTop !== null && typeof window.scrollTo === "function") {
         runProgrammaticScroll(
           () => {
@@ -499,6 +644,7 @@ export function syncReadingProgress({
           {
             expectedScrollY: targetTop,
             expectedProgress: effectiveRestoreProgress,
+            preserveGeometryAnchor: true,
           },
         );
       }
@@ -517,6 +663,10 @@ export function syncReadingProgress({
         });
       }
     } else {
+      geometryAnchor = resolveGeometryAnchorForBookmark(
+        restoreTarget,
+        savedProgressUnit,
+      );
       const measured = measureProgress(geom);
       recordScrollBaseline(geom);
       applyAction({
@@ -533,6 +683,15 @@ export function syncReadingProgress({
       return;
     }
     const geom = readProgressGeometry(contentRef?.current ?? null);
+    const viewportChanged =
+      (lastViewportHeight !== null &&
+        Math.abs(geom.viewportHeight - lastViewportHeight) > 0.5) ||
+      (lastViewportWidth !== null &&
+        Math.abs(window.innerWidth - lastViewportWidth) > 0.5);
+    if (viewportChanged && !inScrollAction) {
+      remeasureGeometry();
+      return;
+    }
     const prevScrollY = lastScrollY;
     const prevScrollTop = lastScrollTop;
     const prevContentTop = lastContentTop;
@@ -598,6 +757,7 @@ export function syncReadingProgress({
       (prevScrollY !== null && window.scrollY < prevScrollY)
         ? "backward"
         : "forward";
+    geometryAnchor = next >= 0.999999 ? { kind: "bottom" } : null;
     applyAction({ kind: "user_scroll", progress: next, direction });
   }
 
@@ -605,7 +765,9 @@ export function syncReadingProgress({
     if (!isSessionLive() || !armed) {
       return;
     }
-    runProgrammaticScroll(() => {});
+    if (geometryAnchor === null) {
+      runProgrammaticScroll(() => {}, { preserveGeometryAnchor: true });
+    }
     remeasureGeometry();
   }
 
