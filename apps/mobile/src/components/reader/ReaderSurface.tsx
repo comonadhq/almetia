@@ -1232,11 +1232,6 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     }
     const innerView = fallbackScrollRef.current?.getInnerViewRef?.() ?? null;
     if (innerView !== null && typeof innerView.measure === "function") {
-      const reqKey = `${String(currentEpoch)}:content-height`;
-      if (fallbackMeasureRequestedRef.current.has(reqKey)) {
-        return;
-      }
-      fallbackMeasureRequestedRef.current.add(reqKey);
       const lastItem = orderedFlowItems[orderedFlowItems.length - 1];
       if (lastItem !== undefined) {
         const lastEntry =
@@ -1245,14 +1240,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             : fallbackMediaLayoutsRef.current.get(lastItem.id);
         if (lastEntry === undefined || lastEntry.epoch < currentEpoch) {
           tryMeasureFallbackItem(lastItem.kind, lastItem.id, false);
+          return;
         }
       }
-      if (
-        fallbackLayoutEpochRef.current !== currentEpoch ||
-        fallbackContentHeightEpochRef.current >= currentEpoch
-      ) {
+      const reqKey = `${String(currentEpoch)}:content-height`;
+      if (fallbackMeasureRequestedRef.current.has(reqKey)) {
         return;
       }
+      fallbackMeasureRequestedRef.current.add(reqKey);
       innerView.measure((_x, _y, _width, measuredHeight) => {
         if (
           fallbackLayoutEpochRef.current !== currentEpoch ||

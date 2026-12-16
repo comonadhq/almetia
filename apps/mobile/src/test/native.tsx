@@ -85,6 +85,13 @@ type MockMeasureLayoutResolver = (testID: string) => {
   readonly height: number;
 } | null;
 let activeMockMeasureLayoutResolver: MockMeasureLayoutResolver | null = null;
+type MockAsyncMeasureLayoutHandler = (
+  testID: string,
+  onSuccess: (x: number, y: number, width: number, height: number) => void,
+  onFail?: () => void,
+) => boolean;
+let activeMockAsyncMeasureLayoutHandler: MockAsyncMeasureLayoutHandler | null =
+  null;
 type MockInnerViewMeasureResolver = (
   callback: (
     x: number,
@@ -219,6 +226,12 @@ export function setMockMeasureLayoutResolver(
   activeMockMeasureLayoutResolver = resolver;
 }
 
+export function setMockAsyncMeasureLayoutHandler(
+  handler: MockAsyncMeasureLayoutHandler | null,
+): void {
+  activeMockAsyncMeasureLayoutHandler = handler;
+}
+
 export function setMockInnerViewMeasureResolver(
   resolver: MockInnerViewMeasureResolver | null,
 ): void {
@@ -243,6 +256,7 @@ export function resetMobileTestHarness(): void {
   activeScrollViewScrollHandler = undefined;
   activeWebViewInstance = null;
   activeMockMeasureLayoutResolver = null;
+  activeMockAsyncMeasureLayoutHandler = null;
   activeMockInnerViewMeasureResolver = null;
   viewLayoutHandlers.clear();
 }
@@ -474,7 +488,8 @@ const MockView = React.forwardRef<
   }
   React.useImperativeHandle(ref, () => {
     if (
-      activeMockMeasureLayoutResolver === null ||
+      (activeMockMeasureLayoutResolver === null &&
+        activeMockAsyncMeasureLayoutHandler === null) ||
       props.testID === undefined
     ) {
       return {};
@@ -491,6 +506,12 @@ const MockView = React.forwardRef<
         ) => void,
         onFail?: () => void,
       ) => {
+        if (
+          activeMockAsyncMeasureLayoutHandler?.(testID, onSuccess, onFail) ===
+          true
+        ) {
+          return;
+        }
         const measured = activeMockMeasureLayoutResolver?.(testID) ?? null;
         if (measured === null) {
           onFail?.();
