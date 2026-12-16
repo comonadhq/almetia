@@ -3099,6 +3099,30 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       }
       return;
     }
+    if (
+      initialProgress > 0 &&
+      !fallbackUserScrollingRef.current &&
+      fallbackCurrentAnchorRef.current === null
+    ) {
+      const clamped = Math.max(0, Math.min(1, initialProgress));
+      if (clamped >= 0.999999) {
+        fallbackCurrentAnchorRef.current = { kind: "fraction", fraction: 1 };
+      } else if (
+        initialProgressUnit !== "scroll" &&
+        plainText.length > 0 &&
+        blocks.length > 0
+      ) {
+        fallbackCurrentAnchorRef.current = {
+          kind: "utf16",
+          offset: Math.round(clamped * plainText.length),
+        };
+      } else {
+        fallbackCurrentAnchorRef.current = {
+          kind: "fraction",
+          fraction: clamped,
+        };
+      }
+    }
     fallbackRestoredRef.current = true;
   }, [
     blocks,

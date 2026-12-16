@@ -1557,7 +1557,14 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     var clamped = Math.max(0, Math.min(1, targetProgress));
     if (maxScroll <= 1) {
       lastScrollY = window.scrollY || 0;
-      isBottomAnchored = false;
+      if (clamped >= 0.999999) {
+        isBottomAnchored = true;
+      } else {
+        isBottomAnchored = false;
+        if (progressUnit !== "scroll" && cfg.plainTextLength > 0 && clamped > 0.000001) {
+          lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
+        }
+      }
       return;
     }
     if (clamped <= 0.000001) {
@@ -1687,9 +1694,6 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         var nextMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
         window.scrollTo({ top: nextMaxScroll, behavior: "auto" });
         lastScrollY = window.scrollY || 0;
-        if (nextMaxScroll <= 1) {
-          isBottomAnchored = false;
-        }
       } else if (mediaAnchor) {
         restoreMediaAnchor(mediaAnchor, prevProgress);
       } else if (cfg.plainTextLength > 0) {

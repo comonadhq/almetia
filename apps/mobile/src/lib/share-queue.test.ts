@@ -2175,6 +2175,46 @@ struct ProbeMain {
       fputs("FAIL: round-trip shrink expected \\(expectedChapterProgress) got \\(String(describing: dragShrinkViewport["progress"]))\\n", stderr)
       exit(1)
     }
+
+    let shortCompletedParas = (0..<12).map { idx in
+      String(format: "Paragraph %02d body text with fifty total chars.", idx + 1)
+    }
+    let shortCompletedText = shortCompletedParas.joined(separator: "\\n\\n")
+    let shortCompletedView = AlmetiaReaderTextView(appContext: nil)
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    shortCompletedView.setDocumentKey("doc-uikit-short-completed:snap-1")
+    shortCompletedView.setInitialProgressUnit("utf16")
+    shortCompletedView.setInitialProgress(1.0)
+    shortCompletedView.setPlainText(shortCompletedText)
+    shortCompletedView.layoutSubviews()
+    shortCompletedView.onViewportProgressChange.events.removeAll()
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shortCompletedView.layoutSubviews()
+    guard let shortCompletedTv = shortCompletedView.subviews.first as? UITextView else {
+      fputs("FAIL: missing shortCompleted UITextView\\n", stderr)
+      exit(1)
+    }
+    let shortCompletedMaxY = max(0.0, shortCompletedTv.contentSize.height - shortCompletedTv.bounds.height)
+    if shortCompletedMaxY <= 10.0 || abs(shortCompletedTv.contentOffset.y - shortCompletedMaxY) > 2.0 {
+      fputs("FAIL: short completed shrink drifted y=\\(shortCompletedTv.contentOffset.y) maxY=\\(shortCompletedMaxY)\\n", stderr)
+      exit(1)
+    }
+    guard let shortViewport = shortCompletedView.onViewportProgressChange.events.last else {
+      fputs("FAIL: short completed shrink missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if ((shortViewport["progress"] as? Double) ?? -1.0) != 1.0 || ((shortViewport["scrollable"] as? Bool) ?? false) != true || !shortCompletedView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: short completed shrink viewport mismatch\\n", stderr)
+      exit(1)
+    }
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    shortCompletedView.layoutSubviews()
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shortCompletedView.layoutSubviews()
+    if abs(shortCompletedTv.contentOffset.y - shortCompletedMaxY) > 2.0 || !shortCompletedView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: short completed round-trip drifted y=\\(shortCompletedTv.contentOffset.y) maxY=\\(shortCompletedMaxY)\\n", stderr)
+      exit(1)
+    }
     print("uikit-deep-jump: passed")
   }
 }

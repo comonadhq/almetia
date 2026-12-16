@@ -302,7 +302,7 @@ public struct ReaderScrollRestoreState: Equatable {
     )
     lastEmittedViewportProgress = settled
     settledOffsetJump = nil
-    if isBottomTarget && settled.scrollable {
+    if isBottomTarget {
       bottomAnchorOffsetY = contentOffsetY
       pinnedPlainOffset = nil
       pinnedOffsetY = nil
@@ -348,7 +348,7 @@ public struct ReaderScrollRestoreState: Equatable {
     } else if let progress = request.progress {
       settledOffsetJump = nil
       let clamped = max(0.0, min(1.0, progress))
-      if clamped >= 0.999999 && settled.scrollable {
+      if clamped >= 0.999999 {
         bottomAnchorOffsetY = contentOffsetY
         pinnedPlainOffset = nil
         pinnedOffsetY = nil
@@ -440,7 +440,7 @@ public struct ReaderScrollRestoreState: Equatable {
       }
       settledOffsetJump = jump
     } else if bottomAnchorOffsetY != nil {
-      bottomAnchorOffsetY = postReflow.scrollable ? contentOffsetY : nil
+      bottomAnchorOffsetY = contentOffsetY
     } else if pinnedPlainOffset != nil {
       pinnedOffsetY = contentOffsetY
     } else if !usedMediaAnchor, let restoredOffset = restoredPlainOffset, plainTextLength > 0 {

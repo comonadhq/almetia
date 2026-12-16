@@ -10443,4 +10443,213 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     ).toBeGreaterThanOrEqual(1);
     findEcho.dom.window.close();
   });
+
+  test("[criterion:READ-2] [criterion:READ-7] preserves completed short-document bookmarks when shrinking from non-scrollable to scrollable on Android WebView and React Native fallback", () => {
+    const shortParagraphs = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const shortProjection = projectMarkdownToReaderText(
+      shortParagraphs.join("\n\n"),
+    );
+    const blockIndexById = new Map<string, number>();
+    shortProjection.blocks.forEach((block, idx) => {
+      blockIndexById.set(block.id, idx);
+    });
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-short-completed:snap-1",
+      nonce: "nonce-short-completed-1234",
+      plainText: shortProjection.plainText,
+      blocks: shortProjection.blocks,
+      media: [],
+      mediaSlots: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 1,
+      initialProgressUnit: "utf16",
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      maxContentWidth: 680,
+    });
+
+    let viewportHeight = 900;
+    const rowHeight = 44;
+    const totalHeight = 24 + shortProjection.blocks.length * rowHeight + 44;
+    let currentScrollY = 0;
+    const rawMessages: unknown[] = [];
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      url: "about:blank",
+      beforeParse(win) {
+        Object.defineProperty(win, "ReactNativeWebView", {
+          value: {
+            postMessage(raw: string) {
+              rawMessages.push(JSON.parse(raw));
+            },
+          },
+          configurable: true,
+        });
+        Object.defineProperty(win, "innerHeight", {
+          get: () => viewportHeight,
+          configurable: true,
+        });
+        Object.defineProperty(win, "scrollY", {
+          get: () => currentScrollY,
+          configurable: true,
+        });
+        Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+          get: () => totalHeight,
+          configurable: true,
+        });
+        Object.defineProperty(win.Element.prototype, "getBoundingClientRect", {
+          value: function (this: Element) {
+            const blockId = this.getAttribute("data-reader-block-id");
+            const idx =
+              blockId !== null ? blockIndexById.get(blockId) : undefined;
+            if (idx === undefined) {
+              return {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+                width: 0,
+                height: 0,
+                x: 0,
+                y: 0,
+                toJSON: () => ({}),
+              };
+            }
+            const docTop = 24 + idx * rowHeight;
+            return {
+              top: docTop - currentScrollY,
+              bottom: docTop + rowHeight - currentScrollY,
+              left: 0,
+              right: 680,
+              width: 680,
+              height: rowHeight,
+              x: 0,
+              y: docTop - currentScrollY,
+              toJSON: () => ({}),
+            };
+          },
+          configurable: true,
+        });
+        Object.defineProperty(win, "scrollTo", {
+          value: (arg: number | { readonly top?: number }) => {
+            const target =
+              typeof arg === "number"
+                ? arg
+                : typeof arg.top === "number"
+                  ? arg.top
+                  : 0;
+            const maxScroll = Math.max(0, totalHeight - viewportHeight);
+            currentScrollY = Math.max(0, Math.min(maxScroll, target));
+          },
+          configurable: true,
+        });
+      },
+    });
+
+    rawMessages.length = 0;
+    viewportHeight = 380;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    const afterShrink = rawMessages
+      .map((item) =>
+        parseReaderWebViewMessage(JSON.stringify(item), {
+          expectedDocumentKey: "doc-short-completed:snap-1",
+          expectedNonce: built.nonce,
+          plainText: shortProjection.plainText,
+        }),
+      )
+      .filter((item) => item !== null);
+    expect(
+      afterShrink.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    expect(currentScrollY).toBe(totalHeight - 380);
+    expect(
+      afterShrink.filter((m) => m.type === "reflow_done").at(-1),
+    ).toMatchObject({
+      progress: 1,
+      scrollable: true,
+    });
+
+    rawMessages.length = 0;
+    viewportHeight = 900;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    rawMessages.length = 0;
+    viewportHeight = 380;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    const afterRoundTrip = rawMessages
+      .map((item) =>
+        parseReaderWebViewMessage(JSON.stringify(item), {
+          expectedDocumentKey: "doc-short-completed:snap-1",
+          expectedNonce: built.nonce,
+          plainText: shortProjection.plainText,
+        }),
+      )
+      .filter((item) => item !== null);
+    expect(currentScrollY).toBe(totalHeight - 380);
+    expect(
+      afterRoundTrip.filter((m) => m.type === "reflow_done").at(-1),
+    ).toMatchObject({
+      progress: 1,
+      scrollable: true,
+    });
+    dom.window.close();
+
+    resetMobileTestHarness();
+    setTestPlatformOs("ios");
+    const fallbackScrollEvents: number[] = [];
+    const fallbackViewportEvents: Array<{
+      readonly progress: number;
+      readonly scrollable: boolean;
+    }> = [];
+    const fallbackView = render(
+      <ReaderSurface
+        documentKey="doc-short-completed-fb:snap-1"
+        plainText={shortProjection.plainText}
+        blocks={shortProjection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={1}
+        initialProgressUnit="utf16"
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(p) => fallbackScrollEvents.push(p)}
+        onViewportProgressChange={(v) => fallbackViewportEvents.push(v)}
+      />,
+    );
+    const fbContentHeight = shortProjection.blocks.length * 44 + 120;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 1024, height: 900 });
+      triggerMockScrollViewContentSize(1024, fbContentHeight);
+      shortProjection.blocks.forEach((b, i) => {
+        triggerMockViewLayout(`reader-block-${b.id}`, {
+          y: i * 44,
+          height: 44,
+        });
+      });
+    });
+    fallbackViewportEvents.length = 0;
+    act(() => {
+      triggerMockScrollViewLayout({ width: 1024, height: 380 });
+    });
+    expect(fallbackScrollEvents).toEqual([]);
+    expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(
+      fbContentHeight - 380,
+      1,
+    );
+    expect(fallbackViewportEvents.at(-1)).toEqual({
+      progress: 1,
+      scrollable: true,
+    });
+    fallbackView.unmount();
+  });
 });
