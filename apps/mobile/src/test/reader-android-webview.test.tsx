@@ -10238,4 +10238,209 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(afterDragReflow?.scrollable).toBe(true);
     dragThenResize.dom.window.close();
   });
+
+  test("[criterion:READ-2] [criterion:READ-7] ignores delayed programmatic scroll echoes on Android WebView without writing progress or clearing Find targets", async () => {
+    const paragraphs = Array.from({ length: 60 }, (_, idx) =>
+      idx === 49
+        ? "# Chapter Ten"
+        : `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const chapterBlock = projection.blocks[49];
+    expect(chapterBlock).toBeDefined();
+    if (chapterBlock === undefined) return;
+    const expectedChapterProgress =
+      Math.round(
+        (chapterBlock.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const blockIndexById = new Map<string, number>();
+    projection.blocks.forEach((block, idx) => {
+      blockIndexById.set(block.id, idx);
+    });
+
+    const mountDom = (params: {
+      readonly initialProgress: number;
+      readonly initialProgressUnit: "scroll" | "utf16";
+      readonly startHeight: number;
+    }) => {
+      const built = buildReaderWebViewHtml({
+        documentKey: "doc-android-delayed-scroll:snap-1",
+        nonce: "nonce-android-delayed-scroll-1234",
+        plainText: projection.plainText,
+        blocks: projection.blocks,
+        media: [],
+        mediaSlots: [],
+        mediaDataUris: new Map(),
+        highlights: [],
+        matches: [],
+        initialProgress: params.initialProgress,
+        initialProgressUnit: params.initialProgressUnit,
+        preferences: DEFAULT_READER_PREFERENCES,
+        palette: GEIST_MOBILE_PALETTES.light,
+        maxContentWidth: 680,
+      });
+      let viewportHeight = params.startHeight;
+      const rowHeight = 44;
+      let currentScrollY = 0;
+      const rawMessages: unknown[] = [];
+      const dom = new JSDOM(built.html, {
+        runScripts: "dangerously",
+        url: "about:blank",
+        beforeParse(win) {
+          Object.defineProperty(win, "ReactNativeWebView", {
+            value: {
+              postMessage(raw: string) {
+                rawMessages.push(JSON.parse(raw));
+              },
+            },
+            configurable: true,
+          });
+          Object.defineProperty(win, "innerHeight", {
+            get: () => viewportHeight,
+            configurable: true,
+          });
+          Object.defineProperty(win, "scrollY", {
+            get: () => currentScrollY,
+            configurable: true,
+          });
+          Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+            get: () => 24 + projection.blocks.length * rowHeight + 44,
+            configurable: true,
+          });
+          Object.defineProperty(
+            win.Element.prototype,
+            "getBoundingClientRect",
+            {
+              value: function (this: Element) {
+                const blockId = this.getAttribute("data-reader-block-id");
+                const idx =
+                  blockId !== null ? blockIndexById.get(blockId) : undefined;
+                if (idx === undefined) {
+                  return {
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                    width: 0,
+                    height: 0,
+                    x: 0,
+                    y: 0,
+                    toJSON: () => ({}),
+                  };
+                }
+                const docTop = 24 + idx * rowHeight;
+                return {
+                  top: docTop - currentScrollY,
+                  bottom: docTop + rowHeight - currentScrollY,
+                  left: 0,
+                  right: 680,
+                  width: 680,
+                  height: rowHeight,
+                  x: 0,
+                  y: docTop - currentScrollY,
+                  toJSON: () => ({}),
+                };
+              },
+              configurable: true,
+            },
+          );
+          Object.defineProperty(win, "scrollTo", {
+            value: (arg: number | { readonly top?: number }) => {
+              const target =
+                typeof arg === "number"
+                  ? arg
+                  : typeof arg.top === "number"
+                    ? arg.top
+                    : 0;
+              const maxScroll = Math.max(
+                0,
+                win.document.documentElement.scrollHeight - viewportHeight,
+              );
+              currentScrollY = Math.max(0, Math.min(maxScroll, target));
+            },
+            configurable: true,
+          });
+        },
+      });
+      const parseAll = () =>
+        rawMessages
+          .map((item) =>
+            parseReaderWebViewMessage(JSON.stringify(item), {
+              expectedDocumentKey: "doc-android-delayed-scroll:snap-1",
+              expectedNonce: built.nonce,
+              plainText: projection.plainText,
+            }),
+          )
+          .filter((item) => item !== null);
+      const readerApi = toRecord(Reflect.get(dom.window, "__almetiaReader"));
+      return {
+        dom,
+        rawMessages,
+        parseAll,
+        setViewportHeight(next: number) {
+          viewportHeight = next;
+        },
+        setScrollY(next: number) {
+          currentScrollY = next;
+        },
+        jumpTo(req: { readonly requestId: number; readonly offset: number }) {
+          const fn = readerApi?.jumpTo;
+          if (typeof fn === "function") {
+            fn(req);
+          }
+        },
+      };
+    };
+
+    const restoreEcho = mountDom({
+      initialProgress: 0.95,
+      initialProgressUnit: "utf16",
+      startHeight: 380,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    restoreEcho.rawMessages.length = 0;
+    restoreEcho.dom.window.dispatchEvent(
+      new restoreEcho.dom.window.Event("scroll"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(
+      restoreEcho.parseAll().filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    restoreEcho.dom.window.close();
+
+    const findEcho = mountDom({
+      initialProgress: 0.5,
+      initialProgressUnit: "scroll",
+      startHeight: 900,
+    });
+    findEcho.rawMessages.length = 0;
+    findEcho.jumpTo({ requestId: 1, offset: chapterBlock.startOffset });
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    findEcho.rawMessages.length = 0;
+    findEcho.dom.window.dispatchEvent(new findEcho.dom.window.Event("scroll"));
+    findEcho.setViewportHeight(380);
+    findEcho.dom.window.dispatchEvent(new findEcho.dom.window.Event("resize"));
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const afterFindMessages = findEcho.parseAll();
+    expect(
+      afterFindMessages.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    const reconciledJump = afterFindMessages
+      .filter((m) => m.type === "jump_settled")
+      .at(-1);
+    expect(reconciledJump).toBeDefined();
+    expect(reconciledJump?.progress).toBeCloseTo(expectedChapterProgress, 5);
+    const reflowMsg = afterFindMessages
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(reflowMsg?.progress).toBeCloseTo(expectedChapterProgress, 5);
+
+    findEcho.rawMessages.length = 0;
+    findEcho.setScrollY(24 + 52 * 44 - 12);
+    findEcho.dom.window.dispatchEvent(new findEcho.dom.window.Event("scroll"));
+    expect(
+      findEcho.parseAll().filter((m) => m.type === "scroll_progress").length,
+    ).toBeGreaterThanOrEqual(1);
+    findEcho.dom.window.close();
+  });
 });

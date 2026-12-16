@@ -1167,6 +1167,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var lastVisualProgress = 0;
   var activeSettledOffsetJump = null;
   var isBottomAnchored = false;
+  var programmaticScrollGuardY = null;
   var hasAppliedInitialRestore = false;
   var lastProseHtmlSignature = typeof cfg.proseHtmlSignature === "string" ? cfg.proseHtmlSignature : "";
   var lastRawProseHtml = null;
@@ -1699,6 +1700,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       var postReflow = computeViewportReadingProgress();
       lastVisualProgress = postReflow.progress;
       lastReportedProgress = postReflow.progress;
+      programmaticScrollGuardY = window.scrollY || 0;
       if (initialized) {
         if (
           activeSettledOffsetJump !== null &&
@@ -2155,6 +2157,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         var settled = computeViewportReadingProgress();
         lastVisualProgress = settled.progress;
         lastReportedProgress = settled.progress;
+        programmaticScrollGuardY = window.scrollY || 0;
         if (isOffsetJump && typeof request.requestId === "number" && request.requestId >= 1) {
           activeSettledOffsetJump = {
             requestId: Math.floor(request.requestId),
@@ -2247,12 +2250,20 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     if (reflowLock > 0 || !initialized) {
       return;
     }
+    var curY = window.scrollY || 0;
+    if (
+      programmaticScrollGuardY !== null &&
+      Math.abs(curY - programmaticScrollGuardY) <= 1.5
+    ) {
+      lastScrollY = curY;
+      return;
+    }
+    programmaticScrollGuardY = null;
     isScrolling = true;
     activeSettledOffsetJump = null;
     if (scrollIdleTimer !== null) {
       clearTimeout(scrollIdleTimer);
     }
-    var curY = window.scrollY || 0;
     var curMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     isBottomAnchored = curMaxScroll > 1 && curY >= curMaxScroll - 2;
     var direction = curY < lastScrollY ? "backward" : "forward";
@@ -2307,6 +2318,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         initialSettled = computeViewportReadingProgress();
         lastVisualProgress = initialSettled.progress;
         lastReportedProgress = initialSettled.progress;
+        programmaticScrollGuardY = window.scrollY || 0;
       } finally {
         releaseReflowSoon();
       }
