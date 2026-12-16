@@ -1374,7 +1374,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     if (
       !isLegacyJumpPending &&
       !fallbackLegacySavedRebasedRef.current &&
-      legacyBaselineFraction !== null
+      legacyBaselineFraction !== null &&
+      fallbackContentHeightEpochRef.current >= fallbackLayoutEpochRef.current
     ) {
       const legacyMaxScroll = Math.max(0, contentHeight - viewportHeight);
       const legacyTargetY =
@@ -1401,6 +1402,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             lineHeight,
           }),
         );
+      } else {
+        confirmFallbackScrollY(legacyTargetY);
       }
     }
     const pendingUserScroll = fallbackPendingUserScrollRef.current;
@@ -1500,6 +1503,12 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             animated: false,
           });
           fallbackLastScrollYRef.current = confirmedTargetY;
+          if (fallbackPendingLegacyJumpSettleRef.current !== null) {
+            fallbackPendingLegacyJumpSettleRef.current = {
+              requestId: fallbackPendingLegacyJumpSettleRef.current.requestId,
+              targetY: confirmedTargetY,
+            };
+          }
         }
       }
     }
@@ -1591,6 +1600,12 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         animated: false,
       });
       fallbackLastScrollYRef.current = targetY;
+      if (fallbackPendingLegacyJumpSettleRef.current !== null) {
+        fallbackPendingLegacyJumpSettleRef.current = {
+          requestId: fallbackPendingLegacyJumpSettleRef.current.requestId,
+          targetY,
+        };
+      }
       fallbackUserScrollingRef.current = false;
       if (
         fallbackContentHeightEpochRef.current >= pendingReflow.targetEpoch ||
@@ -1604,7 +1619,12 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               targetEpoch: pendingReflow.targetEpoch,
             };
       }
-      return;
+      if (
+        fallbackPendingReflowRef.current !== null ||
+        fallbackPendingLegacyJumpSettleRef.current === null
+      ) {
+        return;
+      }
     }
     if (scrollRequest !== null) {
       if (
@@ -1614,7 +1634,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         if (
           pendingLegacyJump !== null &&
           pendingLegacyJump.requestId === scrollRequest.requestId &&
-          !fallbackUserScrollingRef.current
+          !fallbackUserScrollingRef.current &&
+          fallbackContentHeightEpochRef.current >=
+            fallbackLayoutEpochRef.current
         ) {
           if (
             isFallbackScrollYMeasured({
@@ -1628,6 +1650,18 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           ) {
             fallbackPendingLegacyJumpSettleRef.current = null;
             fallbackLegacySavedRebasedRef.current = true;
+            fallbackCurrentAnchorRef.current = resolveFallbackAnchorFromScrollY(
+              {
+                scrollY: pendingLegacyJump.targetY,
+                plainTextLength: plainText.length,
+                blocks,
+                blockLayouts: confirmedBlockLayouts,
+                mediaLayouts: confirmedMediaLayouts,
+                contentHeight,
+                viewportHeight,
+                lineHeight,
+              },
+            );
             const settled = resolveFallbackProgressFromScrollY({
               scrollY: pendingLegacyJump.targetY,
               plainTextLength: plainText.length,
@@ -1649,6 +1683,12 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         return;
       }
       if (scrollRequest.progress !== undefined) {
+        if (
+          scrollRequest.progressUnit === "scroll" &&
+          fallbackContentHeightEpochRef.current < fallbackLayoutEpochRef.current
+        ) {
+          return;
+        }
         const maxScroll = Math.max(0, contentHeight - viewportHeight);
         const clamped = Math.max(0, Math.min(1, scrollRequest.progress));
         let targetY = maxScroll * clamped;
@@ -1721,8 +1761,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 scrollY: targetY,
                 plainTextLength: plainText.length,
                 blocks,
-                blockLayouts: activeBlockLayouts,
-                mediaLayouts: activeMediaLayouts,
+                blockLayouts: confirmedBlockLayouts,
+                mediaLayouts: confirmedMediaLayouts,
                 contentHeight,
                 viewportHeight,
                 lineHeight,
