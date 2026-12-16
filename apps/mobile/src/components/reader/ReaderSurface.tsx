@@ -2736,15 +2736,21 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 viewportHeight,
                 lineHeight,
               })
-            : {
-                progress:
-                  maxScroll > 1
-                    ? Math.round(
-                        Math.max(0, Math.min(1, clamped)) * 1_000_000,
-                      ) / 1_000_000
-                    : 0,
-                scrollable: maxScroll > 1,
-              };
+            : maxScroll <= 1
+              ? { progress: 0, scrollable: false }
+              : targetY <= 1
+                ? { progress: 0, scrollable: true }
+                : targetY >= maxScroll - 2
+                  ? { progress: 1, scrollable: true }
+                  : {
+                      progress: Math.min(
+                        0.999998,
+                        Math.round(
+                          Math.max(0, Math.min(1, clamped)) * 1_000_000,
+                        ) / 1_000_000,
+                      ),
+                      scrollable: true,
+                    };
         if (
           scrollRequest.progressUnit === "scroll" &&
           fallbackLayoutEpochRef.current > 0
@@ -2758,6 +2764,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             settledProgress: settled.progress,
           };
         }
+        fallbackLastViewportProgressRef.current = settled;
         onScrollJumpSettled?.({
           requestId: scrollRequest.requestId,
           progress: settled.progress,

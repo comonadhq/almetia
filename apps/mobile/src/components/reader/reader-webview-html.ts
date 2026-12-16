@@ -1166,6 +1166,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var lastMediaAnchor = null;
   var lastVisualProgress = 0;
   var activeSettledOffsetJump = null;
+  var pinnedProgrammaticOffset = null;
   var isBottomAnchored = false;
   var programmaticScrollGuardY = null;
   var hasAppliedInitialRestore = false;
@@ -1555,6 +1556,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   function scrollToReadingProgress(targetProgress, progressUnit) {
     var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     var clamped = Math.max(0, Math.min(1, targetProgress));
+    pinnedProgrammaticOffset = null;
     if (maxScroll <= 1) {
       lastScrollY = window.scrollY || 0;
       if (clamped >= 0.999999) {
@@ -1563,6 +1565,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         isBottomAnchored = false;
         if (progressUnit !== "scroll" && cfg.plainTextLength > 0 && clamped > 0.000001) {
           lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
+          pinnedProgrammaticOffset = lastAnchoredOffset;
         }
       }
       return;
@@ -1584,6 +1587,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     isBottomAnchored = false;
     if (progressUnit !== "scroll" && cfg.plainTextLength > 0) {
       lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
+      pinnedProgrammaticOffset = lastAnchoredOffset;
       scrollToUtf16Offset(lastAnchoredOffset);
       return;
     }
@@ -1672,14 +1676,21 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     var pinBottom = isBottomAnchored && activeSettledOffsetJump === null;
     var hasActiveOffsetAnchor =
       activeSettledOffsetJump !== null && cfg.plainTextLength > 0;
+    var hasPinnedProgrammaticAnchor =
+      !pinBottom &&
+      !hasActiveOffsetAnchor &&
+      pinnedProgrammaticOffset !== null &&
+      cfg.plainTextLength > 0;
     var prevProgress = useCachedAnchor ? lastVisualProgress : computeViewportReadingProgress().progress;
     var anchor = hasActiveOffsetAnchor
       ? activeSettledOffsetJump.offset
-      : useCachedAnchor
-        ? lastAnchoredOffset
-        : captureTopVisibleOffset();
+      : hasPinnedProgrammaticAnchor
+        ? pinnedProgrammaticOffset
+        : useCachedAnchor
+          ? lastAnchoredOffset
+          : captureTopVisibleOffset();
     var mediaAnchor =
-      pinBottom || hasActiveOffsetAnchor
+      pinBottom || hasActiveOffsetAnchor || hasPinnedProgrammaticAnchor
         ? null
         : useCachedAnchor
           ? lastMediaAnchor
@@ -2141,6 +2152,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       }
       hasAppliedInitialRestore = true;
       activeSettledOffsetJump = null;
+      pinnedProgrammaticOffset = null;
       isBottomAnchored = false;
       reflowLock += 1;
       try {
@@ -2265,6 +2277,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     programmaticScrollGuardY = null;
     isScrolling = true;
     activeSettledOffsetJump = null;
+    pinnedProgrammaticOffset = null;
     if (scrollIdleTimer !== null) {
       clearTimeout(scrollIdleTimer);
     }

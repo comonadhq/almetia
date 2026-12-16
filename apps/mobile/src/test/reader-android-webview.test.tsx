@@ -7650,7 +7650,7 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(relayoutSettled).toHaveLength(2);
     expect(relayoutSettled[1]).toEqual({
       requestId: 4,
-      progress: block55Progress,
+      progress: 1,
       scrollable: true,
     });
     relayoutView.unmount();

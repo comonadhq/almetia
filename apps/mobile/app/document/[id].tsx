@@ -1079,8 +1079,6 @@ export default function MobileDocumentReaderScreen() {
     reconciledScrollState,
   );
   const activeScrollRequestId = activeScrollRequest?.requestId ?? null;
-  const activeScrollRequestHasProgress =
-    activeScrollRequest?.progress !== undefined;
   const activeScrollRequestProgressUnit = activeScrollRequest?.progressUnit;
   const hasRouteScrollRequest = routeScrollRequest !== null;
   const effectiveInitialProgress =
@@ -1156,15 +1154,11 @@ export default function MobileDocumentReaderScreen() {
           settled.progress,
           settled.scrollable,
         );
-      } else if (
-        !activeScrollRequestHasProgress ||
-        activeScrollRequestProgressUnit === "scroll"
-      ) {
+      } else {
         progressControllerRef.current?.handleProgrammaticJump(settled.progress);
       }
     },
     [
-      activeScrollRequestHasProgress,
       activeScrollRequestId,
       activeScrollRequestProgressUnit,
       activeSurfaceToken,
