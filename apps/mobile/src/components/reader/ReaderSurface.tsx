@@ -846,6 +846,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     readonly targetY: number;
     readonly settledProgress: number;
   } | null>(null);
+  const fallbackSettledOffsetJumpRef = useRef<{
+    readonly requestId: number;
+    readonly settledProgress: number;
+    readonly scrollable: boolean;
+  } | null>(null);
   const fallbackSettledInitialLegacyRef = useRef<{
     readonly epoch: number;
     readonly fraction: number;
@@ -957,6 +962,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackHandledProportionalRequestIdRef.current = null;
     fallbackPendingLegacyJumpSettleRef.current = null;
     fallbackSettledLegacyJumpRef.current = null;
+    fallbackSettledOffsetJumpRef.current = null;
     fallbackSettledInitialLegacyRef.current = null;
     fallbackUserDraggedInSessionRef.current = false;
     fallbackPendingUserScrollRef.current = null;
@@ -1798,6 +1804,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     ) {
       fallbackSettledLegacyJumpRef.current = null;
     }
+    if (
+      fallbackSettledOffsetJumpRef.current !== null &&
+      (scrollRequest === null ||
+        scrollRequest.requestId !==
+          fallbackSettledOffsetJumpRef.current.requestId)
+    ) {
+      fallbackSettledOffsetJumpRef.current = null;
+    }
     const legacyBaselineFraction =
       legacySavedProgress !== undefined && legacySavedProgress > 0
         ? legacySavedProgress
@@ -2174,7 +2188,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       }
       if (
         fallbackPendingReflowRef.current !== null ||
-        fallbackPendingLegacyJumpSettleRef.current === null
+        (fallbackPendingLegacyJumpSettleRef.current === null &&
+          fallbackSettledOffsetJumpRef.current === null)
       ) {
         return;
       }
@@ -2341,9 +2356,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           }
         } else if (
           !fallbackUserScrollingRef.current &&
-          fallbackLayoutEpochRef.current > 0 &&
           fallbackTentativeReflowRef.current === null &&
-          fallbackPendingReflowRef.current === null
+          fallbackPendingReflowRef.current === null &&
+          (fallbackLayoutEpochRef.current > 0 ||
+            fallbackSettledOffsetJumpRef.current?.requestId ===
+              scrollRequest.requestId)
         ) {
           if (
             fallbackContentHeightEpochRef.current <
@@ -2351,7 +2368,48 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           ) {
             confirmFallbackContentHeight();
           } else {
-            reconcilePostReflowAnchor();
+            const nextAnchorY = reconcilePostReflowAnchor();
+            const settledOffset = fallbackSettledOffsetJumpRef.current;
+            if (
+              settledOffset !== null &&
+              settledOffset.requestId === scrollRequest.requestId &&
+              nextAnchorY !== null &&
+              isFallbackScrollYMeasured({
+                scrollY: nextAnchorY,
+                plainTextLength: plainText.length,
+                blocks,
+                blockLayouts: confirmedBlockLayouts,
+                contentHeight,
+                viewportHeight,
+              })
+            ) {
+              const reconciledOffset = resolveFallbackProgressFromScrollY({
+                scrollY: nextAnchorY,
+                plainTextLength: plainText.length,
+                blocks,
+                blockLayouts: confirmedBlockLayouts,
+                contentHeight,
+                viewportHeight,
+                lineHeight,
+              });
+              if (
+                Math.abs(
+                  reconciledOffset.progress - settledOffset.settledProgress,
+                ) > 0.000001 ||
+                reconciledOffset.scrollable !== settledOffset.scrollable
+              ) {
+                fallbackSettledOffsetJumpRef.current = {
+                  requestId: settledOffset.requestId,
+                  settledProgress: reconciledOffset.progress,
+                  scrollable: reconciledOffset.scrollable,
+                };
+                onScrollJumpSettled?.({
+                  requestId: settledOffset.requestId,
+                  progress: reconciledOffset.progress,
+                  scrollable: reconciledOffset.scrollable,
+                });
+              }
+            }
           }
         }
         return;
@@ -2800,6 +2858,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         viewportHeight,
         lineHeight,
       });
+      fallbackSettledOffsetJumpRef.current = {
+        requestId: scrollRequest.requestId,
+        settledProgress: settled.progress,
+        scrollable: settled.scrollable,
+      };
       onScrollJumpSettled?.({
         requestId: scrollRequest.requestId,
         progress: settled.progress,
@@ -3249,6 +3312,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackInitialProportionalDoneRef.current = false;
         fallbackPendingLegacyJumpSettleRef.current = null;
         fallbackSettledLegacyJumpRef.current = null;
+        fallbackSettledOffsetJumpRef.current = null;
         fallbackPendingReflowRef.current = null;
         fallbackTentativeReflowRef.current = null;
         clearFallbackSettleTimer();

@@ -3025,4 +3025,345 @@ console.log("two-pass-legacy-return-reconciled: ok");
     }
     expect(run.stdout).toContain("two-pass-legacy-return-reconciled: ok");
   }, 20_000);
+
+  test("[criterion:READ-2] updates settled TOC and Find jump progress on a later layout pass so Set here saves accurate completion", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getRecordedScrollCalls,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockInnerViewMeasureResolver,
+  setMockMeasureLayoutResolver,
+  setTestPlatformOs,
+  triggerMockScrollViewBeginDrag,
+  triggerMockScrollViewContentSize,
+  triggerMockScrollViewLayout,
+  triggerMockScrollViewScroll,
+  triggerMockViewLayout,
+  waitFor,
+} from "./src/test/native";
+
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+const paragraphs = Array.from({ length: 60 }, (_, idx) =>
+  idx === 49
+    ? "# Chapter Ten"
+    : "Paragraph " + String(idx + 1).padStart(2, "0") + " body text with fifty total chars.",
+);
+const markdown = paragraphs.join("\\n\\n");
+const projection = projectMarkdownToReaderText(markdown);
+
+let activeDocId = "11111111-1111-4111-8111-111111111181";
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => ({ id: activeDocId }),
+  useRouter: () => ({ back: () => {}, push: () => {}, replace: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
+mock.module("@/lib/local-db", () => ({
+  getMobileSpaceStore: () => {
+    if (!activeStore) throw new Error("Missing active store");
+    return activeStore;
+  },
+}));
+
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+const buildFrames = (rowHeight: number) => {
+  const frames = new Map<string, { readonly y: number; readonly height: number }>();
+  for (let i = 0; i < projection.blocks.length; i += 1) {
+    const b = projection.blocks[i];
+    if (!b) continue;
+    frames.set("reader-block-" + b.id, { y: i * rowHeight, height: rowHeight });
+  }
+  return frames;
+};
+
+const scenarios = [
+  {
+    name: "unclamped-to-bottom",
+    docId: "11111111-1111-4111-8111-111111111181",
+    snapId: "22222222-2222-4222-8222-222222222281",
+    pass1RowHeight: 48,
+    pass1Height: 3000,
+    pass2RowHeight: 43,
+    pass2Height: 2700,
+    expectedFinalY: 2100,
+    expectCompleted: true,
+  },
+  {
+    name: "bottom-to-unclamped",
+    docId: "11111111-1111-4111-8111-111111111182",
+    snapId: "22222222-2222-4222-8222-222222222282",
+    pass1RowHeight: 43,
+    pass1Height: 2700,
+    pass2RowHeight: 48,
+    pass2Height: 3000,
+    expectedFinalY: 2352,
+    expectCompleted: false,
+  },
+] as const;
+
+const block49 = projection.blocks[49];
+if (!block49) throw new Error("Missing block 49");
+const expectedUnclampedProgress =
+  Math.round((block49.startOffset / projection.plainText.length) * 1_000_000) / 1_000_000;
+
+for (const scenario of scenarios) {
+  for (const navKind of ["toc", "find"] as const) {
+    for (const withNativeMeasure of [false, true] as const) {
+      for (const pass2Order of ["framesBeforeSize", "sizeBeforeFrames"] as const) {
+        resetMobileTestHarness();
+        setTestPlatformOs("ios");
+        activeDocId = scenario.docId;
+        const db = await openAutoSqlite(":memory:");
+        const store = createLocalSpaceStore(db);
+        activeStore = store;
+        store.initSchema();
+        store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        store.setReaderPreferences({ ...DEFAULT_READER_PREFERENCES, fontSize: 17 });
+        store.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: scenario.docId,
+              spaceId: SPACE_ID,
+              kind: "article",
+              title: "Offset Jump Two-pass " + scenario.name,
+              author: "Author",
+              canonicalUrl: null,
+              fetchStatus: "ready",
+              readingStatus: "inbox",
+              brainStatus: "none",
+              readingProgress: 0.5,
+              readingProgressUnit: "scroll",
+              syncSeq: 1,
+              deletedAt: null,
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+          snapshots: [
+            {
+              id: scenario.snapId,
+              spaceId: SPACE_ID,
+              documentId: scenario.docId,
+              markdownContent: markdown,
+              extractedWith: "defuddle",
+              contentHash: "hash-offset-" + scenario.name,
+              capturedAt: "2026-01-01T00:00:00.000Z",
+              syncSeq: 1,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          projects: [],
+          projectItems: [],
+          notes: [],
+          recallCards: [],
+          reviewEvents: [],
+        });
+
+        const pass1Frames = buildFrames(scenario.pass1RowHeight);
+        const pass2Frames = buildFrames(scenario.pass2RowHeight);
+        let activeNativeFrames: Map<string, { readonly y: number; readonly height: number }> | null = null;
+        let activeNativeHeight = 2400;
+        if (withNativeMeasure) {
+          setMockMeasureLayoutResolver((testID) => activeNativeFrames?.get(testID) ?? null);
+          setMockInnerViewMeasureResolver((cb) => {
+            cb(0, 0, 375, activeNativeHeight, 0, 0);
+          });
+        }
+
+        const view = render(React.createElement(DocumentReaderScreen));
+        const block0 = projection.blocks[0];
+        const block2 = projection.blocks[2];
+        const block59 = projection.blocks[59];
+        if (!block0 || !block2 || !block59) throw new Error("Missing blocks");
+
+        await waitFor(() => {
+          screen.getByTestId("reader-block-" + block0.id);
+        });
+
+        act(() => {
+          triggerMockScrollViewLayout({ width: 375, height: 600 });
+          triggerMockScrollViewContentSize(375, 2400);
+          triggerMockViewLayout("reader-block-" + block0.id, { y: 0, height: 38 });
+          triggerMockViewLayout("reader-block-" + block2.id, { y: 76, height: 38 });
+          triggerMockViewLayout("reader-block-" + block59.id, { y: 59 * 38, height: 38 });
+          triggerMockScrollViewBeginDrag();
+          triggerMockScrollViewScroll({ y: 76, contentHeight: 2400, viewportHeight: 600, width: 375 });
+        });
+
+        const returnBtn = await waitFor(() => screen.getByText(/Return to 50%/));
+        act(() => {
+          fireEvent.click(returnBtn);
+        });
+
+        act(() => {
+          fireEvent.click(screen.getByLabelText("Reader typography preferences"));
+        });
+        act(() => {
+          fireEvent.click(screen.getByLabelText("Font Mono"));
+          fireEvent.click(screen.getByLabelText("Decrease font size"));
+        });
+
+        activeNativeFrames = pass1Frames;
+        activeNativeHeight = scenario.pass1Height;
+        act(() => {
+          for (const [testID, frame] of pass1Frames) {
+            triggerMockViewLayout(testID, frame);
+          }
+          triggerMockScrollViewContentSize(375, scenario.pass1Height);
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 80));
+
+        if (navKind === "toc") {
+          act(() => {
+            fireEvent.click(screen.getByLabelText("Table of contents"));
+          });
+          const chapterBtn = await waitFor(() => screen.getByLabelText("Jump to Chapter Ten"));
+          act(() => {
+            fireEvent.click(chapterBtn);
+          });
+        } else {
+          act(() => {
+            fireEvent.click(screen.getByLabelText("Find in Document"));
+          });
+          const findInput = await waitFor(() => screen.getByPlaceholderText("Find in Document..."));
+          act(() => {
+            fireEvent.change(findInput, { target: { value: "Chapter Ten" } });
+          });
+        }
+
+        activeNativeFrames = pass2Frames;
+        activeNativeHeight = scenario.pass2Height;
+        act(() => {
+          if (pass2Order === "sizeBeforeFrames") {
+            triggerMockScrollViewContentSize(375, scenario.pass2Height);
+            for (const [testID, frame] of pass2Frames) {
+              triggerMockViewLayout(testID, frame);
+            }
+          } else {
+            for (const [testID, frame] of pass2Frames) {
+              triggerMockViewLayout(testID, frame);
+            }
+            triggerMockScrollViewContentSize(375, scenario.pass2Height);
+          }
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 80));
+
+        const finalY = getRecordedScrollCalls().at(-1)?.y ?? -1;
+        if (Math.abs(finalY - scenario.expectedFinalY) > 1) {
+          throw new Error(
+            scenario.name + " (" + navKind + ", native=" + String(withNativeMeasure) + ", order=" + pass2Order + "): expected Y=" + String(scenario.expectedFinalY) + ", got " + String(finalY),
+          );
+        }
+
+        const preSaveWrites = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+        if (preSaveWrites.length !== 0) {
+          throw new Error("Expected 0 writes before Set here, got " + JSON.stringify(preSaveWrites));
+        }
+
+        const setHereBtn = await waitFor(() => screen.getByText("Set here"));
+        act(() => {
+          fireEvent.click(setHereBtn);
+        });
+        const writes = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+        if (writes.length !== 1) {
+          throw new Error("Expected 1 write after Set here, got " + String(writes.length));
+        }
+        const payload = JSON.parse(writes[0]?.payload_json ?? "{}");
+        const expectedProgress = scenario.expectCompleted ? 1 : expectedUnclampedProgress;
+        if (Math.abs(payload.readingProgress - expectedProgress) > 0.0001) {
+          throw new Error(
+            scenario.name + " (" + navKind + ", native=" + String(withNativeMeasure) + ", order=" + pass2Order + "): expected saved progress " + String(expectedProgress) + ", got " + String(payload.readingProgress),
+          );
+        }
+
+        view.unmount();
+        cleanup();
+        store.close();
+        activeStore = null;
+      }
+    }
+  }
+}
+console.log("offset-jump-two-pass-set-here: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("offset-jump-two-pass-set-here: ok");
+  }, 30_000);
 });
