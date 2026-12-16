@@ -1608,4 +1608,91 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
     );
     store.close();
   });
+
+  test("migrates legacy SQLite documents without reading_progress_unit to scroll and stores utf16 from deltas", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      insert into documents (
+        id, space_id, kind, title, author, canonical_url,
+        reading_status, brain_status, fetch_status, reading_progress,
+        sync_seq, sync_xid, updated_at, deleted_at
+      ) values (
+        '11111111-1111-4111-8111-111111111111',
+        '${SPACE_ID}',
+        'web',
+        'Legacy Web Bookmark',
+        null,
+        null,
+        'inbox',
+        'none',
+        'ready',
+        0.5165,
+        1,
+        1,
+        '2026-12-01T10:00:00.000Z',
+        null
+      );
+    `);
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const legacy = store.getDocumentById(
+      "11111111-1111-4111-8111-111111111111",
+    );
+    expect(legacy?.reading_progress).toBe(0.5165);
+    expect(legacy?.reading_progress_unit).toBe("scroll");
+
+    store.applyDelta({
+      cursorSeq: 2,
+      cursorXid: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Legacy Web Bookmark",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.1477,
+          readingProgressUnit: "utf16",
+          syncSeq: 2,
+          syncXid: 2,
+          updatedAt: "2026-12-01T10:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const upgraded = store.getDocumentById(
+      "11111111-1111-4111-8111-111111111111",
+    );
+    expect(upgraded?.reading_progress).toBe(0.1477);
+    expect(upgraded?.reading_progress_unit).toBe("utf16");
+    store.close();
+  });
 });

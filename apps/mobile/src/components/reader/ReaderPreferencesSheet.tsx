@@ -3,6 +3,7 @@ import { NativeActionButton } from "@/ui/native/controls";
 import {
   type GeistMobilePalette,
   type ReaderFontFamily,
+  type ReaderMarginPreset,
   type ReaderPreferences,
   type ReaderThemeMode,
 } from "./geist-theme";
@@ -21,6 +22,15 @@ const FONT_FAMILIES: readonly {
   { value: "serif", label: "Serif" },
   { value: "sans", label: "Sans" },
   { value: "mono", label: "Mono" },
+];
+
+const MARGINS: readonly {
+  readonly value: ReaderMarginPreset;
+  readonly label: string;
+}[] = [
+  { value: "compact", label: "Compact" },
+  { value: "comfortable", label: "Comfortable" },
+  { value: "wide", label: "Wide" },
 ];
 
 const THEMES: readonly {
@@ -76,6 +86,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
               <Pressable
                 key={item.value}
                 accessibilityLabel={`Font ${item.label}`}
+                accessibilityState={{ selected: active }}
                 onPress={() =>
                   onChange({ ...preferences, fontFamily: item.value })
                 }
@@ -145,6 +156,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
               <Pressable
                 key={spacing.label}
                 accessibilityLabel={`Line spacing ${spacing.label}`}
+                accessibilityState={{ selected: active }}
                 onPress={() => stepLineHeight(spacing.value)}
                 style={[
                   styles.chip,
@@ -171,6 +183,45 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
       </View>
 
       <View style={styles.section}>
+        <Text style={[styles.label, { color: palette.textMuted }]}>
+          Margins
+        </Text>
+        <View style={styles.row}>
+          {MARGINS.map((item) => {
+            const active = preferences.horizontalMargin === item.value;
+            return (
+              <Pressable
+                key={item.value}
+                accessibilityLabel={`Margins ${item.label}`}
+                accessibilityState={{ selected: active }}
+                onPress={() =>
+                  onChange({ ...preferences, horizontalMargin: item.value })
+                }
+                style={[
+                  styles.chip,
+                  {
+                    borderColor: active ? palette.accent : palette.border,
+                    backgroundColor: active
+                      ? palette.accent
+                      : palette.surfaceSubtle,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.chipText,
+                    { color: active ? palette.onAccent : palette.text },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      <View style={styles.section}>
         <Text style={[styles.label, { color: palette.textMuted }]}>Theme</Text>
         <View style={styles.row}>
           {THEMES.map((item) => {
@@ -179,6 +230,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
               <Pressable
                 key={item.value}
                 accessibilityLabel={`Theme ${item.label}`}
+                accessibilityState={{ selected: active }}
                 onPress={() => onChange({ ...preferences, theme: item.value })}
                 style={[
                   styles.chip,

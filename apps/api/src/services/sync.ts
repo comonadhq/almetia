@@ -35,6 +35,8 @@ import {
   DEFAULT_CAPTURE_LEASE_SECONDS,
   ExposureSurfaceSchema,
   LearningEnrolmentStatusSchema,
+  type ReadingProgressUnit,
+  readReadingProgressUnitFromMetadata,
   ReviewModeSchema,
   ReviewRatingSchema,
   requiredScopesForSyncPushOp,
@@ -361,6 +363,7 @@ function serializeDocumentConflictRecord(
     readingStatus: row.readingStatus,
     brainStatus: row.brainStatus,
     readingProgress: row.readingProgress,
+    readingProgressUnit: readReadingProgressUnitFromMetadata(row.metadata),
     fetchStatus: row.fetchStatus,
     syncSeq: row.syncSeq,
     syncXid: row.syncXid,
@@ -1600,10 +1603,13 @@ async function executeOnePushOp(
           },
         };
       }
+      const readingProgressUnit: ReadingProgressUnit =
+        op.readingProgressUnit ?? "scroll";
       const updatedRows = await sp
         .update(documents)
         .set({
           readingProgress: op.readingProgress,
+          metadata: sql`case when jsonb_typeof(${documents.metadata}) = 'object' then ${documents.metadata} else '{}'::jsonb end || jsonb_build_object('readingProgressUnit', ${readingProgressUnit}::text)`,
           ...(op.readingProgress > 0 ? { lastReadAt: new Date() } : {}),
         })
         .where(
@@ -2634,6 +2640,7 @@ interface SyncDocumentDto {
   readonly brainStatus: string;
   readonly fetchStatus: string;
   readonly readingProgress: number;
+  readonly readingProgressUnit: ReadingProgressUnit;
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
@@ -3250,6 +3257,7 @@ export async function pullSpaceDelta(
         brainStatus: d.brainStatus,
         fetchStatus: d.fetchStatus,
         readingProgress: d.readingProgress,
+        readingProgressUnit: readReadingProgressUnitFromMetadata(d.metadata),
         syncSeq: d.syncSeq,
         syncXid: d.syncXid,
         updatedAt: d.updatedAt.toISOString(),

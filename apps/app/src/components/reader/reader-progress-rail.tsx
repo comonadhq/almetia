@@ -12,7 +12,7 @@ import {
 import { BookmarkCheck, Pin } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { toProgressPercent } from "./reader-dual-progress";
+import { toProgressPercent } from "@almetia/schemas";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;

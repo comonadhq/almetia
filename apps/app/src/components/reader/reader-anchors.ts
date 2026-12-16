@@ -6,6 +6,7 @@ import {
   type ReaderInlineStyleSpan,
   type ReaderProjection,
   type ReaderTextMatch,
+  type ReadingProgressUnit,
   type ResolvedHighlightAnchor,
   type Result,
   resolveHighlightAnchor,
@@ -501,7 +502,7 @@ export function computeScrollProgress(
     return null;
   }
   const ratio = Math.min(1, Math.max(0, scrollTop / scrollable));
-  return Math.round(ratio * 10_000) / 10_000;
+  return Math.round(ratio * 1_000_000) / 1_000_000;
 }
 
 export function computeTargetScrollTop(
@@ -519,6 +520,513 @@ export function computeTargetScrollTop(
   }
   const clamped = Math.min(1, Math.max(0, progress));
   return Math.round(clamped * scrollable);
+}
+
+interface RenderedProjectedBlock {
+  readonly el: HTMLElement;
+  readonly block: ReaderBlock;
+}
+
+function collectRenderedProjectedBlocks(
+  contentEl: HTMLElement | null,
+  projection: ReaderProjection | null,
+): readonly RenderedProjectedBlock[] {
+  if (
+    contentEl === null ||
+    projection === null ||
+    projection.plainText.length === 0
+  ) {
+    return [];
+  }
+  const blocksById = new Map<string, ReaderBlock>();
+  for (const block of projection.blocks) {
+    blocksById.set(block.id, block);
+  }
+  const rendered: RenderedProjectedBlock[] = [];
+  let measuredNonEmptyCount = 0;
+  let unmeasuredNonEmptyCount = 0;
+  const nodes = contentEl.querySelectorAll("[data-reader-block-id]");
+  for (const node of nodes) {
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const blockId = node.getAttribute("data-reader-block-id");
+    if (blockId === null) {
+      continue;
+    }
+    const block = blocksById.get(blockId);
+    if (block !== undefined) {
+      if (block.endOffset > block.startOffset) {
+        if (node.getBoundingClientRect().height > 0) {
+          measuredNonEmptyCount += 1;
+        } else {
+          unmeasuredNonEmptyCount += 1;
+        }
+      }
+      rendered.push({ el: node, block });
+    }
+  }
+  return measuredNonEmptyCount > 0 && unmeasuredNonEmptyCount === 0
+    ? rendered
+    : [];
+}
+
+function measureLocalOffsetClientTopInBlock(
+  blockEl: HTMLElement,
+  localOffset: number,
+): number | null {
+  let remaining = Math.max(0, Math.floor(localOffset));
+  let resolvedTop: number | null = null;
+
+  const measureNodeRect = (node: Node, offset: number): number | null => {
+    if (typeof document.createRange !== "function") {
+      return null;
+    }
+    try {
+      const range = document.createRange();
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = node.textContent?.length ?? 0;
+        const start = Math.max(0, Math.min(offset, len));
+        const end = start < len ? start + 1 : start;
+        range.setStart(node, start);
+        range.setEnd(node, end);
+      } else {
+        range.selectNode(node);
+      }
+      const rects = range.getClientRects();
+      const first = rects.length > 0 ? rects.item(0) : null;
+      if (first !== null && (first.height > 0 || first.width > 0)) {
+        return first.top;
+      }
+      const bound = range.getBoundingClientRect();
+      if (bound.height > 0 || bound.width > 0) {
+        return bound.top;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const walk = (node: Node): boolean => {
+    if (node instanceof Element) {
+      if (node.getAttribute("data-reader-non-text") === "true") {
+        return false;
+      }
+      const atomicLen = readAtomicLength(node);
+      if (atomicLen !== null) {
+        if (remaining <= atomicLen) {
+          const rect = node.getBoundingClientRect();
+          if (rect.height > 0 || rect.width > 0) {
+            resolvedTop = rect.top;
+          }
+          return true;
+        }
+        remaining -= atomicLen;
+        return false;
+      }
+      const children = node.childNodes;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child !== undefined && walk(child)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = node.textContent?.length ?? 0;
+      if (remaining <= len) {
+        resolvedTop = measureNodeRect(node, remaining);
+        return true;
+      }
+      remaining -= len;
+    }
+    return false;
+  };
+
+  walk(blockEl);
+  return resolvedTop;
+}
+
+function captureTopVisiblePassageOffset(
+  rendered: readonly RenderedProjectedBlock[],
+  anchorTopY: number,
+): number {
+  const safeAnchor = Number.isFinite(anchorTopY) ? anchorTopY : 0;
+  let lastEnd = 0;
+  for (const { el, block } of rendered) {
+    lastEnd = Math.max(lastEnd, block.endOffset);
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom <= safeAnchor + 1) {
+      continue;
+    }
+    const blockLength = Math.max(0, block.endOffset - block.startOffset);
+    if (rect.top >= safeAnchor || rect.height <= 1 || blockLength === 0) {
+      return block.startOffset;
+    }
+    const probeZero = measureLocalOffsetClientTopInBlock(el, 0);
+    if (probeZero !== null) {
+      let lo = 0;
+      let hi = blockLength;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const top = measureLocalOffsetClientTopInBlock(el, mid);
+        if (top !== null && top < safeAnchor - 1) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      return Math.max(
+        block.startOffset,
+        Math.min(block.endOffset, block.startOffset + lo),
+      );
+    }
+    const fraction = Math.min(
+      1,
+      Math.max(0, (safeAnchor - rect.top) / rect.height),
+    );
+    return Math.max(
+      block.startOffset,
+      Math.min(
+        block.endOffset,
+        block.startOffset + Math.round(fraction * blockLength),
+      ),
+    );
+  }
+  return lastEnd;
+}
+
+export function computePassageScrollProgress(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly projection: ReaderProjection | null;
+  readonly scrollTop: number;
+  readonly scrollY?: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    !Number.isFinite(input.scrollTop) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  if (input.scrollTop >= scrollable - 2) {
+    return 1;
+  }
+  const rendered = collectRenderedProjectedBlocks(
+    input.contentEl,
+    input.projection,
+  );
+  if (
+    rendered.length === 0 ||
+    input.projection === null ||
+    input.projection.plainText.length === 0
+  ) {
+    if (input.scrollTop <= 1) {
+      return 0;
+    }
+    return computeScrollProgress(
+      input.scrollTop,
+      input.contentHeight,
+      input.viewportHeight,
+    );
+  }
+  if (
+    input.scrollY !== undefined &&
+    Number.isFinite(input.scrollY) &&
+    input.scrollY <= 1
+  ) {
+    return 0;
+  }
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const topOffset = captureTopVisiblePassageOffset(rendered, safeAnchor);
+  const ratio = Math.min(
+    1,
+    Math.max(0, topOffset / input.projection.plainText.length),
+  );
+  return Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000);
+}
+
+export function computePassageTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly projection: ReaderProjection | null;
+  readonly progress: number;
+  readonly progressUnit?: ReadingProgressUnit;
+  readonly scrollY: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    !Number.isFinite(input.progress) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  const clamped = Math.min(1, Math.max(0, input.progress));
+  const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
+  if (clamped <= 0.000001) {
+    return 0;
+  }
+  if (clamped >= 0.999999) {
+    return maxScrollY;
+  }
+  if (input.progressUnit === "scroll") {
+    const offset = computeTargetScrollTop(
+      clamped,
+      input.contentHeight,
+      input.viewportHeight,
+    );
+    return offset === null
+      ? null
+      : Math.max(
+          0,
+          Math.min(maxScrollY, Math.round(input.contentTop + offset)),
+        );
+  }
+  const rendered = collectRenderedProjectedBlocks(
+    input.contentEl,
+    input.projection,
+  );
+  if (
+    rendered.length === 0 ||
+    input.projection === null ||
+    input.projection.plainText.length === 0
+  ) {
+    const offset = computeTargetScrollTop(
+      clamped,
+      input.contentHeight,
+      input.viewportHeight,
+    );
+    return offset === null
+      ? null
+      : Math.max(0, Math.round(input.contentTop + offset));
+  }
+  const targetOffset = Math.max(
+    0,
+    Math.min(
+      input.projection.plainText.length,
+      Math.round(clamped * input.projection.plainText.length),
+    ),
+  );
+  let chosen = rendered[rendered.length - 1];
+  for (const entry of rendered) {
+    if (targetOffset <= entry.block.endOffset) {
+      chosen = entry;
+      break;
+    }
+  }
+  if (chosen === undefined) {
+    return null;
+  }
+  const blockLength = Math.max(
+    1,
+    chosen.block.endOffset - chosen.block.startOffset,
+  );
+  const localOffset = Math.max(
+    0,
+    Math.min(blockLength, targetOffset - chosen.block.startOffset),
+  );
+  const exactTop = measureLocalOffsetClientTopInBlock(chosen.el, localOffset);
+  const rect = chosen.el.getBoundingClientRect();
+  const clientTop =
+    exactTop !== null
+      ? exactTop
+      : rect.top + (localOffset / blockLength) * rect.height;
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const rawScrollY = Math.round(input.scrollY + clientTop - safeAnchor);
+  return Math.max(0, Math.min(maxScrollY, rawScrollY));
+}
+
+export function measurePassageProgressAtTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly projection: ReaderProjection | null;
+  readonly targetScrollY: number;
+  readonly currentScrollY: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    !Number.isFinite(input.targetScrollY) ||
+    !Number.isFinite(input.currentScrollY) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
+  if (input.targetScrollY <= 1) {
+    return 0;
+  }
+  if (input.targetScrollY >= maxScrollY - 2) {
+    return 1;
+  }
+  const rendered = collectRenderedProjectedBlocks(
+    input.contentEl,
+    input.projection,
+  );
+  if (
+    rendered.length === 0 ||
+    input.projection === null ||
+    input.projection.plainText.length === 0
+  ) {
+    return null;
+  }
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const effectiveAnchorY =
+    safeAnchor + (input.targetScrollY - input.currentScrollY);
+  const topOffset = captureTopVisiblePassageOffset(rendered, effectiveAnchorY);
+  const ratio = Math.min(
+    1,
+    Math.max(0, topOffset / input.projection.plainText.length),
+  );
+  return Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000);
+}
+
+export interface VisibleMediaAnchor {
+  readonly mediaIndex: number;
+  readonly mediaId: string | null;
+  readonly fraction: number;
+  readonly offsetFromAnchor: number;
+}
+
+export function captureTopVisibleMediaAnchorAtTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly targetScrollY: number;
+  readonly currentScrollY: number;
+  readonly anchorTopY: number;
+}): VisibleMediaAnchor | null {
+  if (
+    input.contentEl === null ||
+    !Number.isFinite(input.targetScrollY) ||
+    !Number.isFinite(input.currentScrollY)
+  ) {
+    return null;
+  }
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const effectiveAnchorY =
+    safeAnchor + (input.targetScrollY - input.currentScrollY);
+  let firstBlockTop: number | null = null;
+  const blocks = input.contentEl.querySelectorAll("[data-reader-block-id]");
+  for (const node of blocks) {
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom > effectiveAnchorY + 1) {
+      firstBlockTop = rect.top;
+      break;
+    }
+  }
+  const figures = input.contentEl.querySelectorAll(
+    '[data-slot="reader-media-figure"]',
+  );
+  for (let i = 0; i < figures.length; i += 1) {
+    const node = figures[i];
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom <= effectiveAnchorY + 1) {
+      continue;
+    }
+    if (firstBlockTop !== null && rect.top >= firstBlockTop - 1) {
+      return null;
+    }
+    const fraction =
+      rect.height > 1 && rect.top < effectiveAnchorY
+        ? Math.max(0, Math.min(1, (effectiveAnchorY - rect.top) / rect.height))
+        : 0;
+    const offsetFromAnchor =
+      rect.top > effectiveAnchorY ? rect.top - effectiveAnchorY : 0;
+    return {
+      mediaIndex: i,
+      mediaId: node.getAttribute("data-media-id"),
+      fraction,
+      offsetFromAnchor,
+    };
+  }
+  return null;
+}
+
+export function computeMediaAnchorTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly anchor: VisibleMediaAnchor;
+  readonly scrollY: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    input.contentEl === null ||
+    !Number.isFinite(input.scrollY) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  const figures = input.contentEl.querySelectorAll(
+    '[data-slot="reader-media-figure"]',
+  );
+  const byIndex = figures[input.anchor.mediaIndex];
+  let matched: HTMLElement | null =
+    byIndex instanceof HTMLElement &&
+    (input.anchor.mediaId === null ||
+      byIndex.getAttribute("data-media-id") === input.anchor.mediaId)
+      ? byIndex
+      : null;
+  if (matched === null && input.anchor.mediaId !== null) {
+    for (const node of figures) {
+      if (
+        node instanceof HTMLElement &&
+        node.getAttribute("data-media-id") === input.anchor.mediaId
+      ) {
+        matched = node;
+        break;
+      }
+    }
+  }
+  if (matched === null) {
+    return null;
+  }
+  const rect = matched.getBoundingClientRect();
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
+  const rawScrollY =
+    input.anchor.fraction > 0
+      ? Math.round(
+          input.scrollY +
+            rect.top +
+            input.anchor.fraction * rect.height -
+            safeAnchor,
+        )
+      : Math.round(
+          input.scrollY + rect.top - safeAnchor - input.anchor.offsetFromAnchor,
+        );
+  return Math.max(0, Math.min(maxScrollY, rawScrollY));
 }
 
 export interface VisibleBlockAnchor {

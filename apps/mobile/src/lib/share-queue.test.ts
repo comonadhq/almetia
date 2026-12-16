@@ -1334,6 +1334,1341 @@ print("reader-scroll-restore: 5 scenarios passed")
     }
   });
 
+  test("[criterion:READ-6] [criterion:READ-7] [control:reading-s2-ios-swift] iOS Reader module enforces UIFontMetrics Dynamic Type, configurable margins, reflow UTF-16 anchor lock with zero writes, and exclusive tap routing", () => {
+    const readerTextView = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-reader-text/ios/AlmetiaReaderTextView.swift",
+      ),
+      "utf8",
+    );
+    const readerModule = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-reader-text/ios/AlmetiaReaderTextModule.swift",
+      ),
+      "utf8",
+    );
+
+    expect(readerTextView).toContain("UIFontMetrics(");
+    expect(readerTextView).toContain("traitCollectionDidChange");
+    expect(readerTextView).toContain("setHorizontalMargin(");
+    expect(readerTextView).toContain("setMaxContentWidth(");
+    expect(readerTextView).toContain("beginReflow(");
+    expect(readerTextView).toContain("finishReflow()");
+    expect(readerTextView).toContain("resolveTapAction(");
+    expect(readerTextView).toContain("hadActiveSelectionAtTapStart");
+    expect(readerTextView).toContain("heightChanged");
+    expect(readerTextView).toContain("ensureFullTextLayoutHeight()");
+    expect(readerTextView).toContain("allowsNonContiguousLayout = false");
+    expect(readerTextView).not.toContain("if !media.isEmpty && bounds.width");
+    expect(readerModule).toContain('"onHighlightTap"');
+    expect(readerModule).toContain('"onBackgroundTap"');
+    expect(readerModule).toContain('Prop("horizontalMargin")');
+    expect(readerModule).toContain('Prop("maxContentWidth")');
+
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const restoreStatePath = path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-reader-text/ios/ReaderScrollRestoreState.swift",
+    );
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "almetia-s2-reader-swift-"),
+    );
+    try {
+      const harnessPath = path.join(tmpDir, "main.swift");
+      const binPath = path.join(tmpDir, "reader-s2-swift-test");
+      fs.writeFileSync(
+        harnessPath,
+        `
+import Foundation
+
+func assertEq<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+  if actual != expected {
+    fputs("FAIL: \\(label) — got \\(actual), expected \\(expected)\\n", stderr)
+    exit(1)
+  }
+}
+
+var state = ReaderScrollRestoreState()
+_ = state.setDocumentKey("doc-reflow")
+_ = state.setInitialProgress(0.3)
+_ = state.computePendingTargetY(boundsHeight: 400, attributedLength: 1000, contentHeight: 2400)
+_ = state.recordUserScroll(contentOffsetY: 800, contentHeight: 2400, boundsHeight: 400, attributedLength: 1000)
+
+state.beginReflow(anchorPlainOffset: 420)
+assertEq(state.isReflowInProgress, true, "reflow active")
+assertEq(state.recordUserScroll(contentOffsetY: 950, contentHeight: 2800, boundsHeight: 400, attributedLength: 1000), nil, "zero progress writes during reflow")
+assertEq(state.finishReflow(), 420, "returns locked UTF-16 offset after reflow")
+assertEq(state.isReflowInProgress, false, "reflow finished")
+
+var initialState = ReaderScrollRestoreState()
+_ = initialState.setDocumentKey("doc-initial")
+_ = initialState.setInitialProgress(0.4)
+initialState.beginReflow(anchorPlainOffset: 10)
+assertEq(initialState.finishReflow(), nil, "keeps initial progress restore before first restore completes")
+
+var jumpedState = ReaderScrollRestoreState()
+_ = jumpedState.setDocumentKey("doc-jumped")
+_ = jumpedState.setInitialProgress(0.4)
+_ = jumpedState.markScrollRequestHandled(requestId: 1, hasContent: true)
+jumpedState.beginReflow(anchorPlainOffset: 780)
+assertEq(jumpedState.finishReflow(), 780, "preserves TOC or Highlight jump anchor across reflow without reverting to initial progress")
+
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: true,
+    isDraggingOrDecelerating: false,
+    retryMediaId: "m1",
+    tappedHighlight: (id: "h1", startOffset: 5, endOffset: 15)
+  ),
+  .none,
+  "active selection suppresses taps"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: true,
+    retryMediaId: nil,
+    tappedHighlight: nil
+  ),
+  .none,
+  "scrolling suppresses background tap"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: false,
+    retryMediaId: "m1",
+    tappedHighlight: (id: "h1", startOffset: 5, endOffset: 15)
+  ),
+  .retryMedia(mediaId: "m1"),
+  "media retry takes precedence over highlight and background"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: false,
+    retryMediaId: nil,
+    tappedHighlight: (id: "h1", startOffset: 5, endOffset: 15)
+  ),
+  .highlightTap(id: "h1", startOffset: 5, endOffset: 15),
+  "highlight tap takes precedence over background"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: false,
+    retryMediaId: nil,
+    tappedHighlight: nil
+  ),
+  .backgroundTap,
+  "plain tap toggles background chrome"
+)
+
+var deferredJump = ReaderScrollRestoreState()
+_ = deferredJump.setDocumentKey("doc-deferred-jump")
+_ = deferredJump.setInitialProgress(0.2)
+assertEq(deferredJump.enqueueScrollRequest(requestId: 7, offset: 320, progress: nil), true, "enqueues pending jump before layout")
+assertEq(deferredJump.consumePendingScrollRequest(boundsHeight: 0, attributedLength: 500), nil, "waits for non-zero boundsHeight")
+assertEq(deferredJump.consumePendingScrollRequest(boundsHeight: 600, attributedLength: 0), nil, "waits for non-empty content")
+assertEq(
+  deferredJump.consumePendingScrollRequest(boundsHeight: 600, attributedLength: 500),
+  PendingScrollRequest(requestId: 7, offset: 320, progress: nil),
+  "consumes pending jump once layout and content are ready"
+)
+assertEq(deferredJump.consumePendingScrollRequest(boundsHeight: 600, attributedLength: 500), nil, "consumes pending jump only once")
+let settledJump = deferredJump.recordProgrammaticJumpSettled(
+  contentOffsetY: 770,
+  contentHeight: 1600,
+  boundsHeight: 600
+)
+assertEq(settledJump, SettledScrollProgress(progress: 0.77, scrollable: true), "reports settled rendered scroll fraction")
+
+var proseCrossDevice = ReaderScrollRestoreState()
+_ = proseCrossDevice.setDocumentKey("doc-d12-swift")
+_ = proseCrossDevice.setInitialProgress(0.1479)
+assertEq(
+  proseCrossDevice.computePendingTargetPlainOffset(
+    boundsHeight: 1366,
+    attributedLength: 21300,
+    plainTextLength: 21300
+  ),
+  3150,
+  "restores exact UTF-16 passage offset across devices"
+)
+assertEq(
+  proseCrossDevice.recordUserScroll(
+    contentOffsetY: 3200,
+    contentHeight: 9000,
+    boundsHeight: 667,
+    attributedLength: 21300,
+    topVisiblePlainOffset: 4260,
+    plainTextLength: 21300
+  ),
+  0.2,
+  "reports canonical UTF-16 passage progress on scrollable prose"
+)
+
+var bookPrecision = ReaderScrollRestoreState()
+_ = bookPrecision.setDocumentKey("doc-book-581k")
+_ = bookPrecision.computePendingTargetY(boundsHeight: 667, attributedLength: 581266, contentHeight: 40000)
+let reported277 = bookPrecision.recordUserScroll(
+  contentOffsetY: 19000,
+  contentHeight: 40000,
+  boundsHeight: 667,
+  attributedLength: 581266,
+  topVisiblePlainOffset: 290310,
+  plainTextLength: 581266
+)
+assertEq(reported277, 0.499444, "preserves 6-decimal precision on 581 KB Documents")
+var restoreBook = ReaderScrollRestoreState()
+_ = restoreBook.setDocumentKey("doc-book-581k-tablet")
+_ = restoreBook.setInitialProgress(reported277)
+assertEq(
+  restoreBook.computePendingTargetPlainOffset(
+    boundsHeight: 1366,
+    attributedLength: 581266,
+    plainTextLength: 581266
+  ),
+  290310,
+  "restores exact block 277 UTF-16 offset on tablet without rounding drift"
+)
+let settledSmallDelta = bookPrecision.recordUserScroll(
+  contentOffsetY: 19010,
+  contentHeight: 40000,
+  boundsHeight: 667,
+  attributedLength: 581266,
+  topVisiblePlainOffset: 290360,
+  plainTextLength: 581266,
+  forceEmit: true
+)
+assertEq(settledSmallDelta, 0.49953, "emits exact resting progress when scroll settles within 0.002")
+
+var trailingMedia = ReaderScrollRestoreState()
+_ = trailingMedia.setDocumentKey("doc-trailing-media")
+_ = trailingMedia.computePendingTargetY(boundsHeight: 800, attributedLength: 60, contentHeight: 3200)
+let midTrailing = trailingMedia.recordUserScroll(
+  contentOffsetY: 500,
+  contentHeight: 3200,
+  boundsHeight: 800,
+  attributedLength: 60,
+  topVisiblePlainOffset: 60,
+  plainTextLength: 60
+)
+assertEq(midTrailing, 0.999998, "reserves 1.0 until trailing media reaches bottom")
+let endTrailing = trailingMedia.recordUserScroll(
+  contentOffsetY: 2400,
+  contentHeight: 3200,
+  boundsHeight: 800,
+  attributedLength: 60,
+  topVisiblePlainOffset: 60,
+  plainTextLength: 60
+)
+assertEq(endTrailing, 1.0, "reports 1.0 once bottom of trailing media is reached")
+
+var shortDoc = ReaderScrollRestoreState()
+_ = shortDoc.setDocumentKey("doc-short-bounce")
+_ = shortDoc.setInitialProgress(0.3)
+_ = shortDoc.computePendingTargetY(boundsHeight: 667, attributedLength: 5, contentHeight: 140)
+assertEq(
+  shortDoc.recordUserScroll(
+    contentOffsetY: 3,
+    contentHeight: 140,
+    boundsHeight: 667,
+    attributedLength: 5,
+    topVisiblePlainOffset: 0,
+    plainTextLength: 5
+  ),
+  nil,
+  "bounce drag on short non-scrollable Document never reports 100% completion"
+)
+
+var reflowState = ReaderScrollRestoreState()
+_ = reflowState.setDocumentKey("doc-reflow-state:snap-1")
+_ = reflowState.setInitialProgressUnit("scroll")
+_ = reflowState.setInitialProgress(0.5)
+_ = reflowState.enqueueScrollRequest(requestId: 1, offset: 2352, progress: nil)
+let offsetReq = reflowState.consumePendingScrollRequest(boundsHeight: 1366, attributedLength: 2843)!
+let initialOffsetSettled = reflowState.recordSettledScrollRequest(
+  request: offsetReq,
+  contentOffsetY: 3807,
+  contentHeight: 5173,
+  boundsHeight: 1366,
+  topVisiblePlainOffset: 2100,
+  plainTextLength: 2843
+)
+assertEq(initialOffsetSettled.progress, 1.0, "clamped TOC jump settles at 1.0")
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 3807,
+    currentMaxOffsetY: 3807,
+    plainTextIsEmpty: false
+  ),
+  .pinnedOffset(2352),
+  "settled offset jump keeps target offset anchor across resize"
+)
+reflowState.beginReflow(anchorPlainOffset: 2352)
+_ = reflowState.finishReflow()
+let shrinkReconciled = reflowState.reconcileAfterReflow(
+  contentOffsetY: 4280,
+  contentHeight: 5173,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 2352,
+  plainTextLength: 2843
+)
+assertEq(shrinkReconciled.jumpSettled?.requestId, 1, "shrink reconciles active offset jump")
+assertEq(
+  abs((shrinkReconciled.jumpSettled?.progress ?? -1.0) - 0.827295) < 0.0001,
+  true,
+  "shrink reports exact chapter UTF-16 progress"
+)
+assertEq(
+  abs((shrinkReconciled.viewportChanged?.progress ?? -1.0) - 0.827295) < 0.0001,
+  true,
+  "shrink also emits viewport progress update"
+)
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 3807,
+    currentMaxOffsetY: 3807,
+    plainTextIsEmpty: false
+  ),
+  .pinnedOffset(2352),
+  "system clamp during height growth keeps settled offset jump active"
+)
+reflowState.clearTransientAnchorsForUserDrag()
+_ = reflowState.recordUserScroll(
+  contentOffsetY: 4280,
+  contentHeight: 5173,
+  boundsHeight: 380,
+  attributedLength: 2843,
+  topVisiblePlainOffset: 2352,
+  plainTextLength: 2843,
+  forceEmit: true
+)
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 4280,
+    currentMaxOffsetY: 4793,
+    plainTextIsEmpty: false
+  ),
+  .live,
+  "user drag clears settled offset jump"
+)
+let postDragReconciled = reflowState.reconcileAfterReflow(
+  contentOffsetY: 3807,
+  contentHeight: 5173,
+  boundsHeight: 1366,
+  topVisiblePlainOffset: 2100,
+  plainTextLength: 2843,
+  restoredPlainOffset: 2352,
+  usedMediaAnchor: false
+)
+assertEq(postDragReconciled.jumpSettled, nil, "resize after user drag does not re-emit old jump")
+assertEq(postDragReconciled.viewportChanged?.progress, 1.0, "resize after user drag emits viewport progress 1.0")
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 3807,
+    currentMaxOffsetY: 3807,
+    plainTextIsEmpty: false
+  ),
+  .pinnedOffset(2352),
+  "clamped live reflow caches pre-clamp offset for round-trip resize"
+)
+
+var shortUnclamped = ReaderScrollRestoreState()
+_ = shortUnclamped.setDocumentKey("doc-short-unclamped-41:snap-1")
+_ = shortUnclamped.setInitialProgressUnit("utf16")
+_ = shortUnclamped.setInitialProgress(0.41)
+let target41 = shortUnclamped.computePendingTargetPlainOffset(
+  boundsHeight: 380,
+  attributedLength: 574,
+  plainTextLength: 574
+)
+assertEq(target41, 235, "computes UTF-16 offset 235 for 41% bookmark")
+let initial41 = shortUnclamped.recordInitialProgressSettled(
+  contentOffsetY: 160,
+  contentHeight: 590,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574,
+  isBottomTarget: false,
+  targetPlainOffset: target41
+)
+assertEq(initial41.progress, 0.41, "initial unclamped UTF-16 restore preserves 0.41 despite line start 192/574")
+_ = shortUnclamped.enqueueScrollRequest(requestId: 1, offset: 0, progress: nil)
+let findTopReq = shortUnclamped.consumePendingScrollRequest(boundsHeight: 380, attributedLength: 574)!
+_ = shortUnclamped.recordSettledScrollRequest(
+  request: findTopReq,
+  contentOffsetY: 0,
+  contentHeight: 590,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 0,
+  plainTextLength: 574
+)
+_ = shortUnclamped.enqueueScrollRequest(requestId: 2, offset: 0, progress: 0.41, progressUnit: "utf16")
+let return41Req = shortUnclamped.consumePendingScrollRequest(boundsHeight: 380, attributedLength: 574)!
+let settledReturn41 = shortUnclamped.recordSettledScrollRequest(
+  request: return41Req,
+  contentOffsetY: 160,
+  contentHeight: 590,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574
+)
+assertEq(settledReturn41.progress, 0.41, "unclamped UTF-16 Return preserves 0.41 instead of 0.334495")
+let reflowUnclamped41 = shortUnclamped.reconcileAfterReflow(
+  contentOffsetY: 160,
+  contentHeight: 590,
+  boundsHeight: 400,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574
+)
+assertEq(reflowUnclamped41.viewportChanged, nil, "unclamped resize keeps 0.41 without dropping to 0.334495")
+let reflowClamped41 = shortUnclamped.reconcileAfterReflow(
+  contentOffsetY: 130,
+  contentHeight: 590,
+  boundsHeight: 460,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574
+)
+assertEq(reflowClamped41.viewportChanged?.progress, 1.0, "clamped resize still updates progress to 1.0")
+
+print("reader-s2-swift: passed")
+`,
+        "utf8",
+      );
+      const compile = spawnSync(
+        "xcrun",
+        ["swiftc", restoreStatePath, harnessPath, "-o", binPath],
+        {
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      expect(compile.status).toBe(0);
+      const run = spawnSync(binPath, [], { encoding: "utf8", timeout: 15_000 });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("reader-s2-swift: passed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:READ-7] iOS UIKit AlmetiaReaderTextView lays out full container before deep offset jumps", () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const sdkProbe = spawnSync(
+      "xcrun",
+      ["--sdk", "macosx", "--show-sdk-path"],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    const sdkPath = sdkProbe.stdout.trim();
+    if (sdkProbe.status !== 0 || sdkPath.length === 0) {
+      return;
+    }
+    const iosSupportFrameworks = path.join(
+      sdkPath,
+      "System/iOSSupport/System/Library/Frameworks",
+    );
+    if (!fs.existsSync(iosSupportFrameworks)) {
+      return;
+    }
+    const target = `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-ios17.0-macabi`;
+    const iosDir = path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-reader-text/ios",
+    );
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "almetia-uikit-jump-"),
+    );
+    try {
+      const stubPath = path.join(tmpDir, "ExpoModulesCore.swift");
+      const mainPath = path.join(tmpDir, "main.swift");
+      const dylibPath = path.join(tmpDir, "libExpoModulesCore.dylib");
+      const binPath = path.join(tmpDir, "uikit-jump-test");
+      fs.writeFileSync(
+        stubPath,
+        `
+import UIKit
+public class AppContext {}
+open class ExpoView: UIView {
+  public required init(appContext: AppContext? = nil) {
+    super.init(frame: .zero)
+  }
+  @available(*, unavailable)
+  public required init?(coder: NSCoder) { fatalError() }
+}
+public final class EventDispatcher {
+  public var events: [[String: Any]] = []
+  public init() {}
+  public func callAsFunction(_ payload: [String: Any]) {
+    events.append(payload)
+  }
+}
+`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        mainPath,
+        `
+import ExpoModulesCore
+import UIKit
+
+@main
+struct ProbeMain {
+  static func main() {
+    let view = AlmetiaReaderTextView(appContext: nil)
+    let text = String(repeating: "paragraph 🚀 hello world words. ", count: 1600)
+    view.setScrollRequest(["requestId": 1, "offset": 12400])
+    view.setPlainText(text)
+    view.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    view.layoutSubviews()
+    guard let last = view.onScrollJumpSettled.events.last else {
+      fputs("FAIL: missing jump_settled event\\n", stderr)
+      exit(1)
+    }
+    let progress = (last["progress"] as? Double) ?? -1.0
+    let scrollable = (last["scrollable"] as? Bool) ?? false
+    let expected = 12400.0 / Double((text as NSString).length)
+    if !scrollable || abs(progress - expected) > 0.03 {
+      fputs("FAIL: settled progress \\(progress) expected \\(expected)\\n", stderr)
+      exit(1)
+    }
+
+    let paragraphs = (0..<160).map { "Paragraph \\($0) short body text for UIKit reflow stability check." }
+    let mediaText = paragraphs.joined(separator: "\\n\\n")
+    let nsMediaText = mediaText as NSString
+    var starts: [Int] = []
+    for i in 0..<paragraphs.count {
+      let r = nsMediaText.range(of: "Paragraph \\(i) ")
+      starts.append(r.location)
+    }
+    let pngPath = NSTemporaryDirectory() + "almetia-uikit-media-reflow-96x128.png"
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 96, height: 128))
+    let pngData = renderer.image { ctx in
+      UIColor.systemBlue.setFill()
+      ctx.fill(CGRect(x: 0, y: 0, width: 96, height: 128))
+    }.pngData()!
+    try! pngData.write(to: URL(fileURLWithPath: pngPath))
+    defer { try? FileManager.default.removeItem(atPath: pngPath) }
+
+    let mediaView = AlmetiaReaderTextView(appContext: nil)
+    mediaView.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    let missingMedia: [[String: Any]] = (0..<8).map { i in
+      [
+        "id": "slot-\\(i)",
+        "mediaId": "00000000-0000-4000-8000-00000000000\\(i)",
+        "anchorOffset": starts[i],
+        "alt": "Image \\(i)",
+        "placement": "block",
+        "width": 96.0,
+        "height": 128.0,
+        "state": "missing",
+      ]
+    }
+    mediaView.setDocumentKey("doc-uikit-media-reflow:snap-1")
+    mediaView.setPlainText(mediaText)
+    mediaView.setMedia(missingMedia)
+    mediaView.layoutSubviews()
+    mediaView.setScrollRequest(["offset": starts[60], "requestId": 1])
+    mediaView.layoutSubviews()
+    let mapper = ReaderAttachmentOffsetMapper(
+      plainTextLength: nsMediaText.length,
+      attachmentPlainOffsets: (0..<8).map { starts[$0] }
+    )
+    guard let tv = mediaView.subviews.first as? UITextView else {
+      fputs("FAIL: missing UITextView subview\\n", stderr)
+      exit(1)
+    }
+    func paraAtTop() -> Int {
+      let vy = max(0.0, tv.contentOffset.y - tv.textContainerInset.top)
+      let nIdx = tv.layoutManager.characterIndex(
+        for: CGPoint(x: 0.0, y: vy),
+        in: tv.textContainer,
+        fractionOfDistanceBetweenInsertionPoints: nil
+      )
+      let pOff = mapper.nativeOffsetToPlain(min(nIdx, tv.attributedText.length))
+      var found = 0
+      for i in 0..<starts.count {
+        if starts[i] <= pOff { found = i } else { break }
+      }
+      return found
+    }
+    let beforePara = paraAtTop()
+    let cachedMedia: [[String: Any]] = (0..<8).map { i in
+      [
+        "id": "slot-\\(i)",
+        "mediaId": "00000000-0000-4000-8000-00000000000\\(i)",
+        "anchorOffset": starts[i],
+        "alt": "Image \\(i)",
+        "placement": "block",
+        "localPath": "file://\\(pngPath)",
+        "width": 96.0,
+        "height": 128.0,
+        "state": "cached",
+      ]
+    }
+    mediaView.setMedia(cachedMedia)
+    mediaView.layoutSubviews()
+    let afterPara = paraAtTop()
+    if abs(afterPara - beforePara) > 1 || !mediaView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media reflow drift before=\\(beforePara) after=\\(afterPara) events=\\(mediaView.onScrollProgress.events.count)\\n", stderr)
+      exit(1)
+    }
+
+    let galleryParas = ["Opening note before the gallery.", "Closing note after the gallery."]
+    let galleryText = galleryParas.joined(separator: "\\n\\n")
+    let galleryAnchorOffset = (galleryParas[0] as NSString).length
+    let galleryView = AlmetiaReaderTextView(appContext: nil)
+    galleryView.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    func makeGalleryMedia(firstCached: Bool) -> [[String: Any]] {
+      return (0..<11).map { i in
+        let isCached = i > 0 || firstCached
+        var entry: [String: Any] = [
+          "id": "gslot-\\(i)",
+          "mediaId": "66666666-6666-4666-8666-\\(String(format: "%012d", i + 1))",
+          "anchorOffset": galleryAnchorOffset,
+          "alt": "",
+          "placement": "block",
+          "width": i == 0 ? 6000.0 : 96.0,
+          "height": i == 0 ? 4000.0 : 128.0,
+          "state": isCached ? "cached" : "missing",
+        ]
+        if isCached {
+          entry["localPath"] = "file://\\(pngPath)"
+        }
+        return entry
+      }
+    }
+    galleryView.setDocumentKey("doc-uikit-mixed-media-slot:snap-1")
+    galleryView.setPlainText(galleryText)
+    galleryView.setMedia(makeGalleryMedia(firstCached: false))
+    galleryView.layoutSubviews()
+    galleryView.setScrollRequest(["offset": 0, "requestId": 1])
+    galleryView.layoutSubviews()
+    guard let galleryTv = galleryView.subviews.first as? UITextView else {
+      fputs("FAIL: missing gallery UITextView\\n", stderr)
+      exit(1)
+    }
+    func gallerySlot5Rect() -> CGRect {
+      galleryTv.layoutManager.ensureLayout(for: galleryTv.textContainer)
+      let gr = galleryTv.layoutManager.glyphRange(
+        forCharacterRange: NSRange(location: galleryAnchorOffset + 5, length: 1),
+        actualCharacterRange: nil
+      )
+      return galleryTv.layoutManager.boundingRect(forGlyphRange: gr, in: galleryTv.textContainer)
+    }
+    let beforeSlot5 = gallerySlot5Rect()
+    let targetBeforeSlot5Y = beforeSlot5.minY + beforeSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    galleryTv.setContentOffset(CGPoint(x: 0, y: targetBeforeSlot5Y), animated: false)
+    galleryView.setFontSize(19.0)
+    galleryView.layoutSubviews()
+    let afterMissingFontSlot5 = gallerySlot5Rect()
+    let expectedMissingFontSlot5Y = min(
+      max(0.0, galleryTv.contentSize.height - galleryTv.bounds.height),
+      afterMissingFontSlot5.minY + afterMissingFontSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    )
+    if abs(galleryTv.contentOffset.y - expectedMissingFontSlot5Y) > 6.0 || !galleryView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: missing placeholder font reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedMissingFontSlot5Y)\\n", stderr)
+      exit(1)
+    }
+    galleryView.setFontSize(17.0)
+    galleryView.layoutSubviews()
+    galleryView.setMedia(makeGalleryMedia(firstCached: true))
+    galleryView.layoutSubviews()
+    let afterSlot5 = gallerySlot5Rect()
+    let expectedSlot5Y = min(
+      max(0.0, galleryTv.contentSize.height - galleryTv.bounds.height),
+      afterSlot5.minY + afterSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    )
+    if abs(galleryTv.contentOffset.y - expectedSlot5Y) > 6.0 {
+      fputs("FAIL: mixed media slot reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedSlot5Y)\\n", stderr)
+      exit(1)
+    }
+    galleryView.setFontSize(19.0)
+    galleryView.layoutSubviews()
+    let afterFontSlot5 = gallerySlot5Rect()
+    let expectedFontSlot5Y = min(
+      max(0.0, galleryTv.contentSize.height - galleryTv.bounds.height),
+      afterFontSlot5.minY + afterFontSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    )
+    if abs(galleryTv.contentOffset.y - expectedFontSlot5Y) > 6.0 || !galleryView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: mixed media font reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedFontSlot5Y) events=\\(galleryView.onScrollProgress.events.count)\\n", stderr)
+      exit(1)
+    }
+
+    let trailingText = "Opening note before trailing figures."
+    let trailingAnchor = (trailingText as NSString).length
+    let trailingMedia: [[String: Any]] = (0..<11).map { i in
+      [
+        "id": "tslot-\\(i)",
+        "mediaId": "77777777-7777-4777-8777-\\(String(format: "%012d", i + 1))",
+        "anchorOffset": trailingAnchor,
+        "alt": "",
+        "placement": "block",
+        "localPath": "file://\\(pngPath)",
+        "width": 96.0,
+        "height": 128.0,
+        "state": "cached",
+      ]
+    }
+    let trailingReopen = AlmetiaReaderTextView(appContext: nil)
+    trailingReopen.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    trailingReopen.setDocumentKey("doc-uikit-trailing-media:snap-1")
+    trailingReopen.setInitialProgressUnit("utf16")
+    trailingReopen.setInitialProgress(0.999998)
+    trailingReopen.setPlainText(trailingText)
+    trailingReopen.setMedia(trailingMedia)
+    trailingReopen.layoutSubviews()
+    guard let trailingTv = trailingReopen.subviews.first as? UITextView else {
+      fputs("FAIL: missing trailing UITextView\\n", stderr)
+      exit(1)
+    }
+    let trailingMaxY = max(0.0, trailingTv.contentSize.height - trailingTv.bounds.height)
+    if trailingMaxY <= 200.0 || trailingTv.contentOffset.y > 100.0 {
+      fputs("FAIL: trailing media reopen jumped to y=\\(trailingTv.contentOffset.y) maxY=\\(trailingMaxY)\\n", stderr)
+      exit(1)
+    }
+
+    let resizeParas = (0..<60).map { idx -> String in
+      if idx == 49 {
+        return "Chapter Ten"
+      }
+      return String(format: "Paragraph %02d body text with fifty total chars.", idx + 1)
+    }
+    let resizeText = resizeParas.joined(separator: "\\n\\n")
+    let nsResizeText = resizeText as NSString
+    let chapterRange = nsResizeText.range(of: "Chapter Ten")
+    let chapterOffset = chapterRange.location
+    let expectedChapterProgress =
+      (Double(chapterOffset) / Double(nsResizeText.length) * 1000000.0).rounded() / 1000000.0
+
+    let shrinkView = AlmetiaReaderTextView(appContext: nil)
+    shrinkView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    shrinkView.setDocumentKey("doc-uikit-resize-shrink:snap-1")
+    shrinkView.setInitialProgressUnit("scroll")
+    shrinkView.setInitialProgress(0.5)
+    shrinkView.setPlainText(resizeText)
+    shrinkView.setBlocks([[
+      "kind": "heading",
+      "level": 1,
+      "startOffset": chapterOffset,
+      "endOffset": chapterOffset + chapterRange.length,
+    ]])
+    shrinkView.layoutSubviews()
+    shrinkView.onScrollJumpSettled.events.removeAll()
+    shrinkView.onViewportProgressChange.events.removeAll()
+    shrinkView.setScrollRequest(["requestId": 1, "offset": chapterOffset])
+    shrinkView.layoutSubviews()
+    guard let shrinkPre = shrinkView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: shrink missing initial jump_settled\\n", stderr)
+      exit(1)
+    }
+    if ((shrinkPre["progress"] as? Double) ?? -1.0) != 1.0 {
+      fputs("FAIL: shrink pre-resize expected 1.0 got \\(String(describing: shrinkPre["progress"]))\\n", stderr)
+      exit(1)
+    }
+    shrinkView.onScrollJumpSettled.events.removeAll()
+    shrinkView.onViewportProgressChange.events.removeAll()
+    shrinkView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shrinkView.layoutSubviews()
+    guard let shrinkPostJump = shrinkView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: shrink missing reconciled onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    let shrinkPostProgress = (shrinkPostJump["progress"] as? Double) ?? -1.0
+    if abs(shrinkPostProgress - expectedChapterProgress) > 0.001 || ((shrinkPostJump["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: shrink post-resize progress=\\(shrinkPostProgress) expected=\\(expectedChapterProgress)\\n", stderr)
+      exit(1)
+    }
+    guard let shrinkPostViewport = shrinkView.onViewportProgressChange.events.last else {
+      fputs("FAIL: shrink missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if abs(((shrinkPostViewport["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.001 {
+      fputs("FAIL: shrink viewport progress mismatch\\n", stderr)
+      exit(1)
+    }
+    if !shrinkView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: shrink emitted passive onScrollProgress\\n", stderr)
+      exit(1)
+    }
+
+    let growView = AlmetiaReaderTextView(appContext: nil)
+    growView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    growView.setDocumentKey("doc-uikit-resize-grow:snap-1")
+    growView.setInitialProgressUnit("scroll")
+    growView.setInitialProgress(0.5)
+    growView.setPlainText(resizeText)
+    growView.setBlocks([[
+      "kind": "heading",
+      "level": 1,
+      "startOffset": chapterOffset,
+      "endOffset": chapterOffset + chapterRange.length,
+    ]])
+    growView.layoutSubviews()
+    growView.onScrollJumpSettled.events.removeAll()
+    growView.onViewportProgressChange.events.removeAll()
+    growView.setScrollRequest(["requestId": 1, "offset": chapterOffset])
+    growView.layoutSubviews()
+    guard let growPre = growView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: grow missing initial jump_settled\\n", stderr)
+      exit(1)
+    }
+    if abs(((growPre["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.001 {
+      fputs("FAIL: grow pre-resize progress mismatch\\n", stderr)
+      exit(1)
+    }
+    growView.onScrollJumpSettled.events.removeAll()
+    growView.onViewportProgressChange.events.removeAll()
+    growView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    growView.layoutSubviews()
+    guard let growPostJump = growView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: grow missing reconciled onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if ((growPostJump["progress"] as? Double) ?? -1.0) != 1.0 || ((growPostJump["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: grow post-resize expected 1.0 got \\(String(describing: growPostJump["progress"]))\\n", stderr)
+      exit(1)
+    }
+    if !growView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: grow emitted passive onScrollProgress\\n", stderr)
+      exit(1)
+    }
+
+    let fontView = AlmetiaReaderTextView(appContext: nil)
+    fontView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    fontView.setDocumentKey("doc-uikit-font-grow:snap-1")
+    fontView.setInitialProgressUnit("scroll")
+    fontView.setInitialProgress(0.5)
+    fontView.setPlainText(resizeText)
+    fontView.layoutSubviews()
+    fontView.setScrollRequest(["requestId": 2, "offset": chapterOffset])
+    fontView.layoutSubviews()
+    fontView.onScrollJumpSettled.events.removeAll()
+    fontView.setFontSize(32.0)
+    fontView.layoutSubviews()
+    guard let fontPost = fontView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: font grow missing reconciled onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if abs(((fontPost["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.001 {
+      fputs("FAIL: font grow progress=\\(String(describing: fontPost["progress"])) expected=\\(expectedChapterProgress)\\n", stderr)
+      exit(1)
+    }
+    if !fontView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: font grow emitted passive onScrollProgress\\n", stderr)
+      exit(1)
+    }
+
+    let completedView = AlmetiaReaderTextView(appContext: nil)
+    completedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    completedView.setDocumentKey("doc-uikit-completed-resize:snap-1")
+    completedView.setInitialProgressUnit("utf16")
+    completedView.setInitialProgress(1.0)
+    completedView.setPlainText(resizeText)
+    completedView.layoutSubviews()
+    completedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    completedView.layoutSubviews()
+    guard let completedTv = completedView.subviews.first as? UITextView else {
+      fputs("FAIL: missing completed UITextView\\n", stderr)
+      exit(1)
+    }
+    let completedMaxY = max(0.0, completedTv.contentSize.height - completedTv.bounds.height)
+    if abs(completedTv.contentOffset.y - completedMaxY) > 2.0 || !completedView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: completed resize drifted y=\\(completedTv.contentOffset.y) maxY=\\(completedMaxY)\\n", stderr)
+      exit(1)
+    }
+
+    let dragResizeView = AlmetiaReaderTextView(appContext: nil)
+    dragResizeView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    dragResizeView.setDocumentKey("doc-uikit-drag-resize:snap-1")
+    dragResizeView.setInitialProgressUnit("utf16")
+    dragResizeView.setInitialProgress(0.95)
+    dragResizeView.setPlainText(resizeText)
+    dragResizeView.layoutSubviews()
+    dragResizeView.setScrollRequest(["requestId": 3, "offset": chapterOffset])
+    dragResizeView.layoutSubviews()
+    guard let dragTv = dragResizeView.subviews.first as? UITextView else {
+      fputs("FAIL: missing drag UITextView\\n", stderr)
+      exit(1)
+    }
+    let chapterY = dragTv.contentOffset.y
+    dragResizeView.scrollViewWillBeginDragging(dragTv)
+    dragTv.setContentOffset(CGPoint(x: 0.0, y: chapterY), animated: false)
+    dragResizeView.scrollViewDidEndDragging(dragTv, willDecelerate: false)
+    dragResizeView.onScrollJumpSettled.events.removeAll()
+    dragResizeView.onViewportProgressChange.events.removeAll()
+    dragResizeView.onScrollProgress.events.removeAll()
+    dragResizeView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    dragResizeView.layoutSubviews()
+    if !dragResizeView.onScrollJumpSettled.events.isEmpty {
+      fputs("FAIL: resize after drag emitted stale onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    guard let dragGrowViewport = dragResizeView.onViewportProgressChange.events.last else {
+      fputs("FAIL: resize after drag missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if ((dragGrowViewport["progress"] as? Double) ?? -1.0) != 1.0 || !dragResizeView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: resize after drag expected 1.0 with 0 passive writes\\n", stderr)
+      exit(1)
+    }
+    dragResizeView.onViewportProgressChange.events.removeAll()
+    dragResizeView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    dragResizeView.layoutSubviews()
+    guard let dragShrinkViewport = dragResizeView.onViewportProgressChange.events.last else {
+      fputs("FAIL: round-trip shrink missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if abs(((dragShrinkViewport["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.002 || !dragResizeView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: round-trip shrink expected \\(expectedChapterProgress) got \\(String(describing: dragShrinkViewport["progress"]))\\n", stderr)
+      exit(1)
+    }
+
+    let shortCompletedParas = (0..<12).map { idx in
+      String(format: "Paragraph %02d body text with fifty total chars.", idx + 1)
+    }
+    let shortCompletedText = shortCompletedParas.joined(separator: "\\n\\n")
+    let shortCompletedView = AlmetiaReaderTextView(appContext: nil)
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    shortCompletedView.setDocumentKey("doc-uikit-short-completed:snap-1")
+    shortCompletedView.setInitialProgressUnit("utf16")
+    shortCompletedView.setInitialProgress(1.0)
+    shortCompletedView.setPlainText(shortCompletedText)
+    shortCompletedView.layoutSubviews()
+    shortCompletedView.onViewportProgressChange.events.removeAll()
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shortCompletedView.layoutSubviews()
+    guard let shortCompletedTv = shortCompletedView.subviews.first as? UITextView else {
+      fputs("FAIL: missing shortCompleted UITextView\\n", stderr)
+      exit(1)
+    }
+    let shortCompletedMaxY = max(0.0, shortCompletedTv.contentSize.height - shortCompletedTv.bounds.height)
+    if shortCompletedMaxY <= 10.0 || abs(shortCompletedTv.contentOffset.y - shortCompletedMaxY) > 2.0 {
+      fputs("FAIL: short completed shrink drifted y=\\(shortCompletedTv.contentOffset.y) maxY=\\(shortCompletedMaxY)\\n", stderr)
+      exit(1)
+    }
+    guard let shortViewport = shortCompletedView.onViewportProgressChange.events.last else {
+      fputs("FAIL: short completed shrink missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if ((shortViewport["progress"] as? Double) ?? -1.0) != 1.0 || ((shortViewport["scrollable"] as? Bool) ?? false) != true || !shortCompletedView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: short completed shrink viewport mismatch\\n", stderr)
+      exit(1)
+    }
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    shortCompletedView.layoutSubviews()
+    shortCompletedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shortCompletedView.layoutSubviews()
+    if abs(shortCompletedTv.contentOffset.y - shortCompletedMaxY) > 2.0 || !shortCompletedView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: short completed round-trip drifted y=\\(shortCompletedTv.contentOffset.y) maxY=\\(shortCompletedMaxY)\\n", stderr)
+      exit(1)
+    }
+
+    let shortUnclampedView = AlmetiaReaderTextView(appContext: nil)
+    shortUnclampedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shortUnclampedView.setDocumentKey("doc-uikit-short-unclamped-41:snap-1")
+    shortUnclampedView.setInitialProgressUnit("utf16")
+    shortUnclampedView.setInitialProgress(0.41)
+    shortUnclampedView.setPlainText(shortCompletedText)
+    shortUnclampedView.layoutSubviews()
+    guard let initial41Event = shortUnclampedView.onInitialProgressSettled.events.last else {
+      fputs("FAIL: short unclamped missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    if abs(((initial41Event["progress"] as? Double) ?? -1.0) - 0.41) > 0.0001 {
+      fputs("FAIL: short unclamped initial expected 0.41 got \\(String(describing: initial41Event["progress"]))\\n", stderr)
+      exit(1)
+    }
+    shortUnclampedView.setScrollRequest(["requestId": 1, "offset": 0])
+    shortUnclampedView.layoutSubviews()
+    shortUnclampedView.onScrollJumpSettled.events.removeAll()
+    shortUnclampedView.setScrollRequest(["requestId": 2, "offset": 0, "progress": 0.41, "progressUnit": "utf16"])
+    shortUnclampedView.layoutSubviews()
+    guard let return41Event = shortUnclampedView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: short unclamped Return missing onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if abs(((return41Event["progress"] as? Double) ?? -1.0) - 0.41) > 0.0001 {
+      fputs("FAIL: short unclamped Return expected 0.41 got \\(String(describing: return41Event["progress"]))\\n", stderr)
+      exit(1)
+    }
+    shortUnclampedView.onViewportProgressChange.events.removeAll()
+    shortUnclampedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 400)
+    shortUnclampedView.layoutSubviews()
+    if !shortUnclampedView.onViewportProgressChange.events.isEmpty {
+      fputs("FAIL: short unclamped resize unexpectedly changed progress \\(shortUnclampedView.onViewportProgressChange.events)\\n", stderr)
+      exit(1)
+    }
+
+    let clamped85View = AlmetiaReaderTextView(appContext: nil)
+    clamped85View.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    clamped85View.setDocumentKey("doc-uikit-clamped-85:snap-1")
+    clamped85View.setInitialProgressUnit("utf16")
+    clamped85View.setInitialProgress(0.85)
+    clamped85View.setPlainText(resizeText)
+    clamped85View.layoutSubviews()
+    guard let clamped85Initial = clamped85View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: clamped 85 open missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    if ((clamped85Initial["progress"] as? Double) ?? -1.0) != 1.0 || ((clamped85Initial["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: clamped 85 open expected 1.0 got \\(clamped85Initial)\\n", stderr)
+      exit(1)
+    }
+    clamped85View.setScrollRequest(["requestId": 1, "offset": 0])
+    clamped85View.layoutSubviews()
+    clamped85View.onScrollJumpSettled.events.removeAll()
+    clamped85View.setScrollRequest(["requestId": 2, "offset": 0, "progress": 0.85, "progressUnit": "utf16"])
+    clamped85View.layoutSubviews()
+    guard let clamped85Return = clamped85View.onScrollJumpSettled.events.last else {
+      fputs("FAIL: clamped 85 Return missing onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if ((clamped85Return["progress"] as? Double) ?? -1.0) != 1.0 || ((clamped85Return["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: clamped 85 Return expected 1.0 got \\(clamped85Return)\\n", stderr)
+      exit(1)
+    }
+
+    let directLegacy41View = AlmetiaReaderTextView(appContext: nil)
+    directLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    directLegacy41View.setDocumentKey("doc-uikit-legacy-41-direct:snap-1")
+    directLegacy41View.setInitialProgressUnit("scroll")
+    directLegacy41View.setInitialProgress(0.41)
+    directLegacy41View.setPlainText(shortCompletedText)
+    directLegacy41View.layoutSubviews()
+    guard let directLegacy41Initial = directLegacy41View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: direct legacy 41 missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    let directLegacy41Progress = (directLegacy41Initial["progress"] as? Double) ?? -1.0
+    if directLegacy41Progress <= 0.1 || directLegacy41Progress >= 0.6 || ((directLegacy41Initial["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: direct legacy 41 unexpected settled \\(directLegacy41Initial)\\n", stderr)
+      exit(1)
+    }
+
+    let deferredLegacy41View = AlmetiaReaderTextView(appContext: nil)
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 1600)
+    deferredLegacy41View.setDocumentKey("doc-uikit-legacy-41-deferred:snap-1")
+    deferredLegacy41View.setInitialProgressUnit("scroll")
+    deferredLegacy41View.setInitialProgress(0.41)
+    deferredLegacy41View.setPlainText(shortCompletedText)
+    deferredLegacy41View.layoutSubviews()
+    guard let deferredOpenEvent = deferredLegacy41View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: deferred legacy 41 open missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    if ((deferredOpenEvent["scrollable"] as? Bool) ?? true) != false {
+      fputs("FAIL: deferred legacy 41 open expected scrollable false got \\(deferredOpenEvent)\\n", stderr)
+      exit(1)
+    }
+    deferredLegacy41View.onInitialProgressSettled.events.removeAll()
+    deferredLegacy41View.onViewportProgressChange.events.removeAll()
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredLegacy41View.layoutSubviews()
+    guard let deferredShrinkEvent = deferredLegacy41View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: deferred legacy 41 shrink did not emit onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    let deferredShrinkProgress = (deferredShrinkEvent["progress"] as? Double) ?? -1.0
+    if abs(deferredShrinkProgress - directLegacy41Progress) > 0.0001 || ((deferredShrinkEvent["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: deferred legacy 41 shrink expected \\(directLegacy41Progress) got \\(deferredShrinkEvent)\\n", stderr)
+      exit(1)
+    }
+    if !deferredLegacy41View.onViewportProgressChange.events.isEmpty {
+      fputs("FAIL: deferred legacy 41 shrink emitted unexpected viewport progress \\(deferredLegacy41View.onViewportProgressChange.events)\\n", stderr)
+      exit(1)
+    }
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 1600)
+    deferredLegacy41View.layoutSubviews()
+    deferredLegacy41View.onViewportProgressChange.events.removeAll()
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredLegacy41View.layoutSubviews()
+    guard let roundTripLegacyEvent = deferredLegacy41View.onViewportProgressChange.events.last else {
+      fputs("FAIL: deferred legacy 41 round-trip missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if abs(((roundTripLegacyEvent["progress"] as? Double) ?? -1.0) - directLegacy41Progress) > 0.0001 || ((roundTripLegacyEvent["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: deferred legacy 41 round-trip expected \\(directLegacy41Progress) got \\(roundTripLegacyEvent)\\n", stderr)
+      exit(1)
+    }
+
+    let deferredRouteLegacyView = AlmetiaReaderTextView(appContext: nil)
+    deferredRouteLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1600)
+    deferredRouteLegacyView.setDocumentKey("doc-uikit-legacy-41-route:snap-1")
+    deferredRouteLegacyView.setInitialProgressUnit("utf16")
+    deferredRouteLegacyView.setInitialProgress(0.0)
+    deferredRouteLegacyView.setLegacySavedProgress(0.41)
+    deferredRouteLegacyView.setPlainText(shortCompletedText)
+    deferredRouteLegacyView.layoutSubviews()
+    deferredRouteLegacyView.onInitialProgressSettled.events.removeAll()
+    deferredRouteLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredRouteLegacyView.layoutSubviews()
+    guard let deferredRouteEvent = deferredRouteLegacyView.onInitialProgressSettled.events.last else {
+      fputs("FAIL: deferred route legacy 41 shrink did not emit onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    let deferredRouteProgress = (deferredRouteEvent["progress"] as? Double) ?? -1.0
+    if abs(deferredRouteProgress - directLegacy41Progress) > 0.0001 || ((deferredRouteEvent["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: deferred route legacy 41 expected \\(directLegacy41Progress) got \\(deferredRouteEvent)\\n", stderr)
+      exit(1)
+    }
+
+    let mediaLegacyView = AlmetiaReaderTextView(appContext: nil)
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.setDocumentKey("doc-uikit-legacy-media-41:snap-1")
+    mediaLegacyView.setInitialProgressUnit("scroll")
+    mediaLegacyView.setInitialProgress(0.41)
+    mediaLegacyView.setPlainText(shortCompletedText)
+    let midAnchorOffset = (shortCompletedParas.prefix(4).joined(separator: "\\n\\n") as NSString).length + 2
+    mediaLegacyView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    mediaLegacyView.layoutSubviews()
+    guard let mediaLegacyTv = mediaLegacyView.subviews.first as? UITextView else {
+      fputs("FAIL: missing mediaLegacy UITextView\\n", stderr)
+      exit(1)
+    }
+    let mediaInitialY = mediaLegacyTv.contentOffset.y
+    if mediaInitialY <= 150.0 {
+      fputs("FAIL: media legacy 41 did not restore inside media y=\\(mediaInitialY)\\n", stderr)
+      exit(1)
+    }
+    guard
+      let initialMediaEvent = mediaLegacyView.onInitialProgressSettled.events.last,
+      let initialMediaConverted = initialMediaEvent["progress"] as? Double,
+      let initialMediaAnchor = initialMediaEvent["mediaAnchor"] as? [String: Any],
+      let initialAnchorSlotId = initialMediaAnchor["slotId"] as? String,
+      let initialAnchorFraction = initialMediaAnchor["fraction"] as? Double,
+      initialAnchorSlotId == "slot-mid-legacy",
+      initialAnchorFraction > 0.1,
+      initialAnchorFraction < 0.9
+    else {
+      fputs("FAIL: media legacy 41 did not emit mediaAnchor on initial settle: \\(String(describing: mediaLegacyView.onInitialProgressSettled.events.last))\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.onScrollProgress.events.removeAll()
+    mediaLegacyView.setScrollRequest(["requestId": 10, "offset": 0])
+    if mediaLegacyTv.contentOffset.y > 20.0 {
+      fputs("FAIL: media legacy Find top did not jump to top y=\\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.setScrollRequest([
+      "requestId": 11,
+      "progress": initialMediaConverted,
+      "progressUnit": "utf16",
+      "mediaAnchor": initialMediaAnchor,
+    ])
+    if abs(mediaLegacyTv.contentOffset.y - mediaInitialY) > 2.5 || !mediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media legacy UTF-16 Return with mediaAnchor drifted from \\(mediaInitialY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
+    mediaLegacyView.layoutSubviews()
+    let mediaAfterShrinkY = mediaLegacyTv.contentOffset.y
+    if abs(mediaAfterShrinkY - mediaInitialY) > 2.5 {
+      fputs("FAIL: media legacy 41 20px shrink drifted from \\(mediaInitialY) to \\(mediaAfterShrinkY)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.layoutSubviews()
+    if abs(mediaLegacyTv.contentOffset.y - mediaInitialY) > 2.5 {
+      fputs("FAIL: media legacy 41 restore height drifted from \\(mediaInitialY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 2400)
+    mediaLegacyView.layoutSubviews()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.layoutSubviews()
+    if abs(mediaLegacyTv.contentOffset.y - mediaInitialY) > 2.5 || !mediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media legacy 41 round-trip drifted from \\(mediaInitialY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.setScrollRequest(["requestId": 1, "progress": 0.41, "progressUnit": "scroll"])
+    let mediaJumpY = mediaLegacyTv.contentOffset.y
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
+    mediaLegacyView.layoutSubviews()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 2400)
+    mediaLegacyView.layoutSubviews()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.layoutSubviews()
+    if abs(mediaLegacyTv.contentOffset.y - mediaJumpY) > 2.5 || !mediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media legacy Return round-trip drifted from \\(mediaJumpY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+
+    let deferredMediaLegacyView = AlmetiaReaderTextView(appContext: nil)
+    deferredMediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 2400)
+    deferredMediaLegacyView.setDocumentKey("doc-uikit-deferred-legacy-media-41:snap-1")
+    deferredMediaLegacyView.setInitialProgressUnit("scroll")
+    deferredMediaLegacyView.setInitialProgress(0.41)
+    deferredMediaLegacyView.setPlainText(shortCompletedText)
+    deferredMediaLegacyView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    deferredMediaLegacyView.layoutSubviews()
+    deferredMediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredMediaLegacyView.layoutSubviews()
+    guard let deferredMediaTv = deferredMediaLegacyView.subviews.first as? UITextView else {
+      fputs("FAIL: missing deferredMedia UITextView\\n", stderr)
+      exit(1)
+    }
+    let deferredMediaInitialY = deferredMediaTv.contentOffset.y
+    deferredMediaLegacyView.onScrollProgress.events.removeAll()
+    deferredMediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
+    deferredMediaLegacyView.layoutSubviews()
+    if abs(deferredMediaTv.contentOffset.y - deferredMediaInitialY) > 2.5 || !deferredMediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: deferred media legacy 41 shrink drifted from \\(deferredMediaInitialY) to \\(deferredMediaTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+
+    let combinedWidthFontView = AlmetiaReaderTextView(appContext: nil)
+    combinedWidthFontView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    combinedWidthFontView.setDocumentKey("doc-uikit-width-font-combined:snap-1")
+    combinedWidthFontView.setInitialProgressUnit("scroll")
+    combinedWidthFontView.setInitialProgress(0.41)
+    combinedWidthFontView.setPlainText(shortCompletedText)
+    combinedWidthFontView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    combinedWidthFontView.layoutSubviews()
+    combinedWidthFontView.onScrollProgress.events.removeAll()
+    combinedWidthFontView.frame = CGRect(x: 0, y: 0, width: 680, height: 380)
+    combinedWidthFontView.setFontSize(24.0)
+    combinedWidthFontView.layoutSubviews()
+
+    let separateWidthFontView = AlmetiaReaderTextView(appContext: nil)
+    separateWidthFontView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    separateWidthFontView.setDocumentKey("doc-uikit-width-font-separate:snap-1")
+    separateWidthFontView.setInitialProgressUnit("scroll")
+    separateWidthFontView.setInitialProgress(0.41)
+    separateWidthFontView.setPlainText(shortCompletedText)
+    separateWidthFontView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    separateWidthFontView.layoutSubviews()
+    separateWidthFontView.onScrollProgress.events.removeAll()
+    separateWidthFontView.frame = CGRect(x: 0, y: 0, width: 680, height: 380)
+    separateWidthFontView.layoutSubviews()
+    separateWidthFontView.setFontSize(24.0)
+    separateWidthFontView.layoutSubviews()
+
+    guard
+      let combinedTv = combinedWidthFontView.subviews.first as? UITextView,
+      let separateTv = separateWidthFontView.subviews.first as? UITextView
+    else {
+      fputs("FAIL: missing width+font UITextView\\n", stderr)
+      exit(1)
+    }
+    if abs(combinedTv.contentOffset.y - separateTv.contentOffset.y) > 2.5 || !combinedWidthFontView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: width+font before layout drifted combined=\\(combinedTv.contentOffset.y) control=\\(separateTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    print("uikit-deep-jump: passed")
+  }
+}
+`,
+        "utf8",
+      );
+      const compileStub = spawnSync(
+        "xcrun",
+        [
+          "swiftc",
+          "-target",
+          target,
+          "-sdk",
+          sdkPath,
+          "-F",
+          iosSupportFrameworks,
+          "-I",
+          path.join(sdkPath, "System/iOSSupport/usr/include"),
+          "-parse-as-library",
+          "-emit-module",
+          "-emit-library",
+          "-module-name",
+          "ExpoModulesCore",
+          "-o",
+          dylibPath,
+          stubPath,
+        ],
+        { encoding: "utf8", timeout: 45_000 },
+      );
+      expect(compileStub.status).toBe(0);
+      const compileMain = spawnSync(
+        "xcrun",
+        [
+          "swiftc",
+          "-target",
+          target,
+          "-sdk",
+          sdkPath,
+          "-F",
+          iosSupportFrameworks,
+          "-I",
+          tmpDir,
+          "-L",
+          tmpDir,
+          "-lExpoModulesCore",
+          "-Xlinker",
+          "-rpath",
+          "-Xlinker",
+          tmpDir,
+          "-parse-as-library",
+          "-o",
+          binPath,
+          mainPath,
+          path.join(iosDir, "ReaderAttachmentOffsetMapper.swift"),
+          path.join(iosDir, "ReaderScrollRestoreState.swift"),
+          path.join(iosDir, "AlmetiaReaderTextView.swift"),
+        ],
+        { encoding: "utf8", timeout: 45_000 },
+      );
+      expect(compileMain.status).toBe(0);
+      const run = spawnSync(binPath, [], { encoding: "utf8", timeout: 15_000 });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("uikit-deep-jump: passed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("drains queued iOS passages with unparseable punycode sourceUrl by omitting attributedUrl while still quarantining non-http schemes", async () => {
     const driver = await openAutoSqlite(":memory:");
     const store = createLocalSpaceStore(driver);

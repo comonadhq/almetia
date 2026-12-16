@@ -6,6 +6,7 @@ import {
   buildHighlightAnchor,
   createHighlightResolutionIndex,
   DocumentProgressUpdateInputSchema,
+  extractReaderToc,
   findReaderMatches,
   projectMarkdownToReaderText,
   resolveHighlightAnchor,
@@ -4694,5 +4695,102 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         readingProgress: 1.1,
       }).success,
     ).toBe(false);
+  });
+
+  test("[criterion:READ-8] rejects ambiguous equal-score cross-Snapshot re-anchor ties and extracts ordered TOC headings", () => {
+    const projected = projectMarkdownToReaderText(
+      [
+        "# Opening Chapter 📖",
+        "",
+        "Intro paragraph.",
+        "",
+        "## Deep Dive",
+        "",
+        "Repeated phrase appears here.",
+        "",
+        "### Nested Section",
+        "",
+        "Repeated phrase appears here.",
+      ].join("\n"),
+    );
+
+    const toc = extractReaderToc(projected.blocks);
+    expect(toc).toEqual([
+      {
+        id: projected.blocks[0]?.id ?? "",
+        text: "Opening Chapter 📖",
+        level: 1,
+        startOffset: projected.blocks[0]?.startOffset ?? -1,
+        endOffset: projected.blocks[0]?.endOffset ?? -1,
+      },
+      {
+        id: projected.blocks[2]?.id ?? "",
+        text: "Deep Dive",
+        level: 2,
+        startOffset: projected.blocks[2]?.startOffset ?? -1,
+        endOffset: projected.blocks[2]?.endOffset ?? -1,
+      },
+      {
+        id: projected.blocks[4]?.id ?? "",
+        text: "Nested Section",
+        level: 3,
+        startOffset: projected.blocks[4]?.startOffset ?? -1,
+        endOffset: projected.blocks[4]?.endOffset ?? -1,
+      },
+    ]);
+
+    const ambiguousAnchor = {
+      snapshotId: SNAPSHOT_V1,
+      exact: "Repeated phrase",
+      prefix: "Completely replaced prefix ",
+      suffix: " completely replaced suffix",
+      startOffset: projected.plainText.indexOf("Repeated phrase"),
+      endOffset:
+        projected.plainText.indexOf("Repeated phrase") +
+        "Repeated phrase".length,
+    };
+
+    const strictTie = resolveHighlightAnchor(
+      projected.plainText,
+      ambiguousAnchor,
+      SNAPSHOT_V2,
+      undefined,
+      { requireUnambiguous: true },
+    );
+    expect(strictTie).toEqual({
+      status: "unanchored",
+      exact: "Repeated phrase",
+    });
+
+    const sameSnapshotMatch = resolveHighlightAnchor(
+      projected.plainText,
+      ambiguousAnchor,
+      SNAPSHOT_V1,
+      undefined,
+      { requireUnambiguous: true },
+    );
+    expect(sameSnapshotMatch.status).toBe("exact");
+
+    const uniqueAnchor = {
+      snapshotId: SNAPSHOT_V1,
+      exact: "Repeated phrase",
+      prefix: "Nested Section\n\n",
+      suffix: " appears here.",
+      startOffset: 0,
+      endOffset: "Repeated phrase".length,
+    };
+    const strictUnique = resolveHighlightAnchor(
+      projected.plainText,
+      uniqueAnchor,
+      SNAPSHOT_V2,
+      undefined,
+      { requireUnambiguous: true },
+    );
+    expect(strictUnique.status).toBe("reanchored");
+    if (strictUnique.status === "reanchored") {
+      expect(strictUnique.startOffset).toBe(
+        projected.plainText.lastIndexOf("Repeated phrase"),
+      );
+    }
   });
 });

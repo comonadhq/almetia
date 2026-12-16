@@ -254,6 +254,8 @@ function listOverlayDocuments(
             byId.set(current.id, {
               ...current,
               reading_progress: parsed.data.readingProgress,
+              reading_progress_unit:
+                parsed.data.readingProgressUnit ?? "scroll",
             });
           }
         } else if (item.kind === "document.triage") {

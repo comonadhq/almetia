@@ -42,15 +42,55 @@ export interface NativeSelectionPayload {
 
 export interface NativeScrollProgressPayload {
   readonly progress: number;
+  readonly direction?: "forward" | "backward" | undefined;
+  readonly scrollable?: boolean | undefined;
 }
 
 export interface NativeRetryMediaPayload {
   readonly mediaId: string;
 }
 
+export interface NativeHighlightTapPayload {
+  readonly highlightId: string;
+  readonly startOffset: number;
+  readonly endOffset: number;
+}
+
+export interface NativeBackgroundTapPayload {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface NativeReaderMediaAnchor {
+  readonly slotId: string;
+  readonly fraction: number;
+  readonly offsetFromAnchor?: number | undefined;
+}
+
 export interface NativeScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
+  readonly progress?: number | undefined;
+  readonly progressUnit?: "scroll" | "utf16" | undefined;
+  readonly mediaAnchor?: NativeReaderMediaAnchor | undefined;
+}
+
+export interface NativeScrollJumpSettledPayload {
+  readonly requestId: number;
+  readonly progress: number;
+  readonly scrollable: boolean;
+  readonly mediaAnchor?: NativeReaderMediaAnchor | undefined;
+}
+
+export interface NativeInitialProgressSettledPayload {
+  readonly progress: number;
+  readonly scrollable: boolean;
+  readonly mediaAnchor?: NativeReaderMediaAnchor | undefined;
+}
+
+export interface NativeViewportProgressPayload {
+  readonly progress: number;
+  readonly scrollable: boolean;
 }
 
 export interface AlmetiaReaderTextViewProps {
@@ -62,9 +102,13 @@ export interface AlmetiaReaderTextViewProps {
   readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
   readonly scrollRequest?: NativeScrollJumpRequest | null | undefined;
   readonly initialProgress?: number | undefined;
+  readonly initialProgressUnit?: "scroll" | "utf16" | undefined;
+  readonly legacySavedProgress?: number | undefined;
   readonly fontSize?: number | undefined;
   readonly lineHeightMultiple?: number | undefined;
   readonly fontFamily?: "sans" | "serif" | "mono" | undefined;
+  readonly horizontalMargin?: number | undefined;
+  readonly maxContentWidth?: number | undefined;
   readonly textColor?: string | undefined;
   readonly mutedColor?: string | undefined;
   readonly backgroundColorHex?: string | undefined;
@@ -80,6 +124,25 @@ export interface AlmetiaReaderTextViewProps {
     | undefined;
   readonly onRetryMedia?:
     | ((event: { readonly nativeEvent: NativeRetryMediaPayload }) => void)
+    | undefined;
+  readonly onHighlightTap?:
+    | ((event: { readonly nativeEvent: NativeHighlightTapPayload }) => void)
+    | undefined;
+  readonly onBackgroundTap?:
+    | ((event: { readonly nativeEvent: NativeBackgroundTapPayload }) => void)
+    | undefined;
+  readonly onScrollJumpSettled?:
+    | ((event: {
+        readonly nativeEvent: NativeScrollJumpSettledPayload;
+      }) => void)
+    | undefined;
+  readonly onInitialProgressSettled?:
+    | ((event: {
+        readonly nativeEvent: NativeInitialProgressSettledPayload;
+      }) => void)
+    | undefined;
+  readonly onViewportProgressChange?:
+    | ((event: { readonly nativeEvent: NativeViewportProgressPayload }) => void)
     | undefined;
 }
 

@@ -3,6 +3,7 @@ import {
   fromSubjectColumns,
   type ItemSubject,
   NoteUpsertSyncOpSchema,
+  ReadingProgressUnitSchema,
   resolveProjectHighlights,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
@@ -90,6 +91,7 @@ const LocalDocRowSchema = z.object({
   brain_status: z.string(),
   fetch_status: z.string(),
   reading_progress: z.number(),
+  reading_progress_unit: ReadingProgressUnitSchema.default("scroll"),
   sync_seq: z.number(),
   updated_at: z.string(),
   download_state: DocumentDownloadStateSchema,
@@ -361,6 +363,19 @@ const TableInfoRowSchema = z.object({
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const IdRowSchema = z.object({ id: z.string() });
+export const LocalReaderPreferencesSchema = z.strictObject({
+  fontFamily: z.enum(["serif", "sans", "mono"]),
+  fontSize: z.number().int().min(12).max(32),
+  lineHeightMultiple: z.number().finite().min(1.2).max(2.4),
+  horizontalMargin: z.enum(["compact", "comfortable", "wide"]),
+  theme: z.enum(["light", "sepia", "dark"]),
+});
+export type LocalReaderPreferences = z.infer<
+  typeof LocalReaderPreferencesSchema
+>;
+
+const READER_PREFERENCES_META_KEY = "reader_preferences";
+
 const HighlightRevisionStateRowSchema = z.object({
   space_id: z.string(),
   sync_xid: z.number(),
@@ -470,6 +485,7 @@ const DocumentProjectionPatchSchema = z.object({
   brainStatus: z.string().optional(),
   fetchStatus: z.string().optional(),
   readingProgress: z.number().finite().optional(),
+  readingProgressUnit: ReadingProgressUnitSchema.optional(),
 });
 const ProjectProjectionPatchSchema = z.object({
   name: z.string().optional(),
@@ -1200,6 +1216,11 @@ export interface LocalSpaceStore {
     },
   ) => void;
   readonly countPendingOutbox: (spaceId?: string) => number;
+  readonly getReaderPreferences: () => LocalReaderPreferences | null;
+  readonly setReaderPreferences: (
+    preferences: LocalReaderPreferences,
+  ) => LocalReaderPreferences;
+  readonly clearReaderPreferences: () => void;
   readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
   readonly isClosed?: () => boolean;
@@ -2057,6 +2078,11 @@ export function createLocalSpaceStore(
           "alter table documents add column reading_progress real not null default 0",
         );
       }
+      if (!docCols.has("reading_progress_unit")) {
+        driver.exec(
+          "alter table documents add column reading_progress_unit text not null default 'scroll'",
+        );
+      }
       const projectCols = readTableColumns("projects");
       if (!projectCols.has("learning_paused")) {
         driver.exec(
@@ -2769,6 +2795,10 @@ export function createLocalSpaceStore(
           if (patch.data.readingProgress !== undefined) {
             updates.push("reading_progress = ?");
             updateParams.push(patch.data.readingProgress);
+          }
+          if (patch.data.readingProgressUnit !== undefined) {
+            updates.push("reading_progress_unit = ?");
+            updateParams.push(patch.data.readingProgressUnit);
           }
         }
         updateParams.push(localRow.id);
@@ -4948,8 +4978,8 @@ export function createLocalSpaceStore(
           `insert into documents (
             id, space_id, kind, title, author, canonical_url,
             reading_status, brain_status, fetch_status, reading_progress,
-            sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            reading_progress_unit, sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             title = excluded.title,
             author = excluded.author,
@@ -4958,6 +4988,7 @@ export function createLocalSpaceStore(
             brain_status = excluded.brain_status,
             fetch_status = excluded.fetch_status,
             reading_progress = excluded.reading_progress,
+            reading_progress_unit = excluded.reading_progress_unit,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
@@ -4975,6 +5006,7 @@ export function createLocalSpaceStore(
             doc.brainStatus,
             doc.fetchStatus,
             doc.readingProgress,
+            doc.readingProgressUnit,
             doc.syncSeq,
             doc.syncXid,
             doc.updatedAt,
@@ -6047,7 +6079,7 @@ export function createLocalSpaceStore(
           `select
              d.id, d.kind, d.title, d.author, d.canonical_url,
              d.reading_status, d.brain_status, d.fetch_status,
-             d.reading_progress, d.sync_seq, d.updated_at,
+             d.reading_progress, d.reading_progress_unit, d.sync_seq, d.updated_at,
              case
                when exists (
                  select 1 from document_snapshots ds
@@ -6070,7 +6102,7 @@ export function createLocalSpaceStore(
         `select
            d.id, d.kind, d.title, d.author, d.canonical_url,
            d.reading_status, d.brain_status, d.fetch_status,
-           d.reading_progress, d.sync_seq, d.updated_at,
+           d.reading_progress, d.reading_progress_unit, d.sync_seq, d.updated_at,
            case
              when exists (
                select 1 from document_snapshots ds
@@ -6838,7 +6870,7 @@ export function createLocalSpaceStore(
           `select
              d.id, d.kind, d.title, d.author, d.canonical_url,
              d.reading_status, d.brain_status, d.fetch_status,
-             d.reading_progress, d.sync_seq, d.updated_at,
+             d.reading_progress, d.reading_progress_unit, d.sync_seq, d.updated_at,
              case
                when exists (
                  select 1 from document_snapshots ds
@@ -7793,6 +7825,36 @@ export function createLocalSpaceStore(
       const first = rows[0];
       if (first === undefined) return 0;
       return CountRowSchema.parse(first).count;
+    },
+    getReaderPreferences() {
+      const rows = driver.all(
+        "select value from sync_meta where key = ? limit 1",
+        [READER_PREFERENCES_META_KEY],
+      );
+      const first = rows[0];
+      if (first === undefined) return null;
+      const raw = MetaRowSchema.parse(first).value;
+      try {
+        const parsedJson: unknown = JSON.parse(raw);
+        const parsed = LocalReaderPreferencesSchema.safeParse(parsedJson);
+        return parsed.success ? parsed.data : null;
+      } catch {
+        return null;
+      }
+    },
+    setReaderPreferences(preferences) {
+      const validated = LocalReaderPreferencesSchema.parse(preferences);
+      driver.transaction(() => {
+        writeMeta(READER_PREFERENCES_META_KEY, JSON.stringify(validated));
+      });
+      return validated;
+    },
+    clearReaderPreferences() {
+      driver.transaction(() => {
+        driver.run("delete from sync_meta where key = ?", [
+          READER_PREFERENCES_META_KEY,
+        ]);
+      });
     },
     wipe() {
       driver.transaction(() => {

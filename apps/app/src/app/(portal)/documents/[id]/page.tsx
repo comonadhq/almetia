@@ -5,6 +5,7 @@ import {
   type HighlightAnchor,
   MAX_MEDIA_RESOLVE_IDS,
   projectMarkdownToReaderText,
+  readReadingProgressUnitFromMetadata,
   type ResolvedHighlightAnchor,
   type TriageState,
 } from "@almetia/schemas";
@@ -928,6 +929,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const readerProseRef = useRef<HTMLDivElement | null>(null);
   const dockHeightRef = useRef<number>(128);
   const pendingTypographyAnchorRef = useRef<VisibleBlockAnchor | null>(null);
+  const getReaderAnchorTopY = useCallback(() => dockHeightRef.current + 12, []);
   const {
     currentProgress,
     savedProgress,
@@ -941,8 +943,13 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   } = useReadingProgressSync({
     documentId: detail?.document.id ?? null,
     initialProgress: detail?.document.readingProgress,
+    initialProgressUnit:
+      detail?.document.readingProgressUnit ??
+      readReadingProgressUnitFromMetadata(detail?.document.metadata),
     ready: detail !== null && detail.snapshot !== null,
     contentRef: readerProseRef,
+    projection,
+    getAnchorTopY: getReaderAnchorTopY,
   });
 
   useEffect(() => {

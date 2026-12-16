@@ -1,17 +1,30 @@
 import {
   createHighlightResolutionIndex,
+  createInitialDualProgressState,
+  type DualReadingProgressState,
+  extractReaderToc,
   findReaderMatches,
   HighlightAnchorSchema,
   projectMarkdownToReaderText,
-  resolveHighlightAnchor,
+  type ReadingProgressUnit,
   type TriageState,
 } from "@almetia/schemas";
 import { createClientOpId } from "@almetia/sqlite-sync";
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
+  SafeAreaView,
+  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -25,6 +38,7 @@ import {
   type HighlightColorName,
   type ReaderPreferences,
 } from "@/components/reader/geist-theme";
+import { ReaderDualProgressBar } from "@/components/reader/ReaderDualProgressBar";
 import { ReaderFindBar } from "@/components/reader/ReaderFindBar";
 import {
   ReaderHighlightsDrawer,
@@ -32,6 +46,8 @@ import {
 } from "@/components/reader/ReaderHighlightsDrawer";
 import { ReaderPreferencesSheet } from "@/components/reader/ReaderPreferencesSheet";
 import { ReaderSurface } from "@/components/reader/ReaderSurface";
+import { ReaderTocDrawer } from "@/components/reader/ReaderTocDrawer";
+import type { ReaderScrollProgressMeta } from "@/components/reader/reader-webview-html";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
@@ -59,17 +75,21 @@ import {
   buildReaderRouteScrollKey,
   clearReaderHighlightAnchor,
   clearReaderScrollRequests,
+  createDocumentBoundProgressController,
   createInitialReaderScrollState,
-  createReadingProgressDebouncer,
+  type DocumentBoundProgressController,
   getActiveReaderScrollRequest,
+  openDocumentSourceUrl,
   parseReaderHighlightRouteParams,
   type ReaderScrollState,
-  type ReadingProgressDebouncer,
   readReaderHighlightAnchor,
   reconcileReaderScrollState,
   resolveFallbackRouteHighlightAnchor,
   resolveFocusedPinDocumentId,
   resolveInitialReaderJumpOffset,
+  resolveMobileHighlightAnchor,
+  resolveQuietChromeVisible,
+  sanitizeOpenSourceUrl,
 } from "@/lib/reader-anchors";
 import {
   confirmPendingSpaceSwitchChanges,
@@ -77,9 +97,47 @@ import {
 } from "@/lib/sync-active-space";
 import { useMobileTheme } from "@/theme/theme-context";
 import type {
+  NativeHighlightTapPayload,
+  NativeInitialProgressSettledPayload,
   NativeReaderHighlightSpanProp,
+  NativeScrollJumpSettledPayload,
   NativeSelectionPayload,
+  NativeViewportProgressPayload,
 } from "../../modules/almetia-reader-text/src";
+
+interface BoundReaderSelection {
+  readonly documentId: string;
+  readonly snapshotId: string;
+  readonly payload: NativeSelectionPayload;
+}
+
+function areReaderPreferencesEqual(
+  a: ReaderPreferences,
+  b: ReaderPreferences,
+): boolean {
+  return (
+    a.fontFamily === b.fontFamily &&
+    a.fontSize === b.fontSize &&
+    a.lineHeightMultiple === b.lineHeightMultiple &&
+    a.horizontalMargin === b.horizontalMargin &&
+    a.theme === b.theme
+  );
+}
+
+function readStoredReaderPreferences(
+  fallbackScheme: "light" | "dark",
+): ReaderPreferences {
+  try {
+    const stored = getMobileSpaceStore().getReaderPreferences();
+    if (stored !== null) {
+      return stored;
+    }
+  } catch {}
+  return {
+    ...DEFAULT_READER_PREFERENCES,
+    theme: fallbackScheme,
+  };
+}
 
 const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   authorized: false,
@@ -122,45 +180,62 @@ export default function MobileDocumentReaderScreen() {
 
   const [view, setView] =
     useState<VerifiedDocumentReaderView>(EMPTY_READER_VIEW);
-  const [preferences, setPreferences] = useState<ReaderPreferences>(() => ({
-    ...DEFAULT_READER_PREFERENCES,
-    theme: scheme,
-  }));
+  const [preferences, setPreferences] = useState<ReaderPreferences>(() =>
+    readStoredReaderPreferences(scheme),
+  );
+  const [chromeVisible, setChromeVisible] = useState(true);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaRetryTick, setMediaRetryTick] = useState(0);
   const [showPrefs, setShowPrefs] = useState(false);
   const [showFind, setShowFind] = useState(false);
+  const [showToc, setShowToc] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
+  const [focusedHighlightId, setFocusedHighlightId] = useState<string | null>(
+    null,
+  );
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [scrollState, setScrollState] = useState<ReaderScrollState>(
     createInitialReaderScrollState,
   );
-  const [selection, setSelection] = useState<NativeSelectionPayload | null>(
-    null,
-  );
+  const [surfaceSession, setSurfaceSession] = useState<{
+    readonly key: string;
+    readonly token: number;
+  }>({ key: "", token: 0 });
+  const [boundSelection, setBoundSelection] =
+    useState<BoundReaderSelection | null>(null);
   const [selectedColor, setSelectedColor] =
     useState<HighlightColorName>("amber");
   const [noteDraft, setNoteDraft] = useState("");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [refetching, setRefetching] = useState(false);
   const [refetchError, setRefetchError] = useState<string | null>(null);
-  const [progressValue, setProgressValue] = useState(0);
+  const [dualProgress, setDualProgress] = useState<DualReadingProgressState>(
+    () => createInitialDualProgressState(0, true),
+  );
+  const [progressExplicitError, setProgressExplicitError] = useState(false);
   const [initialProgress, setInitialProgress] = useState(0);
+  const [initialProgressUnit, setInitialProgressUnit] =
+    useState<ReadingProgressUnit>("scroll");
   const [isFocused, setIsFocused] = useState(false);
   const [fallbackAnchorTick, setFallbackAnchorTick] = useState(0);
   const [seenRouteHighlightKey, setSeenRouteHighlightKey] = useState<
     string | null
   >(null);
 
-  const lastQueuedProgressRef = useRef<number>(-1);
+  const schemeRef = useRef(scheme);
   const initializedProgressDocRef = useRef<string | null>(null);
-  const activeDocumentIdRef = useRef<string | null>(documentId);
-  const progressDebouncerRef = useRef<ReadingProgressDebouncer | null>(null);
+  const savedProgressUnitRef = useRef<ReadingProgressUnit>("scroll");
+  const rebasedLegacyScrollRequestIdRef = useRef<number | null>(null);
+  const rebasedInitialLegacyRef = useRef(false);
+  const progressControllerRef = useRef<DocumentBoundProgressController | null>(
+    null,
+  );
   const mountedRef = useRef(true);
   const highlightHydrateTokenRef = useRef(0);
   const pendingHighlightHydrateKeyRef = useRef<string | null>(null);
   const completedHighlightHydrateKeyRef = useRef<string | null>(null);
+  const userScrolledAfterRequestIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -174,44 +249,75 @@ export default function MobileDocumentReaderScreen() {
   }, [sessionUserId]);
 
   useEffect(() => {
-    activeDocumentIdRef.current = documentId;
-  }, [documentId]);
+    schemeRef.current = scheme;
+  }, [scheme]);
 
   useEffect(() => {
-    const debouncer = createReadingProgressDebouncer({
+    const controller = createDocumentBoundProgressController({
       delayMs: 450,
-      onCommit: (nextProgress) => {
-        const activeDocId = activeDocumentIdRef.current;
-        const activeUserId = sessionUserIdRef.current;
-        if (activeDocId === null || activeUserId === null) {
+      onStateChange: (nextState) => {
+        if (!mountedRef.current) {
           return;
         }
-        const store = getMobileSpaceStore();
-        const queued = queueReadingProgress(store, {
-          documentId: activeDocId,
-          readingProgress: nextProgress,
-          sessionUserId: activeUserId,
-          authorizeSpace: () =>
-            resolveAuthorizedMobileSpaceId({
-              sessionUserId: activeUserId,
-              getStore: () => store,
-            }),
-        });
-        if (queued.ok) {
-          lastQueuedProgressRef.current = nextProgress;
+        setDualProgress(nextState);
+        setProgressExplicitError(controller.getLastExplicitError());
+      },
+      onCommit: ({
+        documentId: targetDocId,
+        progress: nextProgress,
+        resolve,
+        reject,
+      }) => {
+        const activeUserId = sessionUserIdRef.current;
+        if (activeUserId === null) {
+          reject();
+          return;
+        }
+        try {
+          const store = getMobileSpaceStore();
+          const queued = queueReadingProgress(store, {
+            documentId: targetDocId,
+            readingProgress: nextProgress,
+            readingProgressUnit: "utf16",
+            sessionUserId: activeUserId,
+            authorizeSpace: () =>
+              resolveAuthorizedMobileSpaceId({
+                sessionUserId: activeUserId,
+                getStore: () => store,
+              }),
+          });
+          if (queued.ok) {
+            resolve();
+          } else {
+            reject();
+          }
+        } catch {
+          reject();
         }
       },
     });
-    progressDebouncerRef.current = debouncer;
+    progressControllerRef.current = controller;
     return () => {
-      debouncer.cancel();
-      progressDebouncerRef.current = null;
+      controller.flushPending();
+      controller.cancelPending();
+      progressControllerRef.current = null;
     };
   }, []);
 
   const palette = GEIST_MOBILE_PALETTES[preferences.theme];
 
+  const handleChangePreferences = useCallback((next: ReaderPreferences) => {
+    setPreferences(next);
+    try {
+      getMobileSpaceStore().setReaderPreferences(next);
+    } catch {}
+  }, []);
+
   const reloadView = useCallback(() => {
+    const nextPrefs = readStoredReaderPreferences(schemeRef.current);
+    setPreferences((prev) =>
+      areReaderPreferencesEqual(prev, nextPrefs) ? prev : nextPrefs,
+    );
     const next = readVerifiedDocumentReaderView({
       documentId,
       targetHighlightId: targetRouteHighlightId,
@@ -220,20 +326,38 @@ export default function MobileDocumentReaderScreen() {
     });
     setView(next);
     if (next.document !== null) {
-      setProgressValue(next.document.reading_progress);
+      progressControllerRef.current?.openDocument(
+        next.document.id,
+        next.document.reading_progress,
+        true,
+      );
       if (initializedProgressDocRef.current !== next.document.id) {
         initializedProgressDocRef.current = next.document.id;
         setInitialProgress(next.document.reading_progress);
-        lastQueuedProgressRef.current = next.document.reading_progress;
+        setInitialProgressUnit(next.document.reading_progress_unit);
+        savedProgressUnitRef.current = next.document.reading_progress_unit;
+        rebasedLegacyScrollRequestIdRef.current = null;
+        rebasedInitialLegacyRef.current = false;
+        setChromeVisible(true);
+        setFocusedHighlightId(null);
+        setBoundSelection(null);
+        setNoteDraft("");
       }
     } else if (!next.authorized) {
-      progressDebouncerRef.current?.cancel();
+      progressControllerRef.current?.cancelPending();
       initializedProgressDocRef.current = null;
-      lastQueuedProgressRef.current = -1;
+      savedProgressUnitRef.current = "scroll";
+      rebasedLegacyScrollRequestIdRef.current = null;
+      rebasedInitialLegacyRef.current = false;
       setInitialProgress(0);
+      setInitialProgressUnit("scroll");
+      setDualProgress(createInitialDualProgressState(0, true));
+      setProgressExplicitError(false);
       setScrollState(clearReaderScrollRequests);
-      setSelection(null);
+      setBoundSelection(null);
+      setNoteDraft("");
       setStatusNotice(null);
+      setFocusedHighlightId(null);
     }
   }, [documentId, targetRouteHighlightId]);
 
@@ -245,7 +369,7 @@ export default function MobileDocumentReaderScreen() {
       reloadView();
       return () => {
         setIsFocused(false);
-        progressDebouncerRef.current?.flush();
+        progressControllerRef.current?.flushPending();
       };
     }, [reloadView]),
   );
@@ -631,7 +755,7 @@ export default function MobileDocumentReaderScreen() {
             JSON.parse(hl.anchor_json),
           );
           if (parsedAnchor.success) {
-            const resolved = resolveHighlightAnchor(
+            const resolved = resolveMobileHighlightAnchor(
               projection.plainText,
               parsedAnchor.data,
               view.snapshot?.id ?? null,
@@ -700,16 +824,56 @@ export default function MobileDocumentReaderScreen() {
     view.snapshot,
   ]);
 
+  const activeDocumentId = view.document?.id ?? documentId ?? "";
+  const activeSnapshotId = view.snapshot?.id ?? "";
+  const selection =
+    boundSelection !== null &&
+    activeDocumentId.length > 0 &&
+    activeSnapshotId.length > 0 &&
+    boundSelection.documentId === activeDocumentId &&
+    boundSelection.snapshotId === activeSnapshotId
+      ? boundSelection.payload
+      : null;
+
+  useEffect(() => {
+    setBoundSelection(null);
+    setNoteDraft("");
+    setFocusedHighlightId(null);
+  }, [activeDocumentId, activeSnapshotId]);
+
   const handleSaveSelection = useCallback(
     (
       target: NativeSelectionPayload,
       color: HighlightColorName,
       note: string,
+      expectedSource?: {
+        readonly documentId: string;
+        readonly snapshotId: string;
+        readonly surfaceToken?: number;
+      },
     ) => {
       if (
         documentId === null ||
+        view.document === null ||
+        view.document.id !== documentId ||
         projection === null ||
         view.snapshot === null
+      ) {
+        return;
+      }
+      if (
+        activeDocumentIdRef.current !== documentId ||
+        activeSnapshotIdRef.current !== view.snapshot.id
+      ) {
+        return;
+      }
+      if (
+        expectedSource !== undefined &&
+        (expectedSource.documentId !== activeDocumentIdRef.current ||
+          expectedSource.snapshotId !== activeSnapshotIdRef.current ||
+          (expectedSource.surfaceToken !== undefined &&
+            (expectedSource.surfaceToken === 0 ||
+              expectedSource.surfaceToken !== activeSurfaceTokenRef.current)))
       ) {
         return;
       }
@@ -741,24 +905,101 @@ export default function MobileDocumentReaderScreen() {
         return;
       }
       reloadView();
-      setSelection(null);
+      setBoundSelection(null);
       setNoteDraft("");
       setStatusNotice("Anchored Highlight queued for sync.");
     },
-    [documentId, projection, reloadView, view.snapshot],
+    [documentId, projection, reloadView, view.document, view.snapshot],
   );
 
+  const hasOpenDrawer = showPrefs || showFind || showToc || showHighlights;
+
+  const activeScrollRequestIdRef = useRef<number | null>(null);
+  const activeSurfaceTokenRef = useRef<number>(0);
+  const activeSurfaceKeyRef = useRef<string>("");
+  const activeDocumentIdRef = useRef<string>("");
+  const activeSnapshotIdRef = useRef<string>("");
+  const userScrolledOnSurfaceRef = useRef<boolean>(false);
+  const savedMediaAnchorRef = useRef<{
+    readonly anchor: NonNullable<
+      NativeInitialProgressSettledPayload["mediaAnchor"]
+    >;
+    readonly progress: number;
+  } | null>(null);
+
   const handleScrollProgress = useCallback(
-    (nextProgress: number) => {
+    (nextProgress: number, meta?: ReaderScrollProgressMeta) => {
       if (documentId === null || !view.authorized) return;
+      if (meta?.scrollable === false) {
+        progressControllerRef.current?.setScrollable(false);
+        return;
+      }
+      userScrolledAfterRequestIdRef.current = activeScrollRequestIdRef.current;
+      userScrolledOnSurfaceRef.current = true;
+      rebasedLegacyScrollRequestIdRef.current = null;
+      rebasedInitialLegacyRef.current = false;
       const clamped = Math.max(0, Math.min(1, nextProgress));
-      setProgressValue(clamped);
-      progressDebouncerRef.current?.scheduleIfChanged(
+      if (meta?.scrollable !== undefined) {
+        progressControllerRef.current?.setScrollable(meta.scrollable);
+      }
+      if (savedProgressUnitRef.current === "scroll" && initialProgress > 0) {
+        progressControllerRef.current?.handleProgrammaticJump(clamped);
+        return;
+      }
+      const prevSaved = progressControllerRef.current?.getState().savedProgress;
+      const transition = progressControllerRef.current?.handleUserScroll(
         clamped,
-        lastQueuedProgressRef.current,
+        meta?.direction,
+        {
+          tentative: meta?.tentative,
+          supersedesTentative: meta?.supersedesTentative,
+        },
       );
+      if (
+        transition !== undefined &&
+        prevSaved !== undefined &&
+        transition.state.savedProgress !== prevSaved
+      ) {
+        savedProgressUnitRef.current = "utf16";
+        if (meta?.tentative !== true) {
+          savedMediaAnchorRef.current = null;
+        }
+      }
     },
-    [documentId, view.authorized],
+    [documentId, initialProgress, view.authorized],
+  );
+
+  const handleBackgroundTap = useCallback(() => {
+    setChromeVisible((prev) => !prev);
+  }, []);
+
+  const handleHighlightTap = useCallback((tap: NativeHighlightTapPayload) => {
+    setFocusedHighlightId(tap.highlightId);
+    setShowHighlights(true);
+    setShowPrefs(false);
+    setShowFind(false);
+    setShowToc(false);
+  }, []);
+
+  const safeSourceUrl = useMemo(
+    () => sanitizeOpenSourceUrl(view.document?.canonical_url),
+    [view.document?.canonical_url],
+  );
+
+  const handleOpenSource = useCallback(() => {
+    void openDocumentSourceUrl(view.document?.canonical_url, async (url) => {
+      const WebBrowser = await import("expo-web-browser");
+      return WebBrowser.openBrowserAsync(url);
+    }).then((outcome) => {
+      if (!outcome.ok && mountedRef.current) {
+        setStatusNotice("Could not open original source URL.");
+      }
+    });
+  }, [view.document?.canonical_url]);
+
+  const tocItems = useMemo(
+    () => (projection !== null ? extractReaderToc(projection.blocks) : []),
+    [projection],
   );
 
   const handleTriage = useCallback(
@@ -785,7 +1026,26 @@ export default function MobileDocumentReaderScreen() {
     [documentId],
   );
 
-  const readerDocumentKey = view.document?.id ?? documentId ?? "";
+  const readerDocumentKey =
+    activeDocumentId.length > 0 && activeSnapshotId.length > 0
+      ? `${activeDocumentId}:${activeSnapshotId}`
+      : activeDocumentId;
+  const surfaceSessionKey =
+    readerDocumentKey.length > 0 && projection !== null
+      ? readerDocumentKey
+      : "";
+  const nextSurfaceSession =
+    surfaceSession.key === surfaceSessionKey
+      ? surfaceSession
+      : {
+          key: surfaceSessionKey,
+          token: surfaceSession.token + 1,
+        };
+  if (nextSurfaceSession !== surfaceSession) {
+    setSurfaceSession(nextSurfaceSession);
+  }
+  const activeSurfaceToken =
+    surfaceSessionKey.length > 0 ? nextSurfaceSession.token : 0;
   const routeJumpOffset = useMemo(
     () =>
       resolveInitialReaderJumpOffset({
@@ -827,12 +1087,202 @@ export default function MobileDocumentReaderScreen() {
   const activeScrollRequest = getActiveReaderScrollRequest(
     reconciledScrollState,
   );
+  const activeScrollRequestId = activeScrollRequest?.requestId ?? null;
+  const activeScrollRequestProgressUnit = activeScrollRequest?.progressUnit;
+  const hasRouteScrollRequest = routeScrollRequest !== null;
   const effectiveInitialProgress =
     routeScrollRequest !== null ? 0 : initialProgress;
+  const effectiveInitialProgressUnit: ReadingProgressUnit =
+    routeScrollRequest !== null ? "utf16" : initialProgressUnit;
+  const legacySavedProgressForRoute =
+    routeScrollRequest !== null &&
+    initialProgress > 0 &&
+    initialProgressUnit === "scroll"
+      ? initialProgress
+      : undefined;
+
+  useLayoutEffect(() => {
+    activeSurfaceTokenRef.current = activeSurfaceToken;
+    activeSurfaceKeyRef.current = surfaceSessionKey;
+    activeDocumentIdRef.current = activeDocumentId;
+    activeSnapshotIdRef.current = activeSnapshotId;
+    activeScrollRequestIdRef.current = activeScrollRequestId;
+  }, [
+    activeDocumentId,
+    activeScrollRequestId,
+    activeSnapshotId,
+    activeSurfaceToken,
+    surfaceSessionKey,
+  ]);
+
+  useLayoutEffect(() => {
+    userScrolledOnSurfaceRef.current = false;
+    rebasedLegacyScrollRequestIdRef.current = null;
+    rebasedInitialLegacyRef.current = false;
+    savedMediaAnchorRef.current = null;
+  }, [activeSurfaceToken, surfaceSessionKey]);
+
+  useLayoutEffect(
+    () => () => {
+      activeSurfaceTokenRef.current = 0;
+      activeSurfaceKeyRef.current = "";
+      activeDocumentIdRef.current = "";
+      activeSnapshotIdRef.current = "";
+      activeScrollRequestIdRef.current = null;
+      userScrolledOnSurfaceRef.current = false;
+      rebasedLegacyScrollRequestIdRef.current = null;
+      rebasedInitialLegacyRef.current = false;
+      savedMediaAnchorRef.current = null;
+    },
+    [],
+  );
+
+  const handleScrollJumpSettled = useCallback(
+    (settled: NativeScrollJumpSettledPayload) => {
+      if (
+        documentId === null ||
+        !view.authorized ||
+        activeSurfaceToken === 0 ||
+        activeSurfaceTokenRef.current !== activeSurfaceToken ||
+        activeSurfaceKeyRef.current !== surfaceSessionKey ||
+        activeScrollRequestId === null ||
+        activeScrollRequestIdRef.current !== settled.requestId ||
+        activeScrollRequestId !== settled.requestId ||
+        userScrolledAfterRequestIdRef.current === settled.requestId
+      ) {
+        return;
+      }
+      progressControllerRef.current?.setScrollable(settled.scrollable);
+      if (
+        activeScrollRequestProgressUnit === "scroll" &&
+        (savedProgressUnitRef.current === "scroll" ||
+          rebasedLegacyScrollRequestIdRef.current === settled.requestId)
+      ) {
+        if (settled.scrollable) {
+          savedProgressUnitRef.current = "utf16";
+          rebasedLegacyScrollRequestIdRef.current = settled.requestId;
+          rebasedInitialLegacyRef.current = false;
+          savedMediaAnchorRef.current =
+            settled.mediaAnchor !== undefined
+              ? { anchor: settled.mediaAnchor, progress: settled.progress }
+              : null;
+          progressControllerRef.current?.rebaseBaseline(
+            settled.progress,
+            settled.scrollable,
+          );
+        }
+      } else if (settled.scrollable) {
+        progressControllerRef.current?.handleProgrammaticJump(settled.progress);
+      }
+    },
+    [
+      activeScrollRequestId,
+      activeScrollRequestProgressUnit,
+      activeSurfaceToken,
+      documentId,
+      surfaceSessionKey,
+      view.authorized,
+    ],
+  );
+
+  const handleViewportProgressChange = useCallback(
+    (viewport: NativeViewportProgressPayload) => {
+      if (
+        documentId === null ||
+        !view.authorized ||
+        activeSurfaceToken === 0 ||
+        activeSurfaceTokenRef.current !== activeSurfaceToken ||
+        activeSurfaceKeyRef.current !== surfaceSessionKey
+      ) {
+        return;
+      }
+      progressControllerRef.current?.setScrollable(
+        viewport.scrollable,
+        viewport.scrollable ? viewport.progress : undefined,
+      );
+    },
+    [activeSurfaceToken, documentId, surfaceSessionKey, view.authorized],
+  );
+
+  const handleInitialProgressSettled = useCallback(
+    (settled: NativeInitialProgressSettledPayload) => {
+      if (
+        documentId === null ||
+        !view.authorized ||
+        activeSurfaceToken === 0 ||
+        activeSurfaceTokenRef.current !== activeSurfaceToken ||
+        activeSurfaceKeyRef.current !== surfaceSessionKey
+      ) {
+        return;
+      }
+      if (
+        savedProgressUnitRef.current === "scroll" ||
+        rebasedInitialLegacyRef.current
+      ) {
+        if (!settled.scrollable) {
+          progressControllerRef.current?.setScrollable(false);
+          return;
+        }
+        savedProgressUnitRef.current = "utf16";
+        rebasedInitialLegacyRef.current = true;
+        savedMediaAnchorRef.current =
+          settled.mediaAnchor !== undefined
+            ? { anchor: settled.mediaAnchor, progress: settled.progress }
+            : null;
+        progressControllerRef.current?.rebaseBaseline(
+          settled.progress,
+          settled.scrollable,
+          hasRouteScrollRequest ||
+            userScrolledOnSurfaceRef.current ||
+            activeScrollRequestId !== null ||
+            activeScrollRequestIdRef.current !== null,
+        );
+      } else {
+        const preserveCurrent =
+          hasRouteScrollRequest ||
+          userScrolledOnSurfaceRef.current ||
+          activeScrollRequestId !== null ||
+          activeScrollRequestIdRef.current !== null;
+        progressControllerRef.current?.setScrollable(
+          settled.scrollable,
+          preserveCurrent || !settled.scrollable ? undefined : settled.progress,
+        );
+      }
+    },
+    [
+      activeScrollRequestId,
+      activeSurfaceToken,
+      documentId,
+      hasRouteScrollRequest,
+      surfaceSessionKey,
+      view.authorized,
+    ],
+  );
+
+  useEffect(() => {
+    if (
+      routeScrollKey === null ||
+      routeJumpOffset === null ||
+      projection === null ||
+      projection.plainText.length === 0
+    ) {
+      return;
+    }
+    const estimatedProgress = Math.max(
+      0,
+      Math.min(1, routeJumpOffset / projection.plainText.length),
+    );
+    progressControllerRef.current?.handleProgrammaticJump(estimatedProgress);
+  }, [projection, routeJumpOffset, routeScrollKey]);
 
   const jumpToOffset = useCallback(
     (offset: number) => {
       if (readerDocumentKey.length === 0) return;
+      const estimatedProgress =
+        projection !== null && projection.plainText.length > 0
+          ? Math.max(0, Math.min(1, offset / projection.plainText.length))
+          : 0;
+      progressControllerRef.current?.handleProgrammaticJump(estimatedProgress);
       setScrollState((prev) =>
         applyManualReaderScrollJump(
           reconcileReaderScrollState(prev, {
@@ -844,8 +1294,54 @@ export default function MobileDocumentReaderScreen() {
         ),
       );
     },
-    [readerDocumentKey, routeJumpOffset, routeScrollKey],
+    [projection, readerDocumentKey, routeJumpOffset, routeScrollKey],
   );
+
+  const handleReturnToSaved = useCallback(() => {
+    if (readerDocumentKey.length === 0) return;
+    rebasedInitialLegacyRef.current = false;
+    const saved = dualProgress.savedProgress;
+    const savedUnit = savedProgressUnitRef.current;
+    const savedMedia = savedMediaAnchorRef.current;
+    const mediaAnchor =
+      savedUnit === "utf16" &&
+      savedMedia !== null &&
+      Math.abs(saved - savedMedia.progress) <= 0.000001
+        ? savedMedia.anchor
+        : undefined;
+    if (savedUnit !== "scroll") {
+      progressControllerRef.current?.handleProgrammaticJump(saved);
+    }
+    setScrollState((prev) =>
+      applyManualReaderScrollJump(
+        reconcileReaderScrollState(prev, {
+          documentKey: readerDocumentKey,
+          routeKey: routeScrollKey,
+          routeJumpOffset,
+        }),
+        {
+          documentKey: readerDocumentKey,
+          offset: 0,
+          progress: saved,
+          progressUnit: savedUnit,
+          ...(mediaAnchor !== undefined ? { mediaAnchor } : {}),
+        },
+      ),
+    );
+  }, [
+    dualProgress.savedProgress,
+    readerDocumentKey,
+    routeJumpOffset,
+    routeScrollKey,
+  ]);
+
+  const handleSetSavedHere = useCallback(() => {
+    savedProgressUnitRef.current = "utf16";
+    rebasedLegacyScrollRequestIdRef.current = null;
+    rebasedInitialLegacyRef.current = false;
+    savedMediaAnchorRef.current = null;
+    progressControllerRef.current?.setSavedHere();
+  }, []);
 
   const handleStepMatch = useCallback(
     (delta: number) => {
@@ -865,7 +1361,13 @@ export default function MobileDocumentReaderScreen() {
     view.downloadState,
     palette.colorScheme,
   );
-  const progressPercent = Math.round(progressValue * 100);
+  const progressPercent = Math.round(dualProgress.currentProgress * 100);
+  const isChromeVisible = resolveQuietChromeVisible({
+    userChromeVisible: chromeVisible,
+    hasOpenDrawer,
+    hasSelection: selection !== null,
+    hasProjection: projection !== null,
+  });
 
   if (!view.authorized) {
     return (
@@ -886,137 +1388,200 @@ export default function MobileDocumentReaderScreen() {
     );
   }
 
+  const quietTopInset =
+    !isChromeVisible && Platform.OS === "android"
+      ? (StatusBar.currentHeight ?? 24)
+      : 0;
+
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}>
+    <SafeAreaView
+      style={[
+        styles.container,
+        { backgroundColor: palette.background, paddingTop: quietTopInset },
+      ]}
+    >
       <Stack.Screen
         options={{
           title: view.document?.title ?? "Reader",
           headerBackTitle: "Library",
+          headerShown: isChromeVisible,
         }}
       />
 
-      <View
-        style={[
-          styles.toolbar,
-          {
-            backgroundColor: palette.surface,
-            borderBottomColor: palette.border,
-          },
-        ]}
-      >
-        <View style={styles.toolbarGroup}>
-          <View
-            style={[
-              styles.downloadPill,
-              {
-                backgroundColor: downloadMeta.backgroundColor,
-                borderColor: downloadMeta.borderColor,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.downloadPillText,
-                { color: downloadMeta.textColor },
-              ]}
-            >
-              {downloadMeta.label}
-            </Text>
-          </View>
-          <Text style={[styles.progressLabel, { color: palette.textMuted }]}>
-            {String(progressPercent)}%
-          </Text>
-        </View>
-
-        <View style={styles.toolbarGroup}>
-          <Pressable
-            accessibilityLabel="Find in Document"
-            onPress={() => {
-              setShowFind((prev) => !prev);
-              setShowPrefs(false);
-            }}
-            style={[
-              styles.toolButton,
-              {
-                borderColor: showFind ? palette.accent : palette.border,
-                backgroundColor: palette.surfaceSubtle,
-              },
-            ]}
-          >
-            <Text style={[styles.toolButtonText, { color: palette.text }]}>
-              Find
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityLabel="Reader typography preferences"
-            onPress={() => {
-              setShowPrefs((prev) => !prev);
-              setShowFind(false);
-            }}
-            style={[
-              styles.toolButton,
-              {
-                borderColor: showPrefs ? palette.accent : palette.border,
-                backgroundColor: palette.surfaceSubtle,
-              },
-            ]}
-          >
-            <Text style={[styles.toolButtonText, { color: palette.text }]}>
-              Aa
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityLabel="Document Highlights"
-            onPress={() => setShowHighlights((prev) => !prev)}
-            style={[
-              styles.toolButton,
-              {
-                borderColor: showHighlights ? palette.accent : palette.border,
-                backgroundColor: palette.surfaceSubtle,
-              },
-            ]}
-          >
-            <Text style={[styles.toolButtonText, { color: palette.text }]}>
-              HL ({String(resolvedHighlights.items.length)})
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityLabel="Archive Document"
-            onPress={() => handleTriage("archived")}
-            style={[
-              styles.toolButton,
-              {
-                borderColor: palette.border,
-                backgroundColor: palette.surfaceSubtle,
-              },
-            ]}
-          >
-            <Text style={[styles.toolButtonText, { color: palette.text }]}>
-              Archive
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-
-      <View
-        style={[
-          styles.progressTrack,
-          { backgroundColor: palette.surfaceSubtle },
-        ]}
-      >
+      {isChromeVisible ? (
         <View
+          testID="reader-toolbar"
           style={[
-            styles.progressFill,
+            styles.toolbar,
             {
-              width: `${String(progressPercent)}%`,
-              backgroundColor: palette.accent,
+              backgroundColor: palette.surface,
+              borderBottomColor: palette.border,
             },
           ]}
-        />
-      </View>
+        >
+          <View style={styles.toolbarStatusGroup}>
+            <View
+              style={[
+                styles.downloadPill,
+                {
+                  backgroundColor: downloadMeta.backgroundColor,
+                  borderColor: downloadMeta.borderColor,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.downloadPillText,
+                  { color: downloadMeta.textColor },
+                ]}
+              >
+                {downloadMeta.label}
+              </Text>
+            </View>
+            <Text style={[styles.progressLabel, { color: palette.textMuted }]}>
+              {String(progressPercent)}%
+            </Text>
+          </View>
+
+          <View
+            testID="reader-toolbar-actions"
+            style={styles.toolbarActionsGroup}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Table of contents"
+              onPress={() => {
+                setShowToc((prev) => !prev);
+                setShowFind(false);
+                setShowPrefs(false);
+                setShowHighlights(false);
+              }}
+              style={[
+                styles.toolButton,
+                {
+                  borderColor: showToc ? palette.accent : palette.border,
+                  backgroundColor: palette.surfaceSubtle,
+                },
+              ]}
+            >
+              <Text style={[styles.toolButtonText, { color: palette.text }]}>
+                TOC
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Find in Document"
+              onPress={() => {
+                setShowFind((prev) => !prev);
+                setShowPrefs(false);
+                setShowToc(false);
+                setShowHighlights(false);
+              }}
+              style={[
+                styles.toolButton,
+                {
+                  borderColor: showFind ? palette.accent : palette.border,
+                  backgroundColor: palette.surfaceSubtle,
+                },
+              ]}
+            >
+              <Text style={[styles.toolButtonText, { color: palette.text }]}>
+                Find
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Reader typography preferences"
+              onPress={() => {
+                setShowPrefs((prev) => !prev);
+                setShowFind(false);
+                setShowToc(false);
+                setShowHighlights(false);
+              }}
+              style={[
+                styles.toolButton,
+                {
+                  borderColor: showPrefs ? palette.accent : palette.border,
+                  backgroundColor: palette.surfaceSubtle,
+                },
+              ]}
+            >
+              <Text style={[styles.toolButtonText, { color: palette.text }]}>
+                Aa
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Document Highlights"
+              onPress={() => {
+                setShowHighlights((prev) => !prev);
+                setShowFind(false);
+                setShowPrefs(false);
+                setShowToc(false);
+              }}
+              style={[
+                styles.toolButton,
+                {
+                  borderColor: showHighlights ? palette.accent : palette.border,
+                  backgroundColor: palette.surfaceSubtle,
+                },
+              ]}
+            >
+              <Text style={[styles.toolButtonText, { color: palette.text }]}>
+                HL ({String(resolvedHighlights.items.length)})
+              </Text>
+            </Pressable>
+
+            {safeSourceUrl !== null ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open original source"
+                onPress={handleOpenSource}
+                style={[
+                  styles.toolButton,
+                  {
+                    borderColor: palette.border,
+                    backgroundColor: palette.surfaceSubtle,
+                  },
+                ]}
+              >
+                <Text style={[styles.toolButtonText, { color: palette.text }]}>
+                  Source
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Archive Document"
+              onPress={() => handleTriage("archived")}
+              style={[
+                styles.toolButton,
+                {
+                  borderColor: palette.border,
+                  backgroundColor: palette.surfaceSubtle,
+                },
+              ]}
+            >
+              <Text style={[styles.toolButtonText, { color: palette.text }]}>
+                Archive
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      <ReaderDualProgressBar
+        state={dualProgress}
+        chromeVisible={isChromeVisible}
+        explicitError={progressExplicitError}
+        palette={palette}
+        onReturnToSaved={handleReturnToSaved}
+        onSetSavedHere={handleSetSavedHere}
+      />
 
       {statusNotice !== null ? (
         <View
@@ -1046,8 +1611,20 @@ export default function MobileDocumentReaderScreen() {
         <ReaderPreferencesSheet
           preferences={preferences}
           palette={palette}
-          onChange={setPreferences}
+          onChange={handleChangePreferences}
           onClose={() => setShowPrefs(false)}
+        />
+      ) : null}
+
+      {showToc ? (
+        <ReaderTocDrawer
+          items={tocItems}
+          palette={palette}
+          onSelectItem={(item) => {
+            jumpToOffset(item.startOffset);
+            setShowToc(false);
+          }}
+          onClose={() => setShowToc(false)}
         />
       ) : null}
 
@@ -1085,11 +1662,15 @@ export default function MobileDocumentReaderScreen() {
         <ReaderHighlightsDrawer
           items={resolvedHighlights.items}
           palette={palette}
+          focusedHighlightId={focusedHighlightId}
           onSelectHighlight={(offset) => {
             jumpToOffset(offset);
             setShowHighlights(false);
           }}
-          onClose={() => setShowHighlights(false)}
+          onClose={() => {
+            setShowHighlights(false);
+            setFocusedHighlightId(null);
+          }}
         />
       ) : null}
 
@@ -1105,23 +1686,90 @@ export default function MobileDocumentReaderScreen() {
           matches={matchSpans}
           scrollRequest={activeScrollRequest}
           initialProgress={effectiveInitialProgress}
+          initialProgressUnit={effectiveInitialProgressUnit}
+          legacySavedProgress={legacySavedProgressForRoute}
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {
             if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
+            if (
+              activeDocumentId.length > 0 &&
+              activeSnapshotId.length > 0 &&
               nextSelection.endOffset > nextSelection.startOffset &&
               nextSelection.exact.trim().length > 0
             ) {
-              setSelection(nextSelection);
+              setBoundSelection({
+                documentId: activeDocumentId,
+                snapshotId: activeSnapshotId,
+                payload: nextSelection,
+              });
             } else {
-              setSelection(null);
+              setBoundSelection(null);
             }
           }}
           onHighlightAction={(actionSelection) => {
-            handleSaveSelection(actionSelection, selectedColor, "");
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
+            handleSaveSelection(actionSelection, selectedColor, "", {
+              documentId: activeDocumentId,
+              snapshotId: activeSnapshotId,
+              surfaceToken: activeSurfaceToken,
+            });
           }}
-          onScrollProgress={handleScrollProgress}
-          onRetryMedia={handleRetryMedia}
+          onScrollProgress={(nextProgress, meta) => {
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
+            handleScrollProgress(nextProgress, meta);
+          }}
+          onScrollJumpSettled={handleScrollJumpSettled}
+          onInitialProgressSettled={handleInitialProgressSettled}
+          onViewportProgressChange={handleViewportProgressChange}
+          onRetryMedia={(mediaId) => {
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
+            handleRetryMedia(mediaId);
+          }}
+          onHighlightTap={(tap) => {
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
+            handleHighlightTap(tap);
+          }}
+          onBackgroundTap={() => {
+            if (
+              activeSurfaceToken === 0 ||
+              activeSurfaceTokenRef.current !== activeSurfaceToken ||
+              activeSurfaceKeyRef.current !== surfaceSessionKey
+            ) {
+              return;
+            }
+            handleBackgroundTap();
+          }}
         />
       ) : (
         <View style={styles.offlineContainer}>
@@ -1217,7 +1865,10 @@ export default function MobileDocumentReaderScreen() {
             <Pressable
               accessibilityLabel="Save Highlight"
               onPress={() =>
-                handleSaveSelection(selection, selectedColor, noteDraft)
+                handleSaveSelection(selection, selectedColor, noteDraft, {
+                  documentId: activeDocumentId,
+                  snapshotId: activeSnapshotId,
+                })
               }
               style={[
                 styles.saveHighlightButton,
@@ -1234,7 +1885,7 @@ export default function MobileDocumentReaderScreen() {
           <MobileMarkdownEditor
             value={noteDraft}
             onChange={setNoteDraft}
-            documentKey={`reader-hl:${documentId ?? "none"}:${selection.startOffset}:${selection.endOffset}`}
+            documentKey={`reader-hl:${activeDocumentId || "none"}:${activeSnapshotId || "none"}:${selection.startOffset}:${selection.endOffset}`}
             placeholder="Optional Highlight note..."
             variant="compact"
             minHeight={88}
@@ -1242,7 +1893,7 @@ export default function MobileDocumentReaderScreen() {
           />
         </View>
       ) : null}
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -1257,17 +1908,27 @@ const styles = StyleSheet.create({
   },
   toolbar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderBottomWidth: 1,
-    gap: 8,
+    rowGap: 8,
+    columnGap: 8,
   },
-  toolbarGroup: {
+  toolbarStatusGroup: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    flexShrink: 0,
+  },
+  toolbarActionsGroup: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
   },
   downloadPill: {
     paddingHorizontal: 8,
@@ -1292,13 +1953,6 @@ const styles = StyleSheet.create({
   toolButtonText: {
     fontSize: 12,
     fontWeight: "600",
-  },
-  progressTrack: {
-    height: 2,
-    width: "100%",
-  },
-  progressFill: {
-    height: 2,
   },
   noticeBanner: {
     flexDirection: "row",

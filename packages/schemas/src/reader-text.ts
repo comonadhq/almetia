@@ -87,6 +87,18 @@ export interface ReaderTextMatch {
   readonly text: string;
 }
 
+export interface ReaderTocItem {
+  readonly id: string;
+  readonly text: string;
+  readonly level: number;
+  readonly startOffset: number;
+  readonly endOffset: number;
+}
+
+export interface ResolveHighlightAnchorOptions {
+  readonly requireUnambiguous?: boolean;
+}
+
 export type ResolvedHighlightAnchor =
   | {
       readonly status: "exact";
@@ -106,9 +118,31 @@ export type ResolvedHighlightAnchor =
       readonly exact: string;
     };
 
+export const ReadingProgressUnitSchema = z.enum(["scroll", "utf16"]);
+export type ReadingProgressUnit = z.infer<typeof ReadingProgressUnitSchema>;
+
+export function readReadingProgressUnitFromMetadata(
+  metadata: unknown,
+): ReadingProgressUnit {
+  if (
+    metadata !== null &&
+    typeof metadata === "object" &&
+    !Array.isArray(metadata)
+  ) {
+    const parsed = ReadingProgressUnitSchema.safeParse(
+      Reflect.get(metadata, "readingProgressUnit"),
+    );
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  return "scroll";
+}
+
 export const DocumentProgressUpdateInputSchema = z.strictObject({
   documentId: z.uuid(),
   readingProgress: z.number().finite().min(0).max(1),
+  readingProgressUnit: ReadingProgressUnitSchema.optional(),
 });
 export type DocumentProgressUpdateInput = z.infer<
   typeof DocumentProgressUpdateInputSchema
@@ -2685,7 +2719,7 @@ export function segmentReaderBlock(
 ): readonly ReaderBlockMediaSegment[] {
   const attached = mediaSlots
     .filter((slot) => slot.blockId === block.id)
-    .toSorted((a, b) => a.anchorOffset - b.anchorOffset);
+    .sort((a, b) => a.anchorOffset - b.anchorOffset);
 
   if (attached.length === 0) {
     return [
@@ -2750,7 +2784,7 @@ export function buildAttachmentOffsetMap(
   const safeLen = Math.max(0, plainTextLength);
   const sorted = attachmentPlainOffsets
     .map((offset) => Math.max(0, Math.min(safeLen, offset)))
-    .toSorted((a, b) => a - b);
+    .sort((a, b) => a - b);
   const nativeTextLength = safeLen + sorted.length;
 
   const plainOffsetToNative = (plainOffset: number): number => {
@@ -4879,17 +4913,41 @@ function stripLegacyFenceOpenersFromAnchor(
   return results;
 }
 
+/** Extracts ordered heading entries with UTF-16 offsets from projected Reader blocks. */
+export function extractReaderToc(
+  blocks: readonly ReaderBlock[],
+): readonly ReaderTocItem[] {
+  const items: ReaderTocItem[] = [];
+  for (const block of blocks) {
+    if (block.kind !== "heading") continue;
+    const text = block.text.trim();
+    if (text.length === 0) continue;
+    const rawLevel = block.level ?? 1;
+    const level = Math.min(6, Math.max(1, Math.trunc(rawLevel)));
+    items.push({
+      id: block.id,
+      text,
+      level,
+      startOffset: block.startOffset,
+      endOffset: block.endOffset,
+    });
+  }
+  return items;
+}
+
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
   anchor: HighlightAnchor,
   currentSnapshotId?: string | null,
   resolutionIndex?: HighlightResolutionIndex,
+  options?: ResolveHighlightAnchorOptions,
 ): ResolvedHighlightAnchor {
   const snapshotMatches =
     currentSnapshotId === undefined ||
     currentSnapshotId === null ||
     currentSnapshotId === anchor.snapshotId;
+  const requireUnambiguous = options?.requireUnambiguous === true;
 
   const primary = resolveHighlightAnchorInternal(
     plainText,
@@ -4897,6 +4955,10 @@ export function resolveHighlightAnchor(
     snapshotMatches,
     resolutionIndex,
     false,
+    undefined,
+    undefined,
+    "none",
+    requireUnambiguous,
   );
   const primaryHasLowContext =
     primary.status === "reanchored" &&
@@ -5033,6 +5095,7 @@ function resolveHighlightAnchorInternal(
   prefixMayBeTruncatedOverride?: boolean,
   suffixMayBeTruncatedOverride?: boolean,
   boundaryFallback: LegacyOpenerBoundaryFallback = "none",
+  requireUnambiguous = false,
 ): ResolvedHighlightAnchor {
   if (
     !forceMigrated &&
@@ -5388,6 +5451,7 @@ function resolveHighlightAnchorInternal(
   let bestWholeInlineWrapper = false;
   let bestDirectContextScore = -1;
   let bestDistance = Number.POSITIVE_INFINITY;
+  const bestQualityPositions = new Set<string>();
 
   for (const candidate of candidates) {
     const {
@@ -5786,8 +5850,7 @@ function resolveHighlightAnchorInternal(
     const score = contextScore + (caseExact ? 1 : 0);
     const directContextScore = directPrefixScore + directSuffixScore;
     const distance = Math.abs(start - anchor.startOffset);
-
-    if (
+    const strictlyBetterQuality =
       !foundCandidate ||
       score > bestScore ||
       (score === bestScore &&
@@ -5797,14 +5860,26 @@ function resolveHighlightAnchorInternal(
         isWholeInlineWrapper === bestWholeInlineWrapper &&
         ((!migrated && bestMigrated) ||
           (migrated === bestMigrated &&
-            directContextScore > bestDirectContextScore) ||
-          (migrated === bestMigrated &&
-            directContextScore === bestDirectContextScore &&
-            distance < bestDistance) ||
-          (migrated === bestMigrated &&
-            directContextScore === bestDirectContextScore &&
-            distance === bestDistance &&
-            start < bestStart)))
+            directContextScore > bestDirectContextScore)));
+    const equalQuality =
+      foundCandidate &&
+      score === bestScore &&
+      isWholeInlineWrapper === bestWholeInlineWrapper &&
+      migrated === bestMigrated &&
+      directContextScore === bestDirectContextScore;
+
+    if (strictlyBetterQuality) {
+      bestQualityPositions.clear();
+      bestQualityPositions.add(`${start}:${end}`);
+    } else if (equalQuality) {
+      bestQualityPositions.add(`${start}:${end}`);
+    }
+
+    if (
+      strictlyBetterQuality ||
+      (equalQuality &&
+        (distance < bestDistance ||
+          (distance === bestDistance && start < bestStart)))
     ) {
       foundCandidate = true;
       bestStart = start;
@@ -5818,6 +5893,10 @@ function resolveHighlightAnchorInternal(
   }
 
   if (!foundCandidate) {
+    return { status: "unanchored", exact: anchor.exact };
+  }
+
+  if (requireUnambiguous && !snapshotMatches && bestQualityPositions.size > 1) {
     return { status: "unanchored", exact: anchor.exact };
   }
 

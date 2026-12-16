@@ -1,13 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
+  createInitialDualProgressState,
   projectMarkdownToReaderText,
+  type Result,
   resolveHighlightAnchor,
 } from "@almetia/schemas";
 import {
   applyManualReaderScrollJump,
+  applyReader,
   buildReaderRouteScrollKey,
   buildSelectionSpikeProbes,
   clearReaderScrollRequests,
+  createDocumentBoundProgressController,
   createInitialReaderScrollState,
   createReadingProgressDebouncer,
   createScrollJumpRequest,
@@ -16,8 +20,17 @@ import {
   getActiveReaderScrollRequest,
   mapNativeSelection,
   mapWebViewDomSelection,
+  measureCrossDevicePassageDrift,
+  type ReaderApplyError,
+  type ReaderChange,
+  type ReaderIntent,
+  type ReaderResolveError,
+  type ReaderSession,
   reconcileReaderScrollState,
   resolveFocusedPinDocumentId,
+  resolveMobileHighlightAnchor,
+  resolveReader,
+  sanitizeOpenSourceUrl,
 } from "./reader-anchors";
 
 const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
@@ -418,5 +431,735 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       offset: 10,
       requestId: 6,
     });
+  });
+
+  test("[criterion:READ-2] [criterion:READ-7] [prop:reading-s2-progress] [control:reading-s2-doc-bound] binds debounced writes to source Document, preserves savedProgress on jumps, rewinds on Set here, recovers failed writes, and blocks writes during reflow", () => {
+    const timers: Array<{
+      readonly id: number;
+      cancelled: boolean;
+      readonly cb: () => void;
+    }> = [];
+    let nextTimerId = 1;
+    const commits: Array<{
+      readonly documentId: string;
+      readonly progress: number;
+      readonly source: "passive" | "explicit";
+      readonly resolve: () => void;
+      readonly reject: () => void;
+    }> = [];
+
+    const controller = createDocumentBoundProgressController({
+      delayMs: 450,
+      scheduleTimer: (cb) => {
+        const entry = { id: nextTimerId++, cancelled: false, cb };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+      onCommit: (payload) => {
+        commits.push(payload);
+      },
+    });
+
+    const docA = "11111111-1111-4111-8111-11111111111a";
+    const docB = "22222222-2222-4222-8222-22222222222b";
+
+    controller.openDocument(docA, 0.2, true);
+    controller.handleUserScroll(0.45, "forward");
+    expect(controller.getState().currentProgress).toBe(0.45);
+    expect(controller.getState().savedProgress).toBe(0.45);
+    expect(commits).toHaveLength(0);
+
+    controller.handleProgrammaticJump(0.8);
+    expect(controller.getState().currentProgress).toBe(0.8);
+    expect(controller.getState().savedProgress).toBe(0.45);
+
+    controller.handleUserScroll(0.3, "backward");
+    expect(controller.getState().currentProgress).toBe(0.3);
+    expect(controller.getState().savedProgress).toBe(0.45);
+
+    controller.openDocument(docB, 0.1, true);
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.documentId).toBe(docA);
+    expect(commits[0]?.progress).toBe(0.45);
+    expect(controller.getDocumentId()).toBe(docB);
+    expect(controller.getState().savedProgress).toBe(0.1);
+
+    commits[0]?.reject();
+    expect(controller.getState().savedProgress).toBe(0.1);
+    expect(controller.getState().currentProgress).toBe(0.1);
+
+    controller.runWithReflowLock(() => {
+      controller.handleUserScroll(0.75, "forward");
+    });
+    expect(controller.getState().savedProgress).toBe(0.1);
+    expect(commits).toHaveLength(1);
+
+    controller.handleUserScroll(0.6, "forward");
+    for (const timer of timers) {
+      if (!timer.cancelled) timer.cb();
+    }
+    expect(commits).toHaveLength(2);
+    expect(commits[1]?.documentId).toBe(docB);
+    expect(commits[1]?.progress).toBe(0.6);
+    commits[1]?.resolve();
+
+    const rewindResult = controller.setSavedHere(0.25);
+    expect(rewindResult.notifyExplicitError).toBe(false);
+    expect(commits).toHaveLength(3);
+    expect(commits[2]?.documentId).toBe(docB);
+    expect(commits[2]?.progress).toBe(0.25);
+    expect(commits[2]?.source).toBe("explicit");
+
+    commits[2]?.reject();
+    expect(controller.getState().savedProgress).toBe(0.6);
+    expect(controller.getLastExplicitError()).toBe(true);
+
+    controller.setSavedHere(0.25);
+    expect(commits).toHaveLength(4);
+    commits[3]?.resolve();
+    expect(controller.getState().savedProgress).toBe(0.25);
+    expect(controller.getState().persistedProgress).toBe(0.25);
+    expect(controller.getLastExplicitError()).toBe(false);
+  });
+
+  test("[criterion:READ-8] [prop:reading-s2-reanchor] [prop:reading-s2-reflow] [control:reading-s2-reanchor] validates Open Source URLs, enforces unambiguous re-anchoring, and composes resolveReader and applyReader", () => {
+    expect(sanitizeOpenSourceUrl("https://example.com/essay?p=1#top")).toBe(
+      "https://example.com/essay?p=1#top",
+    );
+    expect(sanitizeOpenSourceUrl("http://news.ycombinator.com")).toBe(
+      "http://news.ycombinator.com/",
+    );
+    expect(sanitizeOpenSourceUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeOpenSourceUrl("data:text/html,hi")).toBeNull();
+    expect(sanitizeOpenSourceUrl("file:///etc/passwd")).toBeNull();
+    expect(sanitizeOpenSourceUrl("https://user:pass@example.com/")).toBeNull();
+    expect(sanitizeOpenSourceUrl("   ")).toBeNull();
+
+    const text = "alpha repeated phrase beta\n\ngamma repeated phrase delta";
+    const tieAnchor = {
+      snapshotId: "11111111-1111-4111-8111-111111111111",
+      exact: "repeated phrase",
+      prefix: "rewritten ",
+      suffix: " rewritten",
+      startOffset: 6,
+      endOffset: 21,
+    };
+    expect(
+      resolveMobileHighlightAnchor(
+        text,
+        tieAnchor,
+        "22222222-2222-4222-8222-222222222222",
+      ),
+    ).toEqual({ status: "unanchored", exact: "repeated phrase" });
+
+    const invalidSource = resolveReader(
+      { kind: "open_source", url: "javascript:void(0)" },
+      { authorized: true },
+    );
+    expect(invalidSource).toEqual({ ok: false, error: "InvalidInput" });
+
+    const validSource = resolveReader(
+      { kind: "open_source", url: "https://almetia.com/docs" },
+      { authorized: true },
+    );
+    expect(validSource).toEqual({
+      ok: true,
+      value: { kind: "open_source", url: "https://almetia.com/docs" },
+    });
+
+    const effects: string[] = [];
+    const session0 = {
+      documentId: "11111111-1111-4111-8111-11111111111a",
+      preferences: {
+        fontFamily: "serif" as const,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMargin: "comfortable" as const,
+        theme: "light" as const,
+      },
+      progress: {
+        currentProgress: 0.2,
+        savedProgress: 0.2,
+        persistedProgress: 0.2,
+        scrollable: true,
+        inFlightTarget: null,
+        inFlightSource: null,
+        pendingTarget: null,
+        pendingSource: null,
+        endpointRetryPending: false,
+      },
+      reflowAnchorOffset: 0,
+      lastOpenedSourceUrl: null,
+    };
+    const reflowChange = resolveReader(
+      {
+        kind: "reflow_preserve",
+        documentId: session0.documentId,
+        anchorOffset: 340,
+      },
+      { authorized: true },
+    );
+    expect(reflowChange.ok).toBe(true);
+    if (reflowChange.ok) {
+      const applied = applyReader(reflowChange.value, session0, {
+        writePreferences: () => {
+          effects.push("writePrefs");
+          return { ok: true, value: undefined };
+        },
+        commitProgress: () => {
+          effects.push("commitProgress");
+          return { ok: true, value: undefined };
+        },
+        openExternalUrl: () => {
+          effects.push("openSource");
+          return { ok: true, value: undefined };
+        },
+      });
+      expect(applied.ok).toBe(true);
+      if (applied.ok) {
+        expect(applied.value.reflowAnchorOffset).toBe(340);
+        expect(applied.value.progress.savedProgress).toBe(0.2);
+      }
+      expect(effects).toEqual([]);
+    }
+  });
+
+  test("[criterion:READ-7] [control:reading-s2-cross-device-drift] measures cross-device passage preservation across iPhone SE and iPad Pro widths within 2 paragraphs", () => {
+    const blocks = Array.from({ length: 40 }, (_, idx) =>
+      idx % 10 === 0
+        ? `## Section ${String(idx / 10 + 1)}`
+        : idx % 3 === 0
+          ? `Short commonplace note ${String(idx + 1)}.`
+          : `Paragraph ${String(idx + 1)} examines how portable reading systems preserve UTF-16 passage positions and steady line widths across handheld phones and desktop tablets without losing the reader place.`,
+    );
+    const projection = projectMarkdownToReaderText(blocks.join("\n\n"));
+    const report = measureCrossDevicePassageDrift({
+      projection,
+      sourceDevice: {
+        widthPx: 375,
+        viewportHeightPx: 667,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      targetDevice: {
+        widthPx: 1024,
+        viewportHeightPx: 1366,
+        fontSize: 20,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 32,
+        maxContentWidthPx: 680,
+      },
+      sampleBlockIndices: [5, 15, 25, 34],
+    });
+    expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
+    expect(report.allPassagesVisibleInViewport).toBe(true);
+    expect(report.samples).toHaveLength(4);
+  });
+
+  test("[criterion:READ-2] [criterion:READ-7] [criterion:READ-8] [control:reading-s2-flow-laws] witnesses Kleisli identity, associativity, monad laws, first-error preservation, and ordered effects for resolveReader >=> applyReader", () => {
+    type FlowError = ReaderResolveError | ReaderApplyError;
+    type Arrow<A, B> = (input: A) => Result<B, FlowError>;
+
+    const idArrow = <A>(value: A): Result<A, FlowError> => ({
+      ok: true,
+      value,
+    });
+    const compose =
+      <A, B, C>(first: Arrow<A, B>, second: Arrow<B, C>): Arrow<A, C> =>
+      (input: A) => {
+        const out = first(input);
+        if (!out.ok) {
+          return out;
+        }
+        return second(out.value);
+      };
+
+    const baseSession: ReaderSession = {
+      documentId: "doc-laws",
+      preferences: {
+        fontFamily: "serif",
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMargin: "comfortable",
+        theme: "light",
+      },
+      progress: createInitialDualProgressState(0.4, true),
+      reflowAnchorOffset: 120,
+      lastOpenedSourceUrl: null,
+    };
+
+    const makeApply = (
+      trace: string[],
+      failAt?: "prefs" | "progress" | "open",
+    ): Arrow<ReaderChange, ReaderSession> => {
+      return (change) =>
+        applyReader(change, baseSession, {
+          writePreferences: (prefs) => {
+            trace.push(
+              `writePrefs:${prefs.horizontalMargin}:${prefs.fontSize}`,
+            );
+            return failAt === "prefs"
+              ? { ok: false, error: "StorageError" }
+              : { ok: true, value: undefined };
+          },
+          commitProgress: (p) => {
+            trace.push(`commitProgress:${p.documentId}:${p.progress}`);
+            return failAt === "progress"
+              ? { ok: false, error: "StorageError" }
+              : { ok: true, value: undefined };
+          },
+          openExternalUrl: (url) => {
+            trace.push(`openSource:${url}`);
+            return failAt === "open"
+              ? { ok: false, error: "TransportError" }
+              : { ok: true, value: undefined };
+          },
+        });
+    };
+
+    const observe =
+      (trace: string[]): Arrow<ReaderSession, string> =>
+      (session) => {
+        trace.push(
+          `observe:${session.documentId}:${session.preferences.horizontalMargin}:${session.progress.savedProgress}`,
+        );
+        return {
+          ok: true,
+          value: `${session.documentId}:${session.preferences.horizontalMargin}:${session.progress.savedProgress}`,
+        };
+      };
+
+    const intents: readonly ReaderIntent[] = [
+      {
+        kind: "update_preferences",
+        current: baseSession.preferences,
+        patch: { horizontalMargin: "wide", fontSize: 19 },
+      },
+      { kind: "set_saved_here", documentId: "doc-laws", progress: 0.2 },
+      { kind: "open_source", url: "https://example.com/article" },
+      { kind: "open_source", url: "javascript:alert(1)" },
+      { kind: "reflow_preserve", documentId: "doc-laws", anchorOffset: 300 },
+    ];
+
+    for (const intent of intents) {
+      const resolveStep: Arrow<ReaderIntent, ReaderChange> = (x) =>
+        resolveReader(x, { authorized: true });
+
+      const direct = resolveStep(intent);
+      const idIntent: Arrow<ReaderIntent, ReaderIntent> = idArrow;
+      const idChange: Arrow<ReaderChange, ReaderChange> = idArrow;
+      expect(compose(idIntent, resolveStep)(intent)).toEqual(direct);
+      expect(compose(resolveStep, idChange)(intent)).toEqual(direct);
+
+      const leftTrace: string[] = [];
+      const rightTrace: string[] = [];
+      const leftRes = compose(
+        compose(resolveStep, makeApply(leftTrace)),
+        observe(leftTrace),
+      )(intent);
+      const rightRes = compose(
+        resolveStep,
+        compose(makeApply(rightTrace), observe(rightTrace)),
+      )(intent);
+
+      expect(leftRes).toEqual(rightRes);
+      expect(leftTrace).toEqual(rightTrace);
+
+      const failTraceA: string[] = [];
+      const failTraceB: string[] = [];
+      const failLeft = compose(
+        compose(resolveStep, makeApply(failTraceA, "prefs")),
+        observe(failTraceA),
+      )(intent);
+      const failRight = compose(
+        resolveStep,
+        compose(makeApply(failTraceB, "prefs"), observe(failTraceB)),
+      )(intent);
+      expect(failLeft).toEqual(failRight);
+      expect(failTraceA).toEqual(failTraceB);
+    }
+
+    const unauthTrace: string[] = [];
+    const unauthRes = compose(
+      (x: ReaderIntent) => resolveReader(x, { authorized: false }),
+      makeApply(unauthTrace),
+    )({
+      kind: "update_preferences",
+      current: baseSession.preferences,
+      patch: { horizontalMargin: "wide" },
+    });
+    expect(unauthRes).toEqual({ ok: false, error: "Unauthorized" });
+    expect(unauthTrace).toEqual([]);
+  });
+
+  test("[criterion:READ-7] keeps cross-device passage drift within 2 paragraphs on heterogeneous 150 short plus 28 long paragraphs (D12)", () => {
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      () => "A short field note.",
+    );
+    const longParagraph =
+      "Reading at a different screen width changes how many lines a paragraph occupies. ".repeat(
+        8,
+      );
+    const longParagraphs = Array.from({ length: 28 }, () =>
+      longParagraph.trim(),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+
+    const report = measureCrossDevicePassageDrift({
+      projection,
+      sourceDevice: {
+        widthPx: 375,
+        viewportHeightPx: 667,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      targetDevice: {
+        widthPx: 1024,
+        viewportHeightPx: 1366,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      sampleBlockIndices: [0, 75, 149, 150, 160, 170],
+    });
+
+    expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
+    expect(report.allPassagesVisibleInViewport).toBe(true);
+    const sample150 = report.samples.find(
+      (sample) => sample.sourceBlockIndex === 150,
+    );
+    expect(sample150?.paragraphDrift).toBeLessThanOrEqual(2);
+    expect(sample150?.passageVisibleInViewport).toBe(true);
+  });
+
+  test("[criterion:READ-7] preserves short-paragraph precision within 2 paragraphs on a 581 KB book-length Document across float32 storage (D12)", () => {
+    const longChapters = Array.from(
+      { length: 256 },
+      (_, i) =>
+        `Chapter ${String(i)}. ` +
+        "The reader can follow the chapter at a different width. ".repeat(20),
+    );
+    const shortReplies = Array.from({ length: 160 }, (_, i) =>
+      i % 2 === 1 ? "No." : "Yes.",
+    );
+    const projection = projectMarkdownToReaderText(
+      [...longChapters, ...shortReplies, ...longChapters].join("\n\n"),
+    );
+    const block277 = projection.blocks[277];
+    expect(block277).toBeDefined();
+    if (block277 === undefined) return;
+    expect(projection.plainText.length).toBeGreaterThan(500_000);
+
+    const report = measureCrossDevicePassageDrift({
+      projection,
+      sourceDevice: {
+        widthPx: 375,
+        viewportHeightPx: 667,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      targetDevice: {
+        widthPx: 1024,
+        viewportHeightPx: 1366,
+        fontSize: 17,
+        lineHeightMultiple: 1.65,
+        horizontalMarginPx: 20,
+        maxContentWidthPx: 680,
+      },
+      sampleBlockIndices: [256, 277, 320, 415],
+    });
+
+    expect(report.maxParagraphDrift).toBeLessThanOrEqual(2);
+    expect(report.allPassagesVisibleInViewport).toBe(true);
+    const sample277 = report.samples.find((s) => s.sourceBlockIndex === 277);
+    expect(sample277).toBeDefined();
+    if (sample277 !== undefined) {
+      const float32Stored = Math.fround(sample277.fractionalProgress);
+      const restoredOffset = Math.round(
+        float32Stored * projection.plainText.length,
+      );
+      const restoredBlockIdx = projection.blocks.findIndex(
+        (b) => restoredOffset <= b.endOffset,
+      );
+      expect(Math.abs(restoredBlockIdx - 277)).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("[criterion:READ-2] preserves latest queued progress across Document switch and unmount cleanup while an earlier commit is in flight", () => {
+    const commits: {
+      readonly documentId: string;
+      readonly progress: number;
+      readonly resolve: () => void;
+      readonly reject: () => void;
+    }[] = [];
+    const controller = createDocumentBoundProgressController({
+      delayMs: 400,
+      onCommit: (commit) => {
+        commits.push({
+          documentId: commit.documentId,
+          progress: commit.progress,
+          resolve: commit.resolve,
+          reject: commit.reject,
+        });
+      },
+    });
+
+    controller.openDocument("doc-a", 0, true);
+    controller.handleUserScroll(0.6, "forward");
+    expect(controller.flushPending()).toBe(true);
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.documentId).toBe("doc-a");
+    expect(commits[0]?.progress).toBe(0.6);
+
+    controller.handleUserScroll(0.9, "forward");
+    controller.openDocument("doc-b", 0.1, true);
+
+    commits[0]?.resolve();
+    expect(commits).toHaveLength(2);
+    expect(commits[1]?.documentId).toBe("doc-a");
+    expect(commits[1]?.progress).toBe(0.9);
+    commits[1]?.resolve();
+
+    controller.handleUserScroll(0.5, "forward");
+    expect(controller.flushPending()).toBe(true);
+    expect(commits).toHaveLength(3);
+    expect(commits[2]?.documentId).toBe("doc-b");
+    expect(commits[2]?.progress).toBe(0.5);
+
+    controller.handleUserScroll(0.85, "forward");
+    controller.flushPending();
+    controller.cancelPending();
+
+    commits[2]?.resolve();
+    expect(commits).toHaveLength(4);
+    expect(commits[3]?.documentId).toBe("doc-b");
+    expect(commits[3]?.progress).toBe(0.85);
+    commits[3]?.resolve();
+  });
+
+  test("[criterion:READ-2] routes synchronous storage exceptions through write failure recovery so later saves never stall", () => {
+    let attempts = 0;
+    const saved: number[] = [];
+    const controller = createDocumentBoundProgressController({
+      delayMs: 400,
+      onCommit: ({ progress, resolve }) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("SQLITE_BUSY");
+        }
+        saved.push(progress);
+        resolve();
+      },
+    });
+
+    controller.openDocument("doc-busy", 0.8, true);
+    controller.setSavedHere(0.2);
+    expect(attempts).toBe(1);
+    expect(controller.getState().inFlightTarget).toBeNull();
+    expect(controller.getState().savedProgress).toBe(0.8);
+    expect(controller.getLastExplicitError()).toBe(true);
+
+    controller.setSavedHere(0.3);
+    expect(attempts).toBe(2);
+    expect(saved).toEqual([0.3]);
+    expect(controller.getState().inFlightTarget).toBeNull();
+    expect(controller.getState().pendingTarget).toBeNull();
+    expect(controller.getState().savedProgress).toBe(0.3);
+    expect(controller.getLastExplicitError()).toBe(false);
+  });
+
+  test("[criterion:READ-2] draining a detached Document A write never cancels Document B's pending debounce timer", () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const commits: {
+        readonly documentId: string;
+        readonly progress: number;
+        readonly resolve: () => void;
+        readonly reject: () => void;
+      }[] = [];
+      let scheduled: (() => void) | null = null;
+      const runScheduled = (): void => {
+        const fn = scheduled;
+        scheduled = null;
+        fn?.();
+      };
+      const controller = createDocumentBoundProgressController({
+        delayMs: 400,
+        scheduleTimer: (cb) => {
+          scheduled = cb;
+          return () => {
+            if (scheduled === cb) {
+              scheduled = null;
+            }
+          };
+        },
+        onCommit: (commit) => {
+          commits.push({
+            documentId: commit.documentId,
+            progress: commit.progress,
+            resolve: commit.resolve,
+            reject: commit.reject,
+          });
+        },
+      });
+
+      controller.openDocument("doc-a", 0, true);
+      controller.handleUserScroll(0.6, "forward");
+      controller.flushPending();
+      controller.handleUserScroll(0.9, "forward");
+      controller.flushPending();
+
+      controller.openDocument("doc-b", 0.1, true);
+      controller.handleUserScroll(0.7, "forward");
+      expect(scheduled).not.toBeNull();
+
+      if (outcome === "resolve") {
+        commits[0]?.resolve();
+      } else {
+        commits[0]?.reject();
+      }
+      expect(commits).toHaveLength(2);
+      expect(commits[1]?.documentId).toBe("doc-a");
+      expect(commits[1]?.progress).toBe(0.9);
+      expect(scheduled).not.toBeNull();
+
+      runScheduled();
+      expect(commits).toHaveLength(3);
+      expect(commits[2]?.documentId).toBe("doc-b");
+      expect(commits[2]?.progress).toBe(0.7);
+      commits[2]?.resolve();
+      expect(controller.getState().pendingTarget).toBeNull();
+      expect(controller.getState().persistedProgress).toBe(0.7);
+    }
+  });
+
+  test("[criterion:READ-2] reopening Document A invalidates older detached writes so a newer explicit save is never reversed", () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const commits: {
+        readonly documentId: string;
+        readonly progress: number;
+        readonly resolve: () => void;
+        readonly reject: () => void;
+      }[] = [];
+      const controller = createDocumentBoundProgressController({
+        delayMs: 400,
+        onCommit: (commit) => {
+          commits.push({
+            documentId: commit.documentId,
+            progress: commit.progress,
+            resolve: commit.resolve,
+            reject: commit.reject,
+          });
+        },
+      });
+
+      controller.openDocument("doc-a", 0, true);
+      controller.handleUserScroll(0.6, "forward");
+      controller.flushPending();
+      controller.handleUserScroll(0.9, "forward");
+      controller.flushPending();
+
+      controller.openDocument("doc-b", 0.1, true);
+      controller.openDocument("doc-a", 0.6, true);
+      controller.setSavedHere(0.2);
+      expect(commits).toHaveLength(2);
+      expect(commits[1]?.documentId).toBe("doc-a");
+      expect(commits[1]?.progress).toBe(0.2);
+      commits[1]?.resolve();
+
+      if (outcome === "resolve") {
+        commits[0]?.resolve();
+      } else {
+        commits[0]?.reject();
+      }
+
+      expect(commits).toHaveLength(2);
+      expect(controller.getState().persistedProgress).toBe(0.2);
+      expect(controller.getState().savedProgress).toBe(0.2);
+    }
+  });
+
+  test("[criterion:READ-2] reconciles flushed and in-flight tentative progress when a subsequent confirmed scroll arrives", () => {
+    const commits: {
+      readonly progress: number;
+      readonly resolve: () => void;
+      readonly reject: () => void;
+    }[] = [];
+    let scheduled: (() => void) | null = null;
+    const runScheduled = (): void => {
+      const fn = scheduled;
+      scheduled = null;
+      fn?.();
+    };
+    const controller = createDocumentBoundProgressController({
+      delayMs: 400,
+      scheduleTimer: (callback) => {
+        scheduled = callback;
+        return () => {
+          scheduled = null;
+        };
+      },
+      onCommit: ({ progress, resolve, reject }) => {
+        commits.push({ progress, resolve, reject });
+      },
+    });
+
+    controller.openDocument("doc-tentative-flushed", 0.2, true);
+    controller.handleUserScroll(0.8, "forward", { tentative: true });
+    controller.flushPending();
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.progress).toBe(0.8);
+    commits[0]?.resolve();
+    expect(controller.getState().persistedProgress).toBe(0.8);
+
+    controller.handleUserScroll(0.4, "backward");
+    expect(controller.getState().savedProgress).toBe(0.2);
+    expect(controller.getState().currentProgress).toBe(0.4);
+    expect(controller.getState().pendingTarget).toBe(0.2);
+    expect(scheduled).not.toBeNull();
+    runScheduled();
+    expect(commits).toHaveLength(2);
+    expect(commits[1]?.progress).toBe(0.2);
+    commits[1]?.resolve();
+    expect(controller.getState().persistedProgress).toBe(0.2);
+    expect(controller.getState().savedProgress).toBe(0.2);
+
+    controller.openDocument("doc-tentative-inflight", 0.2, true);
+    controller.handleUserScroll(0.8, "forward", { tentative: true });
+    controller.flushPending();
+    expect(commits).toHaveLength(3);
+    expect(commits[2]?.progress).toBe(0.8);
+
+    controller.handleUserScroll(0.4, "backward");
+    expect(controller.getState().savedProgress).toBe(0.2);
+    expect(controller.getState().pendingTarget).toBe(0.2);
+    commits[2]?.resolve();
+    expect(scheduled).not.toBeNull();
+    runScheduled();
+    expect(commits).toHaveLength(4);
+    expect(commits[3]?.progress).toBe(0.2);
+    commits[3]?.resolve();
+    expect(controller.getState().persistedProgress).toBe(0.2);
+
+    controller.openDocument("doc-tentative-confirmed-equal", 0.2, true);
+    controller.handleUserScroll(0.5, "forward", { tentative: true });
+    controller.flushPending();
+    commits[4]?.resolve();
+    controller.handleUserScroll(0.5, "forward", { supersedesTentative: true });
+    controller.handleUserScroll(0.3, "backward");
+    expect(controller.getState().savedProgress).toBe(0.5);
+    expect(controller.getState().persistedProgress).toBe(0.5);
+    expect(commits).toHaveLength(5);
   });
 });

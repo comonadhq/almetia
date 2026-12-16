@@ -55,6 +55,56 @@ let activeScrollViewLayoutHandler:
   | undefined;
 let activeScrollViewContentSizeHandler:
   ((width: number, height: number) => void) | undefined;
+let activeScrollViewBeginDragHandler: (() => void) | undefined;
+let activeScrollViewScrollHandler:
+  | ((event: {
+      readonly nativeEvent: {
+        readonly contentOffset: { readonly x: number; readonly y: number };
+        readonly contentSize: {
+          readonly width: number;
+          readonly height: number;
+        };
+        readonly layoutMeasurement: {
+          readonly width: number;
+          readonly height: number;
+        };
+      };
+    }) => void)
+  | undefined;
+export interface RecordedWebViewInstance {
+  readonly props: Record<string, unknown>;
+  readonly injectedScripts: string[];
+  readonly sendMessage: (data: string) => void;
+  readonly checkNavigation: (url: string) => boolean;
+}
+let activeWebViewInstance: RecordedWebViewInstance | null = null;
+type MockMeasureLayoutResolver = (testID: string) => {
+  readonly x?: number | undefined;
+  readonly y: number;
+  readonly width?: number | undefined;
+  readonly height: number;
+} | null;
+let activeMockMeasureLayoutResolver: MockMeasureLayoutResolver | null = null;
+type MockAsyncMeasureLayoutHandler = (
+  testID: string,
+  onSuccess: (x: number, y: number, width: number, height: number) => void,
+  onFail?: () => void,
+) => boolean;
+let activeMockAsyncMeasureLayoutHandler: MockAsyncMeasureLayoutHandler | null =
+  null;
+type MockInnerViewMeasureResolver = (
+  callback: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    pageX: number,
+    pageY: number,
+  ) => void,
+) => void;
+let activeMockInnerViewMeasureResolver: MockInnerViewMeasureResolver | null =
+  null;
+const MOCK_SCROLL_INNER_VIEW = {};
 const viewLayoutHandlers = new Map<
   string,
   (event: {
@@ -96,6 +146,28 @@ export function triggerMockScrollViewContentSize(
   height: number,
 ): void {
   activeScrollViewContentSizeHandler?.(width, height);
+}
+
+export function triggerMockScrollViewBeginDrag(): void {
+  activeScrollViewBeginDragHandler?.();
+}
+
+export function triggerMockScrollViewScroll(event: {
+  readonly y: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly width?: number;
+}): void {
+  activeScrollViewScrollHandler?.({
+    nativeEvent: {
+      contentOffset: { x: 0, y: event.y },
+      contentSize: { width: event.width ?? 375, height: event.contentHeight },
+      layoutMeasurement: {
+        width: event.width ?? 375,
+        height: event.viewportHeight,
+      },
+    },
+  });
 }
 
 export function triggerMockViewLayout(
@@ -144,6 +216,28 @@ export function getRecordedAlerts(): readonly RecordedAlert[] {
   return recordedAlerts;
 }
 
+export function getActiveMockWebView(): RecordedWebViewInstance | null {
+  return activeWebViewInstance;
+}
+
+export function setMockMeasureLayoutResolver(
+  resolver: MockMeasureLayoutResolver | null,
+): void {
+  activeMockMeasureLayoutResolver = resolver;
+}
+
+export function setMockAsyncMeasureLayoutHandler(
+  handler: MockAsyncMeasureLayoutHandler | null,
+): void {
+  activeMockAsyncMeasureLayoutHandler = handler;
+}
+
+export function setMockInnerViewMeasureResolver(
+  resolver: MockInnerViewMeasureResolver | null,
+): void {
+  activeMockInnerViewMeasureResolver = resolver;
+}
+
 export function resetMobileTestHarness(): void {
   testPlatformOs = "ios";
   testColorScheme = "light";
@@ -158,6 +252,12 @@ export function resetMobileTestHarness(): void {
   recordedScrollCalls.length = 0;
   activeScrollViewLayoutHandler = undefined;
   activeScrollViewContentSizeHandler = undefined;
+  activeScrollViewBeginDragHandler = undefined;
+  activeScrollViewScrollHandler = undefined;
+  activeWebViewInstance = null;
+  activeMockMeasureLayoutResolver = null;
+  activeMockAsyncMeasureLayoutHandler = null;
+  activeMockInnerViewMeasureResolver = null;
   viewLayoutHandlers.clear();
 }
 
@@ -367,13 +467,65 @@ function mapLayoutMetadata(style: unknown): Record<string, string> {
   if (typeof flat.flexShrink === "number") {
     metadata["data-flex-shrink"] = String(flat.flexShrink);
   }
+  if (typeof flat.flexWrap === "string") {
+    metadata["data-flex-wrap"] = flat.flexWrap;
+  }
   return metadata;
 }
 
-function MockView(props: MockViewProps) {
+const MockView = React.forwardRef<
+  {
+    readonly measureLayout?: (
+      relativeToNativeNode: unknown,
+      onSuccess: (x: number, y: number, width: number, height: number) => void,
+      onFail?: () => void,
+    ) => void;
+  },
+  MockViewProps
+>(function MockView(props, ref) {
   if (props.testID !== undefined && props.onLayout !== undefined) {
     viewLayoutHandlers.set(props.testID, props.onLayout);
   }
+  React.useImperativeHandle(ref, () => {
+    if (
+      (activeMockMeasureLayoutResolver === null &&
+        activeMockAsyncMeasureLayoutHandler === null) ||
+      props.testID === undefined
+    ) {
+      return {};
+    }
+    const testID = props.testID;
+    return {
+      measureLayout: (
+        _relativeToNativeNode: unknown,
+        onSuccess: (
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+        ) => void,
+        onFail?: () => void,
+      ) => {
+        if (
+          activeMockAsyncMeasureLayoutHandler?.(testID, onSuccess, onFail) ===
+          true
+        ) {
+          return;
+        }
+        const measured = activeMockMeasureLayoutResolver?.(testID) ?? null;
+        if (measured === null) {
+          onFail?.();
+          return;
+        }
+        onSuccess(
+          measured.x ?? 0,
+          measured.y,
+          measured.width ?? 320,
+          measured.height,
+        );
+      },
+    };
+  });
   return React.createElement(
     "div",
     {
@@ -382,14 +534,29 @@ function MockView(props: MockViewProps) {
     },
     props.children,
   );
-}
+});
 
 interface MockScrollViewProps extends MockViewProps {
+  readonly contentContainerStyle?: unknown;
   readonly onContentSizeChange?: (width: number, height: number) => void;
+  readonly onScrollBeginDrag?: () => void;
+  readonly onScroll?: (event: {
+    readonly nativeEvent: {
+      readonly contentOffset: { readonly x: number; readonly y: number };
+      readonly contentSize: { readonly width: number; readonly height: number };
+      readonly layoutMeasurement: {
+        readonly width: number;
+        readonly height: number;
+      };
+    };
+  }) => void;
 }
 
 const MockScrollView = React.forwardRef<
-  { readonly scrollTo: (options: RecordedScrollToCall) => void },
+  {
+    readonly scrollTo: (options: RecordedScrollToCall) => void;
+    readonly getInnerViewRef: () => object | null;
+  },
   MockScrollViewProps
 >(function MockScrollView(props, ref) {
   if (props.onLayout !== undefined) {
@@ -398,17 +565,52 @@ const MockScrollView = React.forwardRef<
   if (props.onContentSizeChange !== undefined) {
     activeScrollViewContentSizeHandler = props.onContentSizeChange;
   }
+  if (props.onScrollBeginDrag !== undefined) {
+    activeScrollViewBeginDragHandler = props.onScrollBeginDrag;
+  }
+  if (props.onScroll !== undefined) {
+    activeScrollViewScrollHandler = props.onScroll;
+  }
   React.useImperativeHandle(ref, () => ({
     scrollTo(options: RecordedScrollToCall) {
       recordedScrollCalls.push(options);
     },
+    getInnerViewRef() {
+      if (activeMockInnerViewMeasureResolver !== null) {
+        return {
+          measure: (
+            callback: (
+              x: number,
+              y: number,
+              width: number,
+              height: number,
+              pageX: number,
+              pageY: number,
+            ) => void,
+          ) => {
+            activeMockInnerViewMeasureResolver?.(callback);
+          },
+        };
+      }
+      return activeMockMeasureLayoutResolver !== null
+        ? MOCK_SCROLL_INNER_VIEW
+        : null;
+    },
   }));
+  const flattenedContent = flattenStyle(props.contentContainerStyle);
+  const contentPaddingHorizontal =
+    typeof flattenedContent?.paddingHorizontal === "number"
+      ? String(flattenedContent.paddingHorizontal)
+      : undefined;
   return React.createElement(
     "div",
     {
       ...mapAccessibilityProps(props),
       ...mapLayoutMetadata(props.style),
       "data-scrollview": "true",
+      ...(contentPaddingHorizontal !== undefined
+        ? { "data-content-padding-horizontal": contentPaddingHorizontal }
+        : {}),
     },
     props.children,
   );
@@ -694,7 +896,68 @@ mock.module("react-native", () => ({
   Share: {
     share: async () => ({ action: "sharedAction" }),
   },
+  StatusBar: {
+    currentHeight: 24,
+  },
 }));
+
+mock.module("react-native-webview", () => {
+  interface MockWebViewProps extends NativeCommonProps {
+    readonly source?: { readonly html?: string; readonly uri?: string };
+    readonly originWhitelist?: readonly string[];
+    readonly allowFileAccess?: boolean;
+    readonly allowFileAccessFromFileURLs?: boolean;
+    readonly allowUniversalAccessFromFileURLs?: boolean;
+    readonly domStorageEnabled?: boolean;
+    readonly mixedContentMode?: string;
+    readonly javaScriptEnabled?: boolean;
+    readonly javaScriptCanOpenWindowsAutomatically?: boolean;
+    readonly setSupportMultipleWindows?: boolean;
+    readonly onMessage?: (event: {
+      readonly nativeEvent: { readonly data: string };
+    }) => void;
+    readonly onShouldStartLoadWithRequest?: (request: {
+      readonly url: string;
+    }) => boolean;
+    readonly onLoadEnd?: () => void;
+  }
+
+  const MockWebView = React.forwardRef<
+    { readonly injectJavaScript: (script: string) => void },
+    MockWebViewProps
+  >(function MockWebView(props, ref) {
+    const scriptsRef = React.useRef<string[]>([]);
+
+    React.useImperativeHandle(ref, () => ({
+      injectJavaScript(script: string) {
+        scriptsRef.current.push(script);
+      },
+    }));
+
+    activeWebViewInstance = {
+      props: { ...props },
+      injectedScripts: scriptsRef.current,
+      sendMessage(data: string) {
+        props.onMessage?.({ nativeEvent: { data } });
+      },
+      checkNavigation(url: string) {
+        return props.onShouldStartLoadWithRequest?.({ url }) ?? true;
+      },
+    };
+
+    return React.createElement("div", {
+      ...mapAccessibilityProps(props),
+      "data-webview": "true",
+      "data-has-html":
+        typeof props.source?.html === "string" ? "true" : "false",
+    });
+  });
+
+  return {
+    WebView: MockWebView,
+    default: MockWebView,
+  };
+});
 
 const testingLibrary = await import("@testing-library/react/pure");
 

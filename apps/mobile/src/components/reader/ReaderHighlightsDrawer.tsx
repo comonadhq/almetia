@@ -1,3 +1,4 @@
+import { type ComponentRef, useCallback, useEffect, useRef } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import type { GeistMobilePalette } from "./geist-theme";
@@ -13,12 +14,39 @@ export interface ResolvedMobileHighlightItem {
 export interface ReaderHighlightsDrawerProps {
   readonly items: readonly ResolvedMobileHighlightItem[];
   readonly palette: GeistMobilePalette;
+  readonly focusedHighlightId?: string | null | undefined;
   readonly onSelectHighlight?: ((startOffset: number) => void) | undefined;
   readonly onClose?: (() => void) | undefined;
 }
 
 export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
-  const { items, palette, onSelectHighlight, onClose } = props;
+  const { items, palette, focusedHighlightId, onSelectHighlight, onClose } =
+    props;
+  const scrollViewRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
+  const rowOffsetsRef = useRef(new Map<string, number>());
+  const lastScrolledFocusedIdRef = useRef<string | null>(null);
+
+  const scrollFocusedRowIntoView = useCallback((highlightId: string) => {
+    const rowY = rowOffsetsRef.current.get(highlightId);
+    if (rowY === undefined) {
+      return;
+    }
+    lastScrolledFocusedIdRef.current = highlightId;
+    scrollViewRef.current?.scrollTo({
+      y: Math.max(0, rowY - 8),
+      animated: false,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (focusedHighlightId === null || focusedHighlightId === undefined) {
+      lastScrolledFocusedIdRef.current = null;
+      return;
+    }
+    if (lastScrolledFocusedIdRef.current !== focusedHighlightId) {
+      scrollFocusedRowIntoView(focusedHighlightId);
+    }
+  }, [focusedHighlightId, scrollFocusedRowIntoView]);
 
   return (
     <View
@@ -53,55 +81,77 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
           Highlight.
         </Text>
       ) : (
-        <ScrollView style={styles.list} contentContainerStyle={styles.listBody}>
+        <ScrollView
+          ref={scrollViewRef}
+          style={styles.list}
+          contentContainerStyle={styles.listBody}
+        >
           {items.map((item) => {
             const canJump =
               item.startOffset !== null && onSelectHighlight !== undefined;
+            const isFocused = focusedHighlightId === item.id;
             return (
-              <Pressable
+              <View
                 key={item.id}
-                disabled={!canJump}
-                onPress={() => {
-                  if (item.startOffset !== null && onSelectHighlight) {
-                    onSelectHighlight(item.startOffset);
+                testID={`reader-highlight-row-${item.id}`}
+                onLayout={(event) => {
+                  rowOffsetsRef.current.set(
+                    item.id,
+                    event.nativeEvent.layout.y,
+                  );
+                  if (
+                    focusedHighlightId === item.id &&
+                    lastScrolledFocusedIdRef.current !== item.id
+                  ) {
+                    scrollFocusedRowIntoView(item.id);
                   }
                 }}
-                style={[
-                  styles.card,
-                  {
-                    backgroundColor: palette.background,
-                    borderColor: palette.border,
-                  },
-                ]}
               >
-                <View style={styles.cardHeader}>
-                  <Text
-                    style={[
-                      styles.badge,
-                      {
-                        color:
-                          item.status === "unanchored"
-                            ? palette.textMuted
-                            : palette.accent,
-                      },
-                    ]}
-                  >
-                    {item.status === "exact"
-                      ? "Anchored"
-                      : item.status === "reanchored"
-                        ? "Reanchored"
-                        : "Unanchored"}
-                  </Text>
-                </View>
-                <Text style={[styles.quote, { color: palette.text }]}>
-                  {item.text}
-                </Text>
-                {item.note !== null && item.note.length > 0 ? (
-                  <View style={styles.noteWrap}>
-                    <MobileMarkdownContent markdown={item.note} compact />
+                <Pressable
+                  disabled={!canJump}
+                  accessibilityState={{ selected: isFocused }}
+                  onPress={() => {
+                    if (item.startOffset !== null && onSelectHighlight) {
+                      onSelectHighlight(item.startOffset);
+                    }
+                  }}
+                  style={[
+                    styles.card,
+                    {
+                      backgroundColor: palette.background,
+                      borderColor: isFocused ? palette.accent : palette.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.cardHeader}>
+                    <Text
+                      style={[
+                        styles.badge,
+                        {
+                          color:
+                            item.status === "unanchored"
+                              ? palette.textMuted
+                              : palette.accent,
+                        },
+                      ]}
+                    >
+                      {item.status === "exact"
+                        ? "Anchored"
+                        : item.status === "reanchored"
+                          ? "Reanchored"
+                          : "Unanchored"}
+                    </Text>
                   </View>
-                ) : null}
-              </Pressable>
+                  <Text style={[styles.quote, { color: palette.text }]}>
+                    {item.text}
+                  </Text>
+                  {item.note !== null && item.note.length > 0 ? (
+                    <View style={styles.noteWrap}>
+                      <MobileMarkdownContent markdown={item.note} compact />
+                    </View>
+                  ) : null}
+                </Pressable>
+              </View>
             );
           })}
         </ScrollView>

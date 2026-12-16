@@ -1,7 +1,7 @@
 export const RESUME_DIVERGENCE_PERCENT_POINTS = 5;
-export const PASSIVE_PERSIST_DELTA = 0.01;
-export const EXPLICIT_PERSIST_EPSILON = 0.0001;
-const PROGRESS_PRECISION_SCALE = 10_000;
+export const PASSIVE_PERSIST_DELTA = 0.000001;
+export const EXPLICIT_PERSIST_EPSILON = 0.000001;
+const PROGRESS_PRECISION_SCALE = 1_000_000;
 const PASSIVE_PERSIST_STEPS = Math.round(
   PASSIVE_PERSIST_DELTA * PROGRESS_PRECISION_SCALE,
 );
@@ -36,6 +36,12 @@ export type DualProgressAction =
       readonly kind: "set_scrollable";
       readonly scrollable: boolean;
       readonly currentProgress?: number;
+    }
+  | {
+      readonly kind: "rebase_baseline";
+      readonly progress: number;
+      readonly scrollable?: boolean;
+      readonly preserveCurrent?: boolean;
     }
   | { readonly kind: "write_started"; readonly target: number }
   | { readonly kind: "write_succeeded"; readonly target: number }
@@ -98,7 +104,7 @@ export function isMeaningfulPersistDelta(
     return stepDelta >= EXPLICIT_PERSIST_STEPS;
   }
   if (targetSteps === 0 || targetSteps === PROGRESS_PRECISION_SCALE) {
-    return stepDelta >= EXPLICIT_PERSIST_STEPS;
+    return stepDelta >= 1;
   }
   return stepDelta >= PASSIVE_PERSIST_STEPS;
 }
@@ -261,6 +267,34 @@ export function reduceDualProgress(
             action.scrollable && nextCurrent === 1
               ? state.endpointRetryPending
               : false,
+        },
+        flushMode: "none",
+        notifyExplicitError: false,
+      };
+    }
+
+    case "rebase_baseline": {
+      const next = clampReadingProgress(action.progress);
+      const nextScrollable = action.scrollable ?? state.scrollable;
+      if (state.inFlightTarget !== null || state.pendingTarget !== null) {
+        return {
+          state: {
+            ...state,
+            scrollable: nextScrollable,
+          },
+          flushMode: "none",
+          notifyExplicitError: false,
+        };
+      }
+      return {
+        state: {
+          ...state,
+          currentProgress:
+            action.preserveCurrent === true ? state.currentProgress : next,
+          savedProgress: next,
+          persistedProgress: next,
+          scrollable: nextScrollable,
+          endpointRetryPending: false,
         },
         flushMode: "none",
         notifyExplicitError: false,

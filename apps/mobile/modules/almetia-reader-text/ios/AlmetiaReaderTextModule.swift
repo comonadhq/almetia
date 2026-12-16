@@ -36,7 +36,17 @@ public final class AlmetiaReaderTextModule: Module {
     }
 
     View(AlmetiaReaderTextView.self) {
-      Events("onSelectionChange", "onHighlightAction", "onScrollProgress", "onRetryMedia")
+      Events(
+        "onSelectionChange",
+        "onHighlightAction",
+        "onScrollProgress",
+        "onRetryMedia",
+        "onHighlightTap",
+        "onBackgroundTap",
+        "onScrollJumpSettled",
+        "onInitialProgressSettled",
+        "onViewportProgressChange"
+      )
 
       Prop("documentKey") { (view: AlmetiaReaderTextView, value: String?) in
         view.setDocumentKey(value)
@@ -70,6 +80,14 @@ public final class AlmetiaReaderTextModule: Module {
         view.setInitialProgress(value)
       }
 
+      Prop("initialProgressUnit") { (view: AlmetiaReaderTextView, value: String?) in
+        view.setInitialProgressUnit(value)
+      }
+
+      Prop("legacySavedProgress") { (view: AlmetiaReaderTextView, value: Double?) in
+        view.setLegacySavedProgress(value)
+      }
+
       Prop("fontSize") { (view: AlmetiaReaderTextView, value: Double) in
         view.setFontSize(value)
       }
@@ -80,6 +98,14 @@ public final class AlmetiaReaderTextModule: Module {
 
       Prop("fontFamily") { (view: AlmetiaReaderTextView, value: String) in
         view.setFontFamily(value)
+      }
+
+      Prop("horizontalMargin") { (view: AlmetiaReaderTextView, value: Double) in
+        view.setHorizontalMargin(value)
+      }
+
+      Prop("maxContentWidth") { (view: AlmetiaReaderTextView, value: Double?) in
+        view.setMaxContentWidth(value)
       }
 
       Prop("textColor") { (view: AlmetiaReaderTextView, value: String) in

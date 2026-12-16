@@ -7076,4 +7076,77 @@ console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:READ-7] [control:reading-s2-prefs-sqlite] persists per-device Reader preferences across reopen, ignores corrupt JSON, and clears atomically on wipe", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-reader-prefs-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const driver1 = await openAutoSqlite(dbPath);
+    const store1 = createLocalSpaceStore(driver1);
+    try {
+      store1.initSchema();
+      expect(store1.getReaderPreferences()).toBeNull();
+
+      const saved = store1.setReaderPreferences({
+        fontFamily: "sans",
+        fontSize: 20,
+        lineHeightMultiple: 1.8,
+        horizontalMargin: "wide",
+        theme: "sepia",
+      });
+      expect(saved).toEqual({
+        fontFamily: "sans",
+        fontSize: 20,
+        lineHeightMultiple: 1.8,
+        horizontalMargin: "wide",
+        theme: "sepia",
+      });
+      expect(store1.getReaderPreferences()).toEqual(saved);
+    } finally {
+      store1.close();
+    }
+
+    const driver2 = await openAutoSqlite(dbPath);
+    const store2 = createLocalSpaceStore(driver2);
+    try {
+      store2.initSchema();
+      expect(store2.getReaderPreferences()).toEqual({
+        fontFamily: "sans",
+        fontSize: 20,
+        lineHeightMultiple: 1.8,
+        horizontalMargin: "wide",
+        theme: "sepia",
+      });
+
+      driver2.run(
+        "insert or replace into sync_meta (key, value) values ('reader_preferences', ?)",
+        ["{not-valid-json"],
+      );
+      expect(store2.getReaderPreferences()).toBeNull();
+
+      store2.setReaderPreferences({
+        fontFamily: "mono",
+        fontSize: 16,
+        lineHeightMultiple: 1.5,
+        horizontalMargin: "compact",
+        theme: "dark",
+      });
+      expect(() =>
+        store2.setReaderPreferences({
+          fontFamily: "mono",
+          fontSize: 99,
+          lineHeightMultiple: 1.5,
+          horizontalMargin: "compact",
+          theme: "dark",
+        }),
+      ).toThrow();
+      expect(store2.getReaderPreferences()?.fontSize).toBe(16);
+
+      store2.wipe();
+      expect(store2.getReaderPreferences()).toBeNull();
+      expect(store2.getTableRowCounts().syncMeta).toBe(0);
+    } finally {
+      store2.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

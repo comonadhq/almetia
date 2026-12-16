@@ -721,7 +721,11 @@ export function ReaderSurface({
           window.scrollTo({ top: nextTop, behavior: "auto" });
         };
         if (onProgrammaticScroll !== undefined) {
-          onProgrammaticScroll(performScroll, { expectedScrollY: nextTop });
+          onProgrammaticScroll(performScroll, {
+            expectedScrollY: nextTop,
+            preserveGeometryAnchor: true,
+            skipNextRemeasureScroll: true,
+          });
         } else {
           performScroll();
         }
@@ -729,7 +733,7 @@ export function ReaderSurface({
       }
     }
     if (!scrolled) {
-      onProgrammaticScroll?.(() => {});
+      onProgrammaticScroll?.(() => {}, { preserveGeometryAnchor: true });
     }
     onTypographyReflow?.();
   }, [
@@ -924,6 +928,29 @@ export function ReaderSurface({
     activeMatchIndex >= 0 ? findMatches[activeMatchIndex] : undefined;
   const activeMatchStart = activeMatch?.startOffset ?? null;
   const activeMatchEnd = activeMatch?.endOffset ?? null;
+  const activeFindTargetRef = useRef<{
+    readonly index: number;
+    readonly start: number;
+    readonly end: number;
+  } | null>(null);
+  const focusedHighlightIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeFindTargetRef.current =
+      activeMatchIndex >= 0 &&
+      activeMatchStart !== null &&
+      activeMatchEnd !== null
+        ? {
+            index: activeMatchIndex,
+            start: activeMatchStart,
+            end: activeMatchEnd,
+          }
+        : null;
+  }, [activeMatchEnd, activeMatchIndex, activeMatchStart]);
+
+  useEffect(() => {
+    focusedHighlightIdRef.current = focusedHighlightId;
+  }, [focusedHighlightId]);
 
   useEffect(() => {
     const proseEl = proseRef.current;
@@ -935,20 +962,44 @@ export function ReaderSurface({
     ) {
       return;
     }
-    const matchNode = proseEl.querySelector(
-      `[data-find-match-index="${activeMatchIndex}"]`,
-    );
+    const matchSelector = `[data-find-match-index="${activeMatchIndex}"]`;
+    const matchNode = proseEl.querySelector(matchSelector);
     if (
       matchNode instanceof HTMLElement &&
       typeof matchNode.scrollIntoView === "function"
     ) {
-      const scrollToMatch = () => {
-        matchNode.scrollIntoView({ block: "center" });
+      const scrollToMatch = (): boolean => {
+        const currentTarget = activeFindTargetRef.current;
+        if (
+          currentTarget === null ||
+          currentTarget.index !== activeMatchIndex ||
+          currentTarget.start !== activeMatchStart ||
+          currentTarget.end !== activeMatchEnd
+        ) {
+          return false;
+        }
+        const liveNode = proseRef.current?.querySelector(matchSelector);
+        if (
+          liveNode instanceof HTMLElement &&
+          typeof liveNode.scrollIntoView === "function"
+        ) {
+          liveNode.scrollIntoView({ block: "center" });
+          return true;
+        }
+        return false;
       };
       if (onProgrammaticScroll !== undefined) {
-        onProgrammaticScroll(scrollToMatch);
+        onProgrammaticScroll(
+          () => {
+            matchNode.scrollIntoView({ block: "center" });
+          },
+          {
+            preserveGeometryAnchor: false,
+            geometryReanchor: scrollToMatch,
+          },
+        );
       } else {
-        scrollToMatch();
+        matchNode.scrollIntoView({ block: "center" });
       }
     }
   }, [
@@ -967,20 +1018,38 @@ export function ReaderSurface({
     ) {
       return;
     }
-    const hlNode = proseEl.querySelector(
-      `[data-highlight-ids~="${focusedHighlightId}"]`,
-    );
+    const hlSelector = `[data-highlight-ids~="${focusedHighlightId}"]`;
+    const hlNode = proseEl.querySelector(hlSelector);
     if (
       hlNode instanceof HTMLElement &&
       typeof hlNode.scrollIntoView === "function"
     ) {
-      const scrollToHighlight = () => {
-        hlNode.scrollIntoView({ block: "center" });
+      const scrollToHighlight = (): boolean => {
+        if (focusedHighlightIdRef.current !== focusedHighlightId) {
+          return false;
+        }
+        const liveNode = proseRef.current?.querySelector(hlSelector);
+        if (
+          liveNode instanceof HTMLElement &&
+          typeof liveNode.scrollIntoView === "function"
+        ) {
+          liveNode.scrollIntoView({ block: "center" });
+          return true;
+        }
+        return false;
       };
       if (onProgrammaticScroll !== undefined) {
-        onProgrammaticScroll(scrollToHighlight);
+        onProgrammaticScroll(
+          () => {
+            hlNode.scrollIntoView({ block: "center" });
+          },
+          {
+            preserveGeometryAnchor: false,
+            geometryReanchor: scrollToHighlight,
+          },
+        );
       } else {
-        scrollToHighlight();
+        hlNode.scrollIntoView({ block: "center" });
       }
     }
   }, [focusedHighlightId, locateRequestSeq, onProgrammaticScroll]);
