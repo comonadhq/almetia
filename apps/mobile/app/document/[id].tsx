@@ -1154,7 +1154,7 @@ export default function MobileDocumentReaderScreen() {
           settled.progress,
           settled.scrollable,
         );
-      } else {
+      } else if (settled.scrollable) {
         progressControllerRef.current?.handleProgrammaticJump(settled.progress);
       }
     },
@@ -1181,7 +1181,7 @@ export default function MobileDocumentReaderScreen() {
       }
       progressControllerRef.current?.setScrollable(
         viewport.scrollable,
-        viewport.progress,
+        viewport.scrollable ? viewport.progress : undefined,
       );
     },
     [activeSurfaceToken, documentId, surfaceSessionKey, view.authorized],

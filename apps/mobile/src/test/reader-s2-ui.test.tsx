@@ -5450,4 +5450,398 @@ console.log("clamped-initial-utf16-all-surfaces: ok");
     }
     expect(run.stdout).toContain("clamped-initial-utf16-all-surfaces: ok");
   }, 30_000);
+
+  test("[criterion:READ-2] [criterion:READ-7] preserves 100% display when a completed document resizes between scrollable and non-scrollable across iOS UIKit, React Native fallback, and Android WebView", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { JSDOM } from "jsdom";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import type { AlmetiaReaderTextViewProps } from "./modules/almetia-reader-text/src";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  getActiveMockWebView,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setTestPlatformOs,
+  triggerMockScrollViewContentSize,
+  triggerMockScrollViewLayout,
+  triggerMockViewLayout,
+  waitFor,
+} from "./src/test/native";
+
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+const markdown = Array.from(
+  { length: 12 },
+  (_, idx) =>
+    "Paragraph " + String(idx + 1).padStart(2, "0") + " body text with fifty total chars.",
+).join("\\n\\n");
+const projection = projectMarkdownToReaderText(markdown);
+const blockIndexById = new Map<string, number>();
+projection.blocks.forEach((b, i) => blockIndexById.set(b.id, i));
+
+let activeDocId = "11111111-1111-4111-8111-111111111801";
+let latestNativeProps: AlmetiaReaderTextViewProps | null = null;
+function MockNativeReaderView(props: AlmetiaReaderTextViewProps) {
+  latestNativeProps = props;
+  return React.createElement("div", { "data-testid": "mock-ios-uikit-fit" });
+}
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => ({ id: activeDocId }),
+  useRouter: () => ({ back: () => {}, push: () => {}, replace: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
+mock.module("@/lib/local-db", () => ({
+  getMobileSpaceStore: () => {
+    if (!activeStore) throw new Error("Missing active store");
+    return activeStore;
+  },
+}));
+const { setNativeReaderTextViewForTests } = await import(
+  "./modules/almetia-reader-text/src"
+);
+const { ReaderSurface: AndroidReaderSurface } = await import(
+  "./src/components/reader/ReaderSurface.android"
+);
+const { ReaderSurface: DefaultReaderSurface } = await import(
+  "./src/components/reader/ReaderSurface"
+);
+let useAndroidSurface = false;
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props: Parameters<typeof DefaultReaderSurface>[0]) =>
+    useAndroidSurface
+      ? React.createElement(AndroidReaderSurface, props)
+      : React.createElement(DefaultReaderSurface, props),
+}));
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+const seedCompleted = async (docId: string, snapId: string) => {
+  const db = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(db);
+  activeStore = store;
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.setReaderPreferences({ ...DEFAULT_READER_PREFERENCES, fontSize: 17 });
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 1,
+    hasMore: false,
+    documents: [
+      {
+        id: docId,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Completed Short Doc",
+        author: "Author",
+        canonicalUrl: null,
+        fetchStatus: "ready",
+        readingStatus: "archive",
+        brainStatus: "none",
+        readingProgress: 1,
+        readingProgressUnit: "utf16",
+        syncSeq: 1,
+        deletedAt: null,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ],
+    snapshots: [
+      {
+        id: snapId,
+        spaceId: SPACE_ID,
+        documentId: docId,
+        markdownContent: markdown,
+        extractedWith: "defuddle",
+        contentHash: "hash-" + docId,
+        capturedAt: "2026-01-01T00:00:00.000Z",
+        syncSeq: 1,
+        deletedAt: null,
+      },
+    ],
+    highlights: [],
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  return store;
+};
+
+const assertShows100 = (label: string, store: ReturnType<typeof createLocalSpaceStore>) => {
+  if (screen.queryAllByText("100%").length === 0) {
+    throw new Error(label + ": expected 100% on screen");
+  }
+  if (screen.queryAllByText("0%").length > 0) {
+    throw new Error(label + ": unexpectedly showed 0%");
+  }
+  if (store.listOutbox().filter((r) => r.kind === "document.update_progress").length !== 0) {
+    throw new Error(label + ": emitted passive SQLite writes");
+  }
+};
+
+{
+  resetMobileTestHarness();
+  setTestPlatformOs("ios");
+  useAndroidSurface = false;
+  latestNativeProps = null;
+  setNativeReaderTextViewForTests(MockNativeReaderView);
+  activeDocId = "11111111-1111-4111-8111-111111111801";
+  const store = await seedCompleted(activeDocId, "22222222-2222-4222-8222-222222222801");
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    if (!latestNativeProps) throw new Error("Waiting for iOS native view");
+  });
+  act(() => {
+    latestNativeProps?.onInitialProgressSettled?.({
+      nativeEvent: { progress: 0, scrollable: false },
+    });
+  });
+  assertShows100("iOS open 1366", store);
+  act(() => {
+    latestNativeProps?.onViewportProgressChange?.({
+      nativeEvent: { progress: 1, scrollable: true },
+    });
+  });
+  assertShows100("iOS shrink 380", store);
+  act(() => {
+    latestNativeProps?.onViewportProgressChange?.({
+      nativeEvent: { progress: 0, scrollable: false },
+    });
+  });
+  assertShows100("iOS grow 1366", store);
+  act(() => {
+    latestNativeProps?.onViewportProgressChange?.({
+      nativeEvent: { progress: 1, scrollable: true },
+    });
+  });
+  assertShows100("iOS shrink again 380", store);
+  setNativeReaderTextViewForTests(undefined);
+  view.unmount();
+  cleanup();
+  store.close();
+  activeStore = null;
+}
+
+{
+  resetMobileTestHarness();
+  setTestPlatformOs("ios");
+  useAndroidSurface = false;
+  setNativeReaderTextViewForTests(null);
+  activeDocId = "11111111-1111-4111-8111-111111111802";
+  const store = await seedCompleted(activeDocId, "22222222-2222-4222-8222-222222222802");
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    screen.getByTestId("reader-block-" + projection.blocks[0]!.id);
+  });
+  const rowHeight = 44;
+  const contentHeight = projection.blocks.length * rowHeight + 120;
+  act(() => {
+    triggerMockScrollViewLayout({ width: 1024, height: 900 });
+    triggerMockScrollViewContentSize(1024, contentHeight);
+    projection.blocks.forEach((block, index) => {
+      triggerMockViewLayout("reader-block-" + block.id, {
+        y: index * rowHeight,
+        height: rowHeight,
+      });
+    });
+  });
+  assertShows100("Fallback open 900", store);
+  act(() => {
+    triggerMockScrollViewLayout({ width: 1024, height: 380 });
+  });
+  assertShows100("Fallback shrink 380", store);
+  act(() => {
+    triggerMockScrollViewLayout({ width: 1024, height: 900 });
+  });
+  assertShows100("Fallback grow 900", store);
+  act(() => {
+    triggerMockScrollViewLayout({ width: 1024, height: 380 });
+  });
+  assertShows100("Fallback shrink again 380", store);
+  setNativeReaderTextViewForTests(undefined);
+  view.unmount();
+  cleanup();
+  store.close();
+  activeStore = null;
+}
+
+{
+  resetMobileTestHarness();
+  setTestPlatformOs("android");
+  useAndroidSurface = true;
+  activeDocId = "11111111-1111-4111-8111-111111111803";
+  const store = await seedCompleted(activeDocId, "22222222-2222-4222-8222-222222222803");
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    if (!getActiveMockWebView()) throw new Error("Waiting for Android WebView");
+  });
+  const html = ((getActiveMockWebView()?.props.source as { html?: string })?.html) ?? "";
+  let currentScrollY = 0;
+  const rowHeight = 44;
+  let viewportHeight = 900;
+  const totalHeight = 24 + projection.blocks.length * rowHeight + 44;
+  const pending: string[] = [];
+  let domReady = false;
+  const flush = () => {
+    while (pending.length > 0) {
+      const m = pending.shift();
+      if (m !== undefined) {
+        act(() => {
+          getActiveMockWebView()?.sendMessage(m);
+        });
+      }
+    }
+  };
+  const dom = new JSDOM(html, {
+    runScripts: "dangerously",
+    url: "about:blank",
+    beforeParse(win) {
+      Object.defineProperty(win, "ReactNativeWebView", {
+        value: {
+          postMessage: (data: string) => {
+            pending.push(data);
+            if (domReady) flush();
+          },
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "innerHeight", {
+        get: () => viewportHeight,
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollY", {
+        get: () => currentScrollY,
+        configurable: true,
+      });
+      Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+        get: () => totalHeight,
+        configurable: true,
+      });
+      Object.defineProperty(win.Element.prototype, "getBoundingClientRect", {
+        value: function (this: Element) {
+          const id = this.getAttribute("data-reader-block-id");
+          const idx = id !== null ? blockIndexById.get(id) : undefined;
+          if (idx === undefined) {
+            return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) };
+          }
+          const docTop = 24 + idx * rowHeight;
+          return {
+            top: docTop - currentScrollY,
+            bottom: docTop + rowHeight - currentScrollY,
+            left: 0,
+            right: 1024,
+            width: 1024,
+            height: rowHeight,
+            x: 0,
+            y: docTop - currentScrollY,
+            toJSON: () => ({}),
+          };
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollTo", {
+        value: (arg: number | { readonly top?: number }) => {
+          const target = typeof arg === "number" ? arg : (arg.top ?? 0);
+          const maxScroll = Math.max(0, totalHeight - viewportHeight);
+          currentScrollY = Math.max(0, Math.min(maxScroll, target));
+        },
+        configurable: true,
+      });
+    },
+  });
+  domReady = true;
+  flush();
+  assertShows100("Android open 900", store);
+  viewportHeight = 380;
+  dom.window.dispatchEvent(new dom.window.Event("resize"));
+  flush();
+  assertShows100("Android shrink 380", store);
+  viewportHeight = 900;
+  dom.window.dispatchEvent(new dom.window.Event("resize"));
+  flush();
+  assertShows100("Android grow 900", store);
+  viewportHeight = 380;
+  dom.window.dispatchEvent(new dom.window.Event("resize"));
+  flush();
+  assertShows100("Android shrink again 380", store);
+  dom.window.close();
+  view.unmount();
+  cleanup();
+  store.close();
+  activeStore = null;
+}
+
+console.log("completed-resize-non-scrollable-all-surfaces: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain(
+      "completed-resize-non-scrollable-all-surfaces: ok",
+    );
+  }, 30_000);
 });
