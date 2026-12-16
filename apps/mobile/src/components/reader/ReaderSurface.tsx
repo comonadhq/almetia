@@ -1742,14 +1742,27 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       mediaLayouts: confirmedMediaLayouts,
     } = getConsistentFallbackLayouts(contentHeight, false, false);
     const emitFallbackViewportProgressIfConfirmed = (targetY: number) => {
+      const hasActiveSettledLegacyJump =
+        fallbackSettledLegacyJumpRef.current !== null &&
+        fallbackSettledLegacyJumpRef.current.epoch ===
+          fallbackLayoutEpochRef.current &&
+        scrollRequest !== null &&
+        fallbackSettledLegacyJumpRef.current.requestId ===
+          scrollRequest.requestId;
+      const hasActiveSettledInitialLegacy =
+        fallbackSettledInitialLegacyRef.current !== null &&
+        fallbackSettledInitialLegacyRef.current.epoch ===
+          fallbackLayoutEpochRef.current &&
+        fallbackSettledInitialLegacyRef.current.shouldScrollViewport &&
+        !fallbackUserDraggedInSessionRef.current;
       if (
         !fallbackRestoredRef.current ||
         fallbackUserScrollingRef.current ||
         fallbackPendingReflowRef.current !== null ||
         fallbackTentativeReflowRef.current !== null ||
         fallbackPendingLegacyJumpSettleRef.current !== null ||
-        fallbackSettledLegacyJumpRef.current !== null ||
-        fallbackSettledInitialLegacyRef.current !== null ||
+        hasActiveSettledLegacyJump ||
+        hasActiveSettledInitialLegacy ||
         fallbackContentHeightEpochRef.current <
           fallbackLayoutEpochRef.current ||
         (initialProgressUnit === "scroll" &&

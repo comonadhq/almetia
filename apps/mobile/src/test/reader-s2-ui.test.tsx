@@ -4173,6 +4173,9 @@ const scenarios = [
     name: "fallback-drag-380-to-900",
     docId: "11111111-1111-4111-8111-111111111401",
     snapId: "22222222-2222-4222-8222-222222222401",
+    initialProgress: 0.95,
+    initialProgressUnit: "utf16" as const,
+    preMeasureWidthChange: false,
     heights: [380, 900],
     expectedPercent: "100%",
     expectedSaved: 1,
@@ -4181,9 +4184,23 @@ const scenarios = [
     name: "fallback-drag-380-to-900-to-380",
     docId: "11111111-1111-4111-8111-111111111402",
     snapId: "22222222-2222-4222-8222-222222222402",
+    initialProgress: 0.95,
+    initialProgressUnit: "utf16" as const,
+    preMeasureWidthChange: false,
     heights: [380, 900, 380],
     expectedPercent: "83%",
     expectedSaved: expectedChapterProgress,
+  },
+  {
+    name: "fallback-legacy-width-change-then-drag-380-to-900",
+    docId: "11111111-1111-4111-8111-111111111403",
+    snapId: "22222222-2222-4222-8222-222222222403",
+    initialProgress: 0.99,
+    initialProgressUnit: "scroll" as const,
+    preMeasureWidthChange: true,
+    heights: [380, 900],
+    expectedPercent: "100%",
+    expectedSaved: 1,
   },
 ];
 
@@ -4213,8 +4230,8 @@ for (const scenario of scenarios) {
         fetchStatus: "ready",
         readingStatus: "inbox",
         brainStatus: "none",
-        readingProgress: 0.95,
-        readingProgressUnit: "utf16",
+        readingProgress: scenario.initialProgress,
+        readingProgressUnit: scenario.initialProgressUnit,
         syncSeq: 1,
         deletedAt: null,
         updatedAt: "2026-01-01T00:00:00.000Z",
@@ -4252,7 +4269,12 @@ for (const scenario of scenarios) {
   const contentH = projection.blocks.length * rowH + 120;
   const startHeight = scenario.heights[0] ?? 380;
   act(() => {
-    triggerMockScrollViewLayout({ width: 1024, height: startHeight });
+    if (scenario.preMeasureWidthChange) {
+      triggerMockScrollViewLayout({ width: 375, height: startHeight });
+      triggerMockScrollViewLayout({ width: 1024, height: startHeight });
+    } else {
+      triggerMockScrollViewLayout({ width: 1024, height: startHeight });
+    }
     triggerMockScrollViewContentSize(1024, contentH);
     projection.blocks.forEach((b, i) =>
       triggerMockViewLayout("reader-block-" + b.id, { y: i * rowH, height: rowH }),
