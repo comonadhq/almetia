@@ -2516,6 +2516,63 @@ struct ProbeMain {
       fputs("FAIL: deferred media legacy 41 shrink drifted from \\(deferredMediaInitialY) to \\(deferredMediaTv.contentOffset.y)\\n", stderr)
       exit(1)
     }
+
+    let combinedWidthFontView = AlmetiaReaderTextView(appContext: nil)
+    combinedWidthFontView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    combinedWidthFontView.setDocumentKey("doc-uikit-width-font-combined:snap-1")
+    combinedWidthFontView.setInitialProgressUnit("scroll")
+    combinedWidthFontView.setInitialProgress(0.41)
+    combinedWidthFontView.setPlainText(shortCompletedText)
+    combinedWidthFontView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    combinedWidthFontView.layoutSubviews()
+    combinedWidthFontView.onScrollProgress.events.removeAll()
+    combinedWidthFontView.frame = CGRect(x: 0, y: 0, width: 680, height: 380)
+    combinedWidthFontView.setFontSize(24.0)
+    combinedWidthFontView.layoutSubviews()
+
+    let separateWidthFontView = AlmetiaReaderTextView(appContext: nil)
+    separateWidthFontView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    separateWidthFontView.setDocumentKey("doc-uikit-width-font-separate:snap-1")
+    separateWidthFontView.setInitialProgressUnit("scroll")
+    separateWidthFontView.setInitialProgress(0.41)
+    separateWidthFontView.setPlainText(shortCompletedText)
+    separateWidthFontView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    separateWidthFontView.layoutSubviews()
+    separateWidthFontView.onScrollProgress.events.removeAll()
+    separateWidthFontView.frame = CGRect(x: 0, y: 0, width: 680, height: 380)
+    separateWidthFontView.layoutSubviews()
+    separateWidthFontView.setFontSize(24.0)
+    separateWidthFontView.layoutSubviews()
+
+    guard
+      let combinedTv = combinedWidthFontView.subviews.first as? UITextView,
+      let separateTv = separateWidthFontView.subviews.first as? UITextView
+    else {
+      fputs("FAIL: missing width+font UITextView\\n", stderr)
+      exit(1)
+    }
+    if abs(combinedTv.contentOffset.y - separateTv.contentOffset.y) > 2.5 || !combinedWidthFontView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: width+font before layout drifted combined=\\(combinedTv.contentOffset.y) control=\\(separateTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
     print("uikit-deep-jump: passed")
   }
 }

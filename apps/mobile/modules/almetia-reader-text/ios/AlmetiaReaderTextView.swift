@@ -448,6 +448,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     blocks = next
     scrollRestore.onLayoutAffectingPropChanged()
     scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
+    syncTextViewFrameToBoundsIfSized()
     renderAttributedText(resetScroll: false)
     if !finishReflowContext(context) {
       applyPendingScrollRequestIfReady()
@@ -528,6 +529,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     media = next
     scrollRestore.onMediaChanged(switchedEmptyTextDocument: false)
     scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
+    syncTextViewFrameToBoundsIfSized()
     renderAttributedText(resetScroll: false)
     if !finishReflowContext(context) {
       applyPendingScrollRequestIfReady()
@@ -907,9 +909,20 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     return true
   }
 
+  private func syncTextViewFrameToBoundsIfSized() {
+    guard bounds.width > 40.0, bounds.height > 40.0, textView.frame != bounds else {
+      return
+    }
+    isRenderingText = true
+    textView.frame = bounds
+    lastLayoutHeight = bounds.height
+    isRenderingText = false
+  }
+
   private func renderWithReflowAnchorPreserved() {
     let context = captureReflowContext()
     scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
+    syncTextViewFrameToBoundsIfSized()
     renderAttributedText(resetScroll: false)
     if !finishReflowContext(context) {
       applyPendingScrollRequestIfReady()
@@ -1047,8 +1060,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       plainTextLength: totalLength,
       attachmentPlainOffsets: media.map(\.anchorOffset)
     )
-    let layoutWidth = bounds.width > 40.0 ? bounds.width : UIScreen.main.bounds.width
-    lastLayoutWidth = bounds.width
+    let layoutWidth = textView.bounds.width > 40.0
+      ? textView.bounds.width
+      : (bounds.width > 40.0 ? bounds.width : UIScreen.main.bounds.width)
+    lastLayoutWidth = textView.bounds.width > 40.0 ? textView.bounds.width : 0.0
     let inset = effectiveHorizontalInset(for: layoutWidth)
     textView.textContainerInset = UIEdgeInsets(top: 16, left: inset, bottom: 120, right: inset)
     let availableWidth = max(120.0, layoutWidth - inset * 2.0)
