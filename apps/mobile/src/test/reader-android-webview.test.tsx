@@ -9895,4 +9895,347 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       }
     }
   });
+
+  test("[criterion:READ-2] updates Android WebView jump and viewport progress after height resize, typography reflow, and drag", async () => {
+    const paragraphs = Array.from({ length: 60 }, (_, idx) =>
+      idx === 49
+        ? "# Chapter Ten"
+        : `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const chapterBlock = projection.blocks[49];
+    expect(chapterBlock).toBeDefined();
+    if (chapterBlock === undefined) return;
+    const expectedChapterProgress =
+      Math.round(
+        (chapterBlock.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const blockIndexById = new Map<string, number>();
+    projection.blocks.forEach((block, idx) => {
+      blockIndexById.set(block.id, idx);
+    });
+
+    const runScenario = (params: {
+      readonly initialProgress: number;
+      readonly initialProgressUnit?: "scroll" | "utf16";
+      readonly startHeight: number;
+      readonly startRowHeight?: number;
+    }) => {
+      const built = buildReaderWebViewHtml({
+        documentKey: "doc-android-resize-progress:snap-1",
+        nonce: "nonce-android-resize-progress-1234",
+        plainText: projection.plainText,
+        blocks: projection.blocks,
+        media: [],
+        mediaSlots: [],
+        mediaDataUris: new Map(),
+        highlights: [],
+        matches: [],
+        initialProgress: params.initialProgress,
+        initialProgressUnit: params.initialProgressUnit ?? "utf16",
+        preferences: DEFAULT_READER_PREFERENCES,
+        palette: GEIST_MOBILE_PALETTES.light,
+        maxContentWidth: 680,
+      });
+
+      let viewportHeight = params.startHeight;
+      let rowHeight = params.startRowHeight ?? 44;
+      let currentScrollY = 0;
+      const rawMessages: unknown[] = [];
+
+      const dom = new JSDOM(built.html, {
+        runScripts: "dangerously",
+        url: "about:blank",
+        beforeParse(win) {
+          Object.defineProperty(win, "ReactNativeWebView", {
+            value: {
+              postMessage(raw: string) {
+                rawMessages.push(JSON.parse(raw));
+              },
+            },
+            configurable: true,
+          });
+          Object.defineProperty(win, "innerHeight", {
+            get: () => viewportHeight,
+            configurable: true,
+          });
+          Object.defineProperty(win, "scrollY", {
+            get: () => currentScrollY,
+            configurable: true,
+          });
+          Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+            get: () => 24 + projection.blocks.length * rowHeight + 44,
+            configurable: true,
+          });
+          Object.defineProperty(
+            win.Element.prototype,
+            "getBoundingClientRect",
+            {
+              value: function (this: Element) {
+                const blockId = this.getAttribute("data-reader-block-id");
+                const idx =
+                  blockId !== null ? blockIndexById.get(blockId) : undefined;
+                if (idx === undefined) {
+                  return {
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                    width: 0,
+                    height: 0,
+                    x: 0,
+                    y: 0,
+                    toJSON: () => ({}),
+                  };
+                }
+                const docTop = 24 + idx * rowHeight;
+                return {
+                  top: docTop - currentScrollY,
+                  bottom: docTop + rowHeight - currentScrollY,
+                  left: 0,
+                  right: 680,
+                  width: 680,
+                  height: rowHeight,
+                  x: 0,
+                  y: docTop - currentScrollY,
+                  toJSON: () => ({}),
+                };
+              },
+              configurable: true,
+            },
+          );
+          Object.defineProperty(win, "scrollTo", {
+            value: (arg: number | { readonly top?: number }) => {
+              const target =
+                typeof arg === "number"
+                  ? arg
+                  : typeof arg.top === "number"
+                    ? arg.top
+                    : 0;
+              const maxScroll = Math.max(
+                0,
+                win.document.documentElement.scrollHeight - viewportHeight,
+              );
+              currentScrollY = Math.max(0, Math.min(maxScroll, target));
+            },
+            configurable: true,
+          });
+        },
+      });
+
+      const readerApi = toRecord(Reflect.get(dom.window, "__almetiaReader"));
+      const jumpTo = readerApi?.jumpTo;
+      const applyUpdate = readerApi?.applyUpdate;
+      expect(typeof jumpTo).toBe("function");
+      expect(typeof applyUpdate).toBe("function");
+
+      const parseAll = () =>
+        rawMessages
+          .map((item) =>
+            parseReaderWebViewMessage(JSON.stringify(item), {
+              expectedDocumentKey: "doc-android-resize-progress:snap-1",
+              expectedNonce: built.nonce,
+              plainText: projection.plainText,
+            }),
+          )
+          .filter((item) => item !== null);
+
+      return {
+        dom,
+        rawMessages,
+        parseAll,
+        setViewportHeight(next: number) {
+          viewportHeight = next;
+        },
+        setRowHeight(next: number) {
+          rowHeight = next;
+        },
+        getScrollY: () => currentScrollY,
+        setScrollY(next: number) {
+          currentScrollY = next;
+        },
+        jumpTo(req: {
+          readonly requestId: number;
+          readonly offset?: number;
+          readonly progress?: number;
+        }) {
+          if (typeof jumpTo === "function") {
+            jumpTo(req);
+          }
+        },
+        applyUpdate(payload: Record<string, unknown>) {
+          if (typeof applyUpdate === "function") {
+            applyUpdate(payload);
+          }
+        },
+      };
+    };
+
+    const shrink = runScenario({
+      initialProgress: 0.5,
+      initialProgressUnit: "scroll",
+      startHeight: 900,
+    });
+    shrink.rawMessages.length = 0;
+    shrink.jumpTo({ requestId: 1, offset: chapterBlock.startOffset });
+    const shrinkInitialJump = shrink
+      .parseAll()
+      .filter((m) => m.type === "jump_settled")
+      .at(-1);
+    expect(shrinkInitialJump).toMatchObject({
+      requestId: 1,
+      progress: 1,
+      scrollable: true,
+    });
+
+    shrink.rawMessages.length = 0;
+    shrink.setViewportHeight(380);
+    shrink.dom.window.dispatchEvent(new shrink.dom.window.Event("resize"));
+    const shrinkAfterMessages = shrink.parseAll();
+    expect(
+      shrinkAfterMessages.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    const shrinkReconciledJump = shrinkAfterMessages
+      .filter((m) => m.type === "jump_settled")
+      .at(-1);
+    expect(shrinkReconciledJump).toBeDefined();
+    expect(shrinkReconciledJump?.requestId).toBe(1);
+    expect(shrinkReconciledJump?.scrollable).toBe(true);
+    expect(shrinkReconciledJump?.progress).toBeCloseTo(
+      expectedChapterProgress,
+      5,
+    );
+    const shrinkReflowDone = shrinkAfterMessages
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(shrinkReflowDone?.progress).toBeCloseTo(expectedChapterProgress, 5);
+    expect(shrinkReflowDone?.scrollable).toBe(true);
+    shrink.dom.window.close();
+
+    const grow = runScenario({
+      initialProgress: 0.5,
+      initialProgressUnit: "scroll",
+      startHeight: 380,
+    });
+    grow.rawMessages.length = 0;
+    grow.jumpTo({ requestId: 1, offset: chapterBlock.startOffset });
+    const growInitialJump = grow
+      .parseAll()
+      .filter((m) => m.type === "jump_settled")
+      .at(-1);
+    expect(growInitialJump?.progress).toBeCloseTo(expectedChapterProgress, 5);
+
+    grow.rawMessages.length = 0;
+    grow.setViewportHeight(900);
+    grow.setScrollY(
+      Math.min(
+        grow.getScrollY(),
+        24 + projection.blocks.length * 44 + 44 - 900,
+      ),
+    );
+    grow.dom.window.dispatchEvent(new grow.dom.window.Event("resize"));
+    const growAfterMessages = grow.parseAll();
+    expect(
+      growAfterMessages.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    const growReconciledJump = growAfterMessages
+      .filter((m) => m.type === "jump_settled")
+      .at(-1);
+    expect(growReconciledJump).toMatchObject({
+      requestId: 1,
+      progress: 1,
+      scrollable: true,
+    });
+    const growReflowDone = growAfterMessages
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(growReflowDone?.progress).toBe(1);
+    expect(growReflowDone?.scrollable).toBe(true);
+    grow.dom.window.close();
+
+    const fontGrow = runScenario({
+      initialProgress: 0.5,
+      initialProgressUnit: "scroll",
+      startHeight: 900,
+      startRowHeight: 44,
+    });
+    fontGrow.rawMessages.length = 0;
+    fontGrow.jumpTo({ requestId: 2, offset: chapterBlock.startOffset });
+    expect(
+      fontGrow
+        .parseAll()
+        .filter((m) => m.type === "jump_settled")
+        .at(-1)?.progress,
+    ).toBe(1);
+    fontGrow.rawMessages.length = 0;
+    fontGrow.setRowHeight(96);
+    fontGrow.applyUpdate({ fontSize: 24 });
+    const fontGrowMessages = fontGrow.parseAll();
+    expect(
+      fontGrowMessages.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    const fontGrowJump = fontGrowMessages
+      .filter((m) => m.type === "jump_settled")
+      .at(-1);
+    expect(fontGrowJump?.requestId).toBe(2);
+    expect(fontGrowJump?.progress).toBeCloseTo(expectedChapterProgress, 5);
+    fontGrow.dom.window.close();
+
+    const completed = runScenario({
+      initialProgress: 1,
+      initialProgressUnit: "utf16",
+      startHeight: 900,
+    });
+    completed.rawMessages.length = 0;
+    completed.setViewportHeight(380);
+    completed.dom.window.dispatchEvent(
+      new completed.dom.window.Event("resize"),
+    );
+    const completedMessages = completed.parseAll();
+    expect(
+      completedMessages.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    const completedReflow = completedMessages
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(completedReflow?.progress).toBe(1);
+    expect(completedReflow?.scrollable).toBe(true);
+    completed.dom.window.close();
+
+    const dragThenResize = runScenario({
+      initialProgress: 1,
+      initialProgressUnit: "utf16",
+      startHeight: 380,
+    });
+    dragThenResize.jumpTo({ requestId: 3, offset: chapterBlock.startOffset });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    dragThenResize.rawMessages.length = 0;
+    dragThenResize.setScrollY(24 + 50 * 44 - 12);
+    dragThenResize.dom.window.dispatchEvent(
+      new dragThenResize.dom.window.Event("scroll"),
+    );
+    const dragScrollEvents = dragThenResize
+      .parseAll()
+      .filter((m) => m.type === "scroll_progress");
+    expect(dragScrollEvents.length).toBeGreaterThanOrEqual(1);
+    dragThenResize.rawMessages.length = 0;
+    dragThenResize.setViewportHeight(900);
+    dragThenResize.dom.window.dispatchEvent(
+      new dragThenResize.dom.window.Event("resize"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const afterDragResizeMessages = dragThenResize.parseAll();
+    expect(
+      afterDragResizeMessages.filter((m) => m.type === "scroll_progress"),
+    ).toHaveLength(0);
+    expect(
+      afterDragResizeMessages.filter((m) => m.type === "jump_settled"),
+    ).toHaveLength(0);
+    const afterDragReflow = afterDragResizeMessages
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(afterDragReflow?.progress).toBe(1);
+    expect(afterDragReflow?.scrollable).toBe(true);
+    dragThenResize.dom.window.close();
+  });
 });

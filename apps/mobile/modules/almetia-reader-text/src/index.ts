@@ -79,6 +79,11 @@ export interface NativeInitialProgressSettledPayload {
   readonly scrollable: boolean;
 }
 
+export interface NativeViewportProgressPayload {
+  readonly progress: number;
+  readonly scrollable: boolean;
+}
+
 export interface AlmetiaReaderTextViewProps {
   readonly documentKey?: string | undefined;
   readonly plainText: string;
@@ -126,6 +131,9 @@ export interface AlmetiaReaderTextViewProps {
     | ((event: {
         readonly nativeEvent: NativeInitialProgressSettledPayload;
       }) => void)
+    | undefined;
+  readonly onViewportProgressChange?:
+    | ((event: { readonly nativeEvent: NativeViewportProgressPayload }) => void)
     | undefined;
 }
 

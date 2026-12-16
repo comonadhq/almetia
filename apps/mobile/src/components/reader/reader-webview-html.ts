@@ -16,6 +16,7 @@ import type {
   NativeScrollJumpRequest,
   NativeScrollJumpSettledPayload,
   NativeSelectionPayload,
+  NativeViewportProgressPayload,
 } from "../../../modules/almetia-reader-text/src";
 import {
   type GeistMobilePalette,
@@ -81,6 +82,8 @@ export interface ReaderSurfaceProps {
     ((payload: NativeScrollJumpSettledPayload) => void) | undefined;
   readonly onInitialProgressSettled?:
     ((payload: NativeInitialProgressSettledPayload) => void) | undefined;
+  readonly onViewportProgressChange?:
+    ((payload: NativeViewportProgressPayload) => void) | undefined;
   readonly readMediaAsDataUri?:
     | ((
         localPath: string,
@@ -158,6 +161,8 @@ export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
     nonce: z.string().min(1),
     documentKey: z.string(),
     anchorOffset: z.number().int().min(0),
+    progress: z.number().finite().min(0).max(1).optional(),
+    scrollable: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("jump_settled"),
@@ -1160,6 +1165,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var lastAnchoredOffset = 0;
   var lastMediaAnchor = null;
   var lastVisualProgress = 0;
+  var activeSettledOffsetJump = null;
+  var isBottomAnchored = false;
   var hasAppliedInitialRestore = false;
   var lastProseHtmlSignature = typeof cfg.proseHtmlSignature === "string" ? cfg.proseHtmlSignature : "";
   var lastRawProseHtml = null;
@@ -1549,20 +1556,24 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     var clamped = Math.max(0, Math.min(1, targetProgress));
     if (maxScroll <= 1) {
       lastScrollY = window.scrollY || 0;
+      isBottomAnchored = false;
       return;
     }
     if (clamped <= 0.000001) {
       window.scrollTo({ top: 0, behavior: "auto" });
       lastScrollY = window.scrollY || 0;
       lastAnchoredOffset = 0;
+      isBottomAnchored = false;
       return;
     }
     if (clamped >= 0.999999) {
       window.scrollTo({ top: maxScroll, behavior: "auto" });
       lastScrollY = window.scrollY || 0;
       lastAnchoredOffset = captureTopVisibleOffset();
+      isBottomAnchored = true;
       return;
     }
+    isBottomAnchored = false;
     if (progressUnit !== "scroll" && cfg.plainTextLength > 0) {
       lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
       scrollToUtf16Offset(lastAnchoredOffset);
@@ -1644,24 +1655,74 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   }
 
   function applyReflowWithAnchor(mutateFn, options) {
+    if (scrollIdleTimer !== null) {
+      clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = null;
+      isScrolling = false;
+    }
     var useCachedAnchor = !!(options && options.useCachedAnchor === true);
+    var pinBottom = isBottomAnchored && activeSettledOffsetJump === null;
+    var hasActiveOffsetAnchor =
+      activeSettledOffsetJump !== null && cfg.plainTextLength > 0;
     var prevProgress = useCachedAnchor ? lastVisualProgress : computeViewportReadingProgress().progress;
-    var anchor = useCachedAnchor ? lastAnchoredOffset : captureTopVisibleOffset();
-    var mediaAnchor = useCachedAnchor ? lastMediaAnchor : captureTopVisibleMediaAnchor();
+    var anchor = hasActiveOffsetAnchor
+      ? activeSettledOffsetJump.offset
+      : useCachedAnchor
+        ? lastAnchoredOffset
+        : captureTopVisibleOffset();
+    var mediaAnchor =
+      pinBottom || hasActiveOffsetAnchor
+        ? null
+        : useCachedAnchor
+          ? lastMediaAnchor
+          : captureTopVisibleMediaAnchor();
     lastAnchoredOffset = anchor;
     lastMediaAnchor = mediaAnchor;
     lastVisualProgress = prevProgress;
     reflowLock += 1;
     try {
       mutateFn();
-      if (mediaAnchor) {
+      if (pinBottom) {
+        var nextMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        window.scrollTo({ top: nextMaxScroll, behavior: "auto" });
+        lastScrollY = window.scrollY || 0;
+        if (nextMaxScroll <= 1) {
+          isBottomAnchored = false;
+        }
+      } else if (mediaAnchor) {
         restoreMediaAnchor(mediaAnchor, prevProgress);
       } else if (cfg.plainTextLength > 0) {
         scrollToUtf16Offset(anchor);
       } else {
         restoreMediaAnchor(null, prevProgress);
       }
-      post({ type: "reflow_done", anchorOffset: anchor });
+      var postReflow = computeViewportReadingProgress();
+      lastVisualProgress = postReflow.progress;
+      lastReportedProgress = postReflow.progress;
+      if (initialized) {
+        if (
+          activeSettledOffsetJump !== null &&
+          (Math.abs(postReflow.progress - activeSettledOffsetJump.progress) > 0.000001 ||
+            postReflow.scrollable !== activeSettledOffsetJump.scrollable)
+        ) {
+          activeSettledOffsetJump.progress = postReflow.progress;
+          activeSettledOffsetJump.scrollable = postReflow.scrollable;
+          post({
+            type: "jump_settled",
+            requestId: activeSettledOffsetJump.requestId,
+            progress: postReflow.progress,
+            scrollable: postReflow.scrollable
+          });
+        }
+        post({
+          type: "reflow_done",
+          anchorOffset: anchor,
+          progress: postReflow.progress,
+          scrollable: postReflow.scrollable
+        });
+      } else {
+        post({ type: "reflow_done", anchorOffset: anchor });
+      }
     } finally {
       releaseReflowSoon();
     }
@@ -2064,22 +2125,44 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       if (typeof request.requestId === "number" && request.requestId === lastHandledRequestId) {
         return;
       }
+      if (scrollIdleTimer !== null) {
+        clearTimeout(scrollIdleTimer);
+        scrollIdleTimer = null;
+        isScrolling = false;
+      }
       if (typeof request.requestId === "number") {
         lastHandledRequestId = request.requestId;
       }
       hasAppliedInitialRestore = true;
+      activeSettledOffsetJump = null;
+      isBottomAnchored = false;
       reflowLock += 1;
       try {
+        var isOffsetJump = false;
+        var targetOffset = 0;
         if (typeof request.progress === "number" && isFinite(request.progress)) {
           scrollToReadingProgress(request.progress, request.progressUnit);
+          lastMediaAnchor = isBottomAnchored ? null : captureTopVisibleMediaAnchor();
         } else if (typeof request.offset === "number" && isFinite(request.offset)) {
-          lastAnchoredOffset = Math.max(0, Math.floor(request.offset));
-          scrollToUtf16Offset(lastAnchoredOffset);
+          isOffsetJump = true;
+          targetOffset = Math.max(0, Math.floor(request.offset));
+          lastAnchoredOffset = targetOffset;
+          scrollToUtf16Offset(targetOffset);
+          lastMediaAnchor = cfg.plainTextLength > 0 ? null : captureTopVisibleMediaAnchor();
+        } else {
+          lastMediaAnchor = captureTopVisibleMediaAnchor();
         }
-        lastMediaAnchor = captureTopVisibleMediaAnchor();
         var settled = computeViewportReadingProgress();
         lastVisualProgress = settled.progress;
         lastReportedProgress = settled.progress;
+        if (isOffsetJump && typeof request.requestId === "number" && request.requestId >= 1) {
+          activeSettledOffsetJump = {
+            requestId: Math.floor(request.requestId),
+            offset: targetOffset,
+            progress: settled.progress,
+            scrollable: settled.scrollable
+          };
+        }
         if (typeof request.requestId === "number" && request.requestId >= 1) {
           post({
             type: "jump_settled",
@@ -2165,10 +2248,13 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       return;
     }
     isScrolling = true;
+    activeSettledOffsetJump = null;
     if (scrollIdleTimer !== null) {
       clearTimeout(scrollIdleTimer);
     }
     var curY = window.scrollY || 0;
+    var curMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    isBottomAnchored = curMaxScroll > 1 && curY >= curMaxScroll - 2;
     var direction = curY < lastScrollY ? "backward" : "forward";
     lastScrollDirection = direction;
     lastScrollY = curY;
@@ -2181,6 +2267,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       if (reflowLock > 0 || !initialized) {
         return;
       }
+      var settledY = window.scrollY || 0;
+      var settledMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      isBottomAnchored = settledMaxScroll > 1 && settledY >= settledMaxScroll - 2;
       var settled = computeViewportReadingProgress();
       lastVisualProgress = settled.progress;
       if (settled.scrollable && settled.progress !== lastReportedProgress) {

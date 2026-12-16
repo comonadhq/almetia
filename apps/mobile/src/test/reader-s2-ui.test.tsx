@@ -3366,4 +3366,392 @@ console.log("offset-jump-two-pass-set-here: ok");
     }
     expect(run.stdout).toContain("offset-jump-two-pass-set-here: ok");
   }, 30_000);
+
+  test("[criterion:READ-2] updates Android WebView DocumentScreen progress and Set here SQLite save after viewport resize", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { JSDOM } from "jsdom";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setTestPlatformOs,
+  waitFor,
+} from "./src/test/native";
+
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+const paragraphs = Array.from({ length: 60 }, (_, idx) =>
+  idx === 49
+    ? "# Chapter Ten"
+    : "Paragraph " + String(idx + 1).padStart(2, "0") + " body text with fifty total chars.",
+);
+const markdown = paragraphs.join("\\n\\n");
+const projection = projectMarkdownToReaderText(markdown);
+const chapterBlock = projection.blocks[49];
+if (!chapterBlock) throw new Error("Missing chapter block");
+const expectedChapterProgress =
+  Math.round((chapterBlock.startOffset / projection.plainText.length) * 1_000_000) /
+  1_000_000;
+
+let activeDocId = "11111111-1111-4111-8111-111111111201";
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => ({ id: activeDocId }),
+  useRouter: () => ({ back: () => {}, push: () => {}, replace: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { ReaderSurface: AndroidReaderSurface } = await import(
+  "./src/components/reader/ReaderSurface.android"
+);
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: AndroidReaderSurface,
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
+mock.module("@/lib/local-db", () => ({
+  getMobileSpaceStore: () => {
+    if (!activeStore) throw new Error("Missing active store");
+    return activeStore;
+  },
+}));
+
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+const blockIndexById = new Map<string, number>();
+projection.blocks.forEach((block, idx) => {
+  blockIndexById.set(block.id, idx);
+});
+
+const cases = [
+  {
+    name: "android-toc-900-to-380",
+    docId: "11111111-1111-4111-8111-111111111201",
+    snapId: "22222222-2222-4222-8222-222222222201",
+    startHeight: 900,
+    endHeight: 380,
+    expectedPreResizePercent: "100%",
+    expectedPercent: "83%",
+    expectedSaved: expectedChapterProgress,
+    mode: "toc" as const,
+  },
+  {
+    name: "android-toc-380-to-900",
+    docId: "11111111-1111-4111-8111-111111111202",
+    snapId: "22222222-2222-4222-8222-222222222202",
+    startHeight: 380,
+    endHeight: 900,
+    expectedPreResizePercent: "83%",
+    expectedPercent: "100%",
+    expectedSaved: 1,
+    mode: "toc" as const,
+  },
+  {
+    name: "android-drag-380-to-900",
+    docId: "11111111-1111-4111-8111-111111111203",
+    snapId: "22222222-2222-4222-8222-222222222203",
+    startHeight: 380,
+    endHeight: 900,
+    expectedPreResizePercent: "83%",
+    expectedPercent: "100%",
+    expectedSaved: 1,
+    mode: "drag" as const,
+  },
+];
+
+for (const scenario of cases) {
+  resetMobileTestHarness();
+  setTestPlatformOs("android");
+  activeDocId = scenario.docId;
+  const db = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(db);
+  activeStore = store;
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.setReaderPreferences({ ...DEFAULT_READER_PREFERENCES, fontSize: 17 });
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 1,
+    hasMore: false,
+    documents: [
+      {
+        id: scenario.docId,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Android Resize Parity",
+        author: "Author",
+        canonicalUrl: null,
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: scenario.mode === "drag" ? 0.95 : 0.5,
+        readingProgressUnit: scenario.mode === "drag" ? "utf16" : "scroll",
+        syncSeq: 1,
+        deletedAt: null,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ],
+    snapshots: [
+      {
+        id: scenario.snapId,
+        spaceId: SPACE_ID,
+        documentId: scenario.docId,
+        markdownContent: markdown,
+        extractedWith: "defuddle",
+        contentHash: "hash-" + scenario.name,
+        capturedAt: "2026-01-01T00:00:00.000Z",
+        syncSeq: 1,
+        deletedAt: null,
+      },
+    ],
+    highlights: [],
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    if (!getActiveMockWebView()) throw new Error("Waiting for WebView");
+  });
+  const wv = getActiveMockWebView();
+  if (!wv) throw new Error("Missing mock WebView");
+  const source = wv.props.source as { readonly html?: string } | undefined;
+  const html = source?.html ?? "";
+  if (html.length === 0) throw new Error("Missing WebView HTML");
+
+  let viewportHeight = scenario.startHeight;
+  let currentScrollY = 0;
+  const rowHeight = 44;
+  const pendingMessages: string[] = [];
+  let domReady = false;
+
+  const flushDomMessages = () => {
+    while (pendingMessages.length > 0) {
+      const msg = pendingMessages.shift();
+      if (msg !== undefined) {
+        act(() => {
+          getActiveMockWebView()?.sendMessage(msg);
+        });
+      }
+    }
+  };
+
+  const dom = new JSDOM(html, {
+    runScripts: "dangerously",
+    url: "about:blank",
+    beforeParse(win) {
+      Object.defineProperty(win, "ReactNativeWebView", {
+        value: {
+          postMessage(raw: string) {
+            pendingMessages.push(raw);
+            if (domReady) {
+              flushDomMessages();
+            }
+          },
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "innerHeight", {
+        get: () => viewportHeight,
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollY", {
+        get: () => currentScrollY,
+        configurable: true,
+      });
+      Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+        get: () => 24 + projection.blocks.length * rowHeight + 44,
+        configurable: true,
+      });
+      Object.defineProperty(win.Element.prototype, "getBoundingClientRect", {
+        value: function (this: Element) {
+          const blockId = this.getAttribute("data-reader-block-id");
+          const idx = blockId !== null ? blockIndexById.get(blockId) : undefined;
+          if (idx === undefined) {
+            return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) };
+          }
+          const docTop = 24 + idx * rowHeight;
+          return {
+            top: docTop - currentScrollY,
+            bottom: docTop + rowHeight - currentScrollY,
+            left: 0,
+            right: 680,
+            width: 680,
+            height: rowHeight,
+            x: 0,
+            y: docTop - currentScrollY,
+            toJSON: () => ({}),
+          };
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollTo", {
+        value: (arg: number | { readonly top?: number }) => {
+          const target =
+            typeof arg === "number"
+              ? arg
+              : typeof arg.top === "number"
+                ? arg.top
+                : 0;
+          const maxScroll = Math.max(
+            0,
+            win.document.documentElement.scrollHeight - viewportHeight,
+          );
+          currentScrollY = Math.max(0, Math.min(maxScroll, target));
+        },
+        configurable: true,
+      });
+    },
+  });
+
+  domReady = true;
+  flushDomMessages();
+  let executedScripts = 0;
+  const runInjected = () => {
+    const activeWv = getActiveMockWebView();
+    if (!activeWv) return;
+    while (executedScripts < activeWv.injectedScripts.length) {
+      const code = activeWv.injectedScripts[executedScripts];
+      executedScripts += 1;
+      if (code) {
+        dom.window.eval(code);
+        flushDomMessages();
+      }
+    }
+  };
+  runInjected();
+
+  if (scenario.mode === "toc") {
+    act(() => {
+      fireEvent.click(screen.getByLabelText("Table of contents"));
+    });
+    const chapterBtn = await waitFor(() => screen.getByLabelText("Jump to Chapter Ten"));
+    act(() => {
+      fireEvent.click(chapterBtn);
+    });
+    runInjected();
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    currentScrollY = 24 + 49 * rowHeight - 12;
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    flushDomMessages();
+  }
+
+  const preResizePctMatches = screen.queryAllByText(scenario.expectedPreResizePercent);
+  if (preResizePctMatches.length === 0) {
+    throw new Error(scenario.name + ": expected pre-resize Reader to show " + scenario.expectedPreResizePercent);
+  }
+
+  viewportHeight = scenario.endHeight;
+  dom.window.dispatchEvent(new dom.window.Event("resize"));
+  flushDomMessages();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  flushDomMessages();
+
+  const preSaveWrites = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+  if (preSaveWrites.length !== 0) {
+    throw new Error(scenario.name + ": expected 0 passive writes before Set here, got " + JSON.stringify(preSaveWrites));
+  }
+
+  const pctMatches = screen.queryAllByText(scenario.expectedPercent);
+  if (pctMatches.length === 0) {
+    throw new Error(scenario.name + ": expected Reader to show " + scenario.expectedPercent);
+  }
+
+  const setHereBtn = await waitFor(() => screen.getByText("Set here"));
+  act(() => {
+    fireEvent.click(setHereBtn);
+  });
+  const writes = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+  if (writes.length !== 1) {
+    throw new Error(scenario.name + ": expected 1 SQLite write after Set here, got " + String(writes.length));
+  }
+  const payload = JSON.parse(writes[0]?.payload_json ?? "{}");
+  if (Math.abs(payload.readingProgress - scenario.expectedSaved) > 0.0001) {
+    throw new Error(
+      scenario.name + ": expected saved " + String(scenario.expectedSaved) + ", got " + String(payload.readingProgress),
+    );
+  }
+
+  dom.window.close();
+  view.unmount();
+  cleanup();
+  store.close();
+  activeStore = null;
+}
+console.log("android-resize-set-here: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("android-resize-set-here: ok");
+  }, 30_000);
 });

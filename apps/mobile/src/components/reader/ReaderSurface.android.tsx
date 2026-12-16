@@ -111,6 +111,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
     onBackgroundTap,
     onScrollJumpSettled,
     onInitialProgressSettled,
+    onViewportProgressChange,
     readMediaAsDataUri,
   } = props;
 
@@ -331,6 +332,15 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
           onBackgroundTap?.({ x: parsed.x, y: parsed.y });
           return;
         case "reflow_done":
+          if (
+            parsed.progress !== undefined &&
+            parsed.scrollable !== undefined
+          ) {
+            onViewportProgressChange?.({
+              progress: parsed.progress,
+              scrollable: parsed.scrollable,
+            });
+          }
           return;
         case "jump_settled":
           onScrollJumpSettled?.({
@@ -355,6 +365,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
       onScrollJumpSettled,
       onScrollProgress,
       onSelectionChange,
+      onViewportProgressChange,
       plainText,
       resolvedDocKey,
     ],

@@ -102,6 +102,7 @@ import type {
   NativeReaderHighlightSpanProp,
   NativeScrollJumpSettledPayload,
   NativeSelectionPayload,
+  NativeViewportProgressPayload,
 } from "../../modules/almetia-reader-text/src";
 
 interface BoundReaderSelection {
@@ -1173,6 +1174,25 @@ export default function MobileDocumentReaderScreen() {
     ],
   );
 
+  const handleViewportProgressChange = useCallback(
+    (viewport: NativeViewportProgressPayload) => {
+      if (
+        documentId === null ||
+        !view.authorized ||
+        activeSurfaceToken === 0 ||
+        activeSurfaceTokenRef.current !== activeSurfaceToken ||
+        activeSurfaceKeyRef.current !== surfaceSessionKey
+      ) {
+        return;
+      }
+      progressControllerRef.current?.setScrollable(
+        viewport.scrollable,
+        viewport.progress,
+      );
+    },
+    [activeSurfaceToken, documentId, surfaceSessionKey, view.authorized],
+  );
+
   const handleInitialProgressSettled = useCallback(
     (settled: NativeInitialProgressSettledPayload) => {
       if (
@@ -1682,6 +1702,7 @@ export default function MobileDocumentReaderScreen() {
           }}
           onScrollJumpSettled={handleScrollJumpSettled}
           onInitialProgressSettled={handleInitialProgressSettled}
+          onViewportProgressChange={handleViewportProgressChange}
           onRetryMedia={(mediaId) => {
             if (
               activeSurfaceToken === 0 ||
