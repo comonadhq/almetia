@@ -900,6 +900,135 @@ export function measurePassageProgressAtTargetScrollY(input: {
   return Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000);
 }
 
+export interface VisibleMediaAnchor {
+  readonly mediaIndex: number;
+  readonly mediaId: string | null;
+  readonly fraction: number;
+  readonly offsetFromAnchor: number;
+}
+
+export function captureTopVisibleMediaAnchorAtTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly targetScrollY: number;
+  readonly currentScrollY: number;
+  readonly anchorTopY: number;
+}): VisibleMediaAnchor | null {
+  if (
+    input.contentEl === null ||
+    !Number.isFinite(input.targetScrollY) ||
+    !Number.isFinite(input.currentScrollY)
+  ) {
+    return null;
+  }
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const effectiveAnchorY =
+    safeAnchor + (input.targetScrollY - input.currentScrollY);
+  let firstBlockTop: number | null = null;
+  const blocks = input.contentEl.querySelectorAll("[data-reader-block-id]");
+  for (const node of blocks) {
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom > effectiveAnchorY + 1) {
+      firstBlockTop = rect.top;
+      break;
+    }
+  }
+  const figures = input.contentEl.querySelectorAll(
+    '[data-slot="reader-media-figure"]',
+  );
+  for (let i = 0; i < figures.length; i += 1) {
+    const node = figures[i];
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom <= effectiveAnchorY + 1) {
+      continue;
+    }
+    if (firstBlockTop !== null && rect.top >= firstBlockTop - 1) {
+      return null;
+    }
+    const fraction =
+      rect.height > 1 && rect.top < effectiveAnchorY
+        ? Math.max(0, Math.min(1, (effectiveAnchorY - rect.top) / rect.height))
+        : 0;
+    const offsetFromAnchor =
+      rect.top > effectiveAnchorY ? rect.top - effectiveAnchorY : 0;
+    return {
+      mediaIndex: i,
+      mediaId: node.getAttribute("data-media-id"),
+      fraction,
+      offsetFromAnchor,
+    };
+  }
+  return null;
+}
+
+export function computeMediaAnchorTargetScrollY(input: {
+  readonly contentEl: HTMLElement | null;
+  readonly anchor: VisibleMediaAnchor;
+  readonly scrollY: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly anchorTopY: number;
+}): number | null {
+  const scrollable = input.contentHeight - input.viewportHeight;
+  if (
+    input.contentEl === null ||
+    !Number.isFinite(input.scrollY) ||
+    !Number.isFinite(scrollable) ||
+    scrollable <= 1
+  ) {
+    return null;
+  }
+  const figures = input.contentEl.querySelectorAll(
+    '[data-slot="reader-media-figure"]',
+  );
+  const byIndex = figures[input.anchor.mediaIndex];
+  let matched: HTMLElement | null =
+    byIndex instanceof HTMLElement &&
+    (input.anchor.mediaId === null ||
+      byIndex.getAttribute("data-media-id") === input.anchor.mediaId)
+      ? byIndex
+      : null;
+  if (matched === null && input.anchor.mediaId !== null) {
+    for (const node of figures) {
+      if (
+        node instanceof HTMLElement &&
+        node.getAttribute("data-media-id") === input.anchor.mediaId
+      ) {
+        matched = node;
+        break;
+      }
+    }
+  }
+  if (matched === null) {
+    return null;
+  }
+  const rect = matched.getBoundingClientRect();
+  const safeAnchor = Number.isFinite(input.anchorTopY)
+    ? Math.max(0, input.anchorTopY)
+    : 0;
+  const maxScrollY = Math.max(0, Math.round(input.contentTop + scrollable));
+  const rawScrollY =
+    input.anchor.fraction > 0
+      ? Math.round(
+          input.scrollY +
+            rect.top +
+            input.anchor.fraction * rect.height -
+            safeAnchor,
+        )
+      : Math.round(
+          input.scrollY + rect.top - safeAnchor - input.anchor.offsetFromAnchor,
+        );
+  return Math.max(0, Math.min(maxScrollY, rawScrollY));
+}
+
 export interface VisibleBlockAnchor {
   readonly blockId: string;
   readonly offsetFromViewportTop: number;

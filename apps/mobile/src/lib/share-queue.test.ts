@@ -2422,6 +2422,100 @@ struct ProbeMain {
       fputs("FAIL: deferred route legacy 41 expected \\(directLegacy41Progress) got \\(deferredRouteEvent)\\n", stderr)
       exit(1)
     }
+
+    let mediaLegacyView = AlmetiaReaderTextView(appContext: nil)
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.setDocumentKey("doc-uikit-legacy-media-41:snap-1")
+    mediaLegacyView.setInitialProgressUnit("scroll")
+    mediaLegacyView.setInitialProgress(0.41)
+    mediaLegacyView.setPlainText(shortCompletedText)
+    let midAnchorOffset = (shortCompletedParas.prefix(4).joined(separator: "\\n\\n") as NSString).length + 2
+    mediaLegacyView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    mediaLegacyView.layoutSubviews()
+    guard let mediaLegacyTv = mediaLegacyView.subviews.first as? UITextView else {
+      fputs("FAIL: missing mediaLegacy UITextView\\n", stderr)
+      exit(1)
+    }
+    let mediaInitialY = mediaLegacyTv.contentOffset.y
+    if mediaInitialY <= 150.0 {
+      fputs("FAIL: media legacy 41 did not restore inside media y=\\(mediaInitialY)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.onScrollProgress.events.removeAll()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
+    mediaLegacyView.layoutSubviews()
+    let mediaAfterShrinkY = mediaLegacyTv.contentOffset.y
+    if abs(mediaAfterShrinkY - mediaInitialY) > 2.5 {
+      fputs("FAIL: media legacy 41 20px shrink drifted from \\(mediaInitialY) to \\(mediaAfterShrinkY)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.layoutSubviews()
+    if abs(mediaLegacyTv.contentOffset.y - mediaInitialY) > 2.5 {
+      fputs("FAIL: media legacy 41 restore height drifted from \\(mediaInitialY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 2400)
+    mediaLegacyView.layoutSubviews()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.layoutSubviews()
+    if abs(mediaLegacyTv.contentOffset.y - mediaInitialY) > 2.5 || !mediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media legacy 41 round-trip drifted from \\(mediaInitialY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.setScrollRequest(["requestId": 1, "progress": 0.41, "progressUnit": "scroll"])
+    let mediaJumpY = mediaLegacyTv.contentOffset.y
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
+    mediaLegacyView.layoutSubviews()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 2400)
+    mediaLegacyView.layoutSubviews()
+    mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    mediaLegacyView.layoutSubviews()
+    if abs(mediaLegacyTv.contentOffset.y - mediaJumpY) > 2.5 || !mediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media legacy Return round-trip drifted from \\(mediaJumpY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+
+    let deferredMediaLegacyView = AlmetiaReaderTextView(appContext: nil)
+    deferredMediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 2400)
+    deferredMediaLegacyView.setDocumentKey("doc-uikit-deferred-legacy-media-41:snap-1")
+    deferredMediaLegacyView.setInitialProgressUnit("scroll")
+    deferredMediaLegacyView.setInitialProgress(0.41)
+    deferredMediaLegacyView.setPlainText(shortCompletedText)
+    deferredMediaLegacyView.setMedia([[
+      "id": "slot-mid-legacy",
+      "mediaId": "media-mid-legacy",
+      "anchorOffset": midAnchorOffset,
+      "alt": "Mid diagram",
+      "placement": "block",
+      "width": 800.0,
+      "height": 640.0,
+      "state": "missing"
+    ]])
+    deferredMediaLegacyView.layoutSubviews()
+    deferredMediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredMediaLegacyView.layoutSubviews()
+    guard let deferredMediaTv = deferredMediaLegacyView.subviews.first as? UITextView else {
+      fputs("FAIL: missing deferredMedia UITextView\\n", stderr)
+      exit(1)
+    }
+    let deferredMediaInitialY = deferredMediaTv.contentOffset.y
+    deferredMediaLegacyView.onScrollProgress.events.removeAll()
+    deferredMediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
+    deferredMediaLegacyView.layoutSubviews()
+    if abs(deferredMediaTv.contentOffset.y - deferredMediaInitialY) > 2.5 || !deferredMediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: deferred media legacy 41 shrink drifted from \\(deferredMediaInitialY) to \\(deferredMediaTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
     print("uikit-deep-jump: passed")
   }
 }

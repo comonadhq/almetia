@@ -340,7 +340,8 @@ public struct ReaderScrollRestoreState: Equatable {
     plainTextLength: Int = 0,
     isBottomTarget: Bool = false,
     targetPlainOffset: Int? = nil,
-    targetProgress: Double? = nil
+    targetProgress: Double? = nil,
+    hasMediaAnchor: Bool = false
   ) -> SettledScrollProgress {
     let rawPinnedProgress: Double? =
       !isBottomTarget && targetPlainOffset != nil && initialProgressUnit != "scroll" && plainTextLength > 0
@@ -375,11 +376,24 @@ public struct ReaderScrollRestoreState: Equatable {
       pinnedPlainOffset = max(0, min(plainTextLength, targetOffset))
       pinnedPlainProgress = pinnedProgress
       pinnedOffsetY = contentOffsetY
-    } else if settled.scrollable, initialProgressUnit == "scroll", let topOffset = topVisiblePlainOffset, plainTextLength > 0, settled.progress > 0.000001, settled.progress < 0.999999 {
+    } else if settled.scrollable, initialProgressUnit == "scroll", initialProgress > 0.000001 {
       bottomAnchorOffsetY = nil
-      pinnedPlainOffset = max(0, min(plainTextLength, topOffset))
-      pinnedPlainProgress = settled.progress
-      pinnedOffsetY = contentOffsetY
+      if hasMediaAnchor {
+        pinnedPlainOffset = nil
+        pinnedPlainProgress =
+          plainTextLength > 0 && settled.progress > 0.000001 && settled.progress < 0.999999
+          ? settled.progress
+          : nil
+        pinnedOffsetY = contentOffsetY
+      } else if plainTextLength > 0, let topOffset = topVisiblePlainOffset, settled.progress > 0.000001, settled.progress < 0.999999 {
+        pinnedPlainOffset = max(0, min(plainTextLength, topOffset))
+        pinnedPlainProgress = settled.progress
+        pinnedOffsetY = contentOffsetY
+      } else {
+        pinnedPlainOffset = nil
+        pinnedPlainProgress = nil
+        pinnedOffsetY = nil
+      }
     } else {
       bottomAnchorOffsetY = nil
       pinnedPlainOffset = nil
@@ -395,7 +409,8 @@ public struct ReaderScrollRestoreState: Equatable {
     contentHeight: Double,
     boundsHeight: Double,
     topVisiblePlainOffset: Int? = nil,
-    plainTextLength: Int = 0
+    plainTextLength: Int = 0,
+    hasMediaAnchor: Bool = false
   ) -> SettledScrollProgress {
     let pinnedProgressForRequest: Double?
     if
@@ -447,6 +462,24 @@ public struct ReaderScrollRestoreState: Equatable {
         pinnedPlainOffset = max(0, min(plainTextLength, Int((clamped * Double(plainTextLength)).rounded())))
         pinnedPlainProgress = clamped
         pinnedOffsetY = contentOffsetY
+      } else if request.progressUnit == "scroll", settled.scrollable, clamped > 0.000001 {
+        bottomAnchorOffsetY = nil
+        if hasMediaAnchor {
+          pinnedPlainOffset = nil
+          pinnedPlainProgress =
+            plainTextLength > 0 && settled.progress > 0.000001 && settled.progress < 0.999999
+            ? settled.progress
+            : nil
+          pinnedOffsetY = contentOffsetY
+        } else if plainTextLength > 0, let topOffset = topVisiblePlainOffset, settled.progress > 0.000001, settled.progress < 0.999999 {
+          pinnedPlainOffset = max(0, min(plainTextLength, topOffset))
+          pinnedPlainProgress = settled.progress
+          pinnedOffsetY = contentOffsetY
+        } else {
+          pinnedPlainOffset = nil
+          pinnedPlainProgress = nil
+          pinnedOffsetY = nil
+        }
       } else {
         bottomAnchorOffsetY = nil
         pinnedPlainOffset = nil
@@ -492,12 +525,12 @@ public struct ReaderScrollRestoreState: Equatable {
         return .bottomEndpoint
       }
     }
-    if let offset = pinnedPlainOffset, let expectedY = pinnedOffsetY {
+    if let expectedY = pinnedOffsetY {
       if !matchesExpectedOffset(expectedY) {
         pinnedPlainOffset = nil
         pinnedPlainProgress = nil
         pinnedOffsetY = nil
-      } else if !plainTextIsEmpty {
+      } else if let offset = pinnedPlainOffset, !plainTextIsEmpty {
         return .pinnedOffset(offset)
       }
     }
@@ -513,8 +546,9 @@ public struct ReaderScrollRestoreState: Equatable {
     restoredPlainOffset: Int? = nil,
     usedMediaAnchor: Bool = false
   ) -> ReflowReconcileResult {
+    let hasPinnedMediaAnchor = usedMediaAnchor && pinnedPlainOffset == nil && pinnedOffsetY != nil
     let activePinnedProgress: Double? =
-      settledOffsetJump == nil && bottomAnchorOffsetY == nil && pinnedPlainOffset != nil
+      settledOffsetJump == nil && bottomAnchorOffsetY == nil && (pinnedPlainOffset != nil || hasPinnedMediaAnchor)
       ? pinnedPlainProgress
       : nil
     let postReflow = recordProgrammaticJumpSettled(
@@ -540,14 +574,20 @@ public struct ReaderScrollRestoreState: Equatable {
       settledOffsetJump = jump
     } else if bottomAnchorOffsetY != nil {
       bottomAnchorOffsetY = contentOffsetY
-    } else if pinnedPlainOffset != nil {
+    } else if pinnedPlainOffset != nil || hasPinnedMediaAnchor {
       pinnedOffsetY = contentOffsetY
-    } else if !usedMediaAnchor, let restoredOffset = restoredPlainOffset, plainTextLength > 0 {
-      let scrollableHeight = max(0.0, contentHeight - boundsHeight)
-      if scrollableHeight > 1.0 && contentOffsetY >= scrollableHeight - 2.0 {
-        pinnedPlainOffset = max(0, min(plainTextLength, restoredOffset))
+    } else {
+      if pinnedPlainOffset == nil && pinnedOffsetY != nil {
         pinnedPlainProgress = nil
-        pinnedOffsetY = contentOffsetY
+        pinnedOffsetY = nil
+      }
+      if !usedMediaAnchor, let restoredOffset = restoredPlainOffset, plainTextLength > 0 {
+        let scrollableHeight = max(0.0, contentHeight - boundsHeight)
+        if scrollableHeight > 1.0 && contentOffsetY >= scrollableHeight - 2.0 {
+          pinnedPlainOffset = max(0, min(plainTextLength, restoredOffset))
+          pinnedPlainProgress = nil
+          pinnedOffsetY = contentOffsetY
+        }
       }
     }
 

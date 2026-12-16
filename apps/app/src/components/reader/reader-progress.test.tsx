@@ -2242,4 +2242,192 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
       view.unmount();
     }
   });
+
+  test("[criterion:READ-1] [criterion:READ-2] preserves intra-image media anchor for converted web legacy bookmarks across resizes", async () => {
+    const writes: number[] = [];
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: "utf16",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-12-16T07:20:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    const paragraphs = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const md = [
+      ...paragraphs.slice(0, 4),
+      "![Mid figure](almetia-media:33333333-3333-4333-8333-333333333333)",
+      ...paragraphs.slice(4),
+    ].join("\n\n");
+    const projection = projectMarkdownToReaderText(md);
+
+    let currentScrollY = 0;
+    let viewportHeight = 380;
+    const contentTop = 24;
+    const rowHeight = 44;
+    const mediaTop = contentTop + 4 * rowHeight;
+    const mediaHeight = 900;
+    const contentHeight = 4 * rowHeight + mediaHeight + 8 * rowHeight + 80;
+    const syncMetrics = (nextY: number) => {
+      const maxScroll = Math.max(
+        0,
+        contentTop + contentHeight - viewportHeight,
+      );
+      currentScrollY = Math.max(0, Math.min(maxScroll, nextY));
+      setScrollMetrics({
+        scrollY: currentScrollY,
+        scrollHeight: contentTop + contentHeight,
+        innerHeight: viewportHeight,
+      });
+    };
+    syncMetrics(0);
+    Object.defineProperty(window, "scrollTo", {
+      value: (arg: number | ScrollToOptions) => {
+        const nextTop = typeof arg === "number" ? arg : (arg.top ?? 0);
+        syncMetrics(nextTop);
+      },
+      configurable: true,
+    });
+
+    function LegacyMediaHarness() {
+      const proseRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: 0.41,
+        initialProgressUnit: "scroll",
+        ready: true,
+        contentRef: proseRef,
+        projection,
+        getAnchorTopY: () => 12,
+        debounceMs: 25,
+      });
+      return (
+        <div>
+          <output data-testid="web-media-current">
+            {sync.currentProgress}
+          </output>
+          <output data-testid="web-media-saved">{sync.savedProgress}</output>
+          <ReaderSurface
+            snapshotId="snap-web-legacy-media"
+            projection={projection}
+            preferences={READER_PREFERENCES}
+            highlightSpans={[]}
+            findMatches={[]}
+            activeMatchIndex={-1}
+            focusedHighlightId={null}
+            proseContainerRef={proseRef}
+            onProgrammaticScroll={sync.runProgrammaticScroll}
+            onTypographyReflow={sync.remeasureGeometry}
+            savingSelection={false}
+            onSaveSelectionHighlight={async () => false}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<LegacyMediaHarness />);
+    try {
+      const prose = document.querySelector('[data-slot="reader-prose"]');
+      expect(prose).toBeInstanceOf(HTMLElement);
+      if (!(prose instanceof HTMLElement)) return;
+      prose.getBoundingClientRect = () => ({
+        top: contentTop - currentScrollY,
+        bottom: contentTop + contentHeight - currentScrollY,
+        height: contentHeight,
+        left: 0,
+        right: 1024,
+        width: 1024,
+        x: 0,
+        y: contentTop - currentScrollY,
+        toJSON: () => ({}),
+      });
+      const figure = prose.querySelector('[data-slot="reader-media-figure"]');
+      expect(figure).toBeInstanceOf(HTMLElement);
+      if (figure instanceof HTMLElement) {
+        figure.getBoundingClientRect = () => ({
+          top: mediaTop - currentScrollY,
+          bottom: mediaTop + mediaHeight - currentScrollY,
+          height: mediaHeight,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: mediaTop - currentScrollY,
+          toJSON: () => ({}),
+        });
+      }
+      prose.querySelectorAll("[data-reader-block-id]").forEach((node, idx) => {
+        const docTop =
+          idx < 4
+            ? contentTop + idx * rowHeight
+            : mediaTop + mediaHeight + (idx - 4) * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - currentScrollY,
+          bottom: docTop + rowHeight - currentScrollY,
+          height: rowHeight,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - currentScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const initialY = currentScrollY;
+      const initialSaved = Number(
+        screen.getByTestId("web-media-saved").textContent,
+      );
+      expect(initialY).toBeGreaterThan(mediaTop + 100);
+      expect(initialY).toBeLessThan(mediaTop + mediaHeight - 100);
+
+      viewportHeight = 360;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+      expect(Number(screen.getByTestId("web-media-current").textContent)).toBe(
+        initialSaved,
+      );
+
+      viewportHeight = 380;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+
+      viewportHeight = 2400;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      viewportHeight = 380;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+      expect(Number(screen.getByTestId("web-media-current").textContent)).toBe(
+        initialSaved,
+      );
+      expect(writes).toEqual([]);
+    } finally {
+      view.unmount();
+    }
+  });
 });

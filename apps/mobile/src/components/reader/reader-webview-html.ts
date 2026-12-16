@@ -1700,7 +1700,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       settled.progress > 0.000001 &&
       settled.progress < 0.999999
     ) {
-      pinnedProgrammaticOffset = lastAnchoredOffset;
+      pinnedProgrammaticOffset = lastMediaAnchor !== null ? null : lastAnchoredOffset;
       pinnedProgrammaticProgress = settled.progress;
     }
   }
@@ -1712,6 +1712,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       isScrolling = false;
     }
     var useCachedAnchor = !!(options && options.useCachedAnchor === true);
+    var curMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     var pinBottom = isBottomAnchored && activeSettledOffsetJump === null;
     var hasActiveOffsetAnchor =
       activeSettledOffsetJump !== null && cfg.plainTextLength > 0;
@@ -1720,18 +1721,27 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       !hasActiveOffsetAnchor &&
       pinnedProgrammaticOffset !== null &&
       cfg.plainTextLength > 0;
-    var prevProgress = useCachedAnchor ? lastVisualProgress : computeViewportReadingProgress().progress;
+    var hasPinnedMediaAnchor =
+      !pinBottom &&
+      !hasActiveOffsetAnchor &&
+      !hasPinnedProgrammaticAnchor &&
+      pinnedProgrammaticProgress !== null &&
+      lastMediaAnchor !== null;
+    var prevProgress =
+      useCachedAnchor || curMaxScroll <= 1
+        ? lastVisualProgress
+        : computeViewportReadingProgress().progress;
     var anchor = hasActiveOffsetAnchor
       ? activeSettledOffsetJump.offset
       : hasPinnedProgrammaticAnchor
         ? pinnedProgrammaticOffset
-        : useCachedAnchor
+        : useCachedAnchor || curMaxScroll <= 1
           ? lastAnchoredOffset
           : captureTopVisibleOffset();
     var mediaAnchor =
       pinBottom || hasActiveOffsetAnchor || hasPinnedProgrammaticAnchor
         ? null
-        : useCachedAnchor
+        : hasPinnedMediaAnchor || useCachedAnchor || curMaxScroll <= 1
           ? lastMediaAnchor
           : captureTopVisibleMediaAnchor();
     lastAnchoredOffset = anchor;
@@ -1793,7 +1803,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         }
       }
       var postReflow = computeViewportReadingProgress(
-        hasPinnedProgrammaticAnchor ? pinnedProgrammaticProgress : null
+        hasPinnedProgrammaticAnchor || hasPinnedMediaAnchor
+          ? pinnedProgrammaticProgress
+          : null
       );
       lastVisualProgress = postReflow.progress;
       lastReportedProgress = postReflow.progress;

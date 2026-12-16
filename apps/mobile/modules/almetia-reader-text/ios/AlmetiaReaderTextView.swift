@@ -91,6 +91,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   private var mutedColor: UIColor = UIColor(red: 0.40, green: 0.40, blue: 0.40, alpha: 1.0)
   private var surfaceBackgroundColor: UIColor = .clear
   private var scrollRestore = ReaderScrollRestoreState()
+  private var pinnedMediaAnchor: ReaderMediaReflowAnchor? = nil
   private var isRenderingText: Bool = false
 
   public required init(appContext: AppContext? = nil) {
@@ -232,6 +233,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
 
   func setDocumentKey(_ value: String?) {
     if !scrollRestore.setDocumentKey(value) { return }
+    pinnedMediaAnchor = nil
     applyPendingScrollRequestIfReady()
     applyPendingInitialProgressIfReady()
     applyPendingLegacySavedProgressRebaseIfReady()
@@ -240,6 +242,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   func setPlainText(_ value: String) {
     if plainText == value { return }
     plainText = value
+    pinnedMediaAnchor = nil
     scrollRestore.onPlainTextChanged()
     renderAttributedText(resetScroll: true)
     applyPendingScrollRequestIfReady()
@@ -249,12 +252,14 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
 
   func setInitialProgress(_ value: Double?) {
     if scrollRestore.setInitialProgress(value) {
+      pinnedMediaAnchor = nil
       applyPendingInitialProgressIfReady()
     }
   }
 
   func setInitialProgressUnit(_ value: String?) {
     if scrollRestore.setInitialProgressUnit(value) {
+      pinnedMediaAnchor = nil
       applyPendingInitialProgressIfReady()
     }
   }
@@ -344,19 +349,27 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       }
       let scrollableHeight = max(0.0, contentHeight - textView.bounds.height)
       let targetY = scrollableHeight * CGFloat(deferredFraction)
+      pinnedMediaAnchor = nil
       textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
       lastObservedScrollOffsetY = targetY
       let settledContentHeight = ensureFullTextLayoutHeight()
+      let isDeferredBottom = deferredFraction >= 0.999999
+      let settledMediaAnchor = isDeferredBottom ? nil : captureTopVisibleMediaAnchor()
       let settled = scrollRestore.recordInitialProgressSettled(
         contentOffsetY: Double(textView.contentOffset.y),
         contentHeight: Double(settledContentHeight),
         boundsHeight: Double(textView.bounds.height),
         topVisiblePlainOffset: captureTopVisiblePlainOffset(),
         plainTextLength: (plainText as NSString).length,
-        isBottomTarget: deferredFraction >= 0.999999,
+        isBottomTarget: isDeferredBottom,
         targetPlainOffset: nil,
-        targetProgress: nil
+        targetProgress: nil,
+        hasMediaAnchor: settledMediaAnchor != nil
       )
+      pinnedMediaAnchor =
+        settled.scrollable && scrollRestore.pinnedPlainOffset == nil && scrollRestore.pinnedOffsetY != nil
+        ? settledMediaAnchor
+        : nil
       isRenderingText = false
       onInitialProgressSettled([
         "progress": settled.progress,
@@ -367,6 +380,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let hadInitialProgress = scrollRestore.initialProgress > 0.0
     let isBottomTarget = scrollRestore.initialProgress >= 0.999999
     isRenderingText = true
+    pinnedMediaAnchor = nil
     let contentHeight = ensureFullTextLayoutHeight()
     let plainLength = (plainText as NSString).length
     var didRestore = false
@@ -389,6 +403,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       didRestore = true
     }
     let settledContentHeight = ensureFullTextLayoutHeight()
+    let settledMediaAnchor =
+      didRestore && !isBottomTarget && targetPlainOffset == nil
+      ? captureTopVisibleMediaAnchor()
+      : nil
     let settled = didRestore
       ? scrollRestore.recordInitialProgressSettled(
           contentOffsetY: Double(textView.contentOffset.y),
@@ -398,8 +416,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
           plainTextLength: plainLength,
           isBottomTarget: isBottomTarget,
           targetPlainOffset: targetPlainOffset,
-          targetProgress: targetPlainOffset != nil ? scrollRestore.initialProgress : nil
+          targetProgress: targetPlainOffset != nil ? scrollRestore.initialProgress : nil,
+          hasMediaAnchor: settledMediaAnchor != nil
         )
+      : nil
+    pinnedMediaAnchor =
+      settled?.scrollable == true && scrollRestore.pinnedPlainOffset == nil && scrollRestore.pinnedOffsetY != nil
+      ? settledMediaAnchor
       : nil
     isRenderingText = false
     if hadInitialProgress, let settled = settled {
@@ -493,6 +516,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let switchedEmptyTextDocument = plainText.isEmpty && previousMediaIds != nextMediaIds
     if switchedEmptyTextDocument {
       media = next
+      pinnedMediaAnchor = nil
       scrollRestore.onMediaChanged(switchedEmptyTextDocument: true)
       renderAttributedText(resetScroll: true)
       applyPendingScrollRequestIfReady()
@@ -542,6 +566,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return
     }
     isRenderingText = true
+    pinnedMediaAnchor = nil
     let contentHeight = ensureFullTextLayoutHeight()
     let plainLength = (plainText as NSString).length
     if let progress = request.progress {
@@ -565,14 +590,23 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       scrollToPlainOffsetTop(offset)
     }
     let settledContentHeight = ensureFullTextLayoutHeight()
+    let settledMediaAnchor =
+      request.progressUnit == "scroll" && (request.progress ?? 0.0) < 0.999999
+      ? captureTopVisibleMediaAnchor()
+      : nil
     let settled = scrollRestore.recordSettledScrollRequest(
       request: request,
       contentOffsetY: Double(textView.contentOffset.y),
       contentHeight: Double(settledContentHeight),
       boundsHeight: Double(textView.bounds.height),
       topVisiblePlainOffset: captureTopVisiblePlainOffset(),
-      plainTextLength: plainLength
+      plainTextLength: plainLength,
+      hasMediaAnchor: settledMediaAnchor != nil
     )
+    pinnedMediaAnchor =
+      settled.scrollable && scrollRestore.pinnedPlainOffset == nil && scrollRestore.pinnedOffsetY != nil
+      ? settledMediaAnchor
+      : nil
     isRenderingText = false
     onScrollJumpSettled([
       "requestId": request.requestId,
@@ -795,16 +829,21 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let fallbackFraction: CGFloat?
     switch mode {
     case .bottomEndpoint:
+      pinnedMediaAnchor = nil
       livePlainOffset = captureTopVisiblePlainOffset() ?? 0
       mediaAnchor = nil
       fallbackFraction = nil
     case let .pinnedOffset(offset):
+      pinnedMediaAnchor = nil
       livePlainOffset = offset
       mediaAnchor = nil
       fallbackFraction = nil
     case .live:
+      if scrollRestore.pinnedOffsetY == nil {
+        pinnedMediaAnchor = nil
+      }
       livePlainOffset = captureTopVisiblePlainOffset()
-      mediaAnchor = captureTopVisibleMediaAnchor()
+      mediaAnchor = pinnedMediaAnchor ?? captureTopVisibleMediaAnchor()
       fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     }
     return ReflowContext(
@@ -848,6 +887,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       restoredPlainOffset: context.mode == .live ? restoredAnchor : nil,
       usedMediaAnchor: usedMediaAnchor
     )
+    if scrollRestore.pinnedOffsetY == nil {
+      pinnedMediaAnchor = nil
+    }
     isRenderingText = false
     if let jump = reconciled.jumpSettled {
       onScrollJumpSettled([
@@ -1178,6 +1220,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   }
 
   public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    pinnedMediaAnchor = nil
     scrollRestore.clearTransientAnchorsForUserDrag()
   }
 
@@ -1186,6 +1229,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     guard scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking else {
       return
     }
+    pinnedMediaAnchor = nil
     let currentY = scrollView.contentOffset.y
     let direction = currentY < lastObservedScrollOffsetY ? "backward" : "forward"
     lastScrollDirection = direction
@@ -1224,6 +1268,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
 
   private func emitSettledUserScroll(_ scrollView: UIScrollView) {
     if isRenderingText || scrollRestore.isReflowInProgress { return }
+    pinnedMediaAnchor = nil
     let currentY = scrollView.contentOffset.y
     let direction = currentY < lastObservedScrollOffsetY
       ? "backward"

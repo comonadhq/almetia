@@ -33,6 +33,7 @@ const { DEFAULT_READER_PREFERENCES, GEIST_MOBILE_PALETTES } =
 const {
   buildReaderWebViewHtml,
   buildReaderWebViewJumpScript,
+  buildReaderWebViewUpdateScript,
   encodeBoundedMediaDataUri,
   loadBoundedWebViewMediaDataUris,
   MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
@@ -10865,5 +10866,237 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       scrollable: true,
     });
     fallbackView.unmount();
+  });
+
+  test("[criterion:READ-2] [criterion:READ-7] preserves intra-image media anchor and converted legacy readout across Android WebView resizes", async () => {
+    const paragraphs = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const md = [
+      ...paragraphs.slice(0, 4),
+      "![Mid figure](almetia-media:33333333-3333-4333-8333-333333333333)",
+      ...paragraphs.slice(4),
+    ].join("\n\n");
+    const proj = projectMarkdownToReaderText(md);
+    const mediaSlot = proj.media[0];
+    expect(mediaSlot).toBeDefined();
+    if (mediaSlot === undefined) return;
+    const blockIndexById = new Map(proj.blocks.map((b, i) => [b.id, i]));
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-android-legacy-media:snap-1",
+      plainText: proj.plainText,
+      blocks: proj.blocks,
+      mediaSlots: proj.media,
+      media: [
+        {
+          id: mediaSlot.id,
+          mediaId: mediaSlot.mediaId,
+          anchorOffset: mediaSlot.anchorOffset,
+          alt: mediaSlot.alt,
+          placement: mediaSlot.placement,
+          localPath: null,
+          width: 800,
+          height: 900,
+          state: "missing",
+        },
+      ],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0.41,
+      initialProgressUnit: "scroll",
+      preferences: { ...DEFAULT_READER_PREFERENCES, fontSize: 17 },
+      palette: GEIST_MOBILE_PALETTES.light,
+    });
+
+    const rawMessages: unknown[] = [];
+    let currentScrollY = 0;
+    let viewportHeight = 380;
+    const rowHeight = 44;
+    const mediaTop = 24 + 4 * rowHeight;
+    const mediaHeight = 900;
+    const totalHeight = mediaTop + mediaHeight + 8 * rowHeight + 80;
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      url: "about:blank",
+      beforeParse(win) {
+        Object.defineProperty(win, "ReactNativeWebView", {
+          value: {
+            postMessage: (data: string) => {
+              rawMessages.push(JSON.parse(data));
+            },
+          },
+          configurable: true,
+        });
+        Object.defineProperty(win, "innerHeight", {
+          get: () => viewportHeight,
+          configurable: true,
+        });
+        Object.defineProperty(win, "scrollY", {
+          get: () => currentScrollY,
+          configurable: true,
+        });
+        Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+          get: () => totalHeight,
+          configurable: true,
+        });
+        Object.defineProperty(win.Element.prototype, "getBoundingClientRect", {
+          value: function (this: Element) {
+            if (this.hasAttribute("data-reader-media-slot")) {
+              return {
+                top: mediaTop - currentScrollY,
+                bottom: mediaTop + mediaHeight - currentScrollY,
+                left: 0,
+                right: 1024,
+                width: 1024,
+                height: mediaHeight,
+                x: 0,
+                y: mediaTop - currentScrollY,
+                toJSON: () => ({}),
+              };
+            }
+            const id = this.getAttribute("data-reader-block-id");
+            const idx = id !== null ? blockIndexById.get(id) : undefined;
+            if (idx === undefined) {
+              return {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+                width: 0,
+                height: 0,
+                x: 0,
+                y: 0,
+                toJSON: () => ({}),
+              };
+            }
+            const docTop =
+              idx < 4
+                ? 24 + idx * rowHeight
+                : mediaTop + mediaHeight + (idx - 4) * rowHeight;
+            return {
+              top: docTop - currentScrollY,
+              bottom: docTop + rowHeight - currentScrollY,
+              left: 0,
+              right: 1024,
+              width: 1024,
+              height: rowHeight,
+              x: 0,
+              y: docTop - currentScrollY,
+              toJSON: () => ({}),
+            };
+          },
+          configurable: true,
+        });
+        Object.defineProperty(win, "scrollTo", {
+          value: (arg: number | { readonly top?: number }) => {
+            const target = typeof arg === "number" ? arg : (arg.top ?? 0);
+            const maxScroll = Math.max(0, totalHeight - viewportHeight);
+            currentScrollY = Math.max(0, Math.min(maxScroll, target));
+          },
+          configurable: true,
+        });
+      },
+    });
+
+    const parseMessages = () =>
+      rawMessages
+        .map((item) =>
+          parseReaderWebViewMessage(JSON.stringify(item), {
+            expectedDocumentKey: "doc-android-legacy-media:snap-1",
+            expectedNonce: built.nonce,
+            plainText: proj.plainText,
+          }),
+        )
+        .filter((item) => item !== null);
+
+    const ready = parseMessages().find((m) => m.type === "ready");
+    expect(ready?.scrollable).toBe(true);
+    const initialY = currentScrollY;
+    const initialProgress = ready?.progress ?? -1;
+    expect(initialY).toBeGreaterThan(mediaTop + 100);
+    expect(initialY).toBeLessThan(mediaTop + mediaHeight - 100);
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    rawMessages.length = 0;
+    viewportHeight = 360;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+    const shrinkReflow = parseMessages()
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(shrinkReflow?.progress).toBe(initialProgress);
+    expect(parseMessages().filter((m) => m.type === "scroll_progress")).toEqual(
+      [],
+    );
+
+    rawMessages.length = 0;
+    viewportHeight = 380;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+
+    rawMessages.length = 0;
+    viewportHeight = 2400;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    viewportHeight = 380;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+    const roundTripReflow = parseMessages()
+      .filter((m) => m.type === "reflow_done")
+      .at(-1);
+    expect(roundTripReflow?.progress).toBe(initialProgress);
+    expect(parseMessages().filter((m) => m.type === "scroll_progress")).toEqual(
+      [],
+    );
+
+    rawMessages.length = 0;
+    dom.window.eval(
+      buildReaderWebViewUpdateScript({
+        fontSize: 20,
+        lineHeightMultiple: DEFAULT_READER_PREFERENCES.lineHeightMultiple,
+        fontFamily: DEFAULT_READER_PREFERENCES.fontFamily,
+        horizontalMargin: 20,
+        maxContentWidth: 680,
+        textColor: GEIST_MOBILE_PALETTES.light.text,
+        mutedColor: GEIST_MOBILE_PALETTES.light.textMuted,
+        backgroundColor: GEIST_MOBILE_PALETTES.light.background,
+        surfaceColor: GEIST_MOBILE_PALETTES.light.surface,
+        borderColor: GEIST_MOBILE_PALETTES.light.border,
+        accentColor: GEIST_MOBILE_PALETTES.light.accent,
+      }),
+    );
+    expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+    expect(
+      parseMessages()
+        .filter((m) => m.type === "reflow_done")
+        .at(-1)?.progress,
+    ).toBe(initialProgress);
+
+    rawMessages.length = 0;
+    dom.window.eval(
+      buildReaderWebViewJumpScript({
+        offset: 0,
+        requestId: 1,
+        progress: 0.41,
+        progressUnit: "scroll",
+      }),
+    );
+    expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+    viewportHeight = 360;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+    expect(
+      parseMessages()
+        .filter((m) => m.type === "reflow_done")
+        .at(-1)?.progress,
+    ).toBe(initialProgress);
+    expect(parseMessages().filter((m) => m.type === "scroll_progress")).toEqual(
+      [],
+    );
+    dom.window.close();
   });
 });
