@@ -6910,4 +6910,269 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(rebased).toBeLessThan(block27StartProgress);
     noJumpView.unmount();
   });
+
+  test("[criterion:READ-2] [criterion:READ-7] confirms unchanged content height after font-family reflow so legacy Return jumps and baselines settle without onContentSizeChange", async () => {
+    setTestPlatformOs("ios");
+    const paragraphs = Array.from(
+      { length: 60 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} ` +
+        "unchanged content height font family ".padEnd(37, "z"),
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const block0 = projection.blocks[0];
+    const block2 = projection.blocks[2];
+    const block22 = projection.blocks[22];
+    const block23 = projection.blocks[23];
+    const block25 = projection.blocks[25];
+    const block26 = projection.blocks[26];
+    if (
+      block0 === undefined ||
+      block2 === undefined ||
+      block22 === undefined ||
+      block23 === undefined ||
+      block25 === undefined ||
+      block26 === undefined
+    ) {
+      throw new Error("Expected blocks 0, 2, 22, 23, 25, and 26");
+    }
+    const block22StartProgress =
+      Math.round(
+        (block22.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const block23StartProgress =
+      Math.round(
+        (block23.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const block25StartProgress =
+      Math.round(
+        (block25.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const block26StartProgress =
+      Math.round(
+        (block26.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+
+    for (const mode of [
+      "returnFramesDelivered",
+      "noReturnFramesDelivered",
+      "returnMeasureLayoutOnly",
+      "noReturnMeasureLayoutOnly",
+    ] as const) {
+      resetMobileTestHarness();
+      setTestPlatformOs("ios");
+      const monoNativeLayouts = new Map<
+        string,
+        { readonly y: number; readonly height: number }
+      >();
+      let nativeY = 0;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        const height = i === 5 ? 56 : i === 6 ? 24 : 40;
+        monoNativeLayouts.set(`reader-block-${block.id}`, {
+          y: nativeY,
+          height,
+        });
+        nativeY += height;
+      }
+      if (
+        mode === "returnMeasureLayoutOnly" ||
+        mode === "noReturnMeasureLayoutOnly"
+      ) {
+        setMockMeasureLayoutResolver(
+          (testID) => monoNativeLayouts.get(testID) ?? null,
+        );
+      }
+
+      const jumpSettled: {
+        readonly requestId: number;
+        readonly progress: number;
+        readonly scrollable: boolean;
+      }[] = [];
+      const initialSettled: {
+        readonly progress: number;
+        readonly scrollable: boolean;
+      }[] = [];
+      const scrollEvents: number[] = [];
+
+      const view = render(
+        <ReaderSurface
+          documentKey={`doc-legacy-unchanged-height-${mode}:snap-1`}
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={null}
+          initialProgress={0.5}
+          initialProgressUnit="scroll"
+          legacySavedProgress={0.5}
+          preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={(progress) => {
+            scrollEvents.push(progress);
+          }}
+          onScrollJumpSettled={(payload) => {
+            jumpSettled.push(payload);
+          }}
+          onInitialProgressSettled={(payload) => {
+            initialSettled.push(payload);
+          }}
+        />,
+      );
+
+      act(() => {
+        triggerMockScrollViewLayout({ width: 375, height: 600 });
+        triggerMockScrollViewContentSize(375, 2400);
+        triggerMockViewLayout(`reader-block-${block0.id}`, {
+          y: 0,
+          height: 40,
+        });
+        triggerMockViewLayout(`reader-block-${block2.id}`, {
+          y: 80,
+          height: 40,
+        });
+        triggerMockScrollViewBeginDrag();
+        triggerMockScrollViewScroll({
+          y: 80,
+          contentHeight: 2400,
+          viewportHeight: 600,
+          width: 375,
+        });
+      });
+
+      const scrollRequest =
+        mode === "noReturnFramesDelivered" ||
+        mode === "noReturnMeasureLayoutOnly"
+          ? null
+          : {
+              offset: 0,
+              progress: 0.5,
+              progressUnit: "scroll" as const,
+              requestId: 1,
+            };
+
+      if (scrollRequest !== null) {
+        view.rerender(
+          <ReaderSurface
+            documentKey={`doc-legacy-unchanged-height-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={scrollRequest}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            legacySavedProgress={0.5}
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={(progress) => {
+              scrollEvents.push(progress);
+            }}
+            onScrollJumpSettled={(payload) => {
+              jumpSettled.push(payload);
+            }}
+            onInitialProgressSettled={(payload) => {
+              initialSettled.push(payload);
+            }}
+          />,
+        );
+      }
+
+      view.rerender(
+        <ReaderSurface
+          documentKey={`doc-legacy-unchanged-height-${mode}:snap-1`}
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={scrollRequest}
+          initialProgress={0.5}
+          initialProgressUnit="scroll"
+          legacySavedProgress={0.5}
+          preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={(progress) => {
+            scrollEvents.push(progress);
+          }}
+          onScrollJumpSettled={(payload) => {
+            jumpSettled.push(payload);
+          }}
+          onInitialProgressSettled={(payload) => {
+            initialSettled.push(payload);
+          }}
+        />,
+      );
+
+      if (
+        mode !== "returnMeasureLayoutOnly" &&
+        mode !== "noReturnMeasureLayoutOnly"
+      ) {
+        act(() => {
+          let cursorY = 0;
+          for (let i = 0; i < 12; i += 1) {
+            const block = projection.blocks[i];
+            if (block === undefined) continue;
+            const height = i === 5 ? 56 : i === 6 ? 24 : 40;
+            triggerMockViewLayout(`reader-block-${block.id}`, {
+              y: cursorY,
+              height,
+            });
+            cursorY += height;
+          }
+        });
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        });
+        act(() => {
+          let cursorY = 12 * 40;
+          for (let i = 12; i < projection.blocks.length; i += 1) {
+            const block = projection.blocks[i];
+            if (block === undefined) continue;
+            triggerMockViewLayout(`reader-block-${block.id}`, {
+              y: cursorY,
+              height: 40,
+            });
+            cursorY += 40;
+          }
+        });
+      }
+
+      const settledValue =
+        mode === "noReturnFramesDelivered" ||
+        mode === "noReturnMeasureLayoutOnly"
+          ? initialSettled.at(-1)?.progress
+          : jumpSettled.at(-1)?.progress;
+      expect(settledValue).toBeDefined();
+      expect(settledValue ?? 0).toBeGreaterThanOrEqual(block22StartProgress);
+      expect(settledValue ?? 1).toBeLessThan(block23StartProgress);
+
+      act(() => {
+        triggerMockScrollViewBeginDrag();
+        triggerMockScrollViewScroll({
+          y: 840,
+          contentHeight: 2400,
+          viewportHeight: 600,
+          width: 375,
+        });
+        triggerMockScrollViewScroll({
+          y: 1000,
+          contentHeight: 2400,
+          viewportHeight: 600,
+          width: 375,
+        });
+      });
+
+      const lastScroll = scrollEvents.at(-1) ?? 0;
+      expect(lastScroll).toBeGreaterThanOrEqual(block25StartProgress);
+      expect(lastScroll).toBeLessThan(block26StartProgress);
+      view.unmount();
+    }
+  });
 });
