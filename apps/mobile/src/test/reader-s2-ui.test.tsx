@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import {
   extractReaderToc,
@@ -45,307 +45,358 @@ const { ReaderTocDrawer } =
 const { ReaderDualProgressBar } =
   await import("../components/reader/ReaderDualProgressBar");
 
-afterEach(() => {
-  cleanup();
-  resetMobileTestHarness();
-});
+const MOBILE_ROOT = path.resolve(import.meta.dir, "../..");
+const MAX_CONCURRENT_SUBPROCESSES = Math.max(
+  2,
+  Math.min(4, availableParallelism()),
+);
+let activeSubprocesses = 0;
+const subprocessWaiters: (() => void)[] = [];
+
+async function runIsolatedBunScript(
+  script: string,
+  priority: "high" | "normal" = "normal",
+): Promise<string> {
+  if (activeSubprocesses >= MAX_CONCURRENT_SUBPROCESSES) {
+    await new Promise<void>((resolve) => {
+      if (priority === "high") {
+        subprocessWaiters.unshift(resolve);
+      } else {
+        subprocessWaiters.push(resolve);
+      }
+    });
+  }
+  activeSubprocesses += 1;
+  try {
+    const proc = Bun.spawn(["bun", "-e", script], {
+      cwd: MOBILE_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(exitCode)}): ${stderr || stdout}`,
+      );
+    }
+    return stdout;
+  } finally {
+    activeSubprocesses -= 1;
+    const next = subprocessWaiters.shift();
+    if (next !== undefined) {
+      next();
+    }
+  }
+}
 
 describe("S2 Quiet Reader UI, persisted preferences, TOC, Open Source, and dual progress [criterion:READ-2] [criterion:READ-6] [criterion:READ-7] [criterion:READ-8]", () => {
-  test("[criterion:READ-7] [control:reading-s2-prefs-ui] renders Margin presets in ReaderPreferencesSheet, persists choices in SQLite, and clears on wipe", async () => {
-    const db = await openAutoSqlite(":memory:");
-    const store = createLocalSpaceStore(db);
-    store.initSchema();
+  describe("in-process Reader UI controls", () => {
+    afterEach(() => {
+      cleanup();
+      resetMobileTestHarness();
+    });
+    test("[criterion:READ-7] [control:reading-s2-prefs-ui] renders Margin presets in ReaderPreferencesSheet, persists choices in SQLite, and clears on wipe", async () => {
+      const db = await openAutoSqlite(":memory:");
+      const store = createLocalSpaceStore(db);
+      store.initSchema();
 
-    try {
-      let currentPrefs = DEFAULT_READER_PREFERENCES;
-      const handleChange = (next: typeof DEFAULT_READER_PREFERENCES) => {
-        currentPrefs = next;
-        store.setReaderPreferences(next);
-      };
+      try {
+        let currentPrefs = DEFAULT_READER_PREFERENCES;
+        const handleChange = (next: typeof DEFAULT_READER_PREFERENCES) => {
+          currentPrefs = next;
+          store.setReaderPreferences(next);
+        };
 
-      const { rerender } = render(
-        <ReaderPreferencesSheet
-          preferences={currentPrefs}
+        const { rerender } = render(
+          <ReaderPreferencesSheet
+            preferences={currentPrefs}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onChange={handleChange}
+            onClose={() => {}}
+          />,
+        );
+
+        expect(screen.getByLabelText("Margins Compact")).toBeDefined();
+        expect(
+          screen
+            .getByLabelText("Margins Comfortable")
+            .getAttribute("aria-selected"),
+        ).toBe("true");
+        expect(screen.getByLabelText("Margins Wide")).toBeDefined();
+
+        fireEvent.click(screen.getByLabelText("Margins Wide"));
+        expect(currentPrefs.horizontalMargin).toBe("wide");
+        expect(store.getReaderPreferences()?.horizontalMargin).toBe("wide");
+
+        rerender(
+          <ReaderPreferencesSheet
+            preferences={currentPrefs}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onChange={handleChange}
+            onClose={() => {}}
+          />,
+        );
+        fireEvent.click(screen.getByLabelText("Theme Sepia"));
+        rerender(
+          <ReaderPreferencesSheet
+            preferences={currentPrefs}
+            palette={GEIST_MOBILE_PALETTES.sepia}
+            onChange={handleChange}
+            onClose={() => {}}
+          />,
+        );
+        fireEvent.click(screen.getByLabelText("Increase font size"));
+
+        const persisted = store.getReaderPreferences();
+        expect(persisted).toEqual({
+          fontFamily: "serif",
+          fontSize: 18,
+          lineHeightMultiple: 1.65,
+          horizontalMargin: "wide",
+          theme: "sepia",
+        });
+
+        store.wipe();
+        expect(store.getReaderPreferences()).toBeNull();
+      } finally {
+        store.close();
+      }
+    });
+
+    test("[criterion:READ-2] [criterion:READ-5] [control:reading-s2-toc-drawer] renders extracted headings in ReaderTocDrawer and jumps without overwriting savedProgress", () => {
+      const markdown = [
+        "# Introduction",
+        "",
+        "Opening prose paragraph.",
+        "",
+        "## Architecture",
+        "",
+        "Middle section prose.",
+        "",
+        "### Offline Storage",
+        "",
+        "Final section prose.",
+      ].join("\n");
+      const projection = projectMarkdownToReaderText(markdown);
+      const tocItems = extractReaderToc(projection.blocks);
+      expect(tocItems).toHaveLength(3);
+
+      const commits: { documentId: string; progress: number }[] = [];
+      const controller = createDocumentBoundProgressController({
+        delayMs: 100,
+        onCommit: (payload) => {
+          commits.push({
+            documentId: payload.documentId,
+            progress: payload.progress,
+          });
+          payload.resolve();
+        },
+      });
+      controller.openDocument("doc-toc-1", 0.62, true);
+
+      const jumpedOffsets: number[] = [];
+      let closedCount = 0;
+
+      render(
+        <ReaderTocDrawer
+          items={tocItems}
           palette={GEIST_MOBILE_PALETTES.light}
-          onChange={handleChange}
-          onClose={() => {}}
+          onSelectItem={(item) => {
+            jumpedOffsets.push(item.startOffset);
+            const ratio =
+              projection.plainText.length > 0
+                ? item.startOffset / projection.plainText.length
+                : 0;
+            controller.handleProgrammaticJump(ratio);
+          }}
+          onClose={() => {
+            closedCount += 1;
+          }}
         />,
       );
 
-      expect(screen.getByLabelText("Margins Compact")).toBeDefined();
+      fireEvent.click(screen.getByLabelText("Jump to Offline Storage"));
+      expect(jumpedOffsets).toEqual([tocItems[2]?.startOffset ?? -1]);
+      expect(controller.getState().savedProgress).toBe(0.62);
+      expect(commits).toEqual([]);
+      expect(controller.isDiverged()).toBe(true);
+
+      fireEvent.click(screen.getByLabelText("Close Contents"));
+      expect(closedCount).toBe(1);
+    });
+
+    test("[criterion:READ-2] [control:reading-s2-dual-progress-ui] shows Return to X% and Set here when diverged, rewinds immediately on Set here, and shows error alert on write failure", async () => {
+      let shouldSucceed = false;
+      const commits: {
+        documentId: string;
+        progress: number;
+        source: string;
+      }[] = [];
+
+      const controller = createDocumentBoundProgressController({
+        delayMs: 50,
+        onCommit: (payload) => {
+          commits.push({
+            documentId: payload.documentId,
+            progress: payload.progress,
+            source: payload.source,
+          });
+          if (shouldSucceed) {
+            payload.resolve();
+          } else {
+            payload.reject();
+          }
+        },
+      });
+      controller.openDocument("doc-dual-1", 0.72, true);
+      controller.handleProgrammaticJump(0.18);
+
+      const returnedTo: number[] = [];
+      const renderBar = () => (
+        <ReaderDualProgressBar
+          state={controller.getState()}
+          chromeVisible={true}
+          explicitError={controller.getLastExplicitError()}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onReturnToSaved={() => {
+            returnedTo.push(controller.getState().savedProgress);
+            controller.handleProgrammaticJump(
+              controller.getState().savedProgress,
+            );
+          }}
+          onSetSavedHere={() => {
+            controller.setSavedHere();
+          }}
+        />
+      );
+
+      const { rerender } = render(renderBar());
+      expect(screen.getByText("Saved 72%")).toBeDefined();
       expect(
-        screen
-          .getByLabelText("Margins Comfortable")
-          .getAttribute("aria-selected"),
-      ).toBe("true");
-      expect(screen.getByLabelText("Margins Wide")).toBeDefined();
+        screen.getByLabelText("Return to saved position").textContent,
+      ).toBe("Return to 72%");
+      expect(screen.getByLabelText("Set saved position here")).toBeDefined();
 
-      fireEvent.click(screen.getByLabelText("Margins Wide"));
-      expect(currentPrefs.horizontalMargin).toBe("wide");
-      expect(store.getReaderPreferences()?.horizontalMargin).toBe("wide");
+      fireEvent.click(screen.getByLabelText("Set saved position here"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      rerender(renderBar());
+      expect(controller.getLastExplicitError()).toBe(true);
+      expect(controller.getState().savedProgress).toBe(0.72);
+      expect(screen.getByRole("alert")).toBeDefined();
 
-      rerender(
-        <ReaderPreferencesSheet
-          preferences={currentPrefs}
-          palette={GEIST_MOBILE_PALETTES.light}
-          onChange={handleChange}
-          onClose={() => {}}
-        />,
-      );
-      fireEvent.click(screen.getByLabelText("Theme Sepia"));
-      rerender(
-        <ReaderPreferencesSheet
-          preferences={currentPrefs}
-          palette={GEIST_MOBILE_PALETTES.sepia}
-          onChange={handleChange}
-          onClose={() => {}}
-        />,
-      );
-      fireEvent.click(screen.getByLabelText("Increase font size"));
-
-      const persisted = store.getReaderPreferences();
-      expect(persisted).toEqual({
-        fontFamily: "serif",
-        fontSize: 18,
-        lineHeightMultiple: 1.65,
-        horizontalMargin: "wide",
-        theme: "sepia",
+      shouldSucceed = true;
+      fireEvent.click(screen.getByLabelText("Set saved position here"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      rerender(renderBar());
+      expect(controller.getLastExplicitError()).toBe(false);
+      expect(controller.getState().savedProgress).toBe(0.18);
+      expect(commits.at(-1)).toEqual({
+        documentId: "doc-dual-1",
+        progress: 0.18,
+        source: "explicit",
       });
 
-      store.wipe();
-      expect(store.getReaderPreferences()).toBeNull();
-    } finally {
-      store.close();
-    }
-  });
-
-  test("[criterion:READ-2] [criterion:READ-5] [control:reading-s2-toc-drawer] renders extracted headings in ReaderTocDrawer and jumps without overwriting savedProgress", () => {
-    const markdown = [
-      "# Introduction",
-      "",
-      "Opening prose paragraph.",
-      "",
-      "## Architecture",
-      "",
-      "Middle section prose.",
-      "",
-      "### Offline Storage",
-      "",
-      "Final section prose.",
-    ].join("\n");
-    const projection = projectMarkdownToReaderText(markdown);
-    const tocItems = extractReaderToc(projection.blocks);
-    expect(tocItems).toHaveLength(3);
-
-    const commits: { documentId: string; progress: number }[] = [];
-    const controller = createDocumentBoundProgressController({
-      delayMs: 100,
-      onCommit: (payload) => {
-        commits.push({
-          documentId: payload.documentId,
-          progress: payload.progress,
-        });
-        payload.resolve();
-      },
-    });
-    controller.openDocument("doc-toc-1", 0.62, true);
-
-    const jumpedOffsets: number[] = [];
-    let closedCount = 0;
-
-    render(
-      <ReaderTocDrawer
-        items={tocItems}
-        palette={GEIST_MOBILE_PALETTES.light}
-        onSelectItem={(item) => {
-          jumpedOffsets.push(item.startOffset);
-          const ratio =
-            projection.plainText.length > 0
-              ? item.startOffset / projection.plainText.length
-              : 0;
-          controller.handleProgrammaticJump(ratio);
-        }}
-        onClose={() => {
-          closedCount += 1;
-        }}
-      />,
-    );
-
-    fireEvent.click(screen.getByLabelText("Jump to Offline Storage"));
-    expect(jumpedOffsets).toEqual([tocItems[2]?.startOffset ?? -1]);
-    expect(controller.getState().savedProgress).toBe(0.62);
-    expect(commits).toEqual([]);
-    expect(controller.isDiverged()).toBe(true);
-
-    fireEvent.click(screen.getByLabelText("Close Contents"));
-    expect(closedCount).toBe(1);
-  });
-
-  test("[criterion:READ-2] [control:reading-s2-dual-progress-ui] shows Return to X% and Set here when diverged, rewinds immediately on Set here, and shows error alert on write failure", async () => {
-    let shouldSucceed = false;
-    const commits: {
-      documentId: string;
-      progress: number;
-      source: string;
-    }[] = [];
-
-    const controller = createDocumentBoundProgressController({
-      delayMs: 50,
-      onCommit: (payload) => {
-        commits.push({
-          documentId: payload.documentId,
-          progress: payload.progress,
-          source: payload.source,
-        });
-        if (shouldSucceed) {
-          payload.resolve();
-        } else {
-          payload.reject();
-        }
-      },
-    });
-    controller.openDocument("doc-dual-1", 0.72, true);
-    controller.handleProgrammaticJump(0.18);
-
-    const returnedTo: number[] = [];
-    const renderBar = () => (
-      <ReaderDualProgressBar
-        state={controller.getState()}
-        chromeVisible={true}
-        explicitError={controller.getLastExplicitError()}
-        palette={GEIST_MOBILE_PALETTES.light}
-        onReturnToSaved={() => {
-          returnedTo.push(controller.getState().savedProgress);
-          controller.handleProgrammaticJump(
-            controller.getState().savedProgress,
-          );
-        }}
-        onSetSavedHere={() => {
-          controller.setSavedHere();
-        }}
-      />
-    );
-
-    const { rerender } = render(renderBar());
-    expect(screen.getByText("Saved 72%")).toBeDefined();
-    expect(screen.getByLabelText("Return to saved position").textContent).toBe(
-      "Return to 72%",
-    );
-    expect(screen.getByLabelText("Set saved position here")).toBeDefined();
-
-    fireEvent.click(screen.getByLabelText("Set saved position here"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    rerender(renderBar());
-    expect(controller.getLastExplicitError()).toBe(true);
-    expect(controller.getState().savedProgress).toBe(0.72);
-    expect(screen.getByRole("alert")).toBeDefined();
-
-    shouldSucceed = true;
-    fireEvent.click(screen.getByLabelText("Set saved position here"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    rerender(renderBar());
-    expect(controller.getLastExplicitError()).toBe(false);
-    expect(controller.getState().savedProgress).toBe(0.18);
-    expect(commits.at(-1)).toEqual({
-      documentId: "doc-dual-1",
-      progress: 0.18,
-      source: "explicit",
+      controller.handleProgrammaticJump(0.65);
+      rerender(renderBar());
+      fireEvent.click(screen.getByLabelText("Return to saved position"));
+      expect(returnedTo).toEqual([0.18]);
+      expect(controller.getState().currentProgress).toBe(0.18);
     });
 
-    controller.handleProgrammaticJump(0.65);
-    rerender(renderBar());
-    fireEvent.click(screen.getByLabelText("Return to saved position"));
-    expect(returnedTo).toEqual([0.18]);
-    expect(controller.getState().currentProgress).toBe(0.18);
-  });
+    test("[criterion:READ-6] [criterion:READ-8] [control:reading-s2-open-source-and-chrome] gates quiet chrome cleanly, opens only HTTP/HTTPS source URLs without altering archived Snapshots, and rejects ambiguous cross-Snapshot anchors", async () => {
+      expect(
+        resolveQuietChromeVisible({
+          userChromeVisible: false,
+          hasOpenDrawer: false,
+          hasSelection: false,
+          hasProjection: true,
+        }),
+      ).toBe(false);
+      expect(
+        resolveQuietChromeVisible({
+          userChromeVisible: false,
+          hasOpenDrawer: true,
+          hasSelection: false,
+          hasProjection: true,
+        }),
+      ).toBe(true);
+      expect(
+        resolveQuietChromeVisible({
+          userChromeVisible: false,
+          hasOpenDrawer: false,
+          hasSelection: true,
+          hasProjection: true,
+        }),
+      ).toBe(true);
 
-  test("[criterion:READ-6] [criterion:READ-8] [control:reading-s2-open-source-and-chrome] gates quiet chrome cleanly, opens only HTTP/HTTPS source URLs without altering archived Snapshots, and rejects ambiguous cross-Snapshot anchors", async () => {
-    expect(
-      resolveQuietChromeVisible({
-        userChromeVisible: false,
-        hasOpenDrawer: false,
-        hasSelection: false,
-        hasProjection: true,
-      }),
-    ).toBe(false);
-    expect(
-      resolveQuietChromeVisible({
-        userChromeVisible: false,
-        hasOpenDrawer: true,
-        hasSelection: false,
-        hasProjection: true,
-      }),
-    ).toBe(true);
-    expect(
-      resolveQuietChromeVisible({
-        userChromeVisible: false,
-        hasOpenDrawer: false,
-        hasSelection: true,
-        hasProjection: true,
-      }),
-    ).toBe(true);
+      const openedUrls: string[] = [];
+      const blocked = await openDocumentSourceUrl(
+        "javascript:alert(1)",
+        async (url) => {
+          openedUrls.push(url);
+        },
+      );
+      expect(blocked).toEqual({ ok: false, error: "InvalidInput" });
+      expect(openedUrls).toEqual([]);
 
-    const openedUrls: string[] = [];
-    const blocked = await openDocumentSourceUrl(
-      "javascript:alert(1)",
-      async (url) => {
-        openedUrls.push(url);
-      },
-    );
-    expect(blocked).toEqual({ ok: false, error: "InvalidInput" });
-    expect(openedUrls).toEqual([]);
+      const archivedSnapshotBody = "Archived Snapshot content stays immutable.";
+      const allowed = await openDocumentSourceUrl(
+        "https://example.com/essays/quiet-reader",
+        async (url) => {
+          openedUrls.push(url);
+        },
+      );
+      expect(allowed).toEqual({
+        ok: true,
+        value: "https://example.com/essays/quiet-reader",
+      });
+      expect(openedUrls).toEqual(["https://example.com/essays/quiet-reader"]);
+      expect(archivedSnapshotBody).toBe(
+        "Archived Snapshot content stays immutable.",
+      );
 
-    const archivedSnapshotBody = "Archived Snapshot content stays immutable.";
-    const allowed = await openDocumentSourceUrl(
-      "https://example.com/essays/quiet-reader",
-      async (url) => {
-        openedUrls.push(url);
-      },
-    );
-    expect(allowed).toEqual({
-      ok: true,
-      value: "https://example.com/essays/quiet-reader",
+      const duplicateText =
+        "Repeated thesis sentence.\n\nMiddle bridge.\n\nRepeated thesis sentence.";
+      const ambiguous = resolveMobileHighlightAnchor(
+        duplicateText,
+        {
+          snapshotId: "snap-old",
+          startOffset: 0,
+          endOffset: 25,
+          exact: "Repeated thesis sentence.",
+          prefix: "",
+          suffix: "",
+        },
+        "snap-new",
+      );
+      expect(ambiguous.status).toBe("unanchored");
+
+      const screenSource = readFileSync(
+        path.resolve(import.meta.dir, "../../app/document/[id].tsx"),
+        "utf8",
+      );
+      expect(screenSource).toContain("createDocumentBoundProgressController");
+      expect(screenSource).toContain("ReaderTocDrawer");
+      expect(screenSource).toContain("ReaderDualProgressBar");
+      expect(screenSource).toContain("getReaderPreferences");
+      expect(screenSource).toContain("setReaderPreferences");
+      expect(screenSource).toContain("openDocumentSourceUrl");
+      expect(screenSource).toContain("resolveMobileHighlightAnchor");
+      expect(screenSource).toContain("onBackgroundTap");
+      expect(screenSource).toContain("onHighlightTap");
+      expect(screenSource).toContain("extractReaderToc");
     });
-    expect(openedUrls).toEqual(["https://example.com/essays/quiet-reader"]);
-    expect(archivedSnapshotBody).toBe(
-      "Archived Snapshot content stays immutable.",
-    );
-
-    const duplicateText =
-      "Repeated thesis sentence.\n\nMiddle bridge.\n\nRepeated thesis sentence.";
-    const ambiguous = resolveMobileHighlightAnchor(
-      duplicateText,
-      {
-        snapshotId: "snap-old",
-        startOffset: 0,
-        endOffset: 25,
-        exact: "Repeated thesis sentence.",
-        prefix: "",
-        suffix: "",
-      },
-      "snap-new",
-    );
-    expect(ambiguous.status).toBe("unanchored");
-
-    const screenSource = readFileSync(
-      path.resolve(import.meta.dir, "../../app/document/[id].tsx"),
-      "utf8",
-    );
-    expect(screenSource).toContain("createDocumentBoundProgressController");
-    expect(screenSource).toContain("ReaderTocDrawer");
-    expect(screenSource).toContain("ReaderDualProgressBar");
-    expect(screenSource).toContain("getReaderPreferences");
-    expect(screenSource).toContain("setReaderPreferences");
-    expect(screenSource).toContain("openDocumentSourceUrl");
-    expect(screenSource).toContain("resolveMobileHighlightAnchor");
-    expect(screenSource).toContain("onBackgroundTap");
-    expect(screenSource).toContain("onHighlightTap");
-    expect(screenSource).toContain("extractReaderToc");
   });
 
-  test("[criterion:READ-2] updates dual progress from rendered scroll position after TOC and route jumps so Set here saves the settled scroll fraction", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+  describe("isolated DocumentScreen subprocess regressions", () => {
+    test.concurrent(
+      "[criterion:READ-2] updates dual progress from rendered scroll position after TOC and route jumps so Set here saves the settled scroll fraction",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import {
@@ -680,21 +731,16 @@ cleanup();
 store.close();
 console.log("reader-jump-settled: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("reader-jump-settled: ok");
-  });
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("reader-jump-settled: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-5] clears selection and remounts ReaderSurface when Document or active Snapshot changes even with identical text", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-5] clears selection and remounts ReaderSurface when Document or active Snapshot changes even with identical text",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -1001,21 +1047,16 @@ cleanup();
 store.close();
 console.log("reader-selection-snapshot-bind: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("reader-selection-snapshot-bind: ok");
-  });
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("reader-selection-snapshot-bind: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-6] keeps forward scroll and quiet chrome toggle strictly separate (1 action per gesture)", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-6] keeps forward scroll and quiet chrome toggle strictly separate (1 action per gesture)",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -1244,21 +1285,16 @@ cleanup();
 store.close();
 console.log("reader-scroll-chrome-separate: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("reader-scroll-chrome-separate: ok");
-  });
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("reader-scroll-chrome-separate: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-6] scrolls focused Highlight row into view when ReaderHighlightsDrawer opens on row 40", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-6] scrolls focused Highlight row into view when ReaderHighlightsDrawer opens on row 40",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { GEIST_MOBILE_PALETTES } from "./src/components/reader/geist-theme";
@@ -1317,21 +1353,16 @@ if (!callsAfterSwitch.some((c) => c.y === 592 && c.animated === false)) {
 cleanup();
 console.log("reader-highlights-drawer-scroll: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("reader-highlights-drawer-scroll: ok");
-  });
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("reader-highlights-drawer-scroll: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] ignores a delayed jump_settled callback retained from Document A after switching to Document B", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] ignores a delayed jump_settled callback retained from Document A after switching to Document B",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -1558,21 +1589,16 @@ cleanup();
 store.close();
 console.log("delayed-jump-settled-isolated: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("delayed-jump-settled-isolated: ok");
-  }, 15_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("delayed-jump-settled-isolated: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] ignores scroll progress events marked scrollable false so short Documents never complete on bounce", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] ignores scroll progress events marked scrollable false so short Documents never complete on bounce",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -1723,21 +1749,16 @@ cleanup();
 store.close();
 console.log("short-doc-bounce-ignored: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("short-doc-bounce-ignored: ok");
-  }, 15_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("short-doc-bounce-ignored: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-5] rejects retained onHighlightAction and onSelectionChange callbacks from a previous Document or Snapshot", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-5] rejects retained onHighlightAction and onSelectionChange callbacks from a previous Document or Snapshot",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -2020,21 +2041,16 @@ cleanup();
 store.close();
 console.log("retained-highlight-action-rejected: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("retained-highlight-action-rejected: ok");
-  }, 15_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("retained-highlight-action-rejected: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-5] rejects retained callbacks from a closed surface after reopening the same Document and after screen unmount", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-5] rejects retained callbacks from a closed surface after reopening the same Document and after screen unmount",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -2264,21 +2280,16 @@ cleanup();
 store.close();
 console.log("closed-surface-token-guard: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("closed-surface-token-guard: ok");
-  }, 15_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("closed-surface-token-guard: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] rebases legacy scroll bookmark on Highlight route open so scrolling behind saved passage never overwrites it", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] rebases legacy scroll bookmark on Highlight route open so scrolling behind saved passage never overwrites it",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -2482,21 +2493,16 @@ cleanup();
 store.close();
 console.log("legacy-highlight-route-rebase: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("legacy-highlight-route-rebase: ok");
-  }, 15_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("legacy-highlight-route-rebase: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] preserves legacy baseline rebase and resumes passive saving after a user drag interrupts fallback restore", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] preserves legacy baseline rebase and resumes passive saving after a user drag interrupts fallback restore",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
@@ -2693,21 +2699,16 @@ cleanup();
 store.close();
 console.log("legacy-drag-interrupt-rebase: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("legacy-drag-interrupt-rebase: ok");
-  }, 15_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("legacy-drag-interrupt-rebase: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] reconciles settled post-reflow legacy Return jumps when a later layout pass arrives on mounted DocumentScreen", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] reconciles settled post-reflow legacy Return jumps when a later layout pass arrives on mounted DocumentScreen",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText } from "@almetia/schemas";
@@ -3015,21 +3016,16 @@ for (const scenario of scenarios) {
 }
 console.log("two-pass-legacy-return-reconciled: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("two-pass-legacy-return-reconciled: ok");
-  }, 20_000);
+        const stdout = await runIsolatedBunScript(script, "high");
+        expect(stdout).toContain("two-pass-legacy-return-reconciled: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] updates settled TOC and Find jump progress on a later layout pass so Set here saves accurate completion", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] updates settled TOC and Find jump progress on a later layout pass so Set here saves accurate completion",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText } from "@almetia/schemas";
@@ -3356,21 +3352,16 @@ for (const scenario of scenarios) {
 }
 console.log("offset-jump-two-pass-set-here: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("offset-jump-two-pass-set-here: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script, "high");
+        expect(stdout).toContain("offset-jump-two-pass-set-here: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] updates Android WebView DocumentScreen progress and Set here SQLite save after viewport resize", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] updates Android WebView DocumentScreen progress and Set here SQLite save after viewport resize",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -3745,21 +3736,16 @@ for (const scenario of cases) {
 }
 console.log("android-resize-set-here: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("android-resize-set-here: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("android-resize-set-here: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] updates native iOS DocumentScreen progress and Set here SQLite save after viewport resize", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] updates native iOS DocumentScreen progress and Set here SQLite save after viewport resize",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText } from "@almetia/schemas";
@@ -4052,21 +4038,16 @@ for (const scenario of scenarios) {
 }
 console.log("ios-uikit-resize-set-here: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("ios-uikit-resize-set-here: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("ios-uikit-resize-set-here: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] updates React Native fallback DocumentScreen progress and Set here SQLite save after height resize following user drag", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] updates React Native fallback DocumentScreen progress and Set here SQLite save after height resize following user drag",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText } from "@almetia/schemas";
@@ -4331,21 +4312,16 @@ for (const scenario of scenarios) {
 }
 console.log("fallback-drag-resize-set-here: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("fallback-drag-resize-set-here: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("fallback-drag-resize-set-here: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] applies measured settlement for clamped UTF-16 Return jumps across iOS UIKit, Android WebView, and React Native fallback", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] applies measured settlement for clamped UTF-16 Return jumps across iOS UIKit, Android WebView, and React Native fallback",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -4768,21 +4744,16 @@ const seedDoc = async (docId: string, snapId: string) => {
 
 console.log("clamped-utf16-return-all-surfaces: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("clamped-utf16-return-all-surfaces: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("clamped-utf16-return-all-surfaces: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] [criterion:READ-7] Return to an unclamped 41% UTF-16 bookmark on a 12-block Android document keeps 41% and hides Return and Set here", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] [criterion:READ-7] Return to an unclamped 41% UTF-16 bookmark on a 12-block Android document keeps 41% and hides Return and Set here",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import { JSDOM } from "jsdom";
 import * as React from "react";
@@ -5062,21 +5033,16 @@ store.close();
 activeStore = null;
 console.log("unclamped-41-return: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("unclamped-41-return: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("unclamped-41-return: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] [criterion:READ-7] applies measured progress after initial clamped UTF-16 restoration across iOS UIKit, Android WebView, and React Native fallback", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] [criterion:READ-7] applies measured progress after initial clamped UTF-16 restoration across iOS UIKit, Android WebView, and React Native fallback",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -5463,21 +5429,16 @@ const seedDoc = async (docId: string, snapId: string, progress: number) => {
 
 console.log("clamped-initial-utf16-all-surfaces: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("clamped-initial-utf16-all-surfaces: ok");
-  }, 30_000);
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain("clamped-initial-utf16-all-surfaces: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] [criterion:READ-7] preserves 100% display when a completed document resizes between scrollable and non-scrollable across iOS UIKit, React Native fallback, and Android WebView", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] [criterion:READ-7] preserves 100% display when a completed document resizes between scrollable and non-scrollable across iOS UIKit, React Native fallback, and Android WebView",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -5874,23 +5835,18 @@ const assertShows100 = (label: string, store: ReturnType<typeof createLocalSpace
 
 console.log("completed-resize-non-scrollable-all-surfaces: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain(
-      "completed-resize-non-scrollable-all-surfaces: ok",
+        const stdout = await runIsolatedBunScript(script);
+        expect(stdout).toContain(
+          "completed-resize-non-scrollable-all-surfaces: ok",
+        );
+      },
+      60_000,
     );
-  }, 30_000);
 
-  test("[criterion:READ-2] [criterion:READ-7] preserves completed legacy scroll bookmark when opening non-scrollable and prevents forward drag overwrite after shrink across iOS UIKit, React Native fallback, and Android WebView", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] [criterion:READ-7] preserves completed legacy scroll bookmark when opening non-scrollable and prevents forward drag overwrite after shrink across iOS UIKit, React Native fallback, and Android WebView",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -6300,23 +6256,18 @@ const seedLegacyCompleted = async (docId: string, snapId: string) => {
 
 console.log("legacy-non-scrollable-completed-all-surfaces: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain(
-      "legacy-non-scrollable-completed-all-surfaces: ok",
+        const stdout = await runIsolatedBunScript(script, "high");
+        expect(stdout).toContain(
+          "legacy-non-scrollable-completed-all-surfaces: ok",
+        );
+      },
+      60_000,
     );
-  }, 30_000);
 
-  test("[criterion:READ-2] converts deferred partial legacy bookmarks across Android WebView and React Native fallback once geometry becomes scrollable", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] converts deferred partial legacy bookmarks across Android WebView and React Native fallback once geometry becomes scrollable",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -6778,21 +6729,16 @@ if (jumpedAndroid.writes.length !== 1) {
 
 console.log("deferred-partial-legacy-mobile: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("deferred-partial-legacy-mobile: ok");
-  }, 40_000);
+        const stdout = await runIsolatedBunScript(script, "high");
+        expect(stdout).toContain("deferred-partial-legacy-mobile: ok");
+      },
+      60_000,
+    );
 
-  test("[criterion:READ-2] [criterion:READ-7] Return restores saved intra-image media anchor after Find on Android WebView, iOS native view, and React Native fallback", () => {
-    const mobileRoot = path.resolve(import.meta.dir, "../..");
-    const script = `
+    test.concurrent(
+      "[criterion:READ-2] [criterion:READ-7] Return restores saved intra-image media anchor after Find on Android WebView, iOS native view, and React Native fallback",
+      async () => {
+        const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
@@ -7291,15 +7237,10 @@ async function seedMediaLegacy(docId: string, snapId: string) {
 
 console.log("return-media-anchor-mobile: ok");
 `;
-    const run = spawnSync("bun", ["-e", script], {
-      cwd: mobileRoot,
-      encoding: "utf8",
-    });
-    if (run.status !== 0) {
-      throw new Error(
-        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
-      );
-    }
-    expect(run.stdout).toContain("return-media-anchor-mobile: ok");
-  }, 40_000);
+        const stdout = await runIsolatedBunScript(script, "high");
+        expect(stdout).toContain("return-media-anchor-mobile: ok");
+      },
+      60_000,
+    );
+  });
 });
