@@ -777,6 +777,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     onBackgroundTap,
     onScrollJumpSettled,
     onInitialProgressSettled,
+    onViewportProgressChange,
   } = props;
 
   const fallbackScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(
@@ -3212,6 +3213,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           onInitialProgressSettled={
             onInitialProgressSettled !== undefined
               ? (event) => onInitialProgressSettled(event.nativeEvent)
+              : undefined
+          }
+          onViewportProgressChange={
+            onViewportProgressChange !== undefined
+              ? (event) => onViewportProgressChange(event.nativeEvent)
               : undefined
           }
         />

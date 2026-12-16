@@ -31,6 +31,59 @@ public struct SettledScrollProgress: Equatable {
   }
 }
 
+public struct SettledOffsetJump: Equatable {
+  public let requestId: Int
+  public let offset: Int
+  public var progress: Double
+  public var scrollable: Bool
+  public var settledOffsetY: Double
+
+  public init(
+    requestId: Int,
+    offset: Int,
+    progress: Double,
+    scrollable: Bool,
+    settledOffsetY: Double
+  ) {
+    self.requestId = requestId
+    self.offset = offset
+    self.progress = progress
+    self.scrollable = scrollable
+    self.settledOffsetY = settledOffsetY
+  }
+}
+
+public struct ReconciledJumpProgress: Equatable {
+  public let requestId: Int
+  public let progress: Double
+  public let scrollable: Bool
+
+  public init(requestId: Int, progress: Double, scrollable: Bool) {
+    self.requestId = requestId
+    self.progress = progress
+    self.scrollable = scrollable
+  }
+}
+
+public struct ReflowReconcileResult: Equatable {
+  public let jumpSettled: ReconciledJumpProgress?
+  public let viewportChanged: SettledScrollProgress?
+
+  public init(
+    jumpSettled: ReconciledJumpProgress?,
+    viewportChanged: SettledScrollProgress?
+  ) {
+    self.jumpSettled = jumpSettled
+    self.viewportChanged = viewportChanged
+  }
+}
+
+public enum ReflowAnchorMode: Equatable {
+  case bottomEndpoint
+  case pinnedOffset(Int)
+  case live
+}
+
 public struct ReaderScrollRestoreState: Equatable {
   public private(set) var documentKey: String? = nil
   public private(set) var initialProgress: Double = 0.0
@@ -44,6 +97,11 @@ public struct ReaderScrollRestoreState: Equatable {
   public private(set) var lastReportedProgress: Double = -1.0
   public private(set) var isReflowInProgress: Bool = false
   public private(set) var reflowAnchorPlainOffset: Int? = nil
+  public private(set) var settledOffsetJump: SettledOffsetJump? = nil
+  public private(set) var bottomAnchorOffsetY: Double? = nil
+  public private(set) var pinnedPlainOffset: Int? = nil
+  public private(set) var pinnedOffsetY: Double? = nil
+  public private(set) var lastEmittedViewportProgress: SettledScrollProgress? = nil
 
   public init() {}
 
@@ -194,6 +252,7 @@ public struct ReaderScrollRestoreState: Equatable {
 
   public mutating func clearPendingScrollRequest() {
     pendingScrollRequest = nil
+    settledOffsetJump = nil
   }
 
   public mutating func consumePendingScrollRequest(
@@ -211,7 +270,201 @@ public struct ReaderScrollRestoreState: Equatable {
     lastScrollRequestId = request.requestId
     pendingInitialProgressRestore = false
     hasUserScrolled = true
+    settledOffsetJump = nil
+    bottomAnchorOffsetY = nil
+    pinnedPlainOffset = nil
+    pinnedOffsetY = nil
     return request
+  }
+
+  public mutating func clearTransientAnchorsForUserDrag() {
+    settledOffsetJump = nil
+    bottomAnchorOffsetY = nil
+    pinnedPlainOffset = nil
+    pinnedOffsetY = nil
+  }
+
+  public mutating func recordInitialProgressSettled(
+    contentOffsetY: Double,
+    contentHeight: Double,
+    boundsHeight: Double,
+    topVisiblePlainOffset: Int? = nil,
+    plainTextLength: Int = 0,
+    isBottomTarget: Bool = false,
+    targetPlainOffset: Int? = nil
+  ) -> SettledScrollProgress {
+    let settled = recordProgrammaticJumpSettled(
+      contentOffsetY: contentOffsetY,
+      contentHeight: contentHeight,
+      boundsHeight: boundsHeight,
+      topVisiblePlainOffset: topVisiblePlainOffset,
+      plainTextLength: plainTextLength
+    )
+    lastEmittedViewportProgress = settled
+    settledOffsetJump = nil
+    if isBottomTarget && settled.scrollable {
+      bottomAnchorOffsetY = contentOffsetY
+      pinnedPlainOffset = nil
+      pinnedOffsetY = nil
+    } else if let targetOffset = targetPlainOffset, plainTextLength > 0 {
+      bottomAnchorOffsetY = nil
+      pinnedPlainOffset = max(0, min(plainTextLength, targetOffset))
+      pinnedOffsetY = contentOffsetY
+    } else {
+      bottomAnchorOffsetY = nil
+      pinnedPlainOffset = nil
+      pinnedOffsetY = nil
+    }
+    return settled
+  }
+
+  public mutating func recordSettledScrollRequest(
+    request: PendingScrollRequest,
+    contentOffsetY: Double,
+    contentHeight: Double,
+    boundsHeight: Double,
+    topVisiblePlainOffset: Int? = nil,
+    plainTextLength: Int = 0
+  ) -> SettledScrollProgress {
+    let settled = recordProgrammaticJumpSettled(
+      contentOffsetY: contentOffsetY,
+      contentHeight: contentHeight,
+      boundsHeight: boundsHeight,
+      topVisiblePlainOffset: topVisiblePlainOffset,
+      plainTextLength: plainTextLength
+    )
+    lastEmittedViewportProgress = settled
+    if request.progress == nil, let offset = request.offset {
+      settledOffsetJump = SettledOffsetJump(
+        requestId: request.requestId,
+        offset: max(0, offset),
+        progress: settled.progress,
+        scrollable: settled.scrollable,
+        settledOffsetY: contentOffsetY
+      )
+      bottomAnchorOffsetY = nil
+      pinnedPlainOffset = nil
+      pinnedOffsetY = nil
+    } else if let progress = request.progress {
+      settledOffsetJump = nil
+      let clamped = max(0.0, min(1.0, progress))
+      if clamped >= 0.999999 && settled.scrollable {
+        bottomAnchorOffsetY = contentOffsetY
+        pinnedPlainOffset = nil
+        pinnedOffsetY = nil
+      } else if request.progressUnit != "scroll", plainTextLength > 0, clamped > 0.000001 {
+        bottomAnchorOffsetY = nil
+        pinnedPlainOffset = max(0, min(plainTextLength, Int((clamped * Double(plainTextLength)).rounded())))
+        pinnedOffsetY = contentOffsetY
+      } else {
+        bottomAnchorOffsetY = nil
+        pinnedPlainOffset = nil
+        pinnedOffsetY = nil
+      }
+    } else {
+      settledOffsetJump = nil
+      bottomAnchorOffsetY = nil
+      pinnedPlainOffset = nil
+      pinnedOffsetY = nil
+    }
+    return settled
+  }
+
+  public mutating func resolveReflowAnchorMode(
+    currentOffsetY: Double,
+    currentMaxOffsetY: Double,
+    plainTextIsEmpty: Bool
+  ) -> ReflowAnchorMode {
+    func matchesExpectedOffset(_ expectedY: Double) -> Bool {
+      if abs(currentOffsetY - expectedY) <= 1.5 {
+        return true
+      }
+      if expectedY > currentMaxOffsetY && abs(currentOffsetY - currentMaxOffsetY) <= 1.5 {
+        return true
+      }
+      return false
+    }
+
+    if let jump = settledOffsetJump {
+      if !matchesExpectedOffset(jump.settledOffsetY) {
+        settledOffsetJump = nil
+      } else if !plainTextIsEmpty {
+        return .pinnedOffset(jump.offset)
+      }
+    }
+    if let bottomY = bottomAnchorOffsetY {
+      if !matchesExpectedOffset(bottomY) {
+        bottomAnchorOffsetY = nil
+      } else {
+        return .bottomEndpoint
+      }
+    }
+    if let offset = pinnedPlainOffset, let expectedY = pinnedOffsetY {
+      if !matchesExpectedOffset(expectedY) {
+        pinnedPlainOffset = nil
+        pinnedOffsetY = nil
+      } else if !plainTextIsEmpty {
+        return .pinnedOffset(offset)
+      }
+    }
+    return .live
+  }
+
+  public mutating func reconcileAfterReflow(
+    contentOffsetY: Double,
+    contentHeight: Double,
+    boundsHeight: Double,
+    topVisiblePlainOffset: Int? = nil,
+    plainTextLength: Int = 0,
+    restoredPlainOffset: Int? = nil,
+    usedMediaAnchor: Bool = false
+  ) -> ReflowReconcileResult {
+    let postReflow = recordProgrammaticJumpSettled(
+      contentOffsetY: contentOffsetY,
+      contentHeight: contentHeight,
+      boundsHeight: boundsHeight,
+      topVisiblePlainOffset: topVisiblePlainOffset,
+      plainTextLength: plainTextLength
+    )
+    var jumpResult: ReconciledJumpProgress? = nil
+    if var jump = settledOffsetJump {
+      jump.settledOffsetY = contentOffsetY
+      if abs(postReflow.progress - jump.progress) > 0.000001 || postReflow.scrollable != jump.scrollable {
+        jump.progress = postReflow.progress
+        jump.scrollable = postReflow.scrollable
+        jumpResult = ReconciledJumpProgress(
+          requestId: jump.requestId,
+          progress: postReflow.progress,
+          scrollable: postReflow.scrollable
+        )
+      }
+      settledOffsetJump = jump
+    } else if bottomAnchorOffsetY != nil {
+      bottomAnchorOffsetY = postReflow.scrollable ? contentOffsetY : nil
+    } else if pinnedPlainOffset != nil {
+      pinnedOffsetY = contentOffsetY
+    } else if !usedMediaAnchor, let restoredOffset = restoredPlainOffset, plainTextLength > 0 {
+      let scrollableHeight = max(0.0, contentHeight - boundsHeight)
+      if scrollableHeight > 1.0 && contentOffsetY >= scrollableHeight - 2.0 {
+        pinnedPlainOffset = max(0, min(plainTextLength, restoredOffset))
+        pinnedOffsetY = contentOffsetY
+      }
+    }
+
+    var viewportResult: SettledScrollProgress? = nil
+    if let previous = lastEmittedViewportProgress {
+      if abs(postReflow.progress - previous.progress) > 0.000001 || postReflow.scrollable != previous.scrollable {
+        lastEmittedViewportProgress = postReflow
+        viewportResult = postReflow
+      }
+    } else {
+      lastEmittedViewportProgress = postReflow
+      viewportResult = postReflow
+    }
+    return ReflowReconcileResult(
+      jumpSettled: jumpResult,
+      viewportChanged: viewportResult
+    )
   }
 
   public mutating func recordProgrammaticJumpSettled(
@@ -264,8 +517,12 @@ public struct ReaderScrollRestoreState: Equatable {
   ) -> Double? {
     if pendingInitialProgressRestore || isReflowInProgress { return nil }
     hasUserScrolled = true
+    settledOffsetJump = nil
+    pinnedPlainOffset = nil
+    pinnedOffsetY = nil
     let scrollableHeight = contentHeight - boundsHeight
     if scrollableHeight <= 1.0 {
+      bottomAnchorOffsetY = nil
       return nil
     }
     let rawProgress: Double
@@ -280,8 +537,10 @@ public struct ReaderScrollRestoreState: Equatable {
     } else {
       rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
     }
+    bottomAnchorOffsetY = isBottomEndpoint ? contentOffsetY : nil
     let roundedRaw = (rawProgress * 1000000.0).rounded() / 1000000.0
     let rounded = isBottomEndpoint ? roundedRaw : min(0.999998, roundedRaw)
+    lastEmittedViewportProgress = SettledScrollProgress(progress: rounded, scrollable: true)
     if
       lastReportedProgress < 0 ||
       abs(rounded - lastReportedProgress) >= 0.002 ||
@@ -321,5 +580,10 @@ public struct ReaderScrollRestoreState: Equatable {
     lastReportedProgress = initialProgress
     isReflowInProgress = false
     reflowAnchorPlainOffset = nil
+    settledOffsetJump = nil
+    bottomAnchorOffsetY = nil
+    pinnedPlainOffset = nil
+    pinnedOffsetY = nil
+    lastEmittedViewportProgress = nil
   }
 }

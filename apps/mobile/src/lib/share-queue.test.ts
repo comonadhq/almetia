@@ -1586,6 +1586,99 @@ assertEq(
   "bounce drag on short non-scrollable Document never reports 100% completion"
 )
 
+var reflowState = ReaderScrollRestoreState()
+_ = reflowState.setDocumentKey("doc-reflow-state:snap-1")
+_ = reflowState.setInitialProgressUnit("scroll")
+_ = reflowState.setInitialProgress(0.5)
+_ = reflowState.enqueueScrollRequest(requestId: 1, offset: 2352, progress: nil)
+let offsetReq = reflowState.consumePendingScrollRequest(boundsHeight: 1366, attributedLength: 2843)!
+let initialOffsetSettled = reflowState.recordSettledScrollRequest(
+  request: offsetReq,
+  contentOffsetY: 3807,
+  contentHeight: 5173,
+  boundsHeight: 1366,
+  topVisiblePlainOffset: 2100,
+  plainTextLength: 2843
+)
+assertEq(initialOffsetSettled.progress, 1.0, "clamped TOC jump settles at 1.0")
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 3807,
+    currentMaxOffsetY: 3807,
+    plainTextIsEmpty: false
+  ),
+  .pinnedOffset(2352),
+  "settled offset jump keeps target offset anchor across resize"
+)
+reflowState.beginReflow(anchorPlainOffset: 2352)
+_ = reflowState.finishReflow()
+let shrinkReconciled = reflowState.reconcileAfterReflow(
+  contentOffsetY: 4280,
+  contentHeight: 5173,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 2352,
+  plainTextLength: 2843
+)
+assertEq(shrinkReconciled.jumpSettled?.requestId, 1, "shrink reconciles active offset jump")
+assertEq(
+  abs((shrinkReconciled.jumpSettled?.progress ?? -1.0) - 0.827295) < 0.0001,
+  true,
+  "shrink reports exact chapter UTF-16 progress"
+)
+assertEq(
+  abs((shrinkReconciled.viewportChanged?.progress ?? -1.0) - 0.827295) < 0.0001,
+  true,
+  "shrink also emits viewport progress update"
+)
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 3807,
+    currentMaxOffsetY: 3807,
+    plainTextIsEmpty: false
+  ),
+  .pinnedOffset(2352),
+  "system clamp during height growth keeps settled offset jump active"
+)
+reflowState.clearTransientAnchorsForUserDrag()
+_ = reflowState.recordUserScroll(
+  contentOffsetY: 4280,
+  contentHeight: 5173,
+  boundsHeight: 380,
+  attributedLength: 2843,
+  topVisiblePlainOffset: 2352,
+  plainTextLength: 2843,
+  forceEmit: true
+)
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 4280,
+    currentMaxOffsetY: 4793,
+    plainTextIsEmpty: false
+  ),
+  .live,
+  "user drag clears settled offset jump"
+)
+let postDragReconciled = reflowState.reconcileAfterReflow(
+  contentOffsetY: 3807,
+  contentHeight: 5173,
+  boundsHeight: 1366,
+  topVisiblePlainOffset: 2100,
+  plainTextLength: 2843,
+  restoredPlainOffset: 2352,
+  usedMediaAnchor: false
+)
+assertEq(postDragReconciled.jumpSettled, nil, "resize after user drag does not re-emit old jump")
+assertEq(postDragReconciled.viewportChanged?.progress, 1.0, "resize after user drag emits viewport progress 1.0")
+assertEq(
+  reflowState.resolveReflowAnchorMode(
+    currentOffsetY: 3807,
+    currentMaxOffsetY: 3807,
+    plainTextIsEmpty: false
+  ),
+  .pinnedOffset(2352),
+  "clamped live reflow caches pre-clamp offset for round-trip resize"
+)
+
 print("reader-s2-swift: passed")
 `,
         "utf8",
@@ -1884,6 +1977,202 @@ struct ProbeMain {
     let trailingMaxY = max(0.0, trailingTv.contentSize.height - trailingTv.bounds.height)
     if trailingMaxY <= 200.0 || trailingTv.contentOffset.y > 100.0 {
       fputs("FAIL: trailing media reopen jumped to y=\\(trailingTv.contentOffset.y) maxY=\\(trailingMaxY)\\n", stderr)
+      exit(1)
+    }
+
+    let resizeParas = (0..<60).map { idx -> String in
+      if idx == 49 {
+        return "Chapter Ten"
+      }
+      return String(format: "Paragraph %02d body text with fifty total chars.", idx + 1)
+    }
+    let resizeText = resizeParas.joined(separator: "\\n\\n")
+    let nsResizeText = resizeText as NSString
+    let chapterRange = nsResizeText.range(of: "Chapter Ten")
+    let chapterOffset = chapterRange.location
+    let expectedChapterProgress =
+      (Double(chapterOffset) / Double(nsResizeText.length) * 1000000.0).rounded() / 1000000.0
+
+    let shrinkView = AlmetiaReaderTextView(appContext: nil)
+    shrinkView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    shrinkView.setDocumentKey("doc-uikit-resize-shrink:snap-1")
+    shrinkView.setInitialProgressUnit("scroll")
+    shrinkView.setInitialProgress(0.5)
+    shrinkView.setPlainText(resizeText)
+    shrinkView.setBlocks([[
+      "kind": "heading",
+      "level": 1,
+      "startOffset": chapterOffset,
+      "endOffset": chapterOffset + chapterRange.length,
+    ]])
+    shrinkView.layoutSubviews()
+    shrinkView.onScrollJumpSettled.events.removeAll()
+    shrinkView.onViewportProgressChange.events.removeAll()
+    shrinkView.setScrollRequest(["requestId": 1, "offset": chapterOffset])
+    shrinkView.layoutSubviews()
+    guard let shrinkPre = shrinkView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: shrink missing initial jump_settled\\n", stderr)
+      exit(1)
+    }
+    if ((shrinkPre["progress"] as? Double) ?? -1.0) != 1.0 {
+      fputs("FAIL: shrink pre-resize expected 1.0 got \\(String(describing: shrinkPre["progress"]))\\n", stderr)
+      exit(1)
+    }
+    shrinkView.onScrollJumpSettled.events.removeAll()
+    shrinkView.onViewportProgressChange.events.removeAll()
+    shrinkView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shrinkView.layoutSubviews()
+    guard let shrinkPostJump = shrinkView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: shrink missing reconciled onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    let shrinkPostProgress = (shrinkPostJump["progress"] as? Double) ?? -1.0
+    if abs(shrinkPostProgress - expectedChapterProgress) > 0.001 || ((shrinkPostJump["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: shrink post-resize progress=\\(shrinkPostProgress) expected=\\(expectedChapterProgress)\\n", stderr)
+      exit(1)
+    }
+    guard let shrinkPostViewport = shrinkView.onViewportProgressChange.events.last else {
+      fputs("FAIL: shrink missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if abs(((shrinkPostViewport["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.001 {
+      fputs("FAIL: shrink viewport progress mismatch\\n", stderr)
+      exit(1)
+    }
+    if !shrinkView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: shrink emitted passive onScrollProgress\\n", stderr)
+      exit(1)
+    }
+
+    let growView = AlmetiaReaderTextView(appContext: nil)
+    growView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    growView.setDocumentKey("doc-uikit-resize-grow:snap-1")
+    growView.setInitialProgressUnit("scroll")
+    growView.setInitialProgress(0.5)
+    growView.setPlainText(resizeText)
+    growView.setBlocks([[
+      "kind": "heading",
+      "level": 1,
+      "startOffset": chapterOffset,
+      "endOffset": chapterOffset + chapterRange.length,
+    ]])
+    growView.layoutSubviews()
+    growView.onScrollJumpSettled.events.removeAll()
+    growView.onViewportProgressChange.events.removeAll()
+    growView.setScrollRequest(["requestId": 1, "offset": chapterOffset])
+    growView.layoutSubviews()
+    guard let growPre = growView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: grow missing initial jump_settled\\n", stderr)
+      exit(1)
+    }
+    if abs(((growPre["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.001 {
+      fputs("FAIL: grow pre-resize progress mismatch\\n", stderr)
+      exit(1)
+    }
+    growView.onScrollJumpSettled.events.removeAll()
+    growView.onViewportProgressChange.events.removeAll()
+    growView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    growView.layoutSubviews()
+    guard let growPostJump = growView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: grow missing reconciled onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if ((growPostJump["progress"] as? Double) ?? -1.0) != 1.0 || ((growPostJump["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: grow post-resize expected 1.0 got \\(String(describing: growPostJump["progress"]))\\n", stderr)
+      exit(1)
+    }
+    if !growView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: grow emitted passive onScrollProgress\\n", stderr)
+      exit(1)
+    }
+
+    let fontView = AlmetiaReaderTextView(appContext: nil)
+    fontView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    fontView.setDocumentKey("doc-uikit-font-grow:snap-1")
+    fontView.setInitialProgressUnit("scroll")
+    fontView.setInitialProgress(0.5)
+    fontView.setPlainText(resizeText)
+    fontView.layoutSubviews()
+    fontView.setScrollRequest(["requestId": 2, "offset": chapterOffset])
+    fontView.layoutSubviews()
+    fontView.onScrollJumpSettled.events.removeAll()
+    fontView.setFontSize(32.0)
+    fontView.layoutSubviews()
+    guard let fontPost = fontView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: font grow missing reconciled onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if abs(((fontPost["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.001 {
+      fputs("FAIL: font grow progress=\\(String(describing: fontPost["progress"])) expected=\\(expectedChapterProgress)\\n", stderr)
+      exit(1)
+    }
+    if !fontView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: font grow emitted passive onScrollProgress\\n", stderr)
+      exit(1)
+    }
+
+    let completedView = AlmetiaReaderTextView(appContext: nil)
+    completedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    completedView.setDocumentKey("doc-uikit-completed-resize:snap-1")
+    completedView.setInitialProgressUnit("utf16")
+    completedView.setInitialProgress(1.0)
+    completedView.setPlainText(resizeText)
+    completedView.layoutSubviews()
+    completedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    completedView.layoutSubviews()
+    guard let completedTv = completedView.subviews.first as? UITextView else {
+      fputs("FAIL: missing completed UITextView\\n", stderr)
+      exit(1)
+    }
+    let completedMaxY = max(0.0, completedTv.contentSize.height - completedTv.bounds.height)
+    if abs(completedTv.contentOffset.y - completedMaxY) > 2.0 || !completedView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: completed resize drifted y=\\(completedTv.contentOffset.y) maxY=\\(completedMaxY)\\n", stderr)
+      exit(1)
+    }
+
+    let dragResizeView = AlmetiaReaderTextView(appContext: nil)
+    dragResizeView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    dragResizeView.setDocumentKey("doc-uikit-drag-resize:snap-1")
+    dragResizeView.setInitialProgressUnit("utf16")
+    dragResizeView.setInitialProgress(0.95)
+    dragResizeView.setPlainText(resizeText)
+    dragResizeView.layoutSubviews()
+    dragResizeView.setScrollRequest(["requestId": 3, "offset": chapterOffset])
+    dragResizeView.layoutSubviews()
+    guard let dragTv = dragResizeView.subviews.first as? UITextView else {
+      fputs("FAIL: missing drag UITextView\\n", stderr)
+      exit(1)
+    }
+    let chapterY = dragTv.contentOffset.y
+    dragResizeView.scrollViewWillBeginDragging(dragTv)
+    dragTv.setContentOffset(CGPoint(x: 0.0, y: chapterY), animated: false)
+    dragResizeView.scrollViewDidEndDragging(dragTv, willDecelerate: false)
+    dragResizeView.onScrollJumpSettled.events.removeAll()
+    dragResizeView.onViewportProgressChange.events.removeAll()
+    dragResizeView.onScrollProgress.events.removeAll()
+    dragResizeView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    dragResizeView.layoutSubviews()
+    if !dragResizeView.onScrollJumpSettled.events.isEmpty {
+      fputs("FAIL: resize after drag emitted stale onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    guard let dragGrowViewport = dragResizeView.onViewportProgressChange.events.last else {
+      fputs("FAIL: resize after drag missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if ((dragGrowViewport["progress"] as? Double) ?? -1.0) != 1.0 || !dragResizeView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: resize after drag expected 1.0 with 0 passive writes\\n", stderr)
+      exit(1)
+    }
+    dragResizeView.onViewportProgressChange.events.removeAll()
+    dragResizeView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    dragResizeView.layoutSubviews()
+    guard let dragShrinkViewport = dragResizeView.onViewportProgressChange.events.last else {
+      fputs("FAIL: round-trip shrink missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if abs(((dragShrinkViewport["progress"] as? Double) ?? -1.0) - expectedChapterProgress) > 0.002 || !dragResizeView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: round-trip shrink expected \\(expectedChapterProgress) got \\(String(describing: dragShrinkViewport["progress"]))\\n", stderr)
       exit(1)
     }
     print("uikit-deep-jump: passed")

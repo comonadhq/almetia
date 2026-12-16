@@ -47,6 +47,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   let onBackgroundTap = EventDispatcher()
   let onScrollJumpSettled = EventDispatcher()
   let onInitialProgressSettled = EventDispatcher()
+  let onViewportProgressChange = EventDispatcher()
 
   private let textView: UITextView = {
     let view = UITextView(frame: .zero)
@@ -191,42 +192,22 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let heightChanged =
       bounds.height > 40.0 && lastLayoutHeight > 40.0 && abs(bounds.height - lastLayoutHeight) > 1.0
     if widthChanged {
-      let anchor = captureTopVisiblePlainOffset()
-      let mediaAnchor = captureTopVisibleMediaAnchor()
-      let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
-      scrollRestore.beginReflow(anchorPlainOffset: anchor)
+      let context = captureReflowContext()
+      scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
       isRenderingText = true
       textView.frame = bounds
       lastLayoutHeight = bounds.height
       isRenderingText = false
       renderAttributedText(resetScroll: false)
-      if let restoredAnchor = scrollRestore.finishReflow() {
-        isRenderingText = true
-        if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
-        } else if let ratio = fallbackFraction {
-          restoreVisualScrollFraction(ratio)
-        } else {
-          scrollToPlainOffsetTop(restoredAnchor)
-        }
-        isRenderingText = false
-      }
+      _ = finishReflowContext(context)
     } else if heightChanged {
-      let anchor = captureTopVisiblePlainOffset()
-      let mediaAnchor = captureTopVisibleMediaAnchor()
-      let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
-      scrollRestore.beginReflow(anchorPlainOffset: anchor)
+      let context = captureReflowContext()
+      scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
       isRenderingText = true
       textView.frame = bounds
       lastLayoutHeight = bounds.height
-      if let restoredAnchor = scrollRestore.finishReflow() {
-        if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
-        } else if let ratio = fallbackFraction {
-          restoreVisualScrollFraction(ratio)
-        } else {
-          scrollToPlainOffsetTop(restoredAnchor)
-        }
-      }
       isRenderingText = false
+      _ = finishReflowContext(context)
     } else {
       textView.frame = bounds
       if bounds.height > 40.0 {
@@ -338,15 +319,18 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return
     }
     let hadInitialProgress = scrollRestore.initialProgress > 0.0
+    let isBottomTarget = scrollRestore.initialProgress >= 0.999999
     isRenderingText = true
     let contentHeight = ensureFullTextLayoutHeight()
     let plainLength = (plainText as NSString).length
     var didRestore = false
+    var targetPlainOffset: Int? = nil
     if let targetOffset = scrollRestore.computePendingTargetPlainOffset(
       boundsHeight: Double(textView.bounds.height),
       attributedLength: textView.attributedText.length,
       plainTextLength: plainLength
     ) {
+      targetPlainOffset = targetOffset
       scrollToPlainOffsetTop(targetOffset)
       didRestore = true
     } else if let targetY = scrollRestore.computePendingTargetY(
@@ -359,17 +343,19 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       didRestore = true
     }
     let settledContentHeight = ensureFullTextLayoutHeight()
-    let settled = didRestore && hadInitialProgress
-      ? scrollRestore.recordProgrammaticJumpSettled(
+    let settled = didRestore
+      ? scrollRestore.recordInitialProgressSettled(
           contentOffsetY: Double(textView.contentOffset.y),
           contentHeight: Double(settledContentHeight),
           boundsHeight: Double(textView.bounds.height),
           topVisiblePlainOffset: captureTopVisiblePlainOffset(),
-          plainTextLength: plainLength
+          plainTextLength: plainLength,
+          isBottomTarget: isBottomTarget,
+          targetPlainOffset: targetPlainOffset
         )
       : nil
     isRenderingText = false
-    if let settled = settled {
+    if hadInitialProgress, let settled = settled {
       onInitialProgressSettled([
         "progress": settled.progress,
         "scrollable": settled.scrollable,
@@ -388,23 +374,12 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return ReaderBlockStyle(kind: kind, level: level, startOffset: start, endOffset: end)
     }
     if next == blocks { return }
-    let anchor = captureTopVisiblePlainOffset()
-    let mediaAnchor = captureTopVisibleMediaAnchor()
-    let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
+    let context = captureReflowContext()
     blocks = next
     scrollRestore.onLayoutAffectingPropChanged()
-    scrollRestore.beginReflow(anchorPlainOffset: anchor)
+    scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
     renderAttributedText(resetScroll: false)
-    if let restoredAnchor = scrollRestore.finishReflow() {
-      isRenderingText = true
-      if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
-      } else if let ratio = fallbackFraction {
-        restoreVisualScrollFraction(ratio)
-      } else {
-        scrollToPlainOffsetTop(restoredAnchor)
-      }
-      isRenderingText = false
-    } else {
+    if !finishReflowContext(context) {
       applyPendingScrollRequestIfReady()
       applyPendingInitialProgressIfReady()
       applyPendingLegacySavedProgressRebaseIfReady()
@@ -478,23 +453,12 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       applyPendingLegacySavedProgressRebaseIfReady()
       return
     }
-    let anchor = captureTopVisiblePlainOffset()
-    let mediaAnchor = captureTopVisibleMediaAnchor()
-    let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
+    let context = captureReflowContext()
     media = next
     scrollRestore.onMediaChanged(switchedEmptyTextDocument: false)
-    scrollRestore.beginReflow(anchorPlainOffset: anchor)
+    scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
     renderAttributedText(resetScroll: false)
-    if let restoredAnchor = scrollRestore.finishReflow() {
-      isRenderingText = true
-      if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
-      } else if let ratio = fallbackFraction {
-        restoreVisualScrollFraction(ratio)
-      } else {
-        scrollToPlainOffsetTop(restoredAnchor)
-      }
-      isRenderingText = false
-    } else {
+    if !finishReflowContext(context) {
       applyPendingScrollRequestIfReady()
       applyPendingInitialProgressIfReady()
       applyPendingLegacySavedProgressRebaseIfReady()
@@ -554,7 +518,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       scrollToPlainOffsetTop(offset)
     }
     let settledContentHeight = ensureFullTextLayoutHeight()
-    let settled = scrollRestore.recordProgrammaticJumpSettled(
+    let settled = scrollRestore.recordSettledScrollRequest(
+      request: request,
       contentOffsetY: Double(textView.contentOffset.y),
       contentHeight: Double(settledContentHeight),
       boundsHeight: Double(textView.bounds.height),
@@ -763,22 +728,100 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     return true
   }
 
-  private func renderWithReflowAnchorPreserved() {
-    let anchor = captureTopVisiblePlainOffset()
-    let mediaAnchor = captureTopVisibleMediaAnchor()
-    let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
-    scrollRestore.beginReflow(anchorPlainOffset: anchor)
-    renderAttributedText(resetScroll: false)
-    if let restoredAnchor = scrollRestore.finishReflow() {
-      isRenderingText = true
-      if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
-      } else if let ratio = fallbackFraction {
+  private struct ReflowContext {
+    let mode: ReflowAnchorMode
+    let livePlainOffset: Int?
+    let mediaAnchor: ReaderMediaReflowAnchor?
+    let fallbackFraction: CGFloat?
+  }
+
+  private func captureReflowContext() -> ReflowContext {
+    let currentMaxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
+    let mode = scrollRestore.resolveReflowAnchorMode(
+      currentOffsetY: Double(textView.contentOffset.y),
+      currentMaxOffsetY: Double(currentMaxOffsetY),
+      plainTextIsEmpty: plainText.isEmpty
+    )
+    let livePlainOffset: Int?
+    let mediaAnchor: ReaderMediaReflowAnchor?
+    let fallbackFraction: CGFloat?
+    switch mode {
+    case .bottomEndpoint:
+      livePlainOffset = captureTopVisiblePlainOffset() ?? 0
+      mediaAnchor = nil
+      fallbackFraction = nil
+    case let .pinnedOffset(offset):
+      livePlainOffset = offset
+      mediaAnchor = nil
+      fallbackFraction = nil
+    case .live:
+      livePlainOffset = captureTopVisiblePlainOffset()
+      mediaAnchor = captureTopVisibleMediaAnchor()
+      fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
+    }
+    return ReflowContext(
+      mode: mode,
+      livePlainOffset: livePlainOffset,
+      mediaAnchor: mediaAnchor,
+      fallbackFraction: fallbackFraction
+    )
+  }
+
+  private func finishReflowContext(_ context: ReflowContext) -> Bool {
+    guard let restoredAnchor = scrollRestore.finishReflow() else {
+      return false
+    }
+    isRenderingText = true
+    var usedMediaAnchor = false
+    switch context.mode {
+    case .bottomEndpoint:
+      let contentHeight = ensureFullTextLayoutHeight()
+      let maxOffsetY = max(0.0, contentHeight - textView.bounds.height)
+      textView.setContentOffset(CGPoint(x: 0.0, y: maxOffsetY), animated: false)
+      lastObservedScrollOffsetY = maxOffsetY
+    case let .pinnedOffset(offset):
+      scrollToPlainOffsetTop(offset)
+    case .live:
+      if let mediaAnchor = context.mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
+        usedMediaAnchor = true
+      } else if let ratio = context.fallbackFraction {
         restoreVisualScrollFraction(ratio)
       } else {
         scrollToPlainOffsetTop(restoredAnchor)
       }
-      isRenderingText = false
-    } else {
+    }
+    let settledContentHeight = ensureFullTextLayoutHeight()
+    let reconciled = scrollRestore.reconcileAfterReflow(
+      contentOffsetY: Double(textView.contentOffset.y),
+      contentHeight: Double(settledContentHeight),
+      boundsHeight: Double(textView.bounds.height),
+      topVisiblePlainOffset: captureTopVisiblePlainOffset(),
+      plainTextLength: (plainText as NSString).length,
+      restoredPlainOffset: context.mode == .live ? restoredAnchor : nil,
+      usedMediaAnchor: usedMediaAnchor
+    )
+    isRenderingText = false
+    if let jump = reconciled.jumpSettled {
+      onScrollJumpSettled([
+        "requestId": jump.requestId,
+        "progress": jump.progress,
+        "scrollable": jump.scrollable,
+      ])
+    }
+    if let viewport = reconciled.viewportChanged {
+      onViewportProgressChange([
+        "progress": viewport.progress,
+        "scrollable": viewport.scrollable,
+      ])
+    }
+    return true
+  }
+
+  private func renderWithReflowAnchorPreserved() {
+    let context = captureReflowContext()
+    scrollRestore.beginReflow(anchorPlainOffset: context.livePlainOffset)
+    renderAttributedText(resetScroll: false)
+    if !finishReflowContext(context) {
       applyPendingScrollRequestIfReady()
       applyPendingInitialProgressIfReady()
       applyPendingLegacySavedProgressRebaseIfReady()
@@ -1084,6 +1127,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       textView.selectedRange = NSRange(location: nativeCollapseEnd, length: 0)
     }
     return UIMenu(children: [highlightAction] + suggestedActions)
+  }
+
+  public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    scrollRestore.clearTransientAnchorsForUserDrag()
   }
 
   public func scrollViewDidScroll(_ scrollView: UIScrollView) {

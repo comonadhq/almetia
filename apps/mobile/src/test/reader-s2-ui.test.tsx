@@ -3754,4 +3754,311 @@ console.log("android-resize-set-here: ok");
     }
     expect(run.stdout).toContain("android-resize-set-here: ok");
   }, 30_000);
+
+  test("[criterion:READ-2] updates native iOS DocumentScreen progress and Set here SQLite save after viewport resize", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import type { AlmetiaReaderTextViewProps } from "./modules/almetia-reader-text/src";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setTestPlatformOs,
+  waitFor,
+} from "./src/test/native";
+
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+const paragraphs = Array.from({ length: 60 }, (_, idx) =>
+  idx === 49
+    ? "# Chapter Ten"
+    : "Paragraph " + String(idx + 1).padStart(2, "0") + " body text with fifty total chars.",
+);
+const markdown = paragraphs.join("\\n\\n");
+const projection = projectMarkdownToReaderText(markdown);
+const chapterBlock = projection.blocks[49];
+if (!chapterBlock) throw new Error("Missing chapter block");
+const expectedChapterProgress =
+  Math.round((chapterBlock.startOffset / projection.plainText.length) * 1_000_000) /
+  1_000_000;
+
+let activeDocId = "11111111-1111-4111-8111-111111111301";
+let latestNativeProps: AlmetiaReaderTextViewProps | null = null;
+
+function MockNativeReaderView(props: AlmetiaReaderTextViewProps) {
+  latestNativeProps = props;
+  return React.createElement("div", { "data-testid": "mock-ios-uikit-reader" });
+}
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => ({ id: activeDocId }),
+  useRouter: () => ({ back: () => {}, push: () => {}, replace: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
+mock.module("@/lib/local-db", () => ({
+  getMobileSpaceStore: () => {
+    if (!activeStore) throw new Error("Missing active store");
+    return activeStore;
+  },
+}));
+
+const { setNativeReaderTextViewForTests } = await import(
+  "./modules/almetia-reader-text/src"
+);
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+const scenarios = [
+  {
+    name: "ios-toc-1366-to-380",
+    docId: "11111111-1111-4111-8111-111111111301",
+    snapId: "22222222-2222-4222-8222-222222222301",
+    mode: "toc" as const,
+    preProgress: 1,
+    postProgress: expectedChapterProgress,
+    expectedPercent: "83%",
+  },
+  {
+    name: "ios-toc-380-to-1366",
+    docId: "11111111-1111-4111-8111-111111111302",
+    snapId: "22222222-2222-4222-8222-222222222302",
+    mode: "toc" as const,
+    preProgress: expectedChapterProgress,
+    postProgress: 1,
+    expectedPercent: "100%",
+  },
+  {
+    name: "ios-drag-380-to-1366",
+    docId: "11111111-1111-4111-8111-111111111303",
+    snapId: "22222222-2222-4222-8222-222222222303",
+    mode: "drag" as const,
+    preProgress: expectedChapterProgress,
+    postProgress: 1,
+    expectedPercent: "100%",
+  },
+];
+
+for (const scenario of scenarios) {
+  resetMobileTestHarness();
+  setTestPlatformOs("ios");
+  setNativeReaderTextViewForTests(MockNativeReaderView);
+  latestNativeProps = null;
+  activeDocId = scenario.docId;
+
+  const db = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(db);
+  activeStore = store;
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.setReaderPreferences({ ...DEFAULT_READER_PREFERENCES, fontSize: 17 });
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 1,
+    hasMore: false,
+    documents: [
+      {
+        id: scenario.docId,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "iOS UIKit Resize Parity",
+        author: "Author",
+        canonicalUrl: null,
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: scenario.mode === "drag" ? 0.95 : 0.5,
+        readingProgressUnit: scenario.mode === "drag" ? "utf16" : "scroll",
+        syncSeq: 1,
+        deletedAt: null,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ],
+    snapshots: [
+      {
+        id: scenario.snapId,
+        spaceId: SPACE_ID,
+        documentId: scenario.docId,
+        markdownContent: markdown,
+        extractedWith: "defuddle",
+        contentHash: "hash-" + scenario.name,
+        capturedAt: "2026-01-01T00:00:00.000Z",
+        syncSeq: 1,
+        deletedAt: null,
+      },
+    ],
+    highlights: [],
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    if (!latestNativeProps) throw new Error("Waiting for native iOS view");
+  });
+
+  act(() => {
+    latestNativeProps?.onInitialProgressSettled?.({
+      nativeEvent: {
+        progress: scenario.mode === "drag" ? 0.95 : 0.42,
+        scrollable: true,
+      },
+    });
+  });
+
+  if (scenario.mode === "toc") {
+    act(() => {
+      fireEvent.click(screen.getByLabelText("Table of contents"));
+    });
+    const chapterBtn = await waitFor(() => screen.getByLabelText("Jump to Chapter Ten"));
+    act(() => {
+      fireEvent.click(chapterBtn);
+    });
+    const reqId = latestNativeProps?.scrollRequest?.requestId ?? 0;
+    if (reqId < 1) throw new Error(scenario.name + ": missing scrollRequest");
+    act(() => {
+      latestNativeProps?.onScrollJumpSettled?.({
+        nativeEvent: {
+          requestId: reqId,
+          progress: scenario.preProgress,
+          scrollable: true,
+        },
+      });
+    });
+    act(() => {
+      latestNativeProps?.onScrollJumpSettled?.({
+        nativeEvent: {
+          requestId: reqId,
+          progress: scenario.postProgress,
+          scrollable: true,
+        },
+      });
+      latestNativeProps?.onViewportProgressChange?.({
+        nativeEvent: {
+          progress: scenario.postProgress,
+          scrollable: true,
+        },
+      });
+    });
+  } else {
+    act(() => {
+      latestNativeProps?.onScrollProgress?.({
+        nativeEvent: {
+          progress: scenario.preProgress,
+          direction: "backward",
+          scrollable: true,
+        },
+      });
+    });
+    act(() => {
+      latestNativeProps?.onViewportProgressChange?.({
+        nativeEvent: {
+          progress: scenario.postProgress,
+          scrollable: true,
+        },
+      });
+    });
+  }
+
+  const preSaveWrites = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+  if (preSaveWrites.length !== 0) {
+    throw new Error(scenario.name + ": expected 0 passive writes before Set here");
+  }
+  if (screen.queryAllByText(scenario.expectedPercent).length === 0) {
+    throw new Error(scenario.name + ": expected Reader to show " + scenario.expectedPercent);
+  }
+  const setHereBtn = await waitFor(() => screen.getByText("Set here"));
+  act(() => {
+    fireEvent.click(setHereBtn);
+  });
+  const writes = store.listOutbox().filter((row) => row.kind === "document.update_progress");
+  if (writes.length !== 1) {
+    throw new Error(scenario.name + ": expected 1 SQLite write after Set here");
+  }
+  const payload = JSON.parse(writes[0]?.payload_json ?? "{}");
+  if (Math.abs(payload.readingProgress - scenario.postProgress) > 0.0001) {
+    throw new Error(
+      scenario.name + ": expected saved " + String(scenario.postProgress) + ", got " + String(payload.readingProgress),
+    );
+  }
+
+  view.unmount();
+  cleanup();
+  setNativeReaderTextViewForTests(null);
+  store.close();
+  activeStore = null;
+}
+console.log("ios-uikit-resize-set-here: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("ios-uikit-resize-set-here: ok");
+  }, 30_000);
 });
