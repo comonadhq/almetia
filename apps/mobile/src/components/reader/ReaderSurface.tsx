@@ -838,6 +838,23 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     readonly requestId: number;
     readonly targetY: number;
   } | null>(null);
+  const fallbackSettledLegacyJumpRef = useRef<{
+    readonly requestId: number;
+    readonly epoch: number;
+    readonly progress: number;
+    readonly contentHeight: number;
+    readonly targetY: number;
+    readonly settledProgress: number;
+  } | null>(null);
+  const fallbackSettledInitialLegacyRef = useRef<{
+    readonly epoch: number;
+    readonly fraction: number;
+    readonly contentHeight: number;
+    readonly targetY: number;
+    readonly settledProgress: number;
+    readonly shouldScrollViewport: boolean;
+  } | null>(null);
+  const fallbackUserDraggedInSessionRef = useRef(false);
   const fallbackPendingUserScrollRef = useRef<{
     readonly scrollY: number;
     readonly direction: "forward" | "backward";
@@ -939,6 +956,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackHandledExactRequestIdRef.current = null;
     fallbackHandledProportionalRequestIdRef.current = null;
     fallbackPendingLegacyJumpSettleRef.current = null;
+    fallbackSettledLegacyJumpRef.current = null;
+    fallbackSettledInitialLegacyRef.current = null;
+    fallbackUserDraggedInSessionRef.current = false;
     fallbackPendingUserScrollRef.current = null;
     fallbackTentativeReflowRef.current = null;
   }, [clearFallbackSettleTimer, documentKey, plainText]);
@@ -1709,6 +1729,52 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       blockLayouts: confirmedBlockLayouts,
       mediaLayouts: confirmedMediaLayouts,
     } = getConsistentFallbackLayouts(contentHeight, false, false);
+    const reconcilePostReflowAnchor = (): void => {
+      const anchor = fallbackCurrentAnchorRef.current;
+      if (
+        anchor === null ||
+        (anchor.kind !== "utf16" && anchor.kind !== "media")
+      ) {
+        return;
+      }
+      const maxScroll = Math.max(0, contentHeight - viewportHeight);
+      let nextAnchorY: number | null = null;
+      if (anchor.kind === "media") {
+        const mediaLayout = confirmedMediaLayouts.get(anchor.slotId);
+        if (mediaLayout !== undefined) {
+          nextAnchorY = Math.max(
+            0,
+            Math.min(
+              maxScroll,
+              mediaLayout.y + anchor.fraction * mediaLayout.height,
+            ),
+          );
+        }
+      } else if (plainText.length > 0 && blocks.length > 0) {
+        const resolvedAnchor = resolveFallbackScrollTargetY({
+          offset: anchor.offset,
+          plainTextLength: plainText.length,
+          blocks,
+          blockLayouts: confirmedBlockLayouts,
+          contentHeight,
+          viewportHeight,
+          lineHeight,
+        });
+        if (resolvedAnchor !== null && resolvedAnchor.exact) {
+          nextAnchorY = resolvedAnchor.targetY;
+        }
+      }
+      if (
+        nextAnchorY !== null &&
+        Math.abs(nextAnchorY - fallbackLastScrollYRef.current) > 0.5
+      ) {
+        fallbackScrollRef.current?.scrollTo({
+          y: nextAnchorY,
+          animated: false,
+        });
+        fallbackLastScrollYRef.current = nextAnchorY;
+      }
+    };
     if (
       fallbackPendingLegacyJumpSettleRef.current !== null &&
       scrollRequest !== null &&
@@ -1716,6 +1782,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackPendingLegacyJumpSettleRef.current.requestId
     ) {
       fallbackPendingLegacyJumpSettleRef.current = null;
+    }
+    if (
+      fallbackSettledLegacyJumpRef.current !== null &&
+      (scrollRequest === null ||
+        scrollRequest.requestId !==
+          fallbackSettledLegacyJumpRef.current.requestId)
+    ) {
+      fallbackSettledLegacyJumpRef.current = null;
     }
     const legacyBaselineFraction =
       legacySavedProgress !== undefined && legacySavedProgress > 0
@@ -1755,19 +1829,123 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           })
         ) {
           fallbackLegacySavedRebasedRef.current = true;
-          onInitialProgressSettled?.(
-            resolveFallbackProgressFromScrollY({
-              scrollY: legacyTargetY,
-              plainTextLength: plainText.length,
-              blocks,
-              blockLayouts: confirmedBlockLayouts,
+          const settledInitial = resolveFallbackProgressFromScrollY({
+            scrollY: legacyTargetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: confirmedBlockLayouts,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          });
+          if (fallbackLayoutEpochRef.current > 0) {
+            fallbackSettledInitialLegacyRef.current = {
+              epoch: fallbackLayoutEpochRef.current,
+              fraction: legacyBaselineFraction,
               contentHeight,
-              viewportHeight,
-              lineHeight,
-            }),
-          );
+              targetY: legacyTargetY,
+              settledProgress: settledInitial.progress,
+              shouldScrollViewport:
+                scrollRequest === null &&
+                !fallbackUserScrollingRef.current &&
+                !fallbackUserDraggedInSessionRef.current,
+            };
+          }
+          onInitialProgressSettled?.(settledInitial);
         } else {
           confirmFallbackScrollY(legacyTargetY);
+        }
+      }
+    } else if (
+      !isLegacyJumpPending &&
+      fallbackLegacySavedRebasedRef.current &&
+      fallbackSettledInitialLegacyRef.current !== null &&
+      fallbackSettledInitialLegacyRef.current.epoch ===
+        fallbackLayoutEpochRef.current
+    ) {
+      const settledInitial = fallbackSettledInitialLegacyRef.current;
+      if (
+        fallbackContentHeightEpochRef.current < fallbackLayoutEpochRef.current
+      ) {
+        confirmFallbackContentHeight();
+      } else {
+        const legacyMaxScroll = Math.max(0, contentHeight - viewportHeight);
+        const nextLegacyTargetY =
+          legacyMaxScroll * Math.max(0, Math.min(1, settledInitial.fraction));
+        const geometryChanged =
+          Math.abs(contentHeight - settledInitial.contentHeight) > 0.5 ||
+          Math.abs(nextLegacyTargetY - settledInitial.targetY) > 0.5;
+        if (
+          geometryChanged &&
+          settledInitial.shouldScrollViewport &&
+          scrollRequest === null &&
+          !fallbackUserScrollingRef.current &&
+          !fallbackUserDraggedInSessionRef.current
+        ) {
+          fallbackScrollRef.current?.scrollTo({
+            y: nextLegacyTargetY,
+            animated: false,
+          });
+          fallbackLastScrollYRef.current = nextLegacyTargetY;
+        }
+        if (
+          isFallbackScrollYMeasured({
+            scrollY: nextLegacyTargetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: confirmedBlockLayouts,
+            contentHeight,
+            viewportHeight,
+          })
+        ) {
+          const reconciledInitial = resolveFallbackProgressFromScrollY({
+            scrollY: nextLegacyTargetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: confirmedBlockLayouts,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          });
+          if (
+            geometryChanged ||
+            Math.abs(
+              reconciledInitial.progress - settledInitial.settledProgress,
+            ) > 0.000001
+          ) {
+            if (
+              settledInitial.shouldScrollViewport &&
+              scrollRequest === null &&
+              !fallbackUserScrollingRef.current &&
+              !fallbackUserDraggedInSessionRef.current
+            ) {
+              fallbackCurrentAnchorRef.current =
+                resolveFallbackAnchorFromScrollY({
+                  scrollY: nextLegacyTargetY,
+                  plainTextLength: plainText.length,
+                  blocks,
+                  blockLayouts: confirmedBlockLayouts,
+                  mediaLayouts: confirmedMediaLayouts,
+                  contentHeight,
+                  viewportHeight,
+                  lineHeight,
+                });
+            }
+            fallbackSettledInitialLegacyRef.current = {
+              ...settledInitial,
+              contentHeight,
+              targetY: nextLegacyTargetY,
+              settledProgress: reconciledInitial.progress,
+            };
+            onInitialProgressSettled?.(reconciledInitial);
+          }
+        } else if (geometryChanged) {
+          fallbackSettledInitialLegacyRef.current = {
+            ...settledInitial,
+            contentHeight,
+            targetY: nextLegacyTargetY,
+          };
+          confirmFallbackScrollY(nextLegacyTargetY);
         }
       }
     }
@@ -2042,6 +2220,20 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               viewportHeight,
               lineHeight,
             });
+            if (
+              fallbackLayoutEpochRef.current > 0 &&
+              scrollRequest.progress !== undefined &&
+              scrollRequest.progressUnit === "scroll"
+            ) {
+              fallbackSettledLegacyJumpRef.current = {
+                requestId: pendingLegacyJump.requestId,
+                epoch: fallbackLayoutEpochRef.current,
+                progress: scrollRequest.progress,
+                contentHeight,
+                targetY: pendingLegacyJump.targetY,
+                settledProgress: settled.progress,
+              };
+            }
             onScrollJumpSettled?.({
               requestId: pendingLegacyJump.requestId,
               progress: settled.progress,
@@ -2050,6 +2242,105 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           } else {
             confirmFallbackScrollY(pendingLegacyJump.targetY);
           }
+        } else if (
+          fallbackSettledLegacyJumpRef.current !== null &&
+          fallbackSettledLegacyJumpRef.current.requestId ===
+            scrollRequest.requestId &&
+          fallbackSettledLegacyJumpRef.current.epoch ===
+            fallbackLayoutEpochRef.current &&
+          !fallbackUserScrollingRef.current
+        ) {
+          const settledLegacy = fallbackSettledLegacyJumpRef.current;
+          if (
+            fallbackContentHeightEpochRef.current <
+            fallbackLayoutEpochRef.current
+          ) {
+            confirmFallbackContentHeight();
+          } else {
+            const nextMaxScroll = Math.max(0, contentHeight - viewportHeight);
+            const nextTargetY =
+              nextMaxScroll * Math.max(0, Math.min(1, settledLegacy.progress));
+            const geometryChanged =
+              Math.abs(contentHeight - settledLegacy.contentHeight) > 0.5 ||
+              Math.abs(nextTargetY - settledLegacy.targetY) > 0.5;
+            if (geometryChanged) {
+              fallbackScrollRef.current?.scrollTo({
+                y: nextTargetY,
+                animated: false,
+              });
+              fallbackLastScrollYRef.current = nextTargetY;
+            }
+            if (
+              !isFallbackScrollYMeasured({
+                scrollY: nextTargetY,
+                plainTextLength: plainText.length,
+                blocks,
+                blockLayouts: confirmedBlockLayouts,
+                contentHeight,
+                viewportHeight,
+              })
+            ) {
+              if (geometryChanged) {
+                fallbackPendingLegacyJumpSettleRef.current = {
+                  requestId: settledLegacy.requestId,
+                  targetY: nextTargetY,
+                };
+                fallbackSettledLegacyJumpRef.current = {
+                  ...settledLegacy,
+                  contentHeight,
+                  targetY: nextTargetY,
+                };
+                confirmFallbackScrollY(nextTargetY);
+              }
+            } else {
+              const reconciled = resolveFallbackProgressFromScrollY({
+                scrollY: nextTargetY,
+                plainTextLength: plainText.length,
+                blocks,
+                blockLayouts: confirmedBlockLayouts,
+                contentHeight,
+                viewportHeight,
+                lineHeight,
+              });
+              if (
+                geometryChanged ||
+                Math.abs(reconciled.progress - settledLegacy.settledProgress) >
+                  0.000001
+              ) {
+                fallbackCurrentAnchorRef.current =
+                  resolveFallbackAnchorFromScrollY({
+                    scrollY: nextTargetY,
+                    plainTextLength: plainText.length,
+                    blocks,
+                    blockLayouts: confirmedBlockLayouts,
+                    mediaLayouts: confirmedMediaLayouts,
+                    contentHeight,
+                    viewportHeight,
+                    lineHeight,
+                  });
+                fallbackSettledLegacyJumpRef.current = {
+                  ...settledLegacy,
+                  contentHeight,
+                  targetY: nextTargetY,
+                  settledProgress: reconciled.progress,
+                };
+                onScrollJumpSettled?.({
+                  requestId: settledLegacy.requestId,
+                  progress: reconciled.progress,
+                  scrollable: reconciled.scrollable,
+                });
+              }
+            }
+          }
+        } else if (
+          !fallbackUserScrollingRef.current &&
+          fallbackLayoutEpochRef.current > 0 &&
+          fallbackContentHeightEpochRef.current >=
+            fallbackLayoutEpochRef.current &&
+          fallbackTentativeReflowRef.current === null &&
+          fallbackPendingReflowRef.current === null
+        ) {
+          reconcilePostReflowAnchor();
         }
         return;
       }
@@ -2305,6 +2596,19 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                     : 0,
                 scrollable: maxScroll > 1,
               };
+        if (
+          scrollRequest.progressUnit === "scroll" &&
+          fallbackLayoutEpochRef.current > 0
+        ) {
+          fallbackSettledLegacyJumpRef.current = {
+            requestId: scrollRequest.requestId,
+            epoch: fallbackLayoutEpochRef.current,
+            progress: scrollRequest.progress,
+            contentHeight,
+            targetY,
+            settledProgress: settled.progress,
+          };
+        }
         onScrollJumpSettled?.({
           requestId: scrollRequest.requestId,
           progress: settled.progress,
@@ -2492,6 +2796,22 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       return;
     }
     if (fallbackRestoredRef.current) {
+      if (
+        !fallbackUserScrollingRef.current &&
+        fallbackLayoutEpochRef.current > 0 &&
+        fallbackContentHeightEpochRef.current >=
+          fallbackLayoutEpochRef.current &&
+        fallbackTentativeReflowRef.current === null &&
+        fallbackPendingReflowRef.current === null &&
+        !(
+          fallbackSettledInitialLegacyRef.current !== null &&
+          fallbackSettledInitialLegacyRef.current.epoch ===
+            fallbackLayoutEpochRef.current &&
+          fallbackSettledInitialLegacyRef.current.shouldScrollViewport
+        )
+      ) {
+        reconcilePostReflowAnchor();
+      }
       return;
     }
     const maxScroll = Math.max(0, contentHeight - viewportHeight);
@@ -2908,9 +3228,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       }}
       onScrollBeginDrag={() => {
         fallbackUserScrollingRef.current = true;
+        fallbackUserDraggedInSessionRef.current = true;
         fallbackRestoredRef.current = true;
         fallbackInitialProportionalDoneRef.current = false;
         fallbackPendingLegacyJumpSettleRef.current = null;
+        fallbackSettledLegacyJumpRef.current = null;
         fallbackPendingReflowRef.current = null;
         fallbackTentativeReflowRef.current = null;
         clearFallbackSettleTimer();

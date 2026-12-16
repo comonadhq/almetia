@@ -225,6 +225,8 @@ export default function MobileDocumentReaderScreen() {
   const schemeRef = useRef(scheme);
   const initializedProgressDocRef = useRef<string | null>(null);
   const savedProgressUnitRef = useRef<ReadingProgressUnit>("scroll");
+  const rebasedLegacyScrollRequestIdRef = useRef<number | null>(null);
+  const rebasedInitialLegacyRef = useRef(false);
   const progressControllerRef = useRef<DocumentBoundProgressController | null>(
     null,
   );
@@ -333,6 +335,8 @@ export default function MobileDocumentReaderScreen() {
         setInitialProgress(next.document.reading_progress);
         setInitialProgressUnit(next.document.reading_progress_unit);
         savedProgressUnitRef.current = next.document.reading_progress_unit;
+        rebasedLegacyScrollRequestIdRef.current = null;
+        rebasedInitialLegacyRef.current = false;
         setChromeVisible(true);
         setFocusedHighlightId(null);
         setBoundSelection(null);
@@ -342,6 +346,8 @@ export default function MobileDocumentReaderScreen() {
       progressControllerRef.current?.cancelPending();
       initializedProgressDocRef.current = null;
       savedProgressUnitRef.current = "scroll";
+      rebasedLegacyScrollRequestIdRef.current = null;
+      rebasedInitialLegacyRef.current = false;
       setInitialProgress(0);
       setInitialProgressUnit("scroll");
       setDualProgress(createInitialDualProgressState(0, true));
@@ -923,6 +929,8 @@ export default function MobileDocumentReaderScreen() {
       }
       userScrolledAfterRequestIdRef.current = activeScrollRequestIdRef.current;
       userScrolledOnSurfaceRef.current = true;
+      rebasedLegacyScrollRequestIdRef.current = null;
+      rebasedInitialLegacyRef.current = false;
       const clamped = Math.max(0, Math.min(1, nextProgress));
       if (meta?.scrollable !== undefined) {
         progressControllerRef.current?.setScrollable(meta.scrollable);
@@ -1101,6 +1109,8 @@ export default function MobileDocumentReaderScreen() {
 
   useLayoutEffect(() => {
     userScrolledOnSurfaceRef.current = false;
+    rebasedLegacyScrollRequestIdRef.current = null;
+    rebasedInitialLegacyRef.current = false;
   }, [activeSurfaceToken, surfaceSessionKey]);
 
   useLayoutEffect(
@@ -1111,6 +1121,8 @@ export default function MobileDocumentReaderScreen() {
       activeSnapshotIdRef.current = "";
       activeScrollRequestIdRef.current = null;
       userScrolledOnSurfaceRef.current = false;
+      rebasedLegacyScrollRequestIdRef.current = null;
+      rebasedInitialLegacyRef.current = false;
     },
     [],
   );
@@ -1133,9 +1145,12 @@ export default function MobileDocumentReaderScreen() {
       progressControllerRef.current?.setScrollable(settled.scrollable);
       if (
         activeScrollRequestProgressUnit === "scroll" &&
-        savedProgressUnitRef.current === "scroll"
+        (savedProgressUnitRef.current === "scroll" ||
+          rebasedLegacyScrollRequestIdRef.current === settled.requestId)
       ) {
         savedProgressUnitRef.current = "utf16";
+        rebasedLegacyScrollRequestIdRef.current = settled.requestId;
+        rebasedInitialLegacyRef.current = false;
         progressControllerRef.current?.rebaseBaseline(
           settled.progress,
           settled.scrollable,
@@ -1169,18 +1184,25 @@ export default function MobileDocumentReaderScreen() {
       ) {
         return;
       }
-      if (savedProgressUnitRef.current === "scroll") {
+      if (
+        savedProgressUnitRef.current === "scroll" ||
+        rebasedInitialLegacyRef.current
+      ) {
         savedProgressUnitRef.current = "utf16";
+        rebasedInitialLegacyRef.current = true;
         progressControllerRef.current?.rebaseBaseline(
           settled.progress,
           settled.scrollable,
-          hasRouteScrollRequest || userScrolledOnSurfaceRef.current,
+          hasRouteScrollRequest ||
+            userScrolledOnSurfaceRef.current ||
+            activeScrollRequestId !== null,
         );
       } else {
         progressControllerRef.current?.setScrollable(settled.scrollable);
       }
     },
     [
+      activeScrollRequestId,
       activeSurfaceToken,
       documentId,
       hasRouteScrollRequest,
@@ -1229,6 +1251,7 @@ export default function MobileDocumentReaderScreen() {
 
   const handleReturnToSaved = useCallback(() => {
     if (readerDocumentKey.length === 0) return;
+    rebasedInitialLegacyRef.current = false;
     const saved = dualProgress.savedProgress;
     const savedUnit = savedProgressUnitRef.current;
     if (savedUnit !== "scroll") {
@@ -1258,6 +1281,8 @@ export default function MobileDocumentReaderScreen() {
 
   const handleSetSavedHere = useCallback(() => {
     savedProgressUnitRef.current = "utf16";
+    rebasedLegacyScrollRequestIdRef.current = null;
+    rebasedInitialLegacyRef.current = false;
     progressControllerRef.current?.setSavedHere();
   }, []);
 
