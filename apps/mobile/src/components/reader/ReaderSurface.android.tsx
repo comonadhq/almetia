@@ -349,6 +349,12 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
             scrollable: parsed.scrollable,
           });
           return;
+        case "initial_progress_settled":
+          onInitialProgressSettled?.({
+            progress: parsed.progress,
+            scrollable: parsed.scrollable,
+          });
+          return;
         default: {
           const exhaustive: never = parsed;
           return exhaustive;

@@ -1969,6 +1969,36 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           })
         ) {
           fallbackLegacySavedRebasedRef.current = true;
+          if (
+            fallbackRestoredRef.current &&
+            scrollRequest === null &&
+            legacySavedProgress === undefined &&
+            !fallbackUserScrollingRef.current &&
+            !fallbackUserDraggedInSessionRef.current
+          ) {
+            if (
+              Math.abs(legacyTargetY - fallbackLastScrollYRef.current) > 0.5
+            ) {
+              fallbackScrollRef.current?.scrollTo({
+                y: legacyTargetY,
+                animated: false,
+              });
+              fallbackLastScrollYRef.current = legacyTargetY;
+            }
+            fallbackCurrentAnchorRef.current =
+              legacyBaselineFraction >= 0.999999
+                ? { kind: "fraction", fraction: 1 }
+                : resolveFallbackAnchorFromScrollY({
+                    scrollY: legacyTargetY,
+                    plainTextLength: plainText.length,
+                    blocks,
+                    blockLayouts: confirmedBlockLayouts,
+                    mediaLayouts: confirmedMediaLayouts,
+                    contentHeight,
+                    viewportHeight,
+                    lineHeight,
+                  });
+          }
           const settledInitial = resolveFallbackProgressFromScrollY({
             scrollY: legacyTargetY,
             plainTextLength: plainText.length,

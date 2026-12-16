@@ -90,6 +90,8 @@ public struct ReaderScrollRestoreState: Equatable {
   public private(set) var initialProgressUnit: String = "utf16"
   public private(set) var legacySavedProgress: Double? = nil
   public private(set) var pendingLegacySavedProgressRebase: Bool = false
+  public private(set) var hasEmittedNonScrollableLegacyRebase: Bool = false
+  public private(set) var deferredLegacyInitialProgress: Double? = nil
   public private(set) var pendingInitialProgressRestore: Bool = true
   public private(set) var hasUserScrolled: Bool = false
   public private(set) var lastScrollRequestId: Int = -1
@@ -133,7 +135,7 @@ public struct ReaderScrollRestoreState: Equatable {
 
   public mutating func beginReflow(anchorPlainOffset: Int?) {
     isReflowInProgress = true
-    if pendingInitialProgressRestore {
+    if pendingInitialProgressRestore || (deferredLegacyInitialProgress != nil && !hasUserScrolled) {
       reflowAnchorPlainOffset = nil
     } else {
       reflowAnchorPlainOffset = anchorPlainOffset
@@ -142,7 +144,7 @@ public struct ReaderScrollRestoreState: Equatable {
 
   public mutating func finishReflow() -> Int? {
     isReflowInProgress = false
-    if pendingInitialProgressRestore {
+    if pendingInitialProgressRestore || (deferredLegacyInitialProgress != nil && !hasUserScrolled) {
       reflowAnchorPlainOffset = nil
       return nil
     }
@@ -157,6 +159,7 @@ public struct ReaderScrollRestoreState: Equatable {
     initialProgress = clamped
     if !hasUserScrolled {
       pendingInitialProgressRestore = true
+      deferredLegacyInitialProgress = nil
       lastReportedProgress = clamped
       return true
     }
@@ -169,6 +172,7 @@ public struct ReaderScrollRestoreState: Equatable {
     initialProgressUnit = normalized
     if !hasUserScrolled {
       pendingInitialProgressRestore = true
+      deferredLegacyInitialProgress = nil
       return true
     }
     return false
@@ -179,12 +183,14 @@ public struct ReaderScrollRestoreState: Equatable {
     if next == legacySavedProgress { return false }
     legacySavedProgress = next
     pendingLegacySavedProgressRebase = next != nil
+    hasEmittedNonScrollableLegacyRebase = false
     return pendingLegacySavedProgressRebase
   }
 
   public mutating func consumePendingLegacySavedProgress(
     boundsHeight: Double,
-    attributedLength: Int
+    attributedLength: Int,
+    contentHeight: Double? = nil
   ) -> Double? {
     guard
       pendingLegacySavedProgressRebase,
@@ -194,8 +200,44 @@ public struct ReaderScrollRestoreState: Equatable {
     else {
       return nil
     }
+    if let height = contentHeight, (height - boundsHeight) <= 1.0 {
+      if hasEmittedNonScrollableLegacyRebase {
+        return nil
+      }
+      hasEmittedNonScrollableLegacyRebase = true
+      return fraction
+    }
     pendingLegacySavedProgressRebase = false
+    hasEmittedNonScrollableLegacyRebase = false
     return fraction
+  }
+
+  public mutating func consumeDeferredLegacyInitialProgress(
+    boundsHeight: Double,
+    attributedLength: Int,
+    contentHeight: Double
+  ) -> Double? {
+    guard
+      !hasUserScrolled,
+      let fraction = deferredLegacyInitialProgress,
+      boundsHeight > 1.0,
+      attributedLength > 0,
+      (contentHeight - boundsHeight) > 1.0
+    else {
+      return nil
+    }
+    deferredLegacyInitialProgress = nil
+    return fraction
+  }
+
+  public mutating func promoteDeferredLegacyToRebaseIfNeeded() {
+    guard let fraction = deferredLegacyInitialProgress else { return }
+    deferredLegacyInitialProgress = nil
+    if legacySavedProgress == nil {
+      legacySavedProgress = fraction
+    }
+    pendingLegacySavedProgressRebase = true
+    hasEmittedNonScrollableLegacyRebase = false
   }
 
   public mutating func computePendingTargetPlainOffset(
@@ -270,6 +312,9 @@ public struct ReaderScrollRestoreState: Equatable {
     pendingScrollRequest = nil
     lastScrollRequestId = request.requestId
     pendingInitialProgressRestore = false
+    if request.progressUnit != "scroll" {
+      promoteDeferredLegacyToRebaseIfNeeded()
+    }
     hasUserScrolled = true
     settledOffsetJump = nil
     bottomAnchorOffsetY = nil
@@ -313,6 +358,11 @@ public struct ReaderScrollRestoreState: Equatable {
       plainTextLength: plainTextLength,
       pinnedUtf16Progress: pinnedProgress
     )
+    if initialProgressUnit == "scroll" && initialProgress > 0.0 && !settled.scrollable {
+      deferredLegacyInitialProgress = initialProgress
+    } else {
+      deferredLegacyInitialProgress = nil
+    }
     lastEmittedViewportProgress = settled
     settledOffsetJump = nil
     if isBottomTarget {
@@ -324,6 +374,11 @@ public struct ReaderScrollRestoreState: Equatable {
       bottomAnchorOffsetY = nil
       pinnedPlainOffset = max(0, min(plainTextLength, targetOffset))
       pinnedPlainProgress = pinnedProgress
+      pinnedOffsetY = contentOffsetY
+    } else if settled.scrollable, initialProgressUnit == "scroll", let topOffset = topVisiblePlainOffset, plainTextLength > 0, settled.progress > 0.000001, settled.progress < 0.999999 {
+      bottomAnchorOffsetY = nil
+      pinnedPlainOffset = max(0, min(plainTextLength, topOffset))
+      pinnedPlainProgress = settled.progress
       pinnedOffsetY = contentOffsetY
     } else {
       bottomAnchorOffsetY = nil
@@ -361,6 +416,11 @@ public struct ReaderScrollRestoreState: Equatable {
       plainTextLength: plainTextLength,
       pinnedUtf16Progress: pinnedProgressForRequest
     )
+    if request.progressUnit == "scroll" && settled.scrollable {
+      deferredLegacyInitialProgress = nil
+      pendingLegacySavedProgressRebase = false
+      hasEmittedNonScrollableLegacyRebase = false
+    }
     lastEmittedViewportProgress = settled
     if request.progress == nil, let offset = request.offset {
       settledOffsetJump = SettledOffsetJump(
@@ -618,7 +678,9 @@ public struct ReaderScrollRestoreState: Equatable {
 
   private mutating func resetForDocumentSwitch() {
     pendingInitialProgressRestore = true
+    deferredLegacyInitialProgress = nil
     pendingLegacySavedProgressRebase = legacySavedProgress != nil
+    hasEmittedNonScrollableLegacyRebase = false
     hasUserScrolled = false
     lastScrollRequestId = -1
     lastReportedProgress = initialProgress

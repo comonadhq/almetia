@@ -356,6 +356,7 @@ import {
   cleanup,
   fireEvent,
   getActiveMockWebView,
+  getRecordedScrollCalls,
   render,
   screen,
   setTestPlatformOs,
@@ -3380,6 +3381,7 @@ import {
   cleanup,
   fireEvent,
   getActiveMockWebView,
+  getRecordedScrollCalls,
   render,
   resetMobileTestHarness,
   screen,
@@ -4355,6 +4357,7 @@ import {
   cleanup,
   fireEvent,
   getActiveMockWebView,
+  getRecordedScrollCalls,
   render,
   resetMobileTestHarness,
   screen,
@@ -4790,6 +4793,7 @@ import {
   cleanup,
   fireEvent,
   getActiveMockWebView,
+  getRecordedScrollCalls,
   render,
   resetMobileTestHarness,
   screen,
@@ -5084,6 +5088,7 @@ import {
   cleanup,
   fireEvent,
   getActiveMockWebView,
+  getRecordedScrollCalls,
   render,
   resetMobileTestHarness,
   screen,
@@ -6103,12 +6108,12 @@ const seedLegacyCompleted = async (docId: string, snapId: string) => {
   act(() => {
     triggerMockScrollViewBeginDrag();
     triggerMockScrollViewScroll({
-      contentOffsetY: 48,
+      y: 48,
       contentHeight,
       viewportHeight: 380,
     });
     triggerMockScrollViewScroll({
-      contentOffsetY: 149,
+      y: 149,
       contentHeight,
       viewportHeight: 380,
     });
@@ -6251,4 +6256,433 @@ console.log("legacy-non-scrollable-completed-all-surfaces: ok");
       "legacy-non-scrollable-completed-all-surfaces: ok",
     );
   }, 30_000);
+
+  test("[criterion:READ-2] converts deferred partial legacy bookmarks across Android WebView and React Native fallback once geometry becomes scrollable", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { JSDOM } from "jsdom";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  getRecordedScrollCalls,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setTestPlatformOs,
+  triggerMockScrollViewBeginDrag,
+  triggerMockScrollViewContentSize,
+  triggerMockScrollViewLayout,
+  triggerMockScrollViewScroll,
+  triggerMockViewLayout,
+  waitFor,
+} from "./src/test/native";
+
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+const paragraphs = Array.from(
+  { length: 12 },
+  (_, idx) =>
+    "Paragraph " + String(idx + 1).padStart(2, "0") + " body text with fifty total chars.",
+);
+const markdown = paragraphs.join("\\n\\n");
+const projection = projectMarkdownToReaderText(markdown);
+const blockIndexById = new Map(projection.blocks.map((block, index) => [block.id, index]));
+
+let activeDocId = "11111111-1111-4111-8111-111111112001";
+let useAndroidSurface = false;
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => ({ id: activeDocId }),
+  useRouter: () => ({ back: () => {}, push: () => {}, replace: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
+mock.module("@/lib/local-db", () => ({
+  getMobileSpaceStore: () => {
+    if (!activeStore) throw new Error("Missing active store");
+    return activeStore;
+  },
+}));
+
+const { setNativeReaderTextViewForTests } = await import(
+  "./modules/almetia-reader-text/src"
+);
+const { ReaderSurface: BaseReaderSurface } = await import(
+  "./src/components/reader/ReaderSurface"
+);
+const { ReaderSurface: AndroidReaderSurface } = await import(
+  "./src/components/reader/ReaderSurface.android"
+);
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props: React.ComponentProps<typeof BaseReaderSurface>) =>
+    React.createElement(useAndroidSurface ? AndroidReaderSurface : BaseReaderSurface, props),
+}));
+
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+const seedLegacyPartial = async (docId: string, snapId: string) => {
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.setReaderPreferences({
+    ...DEFAULT_READER_PREFERENCES,
+    fontSize: 17,
+    theme: "light",
+  });
+  activeStore = store;
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 1,
+    hasMore: false,
+    documents: [
+      {
+        id: docId,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Partial Legacy Doc",
+        author: "Author",
+        canonicalUrl: null,
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "active",
+        readingProgress: 0.41,
+        readingProgressUnit: "scroll",
+        syncSeq: 1,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    snapshots: [
+      {
+        id: snapId,
+        spaceId: SPACE_ID,
+        documentId: docId,
+        markdownContent: markdown,
+        extractedWith: "defuddle",
+        contentHash: "hash-" + docId,
+        capturedAt: "2026-01-01T00:00:00.000Z",
+        syncSeq: 1,
+        deletedAt: null,
+      },
+    ],
+    highlights: [],
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  return store;
+};
+
+const runAndroidCase = async (docId: string, snapId: string, startHeight: number, jumpBeforeResize: boolean) => {
+  resetMobileTestHarness();
+  setTestPlatformOs("android");
+  useAndroidSurface = true;
+  activeDocId = docId;
+  const store = await seedLegacyPartial(docId, snapId);
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    if (!getActiveMockWebView()) throw new Error("Waiting for Android WebView");
+  });
+  const html = ((getActiveMockWebView()?.props.source as { html?: string })?.html) ?? "";
+  let currentScrollY = 0;
+  const rowHeight = 44;
+  let viewportHeight = startHeight;
+  const totalHeight = 24 + projection.blocks.length * rowHeight + 44;
+  const pending: string[] = [];
+  let domReady = false;
+  const flush = () => {
+    while (pending.length > 0) {
+      const m = pending.shift();
+      if (m !== undefined) {
+        act(() => {
+          getActiveMockWebView()?.sendMessage(m);
+        });
+      }
+    }
+  };
+  const dom = new JSDOM(html, {
+    runScripts: "dangerously",
+    url: "about:blank",
+    beforeParse(win) {
+      Object.defineProperty(win, "ReactNativeWebView", {
+        value: {
+          postMessage: (data: string) => {
+            pending.push(data);
+            if (domReady) flush();
+          },
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "innerHeight", {
+        get: () => viewportHeight,
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollY", {
+        get: () => currentScrollY,
+        configurable: true,
+      });
+      Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+        get: () => totalHeight,
+        configurable: true,
+      });
+      Object.defineProperty(win.Element.prototype, "getBoundingClientRect", {
+        value: function (this: Element) {
+          const id = this.getAttribute("data-reader-block-id");
+          const idx = id !== null ? blockIndexById.get(id) : undefined;
+          if (idx === undefined) {
+            return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) };
+          }
+          const docTop = 24 + idx * rowHeight;
+          return {
+            top: docTop - currentScrollY,
+            bottom: docTop + rowHeight - currentScrollY,
+            left: 0,
+            right: 1024,
+            width: 1024,
+            height: rowHeight,
+            x: 0,
+            y: docTop - currentScrollY,
+            toJSON: () => ({}),
+          };
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win, "scrollTo", {
+        value: (arg: number | { readonly top?: number }) => {
+          const target = typeof arg === "number" ? arg : (arg.top ?? 0);
+          const maxScroll = Math.max(0, totalHeight - viewportHeight);
+          currentScrollY = Math.max(0, Math.min(maxScroll, target));
+        },
+        configurable: true,
+      });
+    },
+  });
+  domReady = true;
+  flush();
+  const webView = getActiveMockWebView();
+  if (!webView) throw new Error("Missing WebView after boot");
+  const evalInjected = (fromIndex: number) => {
+    const scripts = webView.injectedScripts.slice(fromIndex);
+    for (const s of scripts) {
+      dom.window.eval(s);
+    }
+    flush();
+    return webView.injectedScripts.length;
+  };
+  let injectedCursor = webView.injectedScripts.length;
+
+  if (startHeight > totalHeight) {
+    if (screen.queryAllByText("41%").length === 0) {
+      throw new Error("Android partial legacy open at 1600 did not display 41%");
+    }
+    if (jumpBeforeResize) {
+      act(() => {
+        fireEvent.click(screen.getByLabelText("Find in Document"));
+      });
+      const findInput = await waitFor(() => screen.getByPlaceholderText("Find in Document..."));
+      act(() => {
+        fireEvent.change(findInput, { target: { value: "Paragraph 01" } });
+      });
+      injectedCursor = evalInjected(injectedCursor);
+    }
+    viewportHeight = 380;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    flush();
+  }
+  const scrollYAfterRestore = currentScrollY;
+  await new Promise((r) => setTimeout(r, 60));
+  currentScrollY = 48;
+  dom.window.dispatchEvent(new dom.window.Event("scroll"));
+  flush();
+  await new Promise((r) => setTimeout(r, 500));
+  const writesAfterEarly = store.listOutbox().filter((r) => r.kind === "document.update_progress");
+  if (writesAfterEarly.length !== 0) {
+    throw new Error("Android early drag unexpectedly queued progress: " + JSON.stringify(writesAfterEarly));
+  }
+  currentScrollY = 149;
+  dom.window.dispatchEvent(new dom.window.Event("scroll"));
+  flush();
+  await new Promise((r) => setTimeout(r, 500));
+  const writes = store.listOutbox().filter((r) => r.kind === "document.update_progress");
+  dom.window.close();
+  view.unmount();
+  cleanup();
+  store.close();
+  activeStore = null;
+  return { scrollYAfterRestore, writes };
+};
+
+const directAndroid = await runAndroidCase("11111111-1111-4111-8111-111111112001", "22222222-2222-4222-8222-222222222001", 380, false);
+if (directAndroid.writes.length !== 1) {
+  throw new Error("Direct Android expected 1 write, got: " + JSON.stringify(directAndroid));
+}
+const directAndroidPayload = JSON.parse(directAndroid.writes[0]?.payload_json ?? "{}");
+
+const deferredAndroid = await runAndroidCase("11111111-1111-4111-8111-111111112002", "22222222-2222-4222-8222-222222222002", 1600, false);
+if (Math.abs(deferredAndroid.scrollYAfterRestore - directAndroid.scrollYAfterRestore) > 1.5) {
+  throw new Error("Deferred Android scrollY mismatch: " + JSON.stringify({ deferredAndroid, directAndroid }));
+}
+if (deferredAndroid.writes.length !== 1) {
+  throw new Error("Deferred Android expected 1 write after forward drag, got: " + JSON.stringify(deferredAndroid));
+}
+const deferredAndroidPayload = JSON.parse(deferredAndroid.writes[0]?.payload_json ?? "{}");
+if (
+  deferredAndroidPayload.readingProgressUnit !== "utf16" ||
+  Math.abs(deferredAndroidPayload.readingProgress - directAndroidPayload.readingProgress) > 0.0001
+) {
+  throw new Error("Deferred Android payload mismatch: " + JSON.stringify({ deferredAndroidPayload, directAndroidPayload }));
+}
+
+const jumpedAndroid = await runAndroidCase("11111111-1111-4111-8111-111111112003", "22222222-2222-4222-8222-222222222003", 1600, true);
+if (jumpedAndroid.scrollYAfterRestore > 24) {
+  throw new Error("Jumped Android stole scroll from Find: " + JSON.stringify(jumpedAndroid));
+}
+if (jumpedAndroid.writes.length !== 1) {
+  throw new Error("Jumped Android expected 1 write after forward drag, got: " + JSON.stringify(jumpedAndroid));
+}
+
+{
+  resetMobileTestHarness();
+  setTestPlatformOs("ios");
+  useAndroidSurface = false;
+  setNativeReaderTextViewForTests(null);
+  activeDocId = "11111111-1111-4111-8111-111111112004";
+  const store = await seedLegacyPartial(activeDocId, "22222222-2222-4222-8222-222222222004");
+  const view = render(React.createElement(DocumentReaderScreen));
+  await waitFor(() => {
+    screen.getByTestId("reader-block-" + projection.blocks[0]!.id);
+  });
+  const rowHeight = 44;
+  const contentHeight = projection.blocks.length * rowHeight + 120;
+  act(() => {
+    triggerMockScrollViewLayout({ width: 1024, height: 1600 });
+    triggerMockScrollViewContentSize(1024, contentHeight);
+    projection.blocks.forEach((block, index) => {
+      triggerMockViewLayout("reader-block-" + block.id, {
+        y: index * rowHeight,
+        height: rowHeight,
+      });
+    });
+  });
+  if (screen.queryAllByText("41%").length === 0) {
+    throw new Error("Fallback partial legacy open at 1600 did not display 41%");
+  }
+  act(() => {
+    triggerMockScrollViewLayout({ width: 1024, height: 380 });
+  });
+  const scrollCalls = getRecordedScrollCalls();
+  const lastScrollY = scrollCalls[scrollCalls.length - 1]?.y ?? 0;
+  const expectedLegacyY = (contentHeight - 380) * 0.41;
+  if (Math.abs(lastScrollY - expectedLegacyY) > 1.5) {
+    throw new Error("Fallback deferred partial legacy did not scroll to target: " + JSON.stringify({ lastScrollY, expectedLegacyY }));
+  }
+  act(() => {
+    triggerMockScrollViewBeginDrag();
+    triggerMockScrollViewScroll({
+      y: 48,
+      contentHeight,
+      viewportHeight: 380,
+    });
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  const earlyFallbackWrites = store.listOutbox().filter((r) => r.kind === "document.update_progress");
+  if (earlyFallbackWrites.length !== 0) {
+    throw new Error("Fallback early drag unexpectedly queued progress: " + JSON.stringify(earlyFallbackWrites));
+  }
+  act(() => {
+    triggerMockScrollViewScroll({
+      y: 149,
+      contentHeight,
+      viewportHeight: 380,
+    });
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  const fallbackWrites = store.listOutbox().filter((r) => r.kind === "document.update_progress");
+  if (fallbackWrites.length !== 1) {
+    throw new Error("Fallback deferred partial legacy expected 1 write, got: " + JSON.stringify(fallbackWrites));
+  }
+  const fallbackPayload = JSON.parse(fallbackWrites[0]?.payload_json ?? "{}");
+  if (fallbackPayload.readingProgressUnit !== "utf16" || fallbackPayload.readingProgress <= 0.25) {
+    throw new Error("Fallback deferred partial legacy unexpected payload: " + JSON.stringify(fallbackPayload));
+  }
+  setNativeReaderTextViewForTests(undefined);
+  view.unmount();
+  cleanup();
+  store.close();
+  activeStore = null;
+}
+
+console.log("deferred-partial-legacy-mobile: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("deferred-partial-legacy-mobile: ok");
+  }, 40_000);
 });

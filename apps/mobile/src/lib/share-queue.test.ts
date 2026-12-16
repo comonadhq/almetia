@@ -2338,6 +2338,90 @@ struct ProbeMain {
       fputs("FAIL: clamped 85 Return expected 1.0 got \\(clamped85Return)\\n", stderr)
       exit(1)
     }
+
+    let directLegacy41View = AlmetiaReaderTextView(appContext: nil)
+    directLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    directLegacy41View.setDocumentKey("doc-uikit-legacy-41-direct:snap-1")
+    directLegacy41View.setInitialProgressUnit("scroll")
+    directLegacy41View.setInitialProgress(0.41)
+    directLegacy41View.setPlainText(shortCompletedText)
+    directLegacy41View.layoutSubviews()
+    guard let directLegacy41Initial = directLegacy41View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: direct legacy 41 missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    let directLegacy41Progress = (directLegacy41Initial["progress"] as? Double) ?? -1.0
+    if directLegacy41Progress <= 0.1 || directLegacy41Progress >= 0.6 || ((directLegacy41Initial["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: direct legacy 41 unexpected settled \\(directLegacy41Initial)\\n", stderr)
+      exit(1)
+    }
+
+    let deferredLegacy41View = AlmetiaReaderTextView(appContext: nil)
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 1600)
+    deferredLegacy41View.setDocumentKey("doc-uikit-legacy-41-deferred:snap-1")
+    deferredLegacy41View.setInitialProgressUnit("scroll")
+    deferredLegacy41View.setInitialProgress(0.41)
+    deferredLegacy41View.setPlainText(shortCompletedText)
+    deferredLegacy41View.layoutSubviews()
+    guard let deferredOpenEvent = deferredLegacy41View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: deferred legacy 41 open missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    if ((deferredOpenEvent["scrollable"] as? Bool) ?? true) != false {
+      fputs("FAIL: deferred legacy 41 open expected scrollable false got \\(deferredOpenEvent)\\n", stderr)
+      exit(1)
+    }
+    deferredLegacy41View.onInitialProgressSettled.events.removeAll()
+    deferredLegacy41View.onViewportProgressChange.events.removeAll()
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredLegacy41View.layoutSubviews()
+    guard let deferredShrinkEvent = deferredLegacy41View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: deferred legacy 41 shrink did not emit onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    let deferredShrinkProgress = (deferredShrinkEvent["progress"] as? Double) ?? -1.0
+    if abs(deferredShrinkProgress - directLegacy41Progress) > 0.0001 || ((deferredShrinkEvent["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: deferred legacy 41 shrink expected \\(directLegacy41Progress) got \\(deferredShrinkEvent)\\n", stderr)
+      exit(1)
+    }
+    if !deferredLegacy41View.onViewportProgressChange.events.isEmpty {
+      fputs("FAIL: deferred legacy 41 shrink emitted unexpected viewport progress \\(deferredLegacy41View.onViewportProgressChange.events)\\n", stderr)
+      exit(1)
+    }
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 1600)
+    deferredLegacy41View.layoutSubviews()
+    deferredLegacy41View.onViewportProgressChange.events.removeAll()
+    deferredLegacy41View.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredLegacy41View.layoutSubviews()
+    guard let roundTripLegacyEvent = deferredLegacy41View.onViewportProgressChange.events.last else {
+      fputs("FAIL: deferred legacy 41 round-trip missing onViewportProgressChange\\n", stderr)
+      exit(1)
+    }
+    if abs(((roundTripLegacyEvent["progress"] as? Double) ?? -1.0) - directLegacy41Progress) > 0.0001 || ((roundTripLegacyEvent["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: deferred legacy 41 round-trip expected \\(directLegacy41Progress) got \\(roundTripLegacyEvent)\\n", stderr)
+      exit(1)
+    }
+
+    let deferredRouteLegacyView = AlmetiaReaderTextView(appContext: nil)
+    deferredRouteLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 1600)
+    deferredRouteLegacyView.setDocumentKey("doc-uikit-legacy-41-route:snap-1")
+    deferredRouteLegacyView.setInitialProgressUnit("utf16")
+    deferredRouteLegacyView.setInitialProgress(0.0)
+    deferredRouteLegacyView.setLegacySavedProgress(0.41)
+    deferredRouteLegacyView.setPlainText(shortCompletedText)
+    deferredRouteLegacyView.layoutSubviews()
+    deferredRouteLegacyView.onInitialProgressSettled.events.removeAll()
+    deferredRouteLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    deferredRouteLegacyView.layoutSubviews()
+    guard let deferredRouteEvent = deferredRouteLegacyView.onInitialProgressSettled.events.last else {
+      fputs("FAIL: deferred route legacy 41 shrink did not emit onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    let deferredRouteProgress = (deferredRouteEvent["progress"] as? Double) ?? -1.0
+    if abs(deferredRouteProgress - directLegacy41Progress) > 0.0001 || ((deferredRouteEvent["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: deferred route legacy 41 expected \\(directLegacy41Progress) got \\(deferredRouteEvent)\\n", stderr)
+      exit(1)
+    }
     print("uikit-deep-jump: passed")
   }
 }
