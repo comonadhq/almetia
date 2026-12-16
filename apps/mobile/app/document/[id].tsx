@@ -1147,13 +1147,15 @@ export default function MobileDocumentReaderScreen() {
         (savedProgressUnitRef.current === "scroll" ||
           rebasedLegacyScrollRequestIdRef.current === settled.requestId)
       ) {
-        savedProgressUnitRef.current = "utf16";
-        rebasedLegacyScrollRequestIdRef.current = settled.requestId;
-        rebasedInitialLegacyRef.current = false;
-        progressControllerRef.current?.rebaseBaseline(
-          settled.progress,
-          settled.scrollable,
-        );
+        if (settled.scrollable) {
+          savedProgressUnitRef.current = "utf16";
+          rebasedLegacyScrollRequestIdRef.current = settled.requestId;
+          rebasedInitialLegacyRef.current = false;
+          progressControllerRef.current?.rebaseBaseline(
+            settled.progress,
+            settled.scrollable,
+          );
+        }
       } else if (settled.scrollable) {
         progressControllerRef.current?.handleProgrammaticJump(settled.progress);
       }
@@ -1202,6 +1204,10 @@ export default function MobileDocumentReaderScreen() {
         savedProgressUnitRef.current === "scroll" ||
         rebasedInitialLegacyRef.current
       ) {
+        if (!settled.scrollable) {
+          progressControllerRef.current?.setScrollable(false);
+          return;
+        }
         savedProgressUnitRef.current = "utf16";
         rebasedInitialLegacyRef.current = true;
         progressControllerRef.current?.rebaseBaseline(
@@ -1209,7 +1215,8 @@ export default function MobileDocumentReaderScreen() {
           settled.scrollable,
           hasRouteScrollRequest ||
             userScrolledOnSurfaceRef.current ||
-            activeScrollRequestId !== null,
+            activeScrollRequestId !== null ||
+            activeScrollRequestIdRef.current !== null,
         );
       } else {
         const preserveCurrent =
