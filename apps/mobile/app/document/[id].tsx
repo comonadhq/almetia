@@ -1212,7 +1212,15 @@ export default function MobileDocumentReaderScreen() {
             activeScrollRequestId !== null,
         );
       } else {
-        progressControllerRef.current?.setScrollable(settled.scrollable);
+        const preserveCurrent =
+          hasRouteScrollRequest ||
+          userScrolledOnSurfaceRef.current ||
+          activeScrollRequestId !== null ||
+          activeScrollRequestIdRef.current !== null;
+        progressControllerRef.current?.setScrollable(
+          settled.scrollable,
+          preserveCurrent || !settled.scrollable ? undefined : settled.progress,
+        );
       }
     },
     [
