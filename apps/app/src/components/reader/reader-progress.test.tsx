@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { projectMarkdownToReaderText } from "@almetia/schemas";
-import { useRef } from "react";
+import {
+  findReaderMatches,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
+import { useRef, useState } from "react";
 import { z } from "zod";
 import {
   act,
@@ -16,6 +19,8 @@ import {
 
 const { Button, Input, Toaster } = await import("@almetia/ui");
 const { useReadingProgressSync } = await import("./reader-progress");
+const { READER_PREFERENCES } = await import("./reader-preferences");
+const { ReaderSurface } = await import("./reader-surface");
 
 const ORIGINAL_FETCH = globalThis.fetch;
 const ORIGINAL_SCROLL_TO = window.scrollTo;
@@ -2034,5 +2039,207 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     await waitSettle();
     expect(writes).toEqual([]);
     jumpedBeforeResize.view.unmount();
+  });
+
+  test("re-centers an active web Find match when shrinking from a non-scrollable viewport to a scrollable viewport", async () => {
+    const writes: number[] = [];
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: "utf16",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-12-16T06:40:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    const paragraphs = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const matches = findReaderMatches(projection.plainText, "Paragraph 06");
+    expect(matches).toHaveLength(1);
+    const rowHeight = 44;
+    const contentTop = 140;
+    const contentHeight = projection.blocks.length * rowHeight + 120;
+    let viewportHeight = 1600;
+    let currentScrollY = 0;
+    const maxScroll = () =>
+      Math.max(0, contentTop + contentHeight - viewportHeight);
+    const syncMetrics = (nextY: number) => {
+      currentScrollY = Math.max(0, Math.min(maxScroll(), nextY));
+      setScrollMetrics({
+        scrollY: currentScrollY,
+        scrollHeight: contentTop + contentHeight,
+        innerHeight: viewportHeight,
+      });
+    };
+    syncMetrics(0);
+
+    const scrolledMatches: string[] = [];
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolledMatches.push(this.textContent ?? "");
+      const blockEl = this.closest("[data-reader-block-id]");
+      const blockId = blockEl?.getAttribute("data-reader-block-id") ?? "";
+      const idx = projection.blocks.findIndex((b) => b.id === blockId);
+      if (idx >= 0) {
+        const docTop = contentTop + idx * rowHeight;
+        const centeredY = Math.round(docTop - (viewportHeight - 24) / 2);
+        syncMetrics(centeredY);
+      }
+    };
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number, y?: number) => {
+        const nextY =
+          typeof options === "number" ? (y ?? 0) : (options.top ?? 0);
+        syncMetrics(nextY);
+      },
+    });
+
+    function FindResizeHarness() {
+      const proseRef = useRef<HTMLDivElement | null>(null);
+      const [activeIdx, setActiveIdx] = useState(-1);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: 0.41,
+        initialProgressUnit: "scroll",
+        ready: true,
+        contentRef: proseRef,
+        projection,
+        getAnchorTopY: () => 140,
+        debounceMs: 25,
+      });
+      return (
+        <div>
+          <Button type="button" onClick={() => setActiveIdx(0)}>
+            Activate Find
+          </Button>
+          <Button type="button" onClick={() => setActiveIdx(-1)}>
+            Clear Find
+          </Button>
+          <output data-testid="find-resize-saved">{sync.savedProgress}</output>
+          <ReaderSurface
+            snapshotId="snap-find-resize"
+            projection={projection}
+            preferences={READER_PREFERENCES}
+            highlightSpans={[]}
+            findMatches={activeIdx >= 0 ? matches : []}
+            activeMatchIndex={activeIdx}
+            focusedHighlightId={null}
+            proseContainerRef={proseRef}
+            onProgrammaticScroll={sync.runProgrammaticScroll}
+            onTypographyReflow={sync.remeasureGeometry}
+            savingSelection={false}
+            onSaveSelectionHighlight={async () => false}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<FindResizeHarness />);
+    try {
+      const prose = document.querySelector('[data-slot="reader-prose"]');
+      expect(prose).toBeInstanceOf(HTMLElement);
+      if (!(prose instanceof HTMLElement)) return;
+      prose.getBoundingClientRect = () => ({
+        top: contentTop - currentScrollY,
+        bottom: contentTop + contentHeight - currentScrollY,
+        height: contentHeight,
+        left: 0,
+        right: 1024,
+        width: 1024,
+        x: 0,
+        y: contentTop - currentScrollY,
+        toJSON: () => ({}),
+      });
+      prose.querySelectorAll("[data-reader-block-id]").forEach((node, idx) => {
+        const docTop = contentTop + idx * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - currentScrollY,
+          bottom: docTop + 24 - currentScrollY,
+          height: 24,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - currentScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      fireEvent.click(screen.getByRole("button", { name: "Activate Find" }));
+      await waitFor(() => {
+        expect(scrolledMatches).toEqual(["Paragraph 06"]);
+      });
+      expect(currentScrollY).toBe(0);
+
+      viewportHeight = 240;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const expectedCenterY = Math.round(
+        contentTop + 5 * rowHeight - (240 - 24) / 2,
+      );
+      expect(currentScrollY).toBe(expectedCenterY);
+      expect(scrolledMatches).toHaveLength(2);
+      expect(
+        Number(screen.getByTestId("find-resize-saved").textContent),
+      ).toBeGreaterThan(0.45);
+      expect(writes).toEqual([]);
+
+      viewportHeight = 1600;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      viewportHeight = 240;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(currentScrollY).toBe(expectedCenterY);
+      expect(writes).toEqual([]);
+
+      syncMetrics(0);
+      fireEvent.scroll(window);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const countAfterManualScroll = scrolledMatches.length;
+      viewportHeight = 260;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(scrolledMatches).toHaveLength(countAfterManualScroll);
+      expect(currentScrollY).toBe(0);
+
+      fireEvent.click(screen.getByRole("button", { name: "Clear Find" }));
+      fireEvent.click(screen.getByRole("button", { name: "Activate Find" }));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      fireEvent.click(screen.getByRole("button", { name: "Clear Find" }));
+      const countAfterClear = scrolledMatches.length;
+      viewportHeight = 240;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(scrolledMatches).toHaveLength(countAfterClear);
+      expect(writes).toEqual([]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+      view.unmount();
+    }
   });
 });

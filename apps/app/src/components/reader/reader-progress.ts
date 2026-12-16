@@ -45,12 +45,14 @@ export interface ProgrammaticScrollOptions {
   readonly expectedProgress?: number;
   readonly preserveGeometryAnchor?: boolean;
   readonly skipNextRemeasureScroll?: boolean;
+  readonly geometryReanchor?: () => boolean;
 }
 
 type WebGeometryAnchor =
   | { readonly kind: "bottom" }
   | { readonly kind: "utf16_pinned"; readonly progress: number }
-  | { readonly kind: "legacy_deferred"; readonly progress: number };
+  | { readonly kind: "legacy_deferred"; readonly progress: number }
+  | { readonly kind: "reanchor"; readonly apply: () => boolean };
 
 export interface ReadingProgressSyncResult {
   readonly currentProgress: number;
@@ -443,7 +445,12 @@ export function syncReadingProgress({
     if (!isSessionLive()) {
       return;
     }
-    if (
+    if (options?.geometryReanchor !== undefined) {
+      geometryAnchor = {
+        kind: "reanchor",
+        apply: options.geometryReanchor,
+      };
+    } else if (
       options?.preserveGeometryAnchor === false ||
       (options?.preserveGeometryAnchor !== true &&
         (Math.abs(window.scrollY - scrollYBeforeAction) > 1 ||
@@ -688,6 +695,28 @@ export function syncReadingProgress({
             return;
           }
           break;
+        }
+        case "reanchor": {
+          const anchor = geometryAnchor;
+          let applied = false;
+          runProgrammaticScroll(
+            () => {
+              applied = anchor.apply();
+            },
+            { preserveGeometryAnchor: true },
+          );
+          if (!applied) {
+            geometryAnchor = null;
+            break;
+          }
+          const postGeom = readProgressGeometry(contentRef?.current ?? null);
+          const postMeasured = measureProgress(postGeom);
+          applyAction({
+            kind: "set_scrollable",
+            scrollable: postGeom.scrollable,
+            ...(postMeasured !== null ? { currentProgress: postMeasured } : {}),
+          });
+          return;
         }
         case "legacy_deferred":
           break;
