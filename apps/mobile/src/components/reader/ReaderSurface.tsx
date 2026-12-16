@@ -1008,10 +1008,15 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     [],
   );
 
-  const getMaxExpectedTailPadding = useCallback(
-    (lastEntry: FallbackBlockLayoutEntry): number => {
+  const getExpectedTailPaddingBounds = useCallback(
+    (
+      lastEntry: FallbackBlockLayoutEntry,
+    ): { readonly min: number; readonly max: number } => {
       if (fallbackKnownTailPaddingRef.current !== null) {
-        return fallbackKnownTailPaddingRef.current;
+        return {
+          min: fallbackKnownTailPaddingRef.current,
+          max: fallbackKnownTailPaddingRef.current,
+        };
       }
       if (
         lastEntry.prevY !== undefined &&
@@ -1022,12 +1027,26 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           fallbackEpochStartContentHeightRef.current -
           (lastEntry.prevY + lastEntry.prevHeight);
         if (prevTailPadding >= -0.5) {
-          return Math.max(0, prevTailPadding);
+          const clamped = Math.max(0, prevTailPadding);
+          return { min: clamped, max: clamped };
         }
       }
-      return FALLBACK_CONTENT_PADDING_BOTTOM;
+      const firstItem = orderedFlowItems[0];
+      const firstEntry =
+        firstItem === undefined
+          ? undefined
+          : firstItem.kind === "block"
+            ? fallbackBlockLayoutsRef.current.get(firstItem.id)
+            : fallbackMediaLayoutsRef.current.get(firstItem.id);
+      return {
+        min:
+          firstEntry !== undefined && firstEntry.y > 0.5
+            ? FALLBACK_CONTENT_PADDING_BOTTOM
+            : 0,
+        max: FALLBACK_CONTENT_PADDING_BOTTOM,
+      };
     },
-    [],
+    [orderedFlowItems],
   );
 
   const isFallbackContentHeightConsistent = useCallback(
@@ -1048,27 +1067,44 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         if (lastEntry !== undefined && lastEntry.epoch === currentEpoch) {
           const lastBottom = lastEntry.y + lastEntry.height;
           const tailNotContradicted = lastBottom >= maxCurrentBottom - 0.5;
-          const tailShrank =
-            lastEntry.prevY !== undefined &&
-            lastEntry.prevHeight !== undefined &&
-            lastBottom < lastEntry.prevY + lastEntry.prevHeight - 0.5;
-          const candidateExceedsOldEpoch =
-            fallbackEpochStartContentHeightRef.current > 0 &&
-            candidateHeight > fallbackEpochStartContentHeightRef.current + 0.5;
-          const maxExpectedHeight =
-            lastBottom + getMaxExpectedTailPadding(lastEntry);
-          if (
-            tailNotContradicted &&
-            candidateHeight > maxExpectedHeight + 0.5 &&
-            (tailShrank || !candidateExceedsOldEpoch)
-          ) {
-            return false;
+          if (tailNotContradicted) {
+            const bounds = getExpectedTailPaddingBounds(lastEntry);
+            const prevLastBottom =
+              lastEntry.prevY !== undefined &&
+              lastEntry.prevHeight !== undefined
+                ? lastEntry.prevY + lastEntry.prevHeight
+                : null;
+            const tailShrank =
+              prevLastBottom !== null && lastBottom < prevLastBottom - 0.5;
+            const tailGrew =
+              prevLastBottom !== null && lastBottom > prevLastBottom + 0.5;
+            const candidateExceedsOldEpoch =
+              fallbackEpochStartContentHeightRef.current > 0 &&
+              candidateHeight >
+                fallbackEpochStartContentHeightRef.current + 0.5;
+            const candidateBelowOldEpoch =
+              fallbackEpochStartContentHeightRef.current > 0 &&
+              candidateHeight <
+                fallbackEpochStartContentHeightRef.current - 0.5;
+            if (
+              candidateHeight > lastBottom + bounds.max + 0.5 &&
+              (tailShrank || !candidateExceedsOldEpoch)
+            ) {
+              return false;
+            }
+            if (
+              bounds.min > 0 &&
+              candidateHeight < lastBottom + bounds.min - 0.5 &&
+              (tailGrew || !candidateBelowOldEpoch)
+            ) {
+              return false;
+            }
           }
         }
       }
       return true;
     },
-    [getMaxCurrentEpochBottom, getMaxExpectedTailPadding, orderedFlowItems],
+    [getExpectedTailPaddingBounds, getMaxCurrentEpochBottom, orderedFlowItems],
   );
 
   const recordFallbackItemLayout = useCallback(
