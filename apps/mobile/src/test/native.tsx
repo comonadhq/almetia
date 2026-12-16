@@ -85,6 +85,18 @@ type MockMeasureLayoutResolver = (testID: string) => {
   readonly height: number;
 } | null;
 let activeMockMeasureLayoutResolver: MockMeasureLayoutResolver | null = null;
+type MockInnerViewMeasureResolver = (
+  callback: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    pageX: number,
+    pageY: number,
+  ) => void,
+) => void;
+let activeMockInnerViewMeasureResolver: MockInnerViewMeasureResolver | null =
+  null;
 const MOCK_SCROLL_INNER_VIEW = {};
 const viewLayoutHandlers = new Map<
   string,
@@ -207,6 +219,12 @@ export function setMockMeasureLayoutResolver(
   activeMockMeasureLayoutResolver = resolver;
 }
 
+export function setMockInnerViewMeasureResolver(
+  resolver: MockInnerViewMeasureResolver | null,
+): void {
+  activeMockInnerViewMeasureResolver = resolver;
+}
+
 export function resetMobileTestHarness(): void {
   testPlatformOs = "ios";
   testColorScheme = "light";
@@ -225,6 +243,7 @@ export function resetMobileTestHarness(): void {
   activeScrollViewScrollHandler = undefined;
   activeWebViewInstance = null;
   activeMockMeasureLayoutResolver = null;
+  activeMockInnerViewMeasureResolver = null;
   viewLayoutHandlers.clear();
 }
 
@@ -536,6 +555,22 @@ const MockScrollView = React.forwardRef<
       recordedScrollCalls.push(options);
     },
     getInnerViewRef() {
+      if (activeMockInnerViewMeasureResolver !== null) {
+        return {
+          measure: (
+            callback: (
+              x: number,
+              y: number,
+              width: number,
+              height: number,
+              pageX: number,
+              pageY: number,
+            ) => void,
+          ) => {
+            activeMockInnerViewMeasureResolver?.(callback);
+          },
+        };
+      }
       return activeMockMeasureLayoutResolver !== null
         ? MOCK_SCROLL_INNER_VIEW
         : null;
