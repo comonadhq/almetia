@@ -7175,4 +7175,474 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       view.unmount();
     }
   });
+
+  test("[criterion:READ-2] settles fallback UTF-16 Return and offset jumps at the exact block after an unchanged font-family switch", async () => {
+    const paragraphs = Array.from(
+      { length: 60 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const block22 = projection.blocks[22];
+    if (block22 === undefined) {
+      throw new Error("Expected block 22");
+    }
+    const block22StartProgress =
+      Math.round(
+        (block22.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+
+    for (const fixture of [
+      {
+        name: "flat40",
+        paddingTop: 0,
+        paddingBottom: 0,
+        gap: 0,
+        blockHeight: 40,
+      },
+      {
+        name: "paddedGap12",
+        paddingTop: 16,
+        paddingBottom: 120,
+        gap: 12,
+        blockHeight: 28,
+      },
+    ] as const) {
+      const blockFrames = new Map<
+        string,
+        { readonly y: number; readonly height: number }
+      >();
+      let cursorY = fixture.paddingTop;
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        blockFrames.set(`reader-block-${block.id}`, {
+          y: cursorY,
+          height: fixture.blockHeight,
+        });
+        cursorY += fixture.blockHeight;
+        if (i + 1 < projection.blocks.length) {
+          cursorY += fixture.gap;
+        }
+      }
+      const contentHeight = cursorY + fixture.paddingBottom;
+
+      const runControl = (): {
+        readonly rebasedProgress: number;
+        readonly controlReturnY: number;
+      } => {
+        resetMobileTestHarness();
+        setTestPlatformOs("ios");
+        const initialSettled: {
+          readonly progress: number;
+          readonly scrollable: boolean;
+        }[] = [];
+        const view = render(
+          <ReaderSurface
+            documentKey={`doc-r16-control-${fixture.name}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={null}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onInitialProgressSettled={(payload) => {
+              initialSettled.push(payload);
+            }}
+          />,
+        );
+        act(() => {
+          triggerMockScrollViewLayout({ width: 375, height: 600 });
+          triggerMockScrollViewContentSize(375, contentHeight);
+          for (const [testID, frame] of blockFrames) {
+            triggerMockViewLayout(testID, frame);
+          }
+          triggerMockScrollViewBeginDrag();
+          triggerMockScrollViewScroll({
+            y: 80,
+            contentHeight,
+            viewportHeight: 600,
+            width: 375,
+          });
+        });
+        const rebasedProgress = initialSettled.at(-1)?.progress ?? 0;
+        expect(rebasedProgress).toBeGreaterThan(0);
+        view.rerender(
+          <ReaderSurface
+            documentKey={`doc-r16-control-${fixture.name}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={{
+              offset: 0,
+              progress: rebasedProgress,
+              progressUnit: "utf16",
+              requestId: 1,
+            }}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+          />,
+        );
+        const controlReturnY = getRecordedScrollCalls().at(-1)?.y ?? -1;
+        view.unmount();
+        return { rebasedProgress, controlReturnY };
+      };
+
+      const { rebasedProgress, controlReturnY } = runControl();
+
+      for (const mode of [
+        "measureLayout",
+        "noMeasureAfterSettle",
+        "noMeasureImmediate",
+      ] as const) {
+        resetMobileTestHarness();
+        setTestPlatformOs("ios");
+        const measuredIds: string[] = [];
+        if (mode === "measureLayout") {
+          setMockMeasureLayoutResolver((testID) => {
+            measuredIds.push(testID);
+            return blockFrames.get(testID) ?? null;
+          });
+        }
+        const jumpSettled: {
+          readonly requestId: number;
+          readonly progress: number;
+          readonly scrollable: boolean;
+        }[] = [];
+        const view = render(
+          <ReaderSurface
+            documentKey={`doc-r16-${fixture.name}-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={null}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              jumpSettled.push(payload);
+            }}
+          />,
+        );
+        act(() => {
+          triggerMockScrollViewLayout({ width: 375, height: 600 });
+          triggerMockScrollViewContentSize(375, contentHeight);
+          for (const [testID, frame] of blockFrames) {
+            triggerMockViewLayout(testID, frame);
+          }
+          triggerMockScrollViewBeginDrag();
+          triggerMockScrollViewScroll({
+            y: 80,
+            contentHeight,
+            viewportHeight: 600,
+            width: 375,
+          });
+        });
+
+        view.rerender(
+          <ReaderSurface
+            documentKey={`doc-r16-${fixture.name}-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={null}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              jumpSettled.push(payload);
+            }}
+          />,
+        );
+
+        if (mode === "noMeasureAfterSettle") {
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 60));
+          });
+        }
+
+        const callsBeforeReturn = getRecordedScrollCalls().length;
+        view.rerender(
+          <ReaderSurface
+            documentKey={`doc-r16-${fixture.name}-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={{
+              offset: 0,
+              progress: rebasedProgress,
+              progressUnit: "utf16",
+              requestId: 1,
+            }}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              jumpSettled.push(payload);
+            }}
+          />,
+        );
+
+        if (mode === "noMeasureImmediate") {
+          expect(jumpSettled).toHaveLength(0);
+          expect(getRecordedScrollCalls().slice(callsBeforeReturn)).toEqual([]);
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 60));
+          });
+        }
+
+        const returnCalls = getRecordedScrollCalls().slice(callsBeforeReturn);
+        expect(returnCalls).toHaveLength(1);
+        expect(returnCalls[0]?.y).toBeCloseTo(controlReturnY, 1);
+        expect(jumpSettled).toEqual([
+          {
+            requestId: 1,
+            progress: rebasedProgress,
+            scrollable: true,
+          },
+        ]);
+        if (mode === "measureLayout") {
+          expect(measuredIds.length).toBeGreaterThan(0);
+        }
+
+        if (fixture.name === "flat40") {
+          const callsBeforeOffsetJump = getRecordedScrollCalls().length;
+          const settledBeforeOffsetJump = jumpSettled.length;
+          const offsetFontFamily =
+            mode === "noMeasureImmediate" ? "sans" : "mono";
+          view.rerender(
+            <ReaderSurface
+              documentKey={`doc-r16-${fixture.name}-${mode}:snap-1`}
+              plainText={projection.plainText}
+              blocks={projection.blocks}
+              highlights={[]}
+              matches={[]}
+              scrollRequest={{
+                offset: block22.startOffset,
+                requestId: 2,
+              }}
+              initialProgress={0.5}
+              initialProgressUnit="scroll"
+              preferences={{
+                ...DEFAULT_READER_PREFERENCES,
+                fontFamily: offsetFontFamily,
+              }}
+              palette={GEIST_MOBILE_PALETTES.light}
+              onSelectionChange={() => {}}
+              onHighlightAction={() => {}}
+              onScrollProgress={() => {}}
+              onScrollJumpSettled={(payload) => {
+                jumpSettled.push(payload);
+              }}
+            />,
+          );
+          if (mode === "noMeasureImmediate") {
+            expect(jumpSettled.length).toBe(settledBeforeOffsetJump);
+            expect(
+              getRecordedScrollCalls().slice(callsBeforeOffsetJump),
+            ).toEqual([]);
+            await act(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+            });
+          }
+          const offsetCalls = getRecordedScrollCalls().slice(
+            callsBeforeOffsetJump,
+          );
+          expect(offsetCalls).toHaveLength(1);
+          expect(offsetCalls[0]?.y).toBeCloseTo(880, 1);
+          expect(jumpSettled.at(-1)).toEqual({
+            requestId: 2,
+            progress: block22StartProgress,
+            scrollable: true,
+          });
+        }
+
+        view.unmount();
+      }
+    }
+
+    resetMobileTestHarness();
+    setTestPlatformOs("ios");
+    const fontSizeMeasureCalls: string[] = [];
+    const oldFrames = new Map<
+      string,
+      { readonly y: number; readonly height: number }
+    >();
+    const newFrames = new Map<
+      string,
+      { readonly y: number; readonly height: number }
+    >();
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      oldFrames.set(`reader-block-${block.id}`, { y: i * 40, height: 40 });
+      newFrames.set(`reader-block-${block.id}`, { y: i * 80, height: 80 });
+    }
+    let activeNativeFrames = oldFrames;
+    setMockMeasureLayoutResolver((testID) => {
+      fontSizeMeasureCalls.push(testID);
+      return activeNativeFrames.get(testID) ?? null;
+    });
+    const relayoutSettled: {
+      readonly requestId: number;
+      readonly progress: number;
+      readonly scrollable: boolean;
+    }[] = [];
+    const relayoutView = render(
+      <ReaderSurface
+        documentKey="doc-r16-fontsize-negative-control:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 17 }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onScrollJumpSettled={(payload) => {
+          relayoutSettled.push(payload);
+        }}
+      />,
+    );
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, 2400);
+      for (const [testID, frame] of oldFrames) {
+        triggerMockViewLayout(testID, frame);
+      }
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 80,
+        contentHeight: 2400,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+    fontSizeMeasureCalls.length = 0;
+    const callsBeforeRelayoutJump = getRecordedScrollCalls().length;
+    relayoutView.rerender(
+      <ReaderSurface
+        documentKey="doc-r16-fontsize-negative-control:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{
+          offset: 0,
+          progress: block22StartProgress,
+          progressUnit: "utf16",
+          requestId: 3,
+        }}
+        initialProgress={0}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 22 }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onScrollJumpSettled={(payload) => {
+          relayoutSettled.push(payload);
+        }}
+      />,
+    );
+    expect(fontSizeMeasureCalls).toEqual([]);
+    expect(relayoutSettled).toEqual([]);
+    expect(getRecordedScrollCalls().slice(callsBeforeRelayoutJump)).toEqual([]);
+
+    activeNativeFrames = newFrames;
+    act(() => {
+      triggerMockScrollViewContentSize(375, 4800);
+    });
+    expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(22 * 80, 1);
+    expect(relayoutSettled).toEqual([
+      {
+        requestId: 3,
+        progress: block22StartProgress,
+        scrollable: true,
+      },
+    ]);
+
+    const block55 = projection.blocks[55];
+    if (block55 === undefined) {
+      throw new Error("Expected block 55");
+    }
+    const block55Progress =
+      Math.round(
+        (block55.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+    const callsBeforeBottomGrow = getRecordedScrollCalls().length;
+    setMockMeasureLayoutResolver(null);
+    relayoutView.rerender(
+      <ReaderSurface
+        documentKey="doc-r16-fontsize-negative-control:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{
+          offset: 0,
+          progress: block55Progress,
+          progressUnit: "utf16",
+          requestId: 4,
+        }}
+        initialProgress={0}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 26 }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onScrollJumpSettled={(payload) => {
+          relayoutSettled.push(payload);
+        }}
+      />,
+    );
+    act(() => {
+      triggerMockViewLayout(`reader-block-${block55.id}`, {
+        y: 55 * 100,
+        height: 100,
+      });
+    });
+    expect(getRecordedScrollCalls().slice(callsBeforeBottomGrow)).toEqual([]);
+    expect(relayoutSettled).toHaveLength(1);
+    act(() => {
+      triggerMockScrollViewContentSize(375, 6000);
+    });
+    expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(5400, 1);
+    expect(relayoutSettled).toHaveLength(2);
+    expect(relayoutSettled[1]).toEqual({
+      requestId: 4,
+      progress: block55Progress,
+      scrollable: true,
+    });
+    relayoutView.unmount();
+  });
 });
