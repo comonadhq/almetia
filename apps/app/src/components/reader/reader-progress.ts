@@ -157,6 +157,7 @@ export function syncReadingProgress({
   let programmaticToken = 0;
   let programmaticExpectedY: number | null = null;
   let programmaticExpectedProgress: number | null = null;
+  let programmaticPinnedProgress: number | null = null;
   let programmaticAnchoredY: number | null = null;
   let programmaticAnchoredProgress: number | null = null;
   let programmaticRaf1: number | null = null;
@@ -226,6 +227,29 @@ export function syncReadingProgress({
     return converted ?? fallback;
   }
 
+  function resolveUtf16SettledProgress(
+    targetScrollY: number,
+    geom: ProgressGeometry,
+    requestedProgress: number,
+  ): number {
+    const scrollable = geom.contentHeight - geom.viewportHeight;
+    if (!Number.isFinite(scrollable) || scrollable <= 1) {
+      return clampReadingProgress(requestedProgress);
+    }
+    const maxScrollY = Math.max(0, Math.round(geom.contentTop + scrollable));
+    const clamped = clampReadingProgress(requestedProgress);
+    if (clamped <= 0.000001) {
+      return 0;
+    }
+    if (clamped >= 0.999999) {
+      return 1;
+    }
+    if (targetScrollY > 1 && targetScrollY >= maxScrollY - 2) {
+      return 1;
+    }
+    return Math.min(0.999998, Math.round(clamped * 1_000_000) / 1_000_000);
+  }
+
   const saver = createDebouncedProgressSaver(debounceMs);
 
   const isSessionLive = (): boolean =>
@@ -236,6 +260,7 @@ export function syncReadingProgress({
     programmaticActive = false;
     programmaticExpectedY = null;
     programmaticExpectedProgress = null;
+    programmaticPinnedProgress = null;
     programmaticAnchoredY = null;
     programmaticAnchoredProgress = null;
     if (programmaticRaf1 !== null) {
@@ -367,6 +392,7 @@ export function syncReadingProgress({
     const nextProgress =
       options?.expectedProgress ?? programmaticAnchoredProgress ?? measured;
     programmaticExpectedProgress = nextProgress;
+    programmaticPinnedProgress = options?.expectedProgress ?? null;
     if (nextProgress !== null) {
       applyAction({ kind: "programmatic_scroll", progress: nextProgress });
     }
@@ -381,6 +407,7 @@ export function syncReadingProgress({
           programmaticActive = false;
           programmaticExpectedY = null;
           programmaticExpectedProgress = null;
+          programmaticPinnedProgress = null;
           programmaticAnchoredY = null;
           programmaticAnchoredProgress = null;
         }
@@ -405,7 +432,7 @@ export function syncReadingProgress({
     const effectiveProgress =
       jumpUnit === "scroll" && saved > 0
         ? convertLegacyTargetToPassageProgress(targetTop, geom, saved)
-        : saved;
+        : resolveUtf16SettledProgress(targetTop, geom, saved);
     runProgrammaticScroll(
       () => {
         window.scrollTo({ top: targetTop, behavior: "auto" });
@@ -455,9 +482,15 @@ export function syncReadingProgress({
       const restoreUnit = savedProgressUnit;
       const targetTop = resolveTargetScrollY(restoreTarget, geom, restoreUnit);
       const effectiveRestoreProgress =
-        restoreUnit === "scroll" && targetTop !== null
-          ? convertLegacyTargetToPassageProgress(targetTop, geom, restoreTarget)
-          : restoreTarget;
+        targetTop === null
+          ? restoreTarget
+          : restoreUnit === "scroll"
+            ? convertLegacyTargetToPassageProgress(
+                targetTop,
+                geom,
+                restoreTarget,
+              )
+            : resolveUtf16SettledProgress(targetTop, geom, restoreTarget);
       if (targetTop !== null && typeof window.scrollTo === "function") {
         runProgrammaticScroll(
           () => {
@@ -480,7 +513,7 @@ export function syncReadingProgress({
         applyAction({
           kind: "set_scrollable",
           scrollable: true,
-          currentProgress: restoreTarget,
+          currentProgress: effectiveRestoreProgress,
         });
       }
     } else {
@@ -547,7 +580,11 @@ export function syncReadingProgress({
         matchesExpectedProgress ||
         matchesAnchoredProgress
       ) {
-        applyAction({ kind: "programmatic_scroll", progress: next });
+        const settledProgress =
+          matchesExpectedY && programmaticPinnedProgress !== null
+            ? programmaticPinnedProgress
+            : next;
+        applyAction({ kind: "programmatic_scroll", progress: settledProgress });
         return;
       }
       cancelProgrammaticGuard();

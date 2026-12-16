@@ -1175,4 +1175,279 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
       (secondWrite?.readingProgress ?? 0) - (firstWrite?.readingProgress ?? 0),
     ).toBeLessThan(0.01);
   });
+
+  test("measures bottom-clamped UTF-16 open and Return as 100% while preserving unclamped UTF-16 Return progress", async () => {
+    const user = userEvent.setup();
+    const longParagraphs = Array.from({ length: 60 }, (_, idx) =>
+      idx === 49
+        ? "# Chapter Ten"
+        : `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const longProjection = projectMarkdownToReaderText(
+      longParagraphs.join("\n\n"),
+    );
+    const rowHeight = 44;
+    const contentTop = 0;
+    const viewportHeight = 900;
+    const anchorTopY = 12;
+    const longContentHeight = longProjection.blocks.length * rowHeight;
+    const maxScrollY = longContentHeight - viewportHeight;
+
+    let currentScrollY = 0;
+    const writes: {
+      readonly readingProgress: number;
+      readonly readingProgressUnit?: string | undefined;
+    }[] = [];
+
+    const applyScrollY = (nextY: number) => {
+      currentScrollY = Math.max(0, Math.min(maxScrollY, nextY));
+      setScrollMetrics({
+        scrollY: currentScrollY,
+        scrollHeight: longContentHeight,
+        innerHeight: viewportHeight,
+      });
+    };
+    applyScrollY(0);
+
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number, y?: number) => {
+        const nextY =
+          typeof options === "number" ? (y ?? 0) : (options.top ?? 0);
+        applyScrollY(nextY);
+      },
+    });
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({
+            readingProgress: z.number(),
+            readingProgressUnit: z.enum(["scroll", "utf16"]).optional(),
+          })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: parsed.readingProgressUnit ?? "utf16",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-12-16T05:10:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    function ClampedWebHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: 0.8,
+        initialProgressUnit: "utf16",
+        ready: true,
+        contentRef,
+        projection: longProjection,
+        getAnchorTopY: () => anchorTopY,
+        debounceMs: 30,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="clamped-prose">
+            {longProjection.blocks.map((block) => (
+              <p key={block.id} data-reader-block-id={block.id}>
+                {block.text}
+              </p>
+            ))}
+          </div>
+          <output data-testid="clamped-current">{sync.currentProgress}</output>
+          <output data-testid="clamped-saved">{sync.savedProgress}</output>
+          <output data-testid="clamped-diverged">
+            {String(sync.isDiverged)}
+          </output>
+          <Button type="button" onClick={sync.jumpToSaved}>
+            Return clamped
+          </Button>
+          <Button type="button" onClick={sync.setSavedHere}>
+            Set here clamped
+          </Button>
+          <Button
+            type="button"
+            onClick={() =>
+              sync.runProgrammaticScroll(() => {
+                window.scrollTo({ top: maxScrollY, behavior: "auto" });
+              })
+            }
+          >
+            Find bottom
+          </Button>
+        </div>
+      );
+    }
+
+    const clampedView = render(<ClampedWebHarness />);
+    const clampedProse = screen.getByTestId("clamped-prose");
+    clampedProse.getBoundingClientRect = () => ({
+      top: contentTop - currentScrollY,
+      bottom: contentTop + longContentHeight - currentScrollY,
+      height: longContentHeight,
+      left: 0,
+      right: 1024,
+      width: 1024,
+      x: 0,
+      y: contentTop - currentScrollY,
+      toJSON: () => ({}),
+    });
+    clampedProse
+      .querySelectorAll("[data-reader-block-id]")
+      .forEach((node, idx) => {
+        const docTop = idx * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - currentScrollY,
+          bottom: docTop + rowHeight - currentScrollY,
+          height: rowHeight,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - currentScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+    await waitFor(() => {
+      expect(currentScrollY).toBe(maxScrollY);
+    });
+    expect(Number(screen.getByTestId("clamped-saved").textContent)).toBe(0.8);
+    expect(Number(screen.getByTestId("clamped-current").textContent)).toBe(1);
+    expect(screen.getByTestId("clamped-diverged").textContent).toBe("true");
+    expect(writes).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Find bottom" }));
+    await user.click(screen.getByRole("button", { name: "Return clamped" }));
+    expect(Number(screen.getByTestId("clamped-saved").textContent)).toBe(0.8);
+    expect(Number(screen.getByTestId("clamped-current").textContent)).toBe(1);
+    expect(screen.getByTestId("clamped-diverged").textContent).toBe("true");
+    expect(writes).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Set here clamped" }));
+    await waitFor(() => {
+      expect(writes.length).toBe(1);
+    });
+    expect(writes[0]?.readingProgress).toBe(1);
+    expect(writes[0]?.readingProgressUnit).toBe("utf16");
+    clampedView.unmount();
+
+    const shortParagraphs = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const shortProjection = projectMarkdownToReaderText(
+      shortParagraphs.join("\n\n"),
+    );
+    const shortViewportHeight = 380;
+    const shortContentHeight =
+      24 + shortProjection.blocks.length * rowHeight + 128;
+    const shortMaxScrollY = shortContentHeight - shortViewportHeight;
+    let shortScrollY = 0;
+    const applyShortScrollY = (nextY: number) => {
+      shortScrollY = Math.max(0, Math.min(shortMaxScrollY, nextY));
+      setScrollMetrics({
+        scrollY: shortScrollY,
+        scrollHeight: shortContentHeight,
+        innerHeight: shortViewportHeight,
+      });
+    };
+    applyShortScrollY(0);
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number, y?: number) => {
+        const nextY =
+          typeof options === "number" ? (y ?? 0) : (options.top ?? 0);
+        applyShortScrollY(nextY);
+      },
+    });
+    writes.length = 0;
+
+    function ShortWebHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_B,
+        initialProgress: 0.41,
+        initialProgressUnit: "utf16",
+        ready: true,
+        contentRef,
+        projection: shortProjection,
+        getAnchorTopY: () => anchorTopY,
+        debounceMs: 30,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="short-prose">
+            {shortProjection.blocks.map((block) => (
+              <p key={block.id} data-reader-block-id={block.id}>
+                {block.text}
+              </p>
+            ))}
+          </div>
+          <output data-testid="short-current">{sync.currentProgress}</output>
+          <output data-testid="short-diverged">
+            {String(sync.isDiverged)}
+          </output>
+          <Button type="button" onClick={sync.jumpToSaved}>
+            Return short
+          </Button>
+        </div>
+      );
+    }
+
+    const shortView = render(<ShortWebHarness />);
+    const shortProse = screen.getByTestId("short-prose");
+    shortProse.getBoundingClientRect = () => ({
+      top: -shortScrollY,
+      bottom: shortContentHeight - shortScrollY,
+      height: shortContentHeight,
+      left: 0,
+      right: 1024,
+      width: 1024,
+      x: 0,
+      y: -shortScrollY,
+      toJSON: () => ({}),
+    });
+    shortProse
+      .querySelectorAll("[data-reader-block-id]")
+      .forEach((node, idx) => {
+        const docTop = 24 + idx * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - shortScrollY,
+          bottom: docTop + 24 - shortScrollY,
+          height: 24,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - shortScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+    await waitFor(() => {
+      expect(shortScrollY).toBeGreaterThan(0);
+    });
+    applyShortScrollY(0);
+    fireEvent.scroll(window);
+    expect(screen.getByTestId("short-diverged").textContent).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Return short" }));
+    fireEvent.scroll(window);
+    expect(Number(screen.getByTestId("short-current").textContent)).toBe(0.41);
+    expect(screen.getByTestId("short-diverged").textContent).toBe("false");
+    expect(writes).toEqual([]);
+    shortView.unmount();
+  });
 });
