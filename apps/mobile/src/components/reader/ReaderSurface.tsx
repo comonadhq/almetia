@@ -42,6 +42,7 @@ export interface FallbackBlockLayout {
 
 interface FallbackBlockLayoutEntry extends FallbackBlockLayout {
   readonly epoch: number;
+  readonly prevEpoch?: number | undefined;
   readonly prevY?: number | undefined;
   readonly prevHeight?: number | undefined;
 }
@@ -794,6 +795,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     readonly height: number;
   } | null>(null);
   const fallbackEpochStartContentHeightRef = useRef(0);
+  const fallbackEpochStartContentHeightEpochRef = useRef(0);
   const fallbackEpochExpectsRelayoutRef = useRef(false);
   const fallbackSettledEpochRef = useRef(0);
   const fallbackSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -923,6 +925,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackContentHeightEpochRef.current = 0;
     fallbackPendingContentSizeRef.current = null;
     fallbackEpochStartContentHeightRef.current = 0;
+    fallbackEpochStartContentHeightEpochRef.current = 0;
     fallbackEpochExpectsRelayoutRef.current = false;
     fallbackSettledEpochRef.current = 0;
     clearFallbackSettleTimer();
@@ -1026,6 +1029,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       if (
         lastEntry.prevY !== undefined &&
         lastEntry.prevHeight !== undefined &&
+        lastEntry.prevEpoch ===
+          fallbackEpochStartContentHeightEpochRef.current &&
         fallbackEpochStartContentHeightRef.current > 0
       ) {
         const prevTailPadding =
@@ -1074,33 +1079,28 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           const tailNotContradicted = lastBottom >= maxCurrentBottom - 0.5;
           if (tailNotContradicted) {
             const bounds = getExpectedTailPaddingBounds(lastEntry);
+            if (candidateHeight > lastBottom + bounds.max + 0.5) {
+              return false;
+            }
             const prevLastBottom =
               lastEntry.prevY !== undefined &&
               lastEntry.prevHeight !== undefined
                 ? lastEntry.prevY + lastEntry.prevHeight
                 : null;
-            const tailShrank =
-              prevLastBottom !== null && lastBottom < prevLastBottom - 0.5;
-            const tailGrew =
-              prevLastBottom !== null && lastBottom > prevLastBottom + 0.5;
-            const candidateExceedsOldEpoch =
-              fallbackEpochStartContentHeightRef.current > 0 &&
-              candidateHeight >
-                fallbackEpochStartContentHeightRef.current + 0.5;
+            const tailUnchanged =
+              prevLastBottom !== null &&
+              Math.abs(lastBottom - prevLastBottom) <= 0.5;
             const candidateBelowOldEpoch =
               fallbackEpochStartContentHeightRef.current > 0 &&
               candidateHeight <
                 fallbackEpochStartContentHeightRef.current - 0.5;
+            const minPadding =
+              tailUnchanged && candidateBelowOldEpoch
+                ? Math.min(bounds.min, FALLBACK_CONTENT_PADDING_BOTTOM)
+                : bounds.min;
             if (
-              candidateHeight > lastBottom + bounds.max + 0.5 &&
-              (tailShrank || !candidateExceedsOldEpoch)
-            ) {
-              return false;
-            }
-            if (
-              bounds.min > 0 &&
-              candidateHeight < lastBottom + bounds.min - 0.5 &&
-              (tailGrew || !candidateBelowOldEpoch)
+              minPadding > 0 &&
+              candidateHeight < lastBottom + minPadding - 0.5
             ) {
               return false;
             }
@@ -1139,6 +1139,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               y: layout.y,
               height: layout.height,
               epoch: currentEpoch,
+              prevEpoch: prev.epoch,
               prevY: prev.y,
               prevHeight: prev.height,
             }
@@ -1147,6 +1148,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 y: layout.y,
                 height: layout.height,
                 epoch: currentEpoch,
+                ...(prev.prevEpoch !== undefined
+                  ? { prevEpoch: prev.prevEpoch }
+                  : {}),
                 ...(prev.prevY !== undefined ? { prevY: prev.prevY } : {}),
                 ...(prev.prevHeight !== undefined
                   ? { prevHeight: prev.prevHeight }
@@ -1209,12 +1213,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           return;
         }
         const lastBottom = lastEntry.y + lastEntry.height;
+        const tailNotContradicted =
+          lastBottom >= getMaxCurrentEpochBottom(currentEpoch) - 0.5;
         const pendingSize = fallbackPendingContentSizeRef.current;
         if (
           currentEpoch > 0 &&
           pendingSize !== null &&
           pendingSize.epoch === currentEpoch &&
-          lastBottom >= getMaxCurrentEpochBottom(currentEpoch) - 0.5 &&
+          tailNotContradicted &&
           isFallbackContentHeightConsistent(pendingSize.height, currentEpoch)
         ) {
           fallbackPendingContentSizeRef.current = null;
@@ -1240,7 +1246,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             );
             return;
           }
-          if (fallbackContentHeightRef.current >= lastBottom - 0.5) {
+          if (
+            tailNotContradicted &&
+            fallbackContentHeightRef.current >= lastBottom - 0.5
+          ) {
             fallbackKnownTailPaddingRef.current =
               fallbackContentHeightRef.current - lastBottom;
             return;
@@ -1248,6 +1257,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         }
         if (
           currentEpoch > 0 &&
+          tailNotContradicted &&
           fallbackContentHeightEpochRef.current < currentEpoch &&
           fallbackContentHeightRef.current > 0
         ) {
@@ -1438,6 +1448,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           if (
             tailEntry !== undefined &&
             tailEntry.epoch === currentEpoch &&
+            tailEntry.y + tailEntry.height >=
+              getMaxCurrentEpochBottom(currentEpoch) - 0.5 &&
             measuredHeight >= tailEntry.y + tailEntry.height - 0.5
           ) {
             fallbackKnownTailPaddingRef.current =
@@ -1650,6 +1662,8 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       const shouldAdvanceEpoch = advanceEpoch || expectsRelayout;
       if (shouldAdvanceEpoch) {
         fallbackEpochStartContentHeightRef.current = prevContentHeight;
+        fallbackEpochStartContentHeightEpochRef.current =
+          fallbackContentHeightEpochRef.current;
         fallbackEpochExpectsRelayoutRef.current = expectsRelayout;
         fallbackLayoutEpochRef.current += 1;
         fallbackPendingContentSizeRef.current = null;
@@ -2859,6 +2873,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             return;
           }
           if (!isFallbackContentHeightConsistent(contentHeight, currentEpoch)) {
+            fallbackPendingContentSizeRef.current = {
+              epoch: currentEpoch,
+              height: contentHeight,
+            };
+            applyFallbackScrollPosition();
             return;
           }
           fallbackPendingContentSizeRef.current = null;

@@ -8961,4 +8961,514 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(doubleShrinkSettled[0]?.scrollable).toBe(true);
     doubleShrinkView.unmount();
   });
+
+  test("[criterion:READ-2] preserves known tail padding across direction-reversing typography changes and round-trip reflows while allowing padding-only shrinkage", () => {
+    const paragraphs = Array.from(
+      { length: 60 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const block0 = projection.blocks[0];
+    const block2 = projection.blocks[2];
+    const lastBlock = projection.blocks[59];
+    if (
+      block0 === undefined ||
+      block2 === undefined ||
+      lastBlock === undefined
+    ) {
+      throw new Error("Expected blocks 0, 2, and 59");
+    }
+
+    const buildUniformFrames = (rowHeight: number) => {
+      const frames = new Map<
+        string,
+        { readonly y: number; readonly height: number }
+      >();
+      for (let i = 0; i < projection.blocks.length; i += 1) {
+        const block = projection.blocks[i];
+        if (block === undefined) continue;
+        frames.set(`reader-block-${block.id}`, {
+          y: i * rowHeight,
+          height: rowHeight,
+        });
+      }
+      return frames;
+    };
+
+    const scenarios = [
+      {
+        name: "grow-then-shrink",
+        firstPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 17,
+          fontFamily: "mono" as const,
+        },
+        secondPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 16,
+          fontFamily: "mono" as const,
+        },
+        staleHeight: 3000,
+        finalRowHeight: 43,
+        finalHeight: 2700,
+        expectedY: 1050,
+        returnsToStartHeight: false,
+      },
+      {
+        name: "shrink-then-grow",
+        firstPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 16,
+        },
+        secondPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 16,
+          fontFamily: "mono" as const,
+        },
+        staleHeight: 2220,
+        finalRowHeight: 36,
+        finalHeight: 2280,
+        expectedY: 840,
+        returnsToStartHeight: false,
+      },
+      {
+        name: "roundtrip-grow-back",
+        firstPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 18,
+        },
+        secondPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 17,
+        },
+        staleHeight: 2700,
+        finalRowHeight: 38,
+        finalHeight: 2400,
+        expectedY: 900,
+        returnsToStartHeight: true,
+      },
+      {
+        name: "roundtrip-shrink-back",
+        firstPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 16,
+        },
+        secondPrefs: {
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 17,
+        },
+        staleHeight: 2340,
+        finalRowHeight: 38,
+        finalHeight: 2400,
+        expectedY: 900,
+        returnsToStartHeight: true,
+      },
+    ] as const;
+
+    for (const scenario of scenarios) {
+      const finalFrames = buildUniformFrames(scenario.finalRowHeight);
+      for (const staleDelivery of [
+        "sizeBeforeFrames",
+        "sizeAfterFrames",
+        "delayedInnerMeasure",
+      ] as const) {
+        resetMobileTestHarness();
+        setTestPlatformOs("ios");
+        const pendingInnerCallbacks: ((
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          px: number,
+          py: number,
+        ) => void)[] = [];
+        if (staleDelivery === "delayedInnerMeasure") {
+          setMockMeasureLayoutResolver(
+            (testID) => finalFrames.get(testID) ?? null,
+          );
+          setMockInnerViewMeasureResolver((cb) => {
+            pendingInnerCallbacks.push(cb);
+          });
+        }
+        const settled: {
+          readonly requestId: number;
+          readonly progress: number;
+          readonly scrollable: boolean;
+        }[] = [];
+        const docKey = `doc-r20-${scenario.name}-${staleDelivery}:snap-1`;
+        const view = render(
+          <ReaderSurface
+            documentKey={docKey}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={null}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            legacySavedProgress={0.5}
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 17 }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+        act(() => {
+          triggerMockScrollViewLayout({ width: 375, height: 600 });
+          triggerMockScrollViewContentSize(375, 2400);
+          triggerMockViewLayout(`reader-block-${block0.id}`, {
+            y: 0,
+            height: 38,
+          });
+          triggerMockViewLayout(`reader-block-${block2.id}`, {
+            y: 76,
+            height: 38,
+          });
+          triggerMockViewLayout(`reader-block-${lastBlock.id}`, {
+            y: 59 * 38,
+            height: 38,
+          });
+          triggerMockScrollViewBeginDrag();
+          triggerMockScrollViewScroll({
+            y: 76,
+            contentHeight: 2400,
+            viewportHeight: 600,
+            width: 375,
+          });
+        });
+
+        view.rerender(
+          <ReaderSurface
+            documentKey={docKey}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={{
+              offset: 0,
+              progress: 0.5,
+              progressUnit: "scroll",
+              requestId: 1,
+            }}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            legacySavedProgress={0.5}
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 17 }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+        expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(900, 1);
+        expect(settled).toEqual([]);
+
+        const callsBeforeReflow = getRecordedScrollCalls().length;
+        view.rerender(
+          <ReaderSurface
+            documentKey={docKey}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={{
+              offset: 0,
+              progress: 0.5,
+              progressUnit: "scroll",
+              requestId: 1,
+            }}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            legacySavedProgress={0.5}
+            preferences={scenario.firstPrefs}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+        view.rerender(
+          <ReaderSurface
+            documentKey={docKey}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={{
+              offset: 0,
+              progress: 0.5,
+              progressUnit: "scroll",
+              requestId: 1,
+            }}
+            initialProgress={0.5}
+            initialProgressUnit="scroll"
+            legacySavedProgress={0.5}
+            preferences={scenario.secondPrefs}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+
+        act(() => {
+          if (staleDelivery === "sizeBeforeFrames") {
+            triggerMockScrollViewContentSize(375, scenario.staleHeight);
+            for (const [testID, frame] of finalFrames) {
+              triggerMockViewLayout(testID, frame);
+            }
+          } else if (staleDelivery === "sizeAfterFrames") {
+            for (const [testID, frame] of finalFrames) {
+              triggerMockViewLayout(testID, frame);
+            }
+            triggerMockScrollViewContentSize(375, scenario.staleHeight);
+          } else {
+            for (const [testID, frame] of finalFrames) {
+              triggerMockViewLayout(testID, frame);
+            }
+            for (const cb of pendingInnerCallbacks.splice(0)) {
+              cb(0, 0, 375, scenario.staleHeight, 0, 0);
+            }
+          }
+        });
+        if (
+          scenario.returnsToStartHeight &&
+          staleDelivery !== "delayedInnerMeasure"
+        ) {
+          expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(
+            scenario.expectedY,
+            1,
+          );
+          expect(settled).toHaveLength(1);
+        } else {
+          expect(getRecordedScrollCalls().slice(callsBeforeReflow)).toEqual([]);
+          expect(settled).toEqual([]);
+        }
+
+        act(() => {
+          triggerMockScrollViewContentSize(375, scenario.finalHeight);
+        });
+        expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(
+          scenario.expectedY,
+          1,
+        );
+        expect(settled).toHaveLength(1);
+        expect(settled[0]?.requestId).toBe(1);
+        expect(settled[0]?.scrollable).toBe(true);
+        view.unmount();
+      }
+    }
+
+    resetMobileTestHarness();
+    setTestPlatformOs("ios");
+    const intermediateFrames = buildUniformFrames(48);
+    const finalFrames = buildUniformFrames(43);
+    const bufferedSettled: {
+      readonly requestId: number;
+      readonly progress: number;
+      readonly scrollable: boolean;
+    }[] = [];
+    const bufferedView = render(
+      <ReaderSurface
+        documentKey="doc-r20-intermediate-tail-then-final-size:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0.5}
+        initialProgressUnit="scroll"
+        legacySavedProgress={0.5}
+        preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 17 }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onScrollJumpSettled={(payload) => {
+          bufferedSettled.push(payload);
+        }}
+      />,
+    );
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: 600 });
+      triggerMockScrollViewContentSize(375, 2400);
+      triggerMockViewLayout(`reader-block-${block0.id}`, { y: 0, height: 38 });
+      triggerMockViewLayout(`reader-block-${block2.id}`, { y: 76, height: 38 });
+      triggerMockViewLayout(`reader-block-${lastBlock.id}`, {
+        y: 59 * 38,
+        height: 38,
+      });
+      triggerMockScrollViewBeginDrag();
+      triggerMockScrollViewScroll({
+        y: 76,
+        contentHeight: 2400,
+        viewportHeight: 600,
+        width: 375,
+      });
+    });
+    bufferedView.rerender(
+      <ReaderSurface
+        documentKey="doc-r20-intermediate-tail-then-final-size:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{
+          offset: 0,
+          progress: 0.5,
+          progressUnit: "scroll",
+          requestId: 1,
+        }}
+        initialProgress={0.5}
+        initialProgressUnit="scroll"
+        legacySavedProgress={0.5}
+        preferences={{
+          ...DEFAULT_READER_PREFERENCES,
+          fontSize: 16,
+          fontFamily: "mono",
+        }}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onScrollJumpSettled={(payload) => {
+          bufferedSettled.push(payload);
+        }}
+      />,
+    );
+    act(() => {
+      for (const [testID, frame] of intermediateFrames) {
+        triggerMockViewLayout(testID, frame);
+      }
+      triggerMockScrollViewContentSize(375, 2700);
+    });
+    expect(bufferedSettled).toEqual([]);
+    act(() => {
+      for (const [testID, frame] of finalFrames) {
+        triggerMockViewLayout(testID, frame);
+      }
+    });
+    expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(1050, 1);
+    expect(bufferedSettled).toHaveLength(1);
+    bufferedView.unmount();
+
+    for (const shrinkMode of ["sizeBeforeFrames", "innerMeasure"] as const) {
+      resetMobileTestHarness();
+      setTestPlatformOs("ios");
+      const unchangedFrames = buildUniformFrames(38);
+      if (shrinkMode === "innerMeasure") {
+        setMockMeasureLayoutResolver(
+          (testID) => unchangedFrames.get(testID) ?? null,
+        );
+        setMockInnerViewMeasureResolver((cb) => {
+          cb(0, 0, 375, 2400, 0, 0);
+        });
+      }
+      const paddingShrinkSettled: {
+        readonly requestId: number;
+        readonly progress: number;
+        readonly scrollable: boolean;
+      }[] = [];
+      const paddingDocKey = `doc-r20-padding-only-shrink-${shrinkMode}:snap-1`;
+      const paddingShrinkView = render(
+        <ReaderSurface
+          documentKey={paddingDocKey}
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={null}
+          initialProgress={0.5}
+          initialProgressUnit="scroll"
+          legacySavedProgress={0.5}
+          preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 17 }}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={() => {}}
+          onScrollJumpSettled={(payload) => {
+            paddingShrinkSettled.push(payload);
+          }}
+        />,
+      );
+      act(() => {
+        triggerMockScrollViewLayout({ width: 375, height: 600 });
+        triggerMockScrollViewContentSize(375, 2520);
+        triggerMockViewLayout(`reader-block-${block0.id}`, {
+          y: 0,
+          height: 38,
+        });
+        triggerMockViewLayout(`reader-block-${block2.id}`, {
+          y: 76,
+          height: 38,
+        });
+        triggerMockViewLayout(`reader-block-${lastBlock.id}`, {
+          y: 59 * 38,
+          height: 38,
+        });
+        triggerMockScrollViewBeginDrag();
+        triggerMockScrollViewScroll({
+          y: 76,
+          contentHeight: 2520,
+          viewportHeight: 600,
+          width: 375,
+        });
+      });
+      paddingShrinkView.rerender(
+        <ReaderSurface
+          documentKey={paddingDocKey}
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={{
+            offset: 0,
+            progress: 0.5,
+            progressUnit: "scroll",
+            requestId: 1,
+          }}
+          initialProgress={0.5}
+          initialProgressUnit="scroll"
+          legacySavedProgress={0.5}
+          preferences={{ ...DEFAULT_READER_PREFERENCES, fontSize: 16 }}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={() => {}}
+          onScrollJumpSettled={(payload) => {
+            paddingShrinkSettled.push(payload);
+          }}
+        />,
+      );
+      act(() => {
+        if (shrinkMode === "sizeBeforeFrames") {
+          triggerMockScrollViewContentSize(375, 2400);
+          for (const [testID, frame] of unchangedFrames) {
+            triggerMockViewLayout(testID, frame);
+          }
+        } else {
+          for (const [testID, frame] of unchangedFrames) {
+            triggerMockViewLayout(testID, frame);
+          }
+        }
+      });
+      expect(getRecordedScrollCalls().at(-1)?.y).toBeCloseTo(900, 1);
+      expect(paddingShrinkSettled).toHaveLength(1);
+      paddingShrinkView.unmount();
+    }
+  });
 });
