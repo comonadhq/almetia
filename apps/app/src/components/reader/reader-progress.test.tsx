@@ -1793,4 +1793,246 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     expect(writes).toEqual([]);
     longView.unmount();
   });
+
+  test("converts deferred web legacy bookmarks once geometry becomes scrollable without overwriting later passages", async () => {
+    const writes: {
+      readonly readingProgress: number;
+      readonly readingProgressUnit?: string | undefined;
+    }[] = [];
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({
+            readingProgress: z.number(),
+            readingProgressUnit: z.enum(["scroll", "utf16"]).optional(),
+          })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            readingProgressUnit: parsed.readingProgressUnit ?? "utf16",
+            syncSeq: writes.length,
+            syncXid: writes.length,
+            updatedAt: "2026-12-16T06:05:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    const waitSettle = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+
+    const paragraphs = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const rowHeight = 44;
+    const contentTop = 140;
+    const anchorTopY = 140;
+    const contentHeight = projection.blocks.length * rowHeight + 220;
+
+    const mountLegacyHarness = (
+      docId: string,
+      savedLegacy: number,
+      initialHeight: number,
+    ) => {
+      let viewportHeight = initialHeight;
+      let currentContentHeight = contentHeight;
+      let currentScrollY = 0;
+      const maxScroll = () =>
+        Math.max(0, contentTop + currentContentHeight - viewportHeight);
+      const syncMetrics = (nextY: number) => {
+        currentScrollY = Math.max(0, Math.min(maxScroll(), nextY));
+        setScrollMetrics({
+          scrollY: currentScrollY,
+          scrollHeight: contentTop + currentContentHeight,
+          innerHeight: viewportHeight,
+        });
+      };
+      syncMetrics(0);
+      Object.defineProperty(window, "scrollTo", {
+        configurable: true,
+        writable: true,
+        value: (options: ScrollToOptions | number, y?: number) => {
+          const nextY =
+            typeof options === "number" ? (y ?? 0) : (options.top ?? 0);
+          syncMetrics(nextY);
+        },
+      });
+
+      function LegacyDeferredHarness() {
+        const contentRef = useRef<HTMLDivElement | null>(null);
+        const sync = useReadingProgressSync({
+          documentId: docId,
+          initialProgress: savedLegacy,
+          initialProgressUnit: "scroll",
+          ready: true,
+          contentRef,
+          projection,
+          getAnchorTopY: () => anchorTopY,
+          debounceMs: 25,
+        });
+        return (
+          <div>
+            <div ref={contentRef} data-testid="legacy-def-prose">
+              {projection.blocks.map((block) => (
+                <p key={block.id} data-reader-block-id={block.id}>
+                  {block.text}
+                </p>
+              ))}
+            </div>
+            <output data-testid="legacy-def-current">
+              {sync.currentProgress}
+            </output>
+            <output data-testid="legacy-def-saved">{sync.savedProgress}</output>
+            <output data-testid="legacy-def-scrollable">
+              {String(sync.scrollable)}
+            </output>
+            <Button
+              type="button"
+              onClick={() =>
+                sync.runProgrammaticScroll(
+                  () => {
+                    window.scrollTo({ top: 0, behavior: "auto" });
+                  },
+                  { preserveGeometryAnchor: false },
+                )
+              }
+            >
+              Find first legacy
+            </Button>
+          </div>
+        );
+      }
+
+      const view = render(<LegacyDeferredHarness />);
+      const prose = screen.getByTestId("legacy-def-prose");
+      prose.getBoundingClientRect = () => ({
+        top: contentTop - currentScrollY,
+        bottom: contentTop + currentContentHeight - currentScrollY,
+        height: currentContentHeight,
+        left: 0,
+        right: 1024,
+        width: 1024,
+        x: 0,
+        y: contentTop - currentScrollY,
+        toJSON: () => ({}),
+      });
+      prose.querySelectorAll("[data-reader-block-id]").forEach((node, idx) => {
+        const docTop = contentTop + idx * rowHeight;
+        node.getBoundingClientRect = () => ({
+          top: docTop - currentScrollY,
+          bottom: docTop + 24 - currentScrollY,
+          height: 24,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          x: 0,
+          y: docTop - currentScrollY,
+          toJSON: () => ({}),
+        });
+      });
+
+      return {
+        view,
+        getScrollY: () => currentScrollY,
+        setViewportHeight: (nextHeight: number) => {
+          viewportHeight = nextHeight;
+          syncMetrics(currentScrollY);
+        },
+        setContentHeight: (nextHeight: number) => {
+          currentContentHeight = nextHeight;
+          syncMetrics(currentScrollY);
+        },
+        scrollUserTo: (nextY: number) => {
+          syncMetrics(nextY);
+          fireEvent.scroll(window);
+        },
+      };
+    };
+
+    const direct = mountLegacyHarness(DOC_A, 0.41, 240);
+    await waitSettle();
+    const directSaved = Number(
+      screen.getByTestId("legacy-def-saved").textContent,
+    );
+    const directScrollY = direct.getScrollY();
+    expect(directSaved).toBeGreaterThan(0.45);
+    expect(directScrollY).toBeGreaterThan(200);
+    expect(writes).toEqual([]);
+    direct.view.unmount();
+
+    writes.length = 0;
+    const resized = mountLegacyHarness(DOC_B, 0.41, 1600);
+    await waitSettle();
+    expect(Number(screen.getByTestId("legacy-def-current").textContent)).toBe(
+      0.41,
+    );
+    expect(screen.getByTestId("legacy-def-scrollable").textContent).toBe(
+      "false",
+    );
+
+    resized.setViewportHeight(240);
+    fireEvent(window, new Event("resize"));
+    await waitSettle();
+    expect(resized.getScrollY()).toBe(directScrollY);
+    expect(Number(screen.getByTestId("legacy-def-saved").textContent)).toBe(
+      directSaved,
+    );
+    expect(Number(screen.getByTestId("legacy-def-current").textContent)).toBe(
+      directSaved,
+    );
+    expect(writes).toEqual([]);
+
+    resized.scrollUserTo(0);
+    await waitSettle();
+    resized.scrollUserTo(directScrollY - 60);
+    await waitSettle();
+    expect(Number(screen.getByTestId("legacy-def-saved").textContent)).toBe(
+      directSaved,
+    );
+    expect(writes).toEqual([]);
+
+    resized.scrollUserTo(directScrollY + 120);
+    await waitSettle();
+    expect(writes.length).toBe(1);
+    expect(writes[0]?.readingProgressUnit).toBe("utf16");
+    expect(writes[0]?.readingProgress).toBeGreaterThan(directSaved);
+    resized.view.unmount();
+
+    writes.length = 0;
+    const scrollWithoutResize = mountLegacyHarness(DOC_A, 0.41, 1600);
+    await waitSettle();
+    scrollWithoutResize.setContentHeight(2108);
+    scrollWithoutResize.scrollUserTo(240);
+    await waitSettle();
+    expect(
+      Number(screen.getByTestId("legacy-def-saved").textContent),
+    ).toBeGreaterThan(0.5);
+    expect(writes).toEqual([]);
+    scrollWithoutResize.view.unmount();
+
+    writes.length = 0;
+    const jumpedBeforeResize = mountLegacyHarness(DOC_B, 0.41, 1600);
+    await waitSettle();
+    fireEvent.click(screen.getByRole("button", { name: "Find first legacy" }));
+    jumpedBeforeResize.setViewportHeight(240);
+    fireEvent(window, new Event("resize"));
+    await waitSettle();
+    expect(jumpedBeforeResize.getScrollY()).toBe(0);
+    expect(Number(screen.getByTestId("legacy-def-saved").textContent)).toBe(
+      directSaved,
+    );
+    jumpedBeforeResize.scrollUserTo(directScrollY - 60);
+    await waitSettle();
+    expect(writes).toEqual([]);
+    jumpedBeforeResize.view.unmount();
+  });
 });
