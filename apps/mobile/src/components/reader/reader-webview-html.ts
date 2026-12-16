@@ -1691,6 +1691,20 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     scrollToReadingProgress(fallbackProgress, "scroll");
   }
 
+  function pinConvertedLegacyProgress(settled) {
+    if (
+      settled &&
+      settled.scrollable &&
+      !isBottomAnchored &&
+      cfg.plainTextLength > 0 &&
+      settled.progress > 0.000001 &&
+      settled.progress < 0.999999
+    ) {
+      pinnedProgrammaticOffset = lastAnchoredOffset;
+      pinnedProgrammaticProgress = settled.progress;
+    }
+  }
+
   function applyReflowWithAnchor(mutateFn, options) {
     if (scrollIdleTimer !== null) {
       clearTimeout(scrollIdleTimer);
@@ -1734,6 +1748,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         scrollToReadingProgress(deferredFraction, "scroll");
         lastMediaAnchor = isBottomAnchored ? null : captureTopVisibleMediaAnchor();
         var deferredSettled = computeViewportReadingProgress(null);
+        pinConvertedLegacyProgress(deferredSettled);
         lastVisualProgress = deferredSettled.progress;
         lastReportedProgress = deferredSettled.progress;
         programmaticScrollGuardY = window.scrollY || 0;
@@ -2246,6 +2261,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         if (isLegacyScrollJump && settled.scrollable) {
           pendingDeferredLegacyRestoreFraction = null;
           pendingDeferredLegacyRebaseFraction = null;
+          pinConvertedLegacyProgress(settled);
         } else {
           if (pendingDeferredLegacyRestoreFraction !== null) {
             pendingDeferredLegacyRebaseFraction = pendingDeferredLegacyRestoreFraction;
@@ -2448,6 +2464,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         initialSettled = computeViewportReadingProgress(pinnedProgrammaticProgress);
         if (!initialSettled.scrollable && cfg.initialProgressUnit === "scroll") {
           pendingDeferredLegacyRestoreFraction = cfg.initialProgress;
+        } else if (cfg.initialProgressUnit === "scroll") {
+          pinConvertedLegacyProgress(initialSettled);
         }
         lastVisualProgress = initialSettled.progress;
         lastReportedProgress = initialSettled.progress;

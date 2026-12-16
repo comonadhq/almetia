@@ -1969,6 +1969,15 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           })
         ) {
           fallbackLegacySavedRebasedRef.current = true;
+          const settledInitial = resolveFallbackProgressFromScrollY({
+            scrollY: legacyTargetY,
+            plainTextLength: plainText.length,
+            blocks,
+            blockLayouts: confirmedBlockLayouts,
+            contentHeight,
+            viewportHeight,
+            lineHeight,
+          });
           if (
             fallbackRestoredRef.current &&
             scrollRequest === null &&
@@ -1985,9 +1994,9 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
               });
               fallbackLastScrollYRef.current = legacyTargetY;
             }
-            fallbackCurrentAnchorRef.current =
+            const nextAnchor =
               legacyBaselineFraction >= 0.999999
-                ? { kind: "fraction", fraction: 1 }
+                ? ({ kind: "fraction", fraction: 1 } as const)
                 : resolveFallbackAnchorFromScrollY({
                     scrollY: legacyTargetY,
                     plainTextLength: plainText.length,
@@ -1998,16 +2007,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                     viewportHeight,
                     lineHeight,
                   });
+            fallbackCurrentAnchorRef.current =
+              nextAnchor.kind === "utf16" &&
+              settledInitial.scrollable &&
+              settledInitial.progress > 0.000001 &&
+              settledInitial.progress < 0.999999
+                ? { ...nextAnchor, pinnedProgress: settledInitial.progress }
+                : nextAnchor;
           }
-          const settledInitial = resolveFallbackProgressFromScrollY({
-            scrollY: legacyTargetY,
-            plainTextLength: plainText.length,
-            blocks,
-            blockLayouts: confirmedBlockLayouts,
-            contentHeight,
-            viewportHeight,
-            lineHeight,
-          });
           fallbackLastViewportProgressRef.current = settledInitial;
           if (fallbackLayoutEpochRef.current > 0) {
             fallbackSettledInitialLegacyRef.current = {

@@ -5408,6 +5408,25 @@ const seedDoc = async (docId: string, snapId: string, progress: number) => {
         },
         configurable: true,
       });
+      Object.defineProperty(win.Range.prototype, "getClientRects", {
+        value: function (this: Range) {
+          let node: Node | null = this.startContainer;
+          while (node !== null) {
+            if (node.nodeType === 1) {
+              const el = node as Element;
+              const id = el.getAttribute("data-reader-block-id");
+              const idx = id !== null ? blockIndexById.get(id) : undefined;
+              if (idx !== undefined) {
+                const docTop = 24 + idx * rowHeight;
+                return [{ top: docTop - currentScrollY, bottom: docTop + 20 - currentScrollY, left: 0, right: 400, width: 400, height: 20, x: 0, y: docTop - currentScrollY }];
+              }
+            }
+            node = node.parentNode;
+          }
+          return [];
+        },
+        configurable: true,
+      });
       Object.defineProperty(win, "scrollTo", {
         value: (arg: number | { readonly top?: number }) => {
           const target = typeof arg === "number" ? arg : (arg.top ?? 0);
@@ -5799,6 +5818,25 @@ const assertShows100 = (label: string, store: ReturnType<typeof createLocalSpace
             y: docTop - currentScrollY,
             toJSON: () => ({}),
           };
+        },
+        configurable: true,
+      });
+      Object.defineProperty(win.Range.prototype, "getClientRects", {
+        value: function (this: Range) {
+          let node: Node | null = this.startContainer;
+          while (node !== null) {
+            if (node.nodeType === 1) {
+              const el = node as Element;
+              const id = el.getAttribute("data-reader-block-id");
+              const idx = id !== null ? blockIndexById.get(id) : undefined;
+              if (idx !== undefined) {
+                const docTop = 24 + idx * rowHeight;
+                return [{ top: docTop - currentScrollY, bottom: docTop + 20 - currentScrollY, left: 0, right: 400, width: 400, height: 20, x: 0, y: docTop - currentScrollY }];
+              }
+            }
+            node = node.parentNode;
+          }
+          return [];
         },
         configurable: true,
       });
@@ -6204,6 +6242,25 @@ const seedLegacyCompleted = async (docId: string, snapId: string) => {
         },
         configurable: true,
       });
+      Object.defineProperty(win.Range.prototype, "getClientRects", {
+        value: function (this: Range) {
+          let node: Node | null = this.startContainer;
+          while (node !== null) {
+            if (node.nodeType === 1) {
+              const el = node as Element;
+              const id = el.getAttribute("data-reader-block-id");
+              const idx = id !== null ? blockIndexById.get(id) : undefined;
+              if (idx !== undefined) {
+                const docTop = 24 + idx * rowHeight;
+                return [{ top: docTop - currentScrollY, bottom: docTop + 20 - currentScrollY, left: 0, right: 400, width: 400, height: 20, x: 0, y: docTop - currentScrollY }];
+              }
+            }
+            node = node.parentNode;
+          }
+          return [];
+        },
+        configurable: true,
+      });
       Object.defineProperty(win, "scrollTo", {
         value: (arg: number | { readonly top?: number }) => {
           const target = typeof arg === "number" ? arg : (arg.top ?? 0);
@@ -6507,6 +6564,25 @@ const runAndroidCase = async (docId: string, snapId: string, startHeight: number
         },
         configurable: true,
       });
+      Object.defineProperty(win.Range.prototype, "getClientRects", {
+        value: function (this: Range) {
+          let node: Node | null = this.startContainer;
+          while (node !== null) {
+            if (node.nodeType === 1) {
+              const el = node as Element;
+              const id = el.getAttribute("data-reader-block-id");
+              const idx = id !== null ? blockIndexById.get(id) : undefined;
+              if (idx !== undefined) {
+                const docTop = 24 + idx * rowHeight;
+                return [{ top: docTop - currentScrollY, bottom: docTop + 20 - currentScrollY, left: 0, right: 400, width: 400, height: 20, x: 0, y: docTop - currentScrollY }];
+              }
+            }
+            node = node.parentNode;
+          }
+          return [];
+        },
+        configurable: true,
+      });
       Object.defineProperty(win, "scrollTo", {
         value: (arg: number | { readonly top?: number }) => {
           const target = typeof arg === "number" ? arg : (arg.top ?? 0);
@@ -6550,6 +6626,34 @@ const runAndroidCase = async (docId: string, snapId: string, startHeight: number
     flush();
   }
   const scrollYAfterRestore = currentScrollY;
+  const percentAfterFirstShrink =
+    Array.from(document.querySelectorAll("span"))
+      .map((el) => el.textContent ?? "")
+      .find((t) => /^\\d+%$/.test(t.trim())) ?? "";
+  if (startHeight > totalHeight && !jumpBeforeResize) {
+    viewportHeight = 1600;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    flush();
+    viewportHeight = 380;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    flush();
+    const percentAfterSecondShrink =
+      Array.from(document.querySelectorAll("span"))
+        .map((el) => el.textContent ?? "")
+        .find((t) => /^\\d+%$/.test(t.trim())) ?? "";
+    if (
+      percentAfterFirstShrink.length === 0 ||
+      percentAfterSecondShrink !== percentAfterFirstShrink
+    ) {
+      throw new Error(
+        "Android round-trip shrink readout drifted: " +
+          JSON.stringify({ percentAfterFirstShrink, percentAfterSecondShrink }),
+      );
+    }
+    if (screen.queryByText(/Return to/) !== null) {
+      throw new Error("Android round-trip shrink unexpectedly showed Return");
+    }
+  }
   await new Promise((r) => setTimeout(r, 60));
   currentScrollY = 48;
   dom.window.dispatchEvent(new dom.window.Event("scroll"));
