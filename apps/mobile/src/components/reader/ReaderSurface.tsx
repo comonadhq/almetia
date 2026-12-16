@@ -789,6 +789,10 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
   const fallbackContentHeightRef = useRef(0);
   const fallbackLayoutEpochRef = useRef(0);
   const fallbackContentHeightEpochRef = useRef(0);
+  const fallbackPendingContentSizeRef = useRef<{
+    readonly epoch: number;
+    readonly height: number;
+  } | null>(null);
   const fallbackEpochStartContentHeightRef = useRef(0);
   const fallbackEpochExpectsRelayoutRef = useRef(false);
   const fallbackSettledEpochRef = useRef(0);
@@ -917,6 +921,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     fallbackContentHeightRef.current = 0;
     fallbackLayoutEpochRef.current = 0;
     fallbackContentHeightEpochRef.current = 0;
+    fallbackPendingContentSizeRef.current = null;
     fallbackEpochStartContentHeightRef.current = 0;
     fallbackEpochExpectsRelayoutRef.current = false;
     fallbackSettledEpochRef.current = 0;
@@ -1204,6 +1209,23 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           return;
         }
         const lastBottom = lastEntry.y + lastEntry.height;
+        const pendingSize = fallbackPendingContentSizeRef.current;
+        if (
+          currentEpoch > 0 &&
+          pendingSize !== null &&
+          pendingSize.epoch === currentEpoch &&
+          lastBottom >= getMaxCurrentEpochBottom(currentEpoch) - 0.5 &&
+          isFallbackContentHeightConsistent(pendingSize.height, currentEpoch)
+        ) {
+          fallbackPendingContentSizeRef.current = null;
+          fallbackContentHeightRef.current = pendingSize.height;
+          fallbackContentHeightEpochRef.current = currentEpoch;
+          if (pendingSize.height >= lastBottom - 0.5) {
+            fallbackKnownTailPaddingRef.current =
+              pendingSize.height - lastBottom;
+          }
+          return;
+        }
         if (fallbackContentHeightEpochRef.current === currentEpoch) {
           if (
             currentEpoch > 0 &&
@@ -1255,13 +1277,19 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           }
         }
       };
-      if (idx === orderedFlowItems.length - 1 || idx === 0) {
+      if (
+        idx === orderedFlowItems.length - 1 ||
+        idx === 0 ||
+        (fallbackPendingContentSizeRef.current !== null &&
+          fallbackPendingContentSizeRef.current.epoch === currentEpoch)
+      ) {
         confirmTailContentHeight();
       }
     },
     [
       clearFallbackSettleTimer,
       flowIndexByKey,
+      getMaxCurrentEpochBottom,
       isFallbackContentHeightConsistent,
       orderedFlowItems,
     ],
@@ -1323,6 +1351,16 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     if (fallbackContentHeightEpochRef.current >= currentEpoch) {
       return true;
     }
+    const pendingSize = fallbackPendingContentSizeRef.current;
+    if (
+      pendingSize !== null &&
+      pendingSize.epoch >= currentEpoch &&
+      Math.abs(
+        pendingSize.height - fallbackEpochStartContentHeightRef.current,
+      ) > 0.5
+    ) {
+      return true;
+    }
     for (const entry of fallbackBlockLayoutsRef.current.values()) {
       if (entry.epoch >= currentEpoch) {
         return true;
@@ -1354,7 +1392,12 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           lastItem.kind === "block"
             ? fallbackBlockLayoutsRef.current.get(lastItem.id)
             : fallbackMediaLayoutsRef.current.get(lastItem.id);
-        if (lastEntry === undefined || lastEntry.epoch < currentEpoch) {
+        if (
+          lastEntry === undefined ||
+          lastEntry.epoch < currentEpoch ||
+          lastEntry.y + lastEntry.height <
+            getMaxCurrentEpochBottom(currentEpoch) - 0.5
+        ) {
           tryMeasureFallbackItem(lastItem.kind, lastItem.id, false);
           return;
         }
@@ -1424,6 +1467,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     }
   }, [
     clearFallbackSettleTimer,
+    getMaxCurrentEpochBottom,
     hasCurrentEpochLayoutSignal,
     isFallbackContentHeightConsistent,
     orderedFlowItems,
@@ -1608,6 +1652,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackEpochStartContentHeightRef.current = prevContentHeight;
         fallbackEpochExpectsRelayoutRef.current = expectsRelayout;
         fallbackLayoutEpochRef.current += 1;
+        fallbackPendingContentSizeRef.current = null;
         fallbackSettledEpochRef.current = 0;
         clearFallbackSettleTimer();
         fallbackMeasureRequestedRef.current.clear();
@@ -2791,29 +2836,32 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       }}
       onContentSizeChange={(_width, contentHeight) => {
         const currentEpoch = fallbackLayoutEpochRef.current;
+        const lastItem = orderedFlowItems[orderedFlowItems.length - 1];
+        const lastEntry =
+          lastItem === undefined
+            ? undefined
+            : lastItem.kind === "block"
+              ? fallbackBlockLayoutsRef.current.get(lastItem.id)
+              : fallbackMediaLayoutsRef.current.get(lastItem.id);
         if (currentEpoch > 0) {
+          const tailConfirmed =
+            lastItem === undefined ||
+            (lastEntry !== undefined &&
+              lastEntry.epoch === currentEpoch &&
+              lastEntry.y + lastEntry.height >=
+                getMaxCurrentEpochBottom(currentEpoch) - 0.5);
+          if (!tailConfirmed) {
+            fallbackPendingContentSizeRef.current = {
+              epoch: currentEpoch,
+              height: contentHeight,
+            };
+            applyFallbackScrollPosition();
+            return;
+          }
           if (!isFallbackContentHeightConsistent(contentHeight, currentEpoch)) {
             return;
           }
-          const lastItemForEpoch =
-            orderedFlowItems[orderedFlowItems.length - 1];
-          const lastEntryForEpoch =
-            lastItemForEpoch === undefined
-              ? undefined
-              : lastItemForEpoch.kind === "block"
-                ? fallbackBlockLayoutsRef.current.get(lastItemForEpoch.id)
-                : fallbackMediaLayoutsRef.current.get(lastItemForEpoch.id);
-          if (
-            fallbackEpochExpectsRelayoutRef.current &&
-            fallbackEpochStartContentHeightRef.current > 0 &&
-            Math.abs(
-              contentHeight - fallbackEpochStartContentHeightRef.current,
-            ) <= 0.5 &&
-            (lastEntryForEpoch === undefined ||
-              lastEntryForEpoch.epoch < currentEpoch)
-          ) {
-            return;
-          }
+          fallbackPendingContentSizeRef.current = null;
         }
         fallbackContentHeightRef.current = contentHeight;
         fallbackContentHeightEpochRef.current = currentEpoch;
@@ -2821,20 +2869,13 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           fallbackSettledEpochRef.current = 0;
           clearFallbackSettleTimer();
         }
-        const lastItem = orderedFlowItems[orderedFlowItems.length - 1];
-        if (lastItem !== undefined) {
-          const lastEntry =
-            lastItem.kind === "block"
-              ? fallbackBlockLayoutsRef.current.get(lastItem.id)
-              : fallbackMediaLayoutsRef.current.get(lastItem.id);
-          if (
-            lastEntry !== undefined &&
-            lastEntry.epoch === currentEpoch &&
-            contentHeight >= lastEntry.y + lastEntry.height - 0.5
-          ) {
-            fallbackKnownTailPaddingRef.current =
-              contentHeight - (lastEntry.y + lastEntry.height);
-          }
+        if (
+          lastEntry !== undefined &&
+          lastEntry.epoch === currentEpoch &&
+          contentHeight >= lastEntry.y + lastEntry.height - 0.5
+        ) {
+          fallbackKnownTailPaddingRef.current =
+            contentHeight - (lastEntry.y + lastEntry.height);
         }
         applyFallbackScrollPosition();
       }}
