@@ -293,6 +293,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let plainLength = (plainText as NSString).length
     let rawProgress: Double
     let isBottomEndpoint: Bool
+    var rebasedMediaAnchor: ReaderMediaReflowAnchor? = nil
     if !scrollable {
       rawProgress = 0.0
       isBottomEndpoint = false
@@ -305,6 +306,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     } else if plainLength > 0 {
       let targetY = scrollableHeight * CGFloat(legacyFraction)
       let visibleY = max(0.0, targetY - textView.textContainerInset.top)
+      rebasedMediaAnchor = captureMediaAnchorAtVisibleY(visibleY)
       let nativeIndex = textView.layoutManager.characterIndex(
         for: CGPoint(x: 0.0, y: visibleY),
         in: textView.textContainer,
@@ -316,15 +318,22 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       rawProgress = max(0.0, min(1.0, Double(plainOffset) / Double(plainLength)))
       isBottomEndpoint = false
     } else {
+      let targetY = scrollableHeight * CGFloat(legacyFraction)
+      let visibleY = max(0.0, targetY - textView.textContainerInset.top)
+      rebasedMediaAnchor = captureMediaAnchorAtVisibleY(visibleY)
       rawProgress = max(0.0, min(1.0, legacyFraction))
       isBottomEndpoint = false
     }
     let roundedRaw = (rawProgress * 1000000.0).rounded() / 1000000.0
     let rounded = isBottomEndpoint ? roundedRaw : min(0.999998, roundedRaw)
-    onInitialProgressSettled([
+    var payload: [String: Any] = [
       "progress": rounded,
       "scrollable": scrollable,
-    ])
+    ]
+    if let mediaPayload = mediaAnchorPayload(rebasedMediaAnchor) {
+      payload["mediaAnchor"] = mediaPayload
+    }
+    onInitialProgressSettled(payload)
   }
 
   private func applyPendingInitialProgressIfReady() {
@@ -371,10 +380,14 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
         ? settledMediaAnchor
         : nil
       isRenderingText = false
-      onInitialProgressSettled([
+      var deferredPayload: [String: Any] = [
         "progress": settled.progress,
         "scrollable": settled.scrollable,
-      ])
+      ]
+      if settled.scrollable, !isDeferredBottom, let mediaPayload = mediaAnchorPayload(settledMediaAnchor) {
+        deferredPayload["mediaAnchor"] = mediaPayload
+      }
+      onInitialProgressSettled(deferredPayload)
       return
     }
     let hadInitialProgress = scrollRestore.initialProgress > 0.0
@@ -426,10 +439,19 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       : nil
     isRenderingText = false
     if hadInitialProgress, let settled = settled {
-      onInitialProgressSettled([
+      var initialPayload: [String: Any] = [
         "progress": settled.progress,
         "scrollable": settled.scrollable,
-      ])
+      ]
+      if
+        settled.scrollable,
+        scrollRestore.initialProgressUnit == "scroll",
+        !isBottomTarget,
+        let mediaPayload = mediaAnchorPayload(settledMediaAnchor)
+      {
+        initialPayload["mediaAnchor"] = mediaPayload
+      }
+      onInitialProgressSettled(initialPayload)
     }
   }
 
@@ -547,12 +569,17 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let progress = Self.doubleValue(raw["progress"])
     let offset = Self.intValue(raw["offset"])
     let progressUnit = raw["progressUnit"] as? String
-    guard progress != nil || offset != nil else { return }
+    let rawMediaAnchor = raw["mediaAnchor"] as? [String: Any]
+    let mediaSlotId = rawMediaAnchor?["slotId"] as? String
+    let mediaFraction = Self.doubleValue(rawMediaAnchor?["fraction"])
+    guard progress != nil || offset != nil || (mediaSlotId != nil && mediaFraction != nil) else { return }
     if scrollRestore.enqueueScrollRequest(
       requestId: requestId,
       offset: offset,
       progress: progress,
-      progressUnit: progressUnit
+      progressUnit: progressUnit,
+      mediaSlotId: mediaSlotId,
+      mediaFraction: mediaFraction
     ) {
       applyPendingScrollRequestIfReady()
     }
@@ -571,31 +598,50 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     pinnedMediaAnchor = nil
     let contentHeight = ensureFullTextLayoutHeight()
     let plainLength = (plainText as NSString).length
-    if let progress = request.progress {
-      let clamped = max(0.0, min(1.0, progress))
-      let scrollableHeight = max(0.0, contentHeight - textView.bounds.height)
-      if clamped <= 0.000001 {
-        textView.setContentOffset(CGPoint(x: 0.0, y: 0.0), animated: false)
-        lastObservedScrollOffsetY = 0.0
-      } else if clamped >= 0.999999 {
-        textView.setContentOffset(CGPoint(x: 0.0, y: scrollableHeight), animated: false)
-        lastObservedScrollOffsetY = scrollableHeight
-      } else if request.progressUnit != "scroll", plainLength > 0 {
-        let targetOffset = max(0, min(plainLength, Int((clamped * Double(plainLength)).rounded())))
-        scrollToPlainOffsetTop(targetOffset)
-      } else {
-        let targetY = scrollableHeight * CGFloat(clamped)
-        textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
-        lastObservedScrollOffsetY = targetY
+    var restoredRequestedMediaAnchor: ReaderMediaReflowAnchor? = nil
+    if
+      let slotId = request.mediaSlotId,
+      !slotId.isEmpty,
+      let rawFraction = request.mediaFraction,
+      (request.progress ?? 0.0) < 0.999999
+    {
+      let candidate = ReaderMediaReflowAnchor(
+        slotId: slotId,
+        fraction: CGFloat(max(0.0, min(1.0, rawFraction)))
+      )
+      if restoreMediaReflowAnchor(candidate) {
+        restoredRequestedMediaAnchor = candidate
       }
-    } else if let offset = request.offset {
-      scrollToPlainOffsetTop(offset)
+    }
+    if restoredRequestedMediaAnchor == nil {
+      if let progress = request.progress {
+        let clamped = max(0.0, min(1.0, progress))
+        let scrollableHeight = max(0.0, contentHeight - textView.bounds.height)
+        if clamped <= 0.000001 {
+          textView.setContentOffset(CGPoint(x: 0.0, y: 0.0), animated: false)
+          lastObservedScrollOffsetY = 0.0
+        } else if clamped >= 0.999999 {
+          textView.setContentOffset(CGPoint(x: 0.0, y: scrollableHeight), animated: false)
+          lastObservedScrollOffsetY = scrollableHeight
+        } else if request.progressUnit != "scroll", plainLength > 0 {
+          let targetOffset = max(0, min(plainLength, Int((clamped * Double(plainLength)).rounded())))
+          scrollToPlainOffsetTop(targetOffset)
+        } else {
+          let targetY = scrollableHeight * CGFloat(clamped)
+          textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+          lastObservedScrollOffsetY = targetY
+        }
+      } else if let offset = request.offset {
+        scrollToPlainOffsetTop(offset)
+      }
     }
     let settledContentHeight = ensureFullTextLayoutHeight()
     let settledMediaAnchor =
-      request.progressUnit == "scroll" && (request.progress ?? 0.0) < 0.999999
-      ? captureTopVisibleMediaAnchor()
-      : nil
+      restoredRequestedMediaAnchor ?? (
+        request.progressUnit == "scroll" && (request.progress ?? 0.0) < 0.999999
+        ? captureTopVisibleMediaAnchor()
+        : nil
+      )
     let settled = scrollRestore.recordSettledScrollRequest(
       request: request,
       contentOffsetY: Double(textView.contentOffset.y),
@@ -610,11 +656,20 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       ? settledMediaAnchor
       : nil
     isRenderingText = false
-    onScrollJumpSettled([
+    var jumpPayload: [String: Any] = [
       "requestId": request.requestId,
       "progress": settled.progress,
       "scrollable": settled.scrollable,
-    ])
+    ]
+    if
+      request.progressUnit == "scroll",
+      settled.scrollable,
+      (request.progress ?? 0.0) < 0.999999,
+      let mediaPayload = mediaAnchorPayload(settledMediaAnchor)
+    {
+      jumpPayload["mediaAnchor"] = mediaPayload
+    }
+    onScrollJumpSettled(jumpPayload)
     applyPendingLegacySavedProgressRebaseIfReady()
   }
 
@@ -748,7 +803,15 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     lastObservedScrollOffsetY = targetY
   }
 
-  private func captureTopVisibleMediaAnchor() -> ReaderMediaReflowAnchor? {
+  private func mediaAnchorPayload(_ anchor: ReaderMediaReflowAnchor?) -> [String: Any]? {
+    guard let anchor = anchor else { return nil }
+    return [
+      "slotId": anchor.slotId,
+      "fraction": Double(anchor.fraction),
+    ]
+  }
+
+  private func captureMediaAnchorAtVisibleY(_ visibleY: CGFloat) -> ReaderMediaReflowAnchor? {
     let nativeLength = textView.attributedText.length
     guard
       nativeLength > 0,
@@ -758,9 +821,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return nil
     }
     textView.layoutManager.ensureLayout(for: textView.textContainer)
-    let visibleY = max(0.0, textView.contentOffset.y - textView.textContainerInset.top)
+    let clampedVisibleY = max(0.0, visibleY)
     let nativeIndex = textView.layoutManager.characterIndex(
-      for: CGPoint(x: 0.0, y: visibleY),
+      for: CGPoint(x: 0.0, y: clampedVisibleY),
       in: textView.textContainer,
       fractionOfDistanceBetweenInsertionPoints: nil
     )
@@ -778,11 +841,16 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       forGlyphRange: glyphRange,
       in: textView.textContainer
     )
-    guard rect.height > 1.0, visibleY >= rect.minY - 1.0, visibleY <= rect.maxY + 1.0 else {
+    guard rect.height > 1.0, clampedVisibleY >= rect.minY - 1.0, clampedVisibleY <= rect.maxY + 1.0 else {
       return nil
     }
-    let fraction = max(0.0, min(1.0, (visibleY - rect.minY) / rect.height))
+    let fraction = max(0.0, min(1.0, (clampedVisibleY - rect.minY) / rect.height))
     return ReaderMediaReflowAnchor(slotId: slotId, fraction: fraction)
+  }
+
+  private func captureTopVisibleMediaAnchor() -> ReaderMediaReflowAnchor? {
+    let visibleY = max(0.0, textView.contentOffset.y - textView.textContainerInset.top)
+    return captureMediaAnchorAtVisibleY(visibleY)
   }
 
   private func restoreMediaReflowAnchor(_ mediaAnchor: ReaderMediaReflowAnchor) -> Bool {

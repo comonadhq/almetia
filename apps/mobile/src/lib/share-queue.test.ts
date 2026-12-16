@@ -2450,7 +2450,35 @@ struct ProbeMain {
       fputs("FAIL: media legacy 41 did not restore inside media y=\\(mediaInitialY)\\n", stderr)
       exit(1)
     }
+    guard
+      let initialMediaEvent = mediaLegacyView.onInitialProgressSettled.events.last,
+      let initialMediaConverted = initialMediaEvent["progress"] as? Double,
+      let initialMediaAnchor = initialMediaEvent["mediaAnchor"] as? [String: Any],
+      let initialAnchorSlotId = initialMediaAnchor["slotId"] as? String,
+      let initialAnchorFraction = initialMediaAnchor["fraction"] as? Double,
+      initialAnchorSlotId == "slot-mid-legacy",
+      initialAnchorFraction > 0.1,
+      initialAnchorFraction < 0.9
+    else {
+      fputs("FAIL: media legacy 41 did not emit mediaAnchor on initial settle: \\(String(describing: mediaLegacyView.onInitialProgressSettled.events.last))\\n", stderr)
+      exit(1)
+    }
     mediaLegacyView.onScrollProgress.events.removeAll()
+    mediaLegacyView.setScrollRequest(["requestId": 10, "offset": 0])
+    if mediaLegacyTv.contentOffset.y > 20.0 {
+      fputs("FAIL: media legacy Find top did not jump to top y=\\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
+    mediaLegacyView.setScrollRequest([
+      "requestId": 11,
+      "progress": initialMediaConverted,
+      "progressUnit": "utf16",
+      "mediaAnchor": initialMediaAnchor,
+    ])
+    if abs(mediaLegacyTv.contentOffset.y - mediaInitialY) > 2.5 || !mediaLegacyView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media legacy UTF-16 Return with mediaAnchor drifted from \\(mediaInitialY) to \\(mediaLegacyTv.contentOffset.y)\\n", stderr)
+      exit(1)
+    }
     mediaLegacyView.frame = CGRect(x: 0, y: 0, width: 1024, height: 360)
     mediaLegacyView.layoutSubviews()
     let mediaAfterShrinkY = mediaLegacyTv.contentOffset.y

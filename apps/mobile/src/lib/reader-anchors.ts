@@ -370,11 +370,18 @@ export function evaluateSelectionSubstrates(
   };
 }
 
+export interface ScrollJumpMediaAnchor {
+  readonly slotId: string;
+  readonly fraction: number;
+  readonly offsetFromAnchor?: number | undefined;
+}
+
 export interface ScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
   readonly progress?: number | undefined;
   readonly progressUnit?: ReadingProgressUnit | undefined;
+  readonly mediaAnchor?: ScrollJumpMediaAnchor | undefined;
 }
 
 export function createScrollJumpRequest(
@@ -382,6 +389,7 @@ export function createScrollJumpRequest(
   offset: number,
   progress?: number | undefined,
   progressUnit?: ReadingProgressUnit | undefined,
+  mediaAnchor?: ScrollJumpMediaAnchor | undefined,
 ): ScrollJumpRequest {
   return {
     offset: Math.max(0, Math.floor(offset)),
@@ -392,6 +400,7 @@ export function createScrollJumpRequest(
     ...(progress !== undefined && progressUnit !== undefined
       ? { progressUnit }
       : {}),
+    ...(mediaAnchor !== undefined ? { mediaAnchor } : {}),
   };
 }
 
@@ -498,6 +507,7 @@ export function applyManualReaderScrollJump(
     readonly offset: number;
     readonly progress?: number | undefined;
     readonly progressUnit?: ReadingProgressUnit | undefined;
+    readonly mediaAnchor?: ScrollJumpMediaAnchor | undefined;
   },
 ): ReaderScrollState {
   if (input.documentKey.length === 0) {
@@ -521,6 +531,7 @@ export function applyManualReaderScrollJump(
     input.offset,
     input.progress,
     input.progressUnit,
+    input.mediaAnchor,
   );
   return {
     ...base,

@@ -284,6 +284,9 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
             onInitialProgressSettled?.({
               progress: parsed.progress,
               scrollable: parsed.scrollable,
+              ...(parsed.mediaAnchor !== undefined
+                ? { mediaAnchor: parsed.mediaAnchor }
+                : {}),
             });
           }
           if (hasPendingUpdateAfterBootRef.current) {
@@ -347,12 +350,18 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
             requestId: parsed.requestId,
             progress: parsed.progress,
             scrollable: parsed.scrollable,
+            ...(parsed.mediaAnchor !== undefined
+              ? { mediaAnchor: parsed.mediaAnchor }
+              : {}),
           });
           return;
         case "initial_progress_settled":
           onInitialProgressSettled?.({
             progress: parsed.progress,
             scrollable: parsed.scrollable,
+            ...(parsed.mediaAnchor !== undefined
+              ? { mediaAnchor: parsed.mediaAnchor }
+              : {}),
           });
           return;
         default: {

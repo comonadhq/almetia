@@ -61,22 +61,31 @@ export interface NativeBackgroundTapPayload {
   readonly y: number;
 }
 
+export interface NativeReaderMediaAnchor {
+  readonly slotId: string;
+  readonly fraction: number;
+  readonly offsetFromAnchor?: number | undefined;
+}
+
 export interface NativeScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
   readonly progress?: number | undefined;
   readonly progressUnit?: "scroll" | "utf16" | undefined;
+  readonly mediaAnchor?: NativeReaderMediaAnchor | undefined;
 }
 
 export interface NativeScrollJumpSettledPayload {
   readonly requestId: number;
   readonly progress: number;
   readonly scrollable: boolean;
+  readonly mediaAnchor?: NativeReaderMediaAnchor | undefined;
 }
 
 export interface NativeInitialProgressSettledPayload {
   readonly progress: number;
   readonly scrollable: boolean;
+  readonly mediaAnchor?: NativeReaderMediaAnchor | undefined;
 }
 
 export interface NativeViewportProgressPayload {

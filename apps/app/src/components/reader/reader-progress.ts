@@ -180,6 +180,14 @@ export function syncReadingProgress({
   let programmaticRaf1: number | null = null;
   let programmaticRaf2: number | null = null;
   let geometryAnchor: WebGeometryAnchor | null = null;
+  let savedMediaAnchor: {
+    readonly anchor: VisibleMediaAnchor;
+    readonly progress: number;
+  } | null = null;
+  let previousSavedMediaAnchorOnExplicit: {
+    readonly anchor: VisibleMediaAnchor;
+    readonly progress: number;
+  } | null = null;
   let skipNextRemeasureScroll = false;
   let lastScrollY: number | null = null;
   let lastScrollTop: number | null = null;
@@ -338,11 +346,19 @@ export function syncReadingProgress({
     );
     const wasScrollable = stateRef.current.scrollable;
     savedProgressUnit = "utf16";
+    const resolvedLegacyAnchor = resolveConvertedLegacyGeometryAnchor(
+      targetTop,
+      converted,
+    );
+    savedMediaAnchor =
+      resolvedLegacyAnchor?.kind === "media_pinned"
+        ? {
+            anchor: resolvedLegacyAnchor.anchor,
+            progress: resolvedLegacyAnchor.progress,
+          }
+        : null;
     if (scrollToTarget) {
-      geometryAnchor = resolveConvertedLegacyGeometryAnchor(
-        targetTop,
-        converted,
-      );
+      geometryAnchor = resolvedLegacyAnchor;
       if (typeof window.scrollTo === "function") {
         runProgrammaticScroll(
           () => {
@@ -405,12 +421,54 @@ export function syncReadingProgress({
     }
     const prevSaved = stateRef.current.savedProgress;
     const transition = reduceDualProgress(stateRef.current, action);
-    if (
-      action.kind === "explicit_resume" ||
-      (action.kind === "user_scroll" &&
-        transition.state.savedProgress !== prevSaved)
+    if (action.kind === "explicit_resume") {
+      savedProgressUnit = "utf16";
+      previousSavedMediaAnchorOnExplicit = savedMediaAnchor;
+      const liveMediaAnchor =
+        transition.state.savedProgress < 0.999999
+          ? captureTopVisibleMediaAnchorAtTargetScrollY({
+              contentEl: contentRef?.current ?? null,
+              targetScrollY: window.scrollY,
+              currentScrollY: window.scrollY,
+              anchorTopY: resolveAnchorTopY(),
+            })
+          : null;
+      savedMediaAnchor =
+        liveMediaAnchor !== null
+          ? {
+              anchor: liveMediaAnchor,
+              progress: transition.state.savedProgress,
+            }
+          : null;
+    } else if (
+      action.kind === "user_scroll" &&
+      transition.state.savedProgress !== prevSaved
     ) {
       savedProgressUnit = "utf16";
+      const liveMediaAnchor =
+        transition.state.savedProgress < 0.999999
+          ? captureTopVisibleMediaAnchorAtTargetScrollY({
+              contentEl: contentRef?.current ?? null,
+              targetScrollY: window.scrollY,
+              currentScrollY: window.scrollY,
+              anchorTopY: resolveAnchorTopY(),
+            })
+          : null;
+      savedMediaAnchor =
+        liveMediaAnchor !== null
+          ? {
+              anchor: liveMediaAnchor,
+              progress: transition.state.savedProgress,
+            }
+          : null;
+    } else if (action.kind === "write_succeeded") {
+      previousSavedMediaAnchorOnExplicit = null;
+    } else if (
+      action.kind === "write_failed" &&
+      transition.state.savedProgress !== prevSaved
+    ) {
+      savedMediaAnchor = previousSavedMediaAnchorOnExplicit;
+      previousSavedMediaAnchorOnExplicit = null;
     }
     stateRef.current = transition.state;
     onStateChange(transition.state);
@@ -567,6 +625,44 @@ export function syncReadingProgress({
     }
     const saved = stateRef.current.savedProgress;
     const jumpUnit = savedProgressUnit;
+    if (
+      jumpUnit === "utf16" &&
+      savedMediaAnchor !== null &&
+      Math.abs(saved - savedMediaAnchor.progress) <= 0.000001
+    ) {
+      const mediaTargetTop = computeMediaAnchorTargetScrollY({
+        contentEl: contentRef?.current ?? null,
+        anchor: savedMediaAnchor.anchor,
+        scrollY: window.scrollY,
+        contentTop: geom.contentTop,
+        contentHeight: geom.contentHeight,
+        viewportHeight: geom.viewportHeight,
+        anchorTopY: resolveAnchorTopY(),
+      });
+      if (mediaTargetTop !== null && typeof window.scrollTo === "function") {
+        const effective = resolveUtf16SettledProgress(
+          mediaTargetTop,
+          geom,
+          saved,
+        );
+        geometryAnchor = {
+          kind: "media_pinned",
+          anchor: savedMediaAnchor.anchor,
+          progress: saved,
+        };
+        runProgrammaticScroll(
+          () => {
+            window.scrollTo({ top: mediaTargetTop, behavior: "auto" });
+          },
+          {
+            expectedScrollY: mediaTargetTop,
+            expectedProgress: effective,
+            preserveGeometryAnchor: true,
+          },
+        );
+        return;
+      }
+    }
     const targetTop = resolveTargetScrollY(saved, geom, jumpUnit);
     if (targetTop === null || typeof window.scrollTo !== "function") {
       return;
@@ -579,6 +675,15 @@ export function syncReadingProgress({
       jumpUnit === "scroll" && saved > 0
         ? resolveConvertedLegacyGeometryAnchor(targetTop, effectiveProgress)
         : resolveGeometryAnchorForBookmark(saved, jumpUnit);
+    if (jumpUnit === "scroll" && saved > 0) {
+      savedMediaAnchor =
+        geometryAnchor?.kind === "media_pinned"
+          ? {
+              anchor: geometryAnchor.anchor,
+              progress: geometryAnchor.progress,
+            }
+          : null;
+    }
     runProgrammaticScroll(
       () => {
         window.scrollTo({ top: targetTop, behavior: "auto" });
@@ -835,6 +940,15 @@ export function syncReadingProgress({
               effectiveRestoreProgress,
             )
           : resolveGeometryAnchorForBookmark(restoreTarget, restoreUnit);
+      if (restoreUnit === "scroll" && targetTop !== null) {
+        savedMediaAnchor =
+          geometryAnchor?.kind === "media_pinned"
+            ? {
+                anchor: geometryAnchor.anchor,
+                progress: geometryAnchor.progress,
+              }
+            : null;
+      }
       if (targetTop !== null && typeof window.scrollTo === "function") {
         runProgrammaticScroll(
           () => {

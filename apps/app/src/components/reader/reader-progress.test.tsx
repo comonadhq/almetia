@@ -2323,6 +2323,22 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
             {sync.currentProgress}
           </output>
           <output data-testid="web-media-saved">{sync.savedProgress}</output>
+          <Button
+            type="button"
+            onClick={() =>
+              sync.runProgrammaticScroll(
+                () => {
+                  window.scrollTo({ top: 0, behavior: "auto" });
+                },
+                { preserveGeometryAnchor: false },
+              )
+            }
+          >
+            Jump media top
+          </Button>
+          <Button type="button" onClick={() => sync.jumpToSaved()}>
+            Return media saved
+          </Button>
           <ReaderSurface
             snapshotId="snap-web-legacy-media"
             projection={projection}
@@ -2426,6 +2442,57 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
         initialSaved,
       );
       expect(writes).toEqual([]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Jump media top" }));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(currentScrollY).toBe(0);
+      expect(writes).toEqual([]);
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Return media saved" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+      expect(Number(screen.getByTestId("web-media-current").textContent)).toBe(
+        initialSaved,
+      );
+      expect(writes).toEqual([]);
+
+      viewportHeight = 360;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+
+      viewportHeight = 380;
+      syncMetrics(currentScrollY);
+      fireEvent(window, new Event("resize"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      fireEvent.click(screen.getByRole("button", { name: "Jump media top" }));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Return media saved" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(Math.abs(currentScrollY - initialY)).toBeLessThanOrEqual(2);
+      expect(writes).toEqual([]);
+
+      const paragraph8Top = mediaTop + mediaHeight + 3 * rowHeight - 12;
+      syncMetrics(paragraph8Top);
+      fireEvent.scroll(window);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(writes.length).toBeGreaterThanOrEqual(1);
+      const advancedSaved = Number(
+        screen.getByTestId("web-media-saved").textContent,
+      );
+      expect(advancedSaved).toBeGreaterThan(initialSaved);
+      fireEvent.click(screen.getByRole("button", { name: "Jump media top" }));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Return media saved" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(currentScrollY).toBeGreaterThan(mediaTop + mediaHeight - 20);
     } finally {
       view.unmount();
     }

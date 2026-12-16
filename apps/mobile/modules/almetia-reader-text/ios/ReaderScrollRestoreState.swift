@@ -12,12 +12,23 @@ public struct PendingScrollRequest: Equatable {
   public let offset: Int?
   public let progress: Double?
   public let progressUnit: String?
+  public let mediaSlotId: String?
+  public let mediaFraction: Double?
 
-  public init(requestId: Int, offset: Int?, progress: Double?, progressUnit: String? = nil) {
+  public init(
+    requestId: Int,
+    offset: Int?,
+    progress: Double?,
+    progressUnit: String? = nil,
+    mediaSlotId: String? = nil,
+    mediaFraction: Double? = nil
+  ) {
     self.requestId = requestId
     self.offset = offset
     self.progress = progress
     self.progressUnit = progressUnit
+    self.mediaSlotId = mediaSlotId
+    self.mediaFraction = mediaFraction
   }
 }
 
@@ -281,14 +292,18 @@ public struct ReaderScrollRestoreState: Equatable {
     requestId: Int,
     offset: Int?,
     progress: Double?,
-    progressUnit: String? = nil
+    progressUnit: String? = nil,
+    mediaSlotId: String? = nil,
+    mediaFraction: Double? = nil
   ) -> Bool {
     if requestId == lastScrollRequestId { return false }
     pendingScrollRequest = PendingScrollRequest(
       requestId: requestId,
       offset: offset,
       progress: progress,
-      progressUnit: progressUnit
+      progressUnit: progressUnit,
+      mediaSlotId: mediaSlotId,
+      mediaFraction: mediaFraction
     )
     return true
   }
@@ -457,11 +472,21 @@ public struct ReaderScrollRestoreState: Equatable {
         pinnedPlainOffset = nil
         pinnedPlainProgress = nil
         pinnedOffsetY = nil
-      } else if request.progressUnit != "scroll", plainTextLength > 0, clamped > 0.000001 {
+      } else if request.progressUnit != "scroll", clamped > 0.000001 {
         bottomAnchorOffsetY = nil
-        pinnedPlainOffset = max(0, min(plainTextLength, Int((clamped * Double(plainTextLength)).rounded())))
-        pinnedPlainProgress = clamped
-        pinnedOffsetY = contentOffsetY
+        if hasMediaAnchor {
+          pinnedPlainOffset = nil
+          pinnedPlainProgress = plainTextLength > 0 ? clamped : nil
+          pinnedOffsetY = contentOffsetY
+        } else if plainTextLength > 0 {
+          pinnedPlainOffset = max(0, min(plainTextLength, Int((clamped * Double(plainTextLength)).rounded())))
+          pinnedPlainProgress = clamped
+          pinnedOffsetY = contentOffsetY
+        } else {
+          pinnedPlainOffset = nil
+          pinnedPlainProgress = nil
+          pinnedOffsetY = nil
+        }
       } else if request.progressUnit == "scroll", settled.scrollable, clamped > 0.000001 {
         bottomAnchorOffsetY = nil
         if hasMediaAnchor {

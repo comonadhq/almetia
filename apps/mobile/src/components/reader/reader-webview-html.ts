@@ -103,6 +103,12 @@ export type ReaderWebViewTapAction =
     }
   | { readonly kind: "background_tap" };
 
+export const ReaderWebViewMediaAnchorSchema = z.object({
+  slotId: z.string().min(1),
+  fraction: z.number().finite().min(0).max(1),
+  offsetFromAnchor: z.number().finite().min(0).optional(),
+});
+
 export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("ready"),
@@ -110,6 +116,7 @@ export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
     documentKey: z.string(),
     progress: z.number().finite().min(0).max(1).optional(),
     scrollable: z.boolean().optional(),
+    mediaAnchor: ReaderWebViewMediaAnchorSchema.optional(),
   }),
   z.object({
     type: z.literal("selection"),
@@ -171,6 +178,7 @@ export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
     requestId: z.number().int().min(1),
     progress: z.number().finite().min(0).max(1),
     scrollable: z.boolean(),
+    mediaAnchor: ReaderWebViewMediaAnchorSchema.optional(),
   }),
   z.object({
     type: z.literal("initial_progress_settled"),
@@ -178,6 +186,7 @@ export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
     documentKey: z.string(),
     progress: z.number().finite().min(0).max(1),
     scrollable: z.boolean(),
+    mediaAnchor: ReaderWebViewMediaAnchorSchema.optional(),
   }),
 ]);
 
@@ -1628,7 +1637,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     }, 32);
   }
 
-  function captureTopVisibleMediaAnchor() {
+  function captureTopVisibleMediaAnchorAtAnchor(anchorY) {
     if (!prose) return null;
     var firstBlockRect = null;
     if (cfg.plainTextLength > 0) {
@@ -1639,7 +1648,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         var bEnd = parseInt(bEl.getAttribute("data-reader-block-end") || String(bStart), 10);
         if (bEnd <= bStart) continue;
         var bRect = bEl.getBoundingClientRect ? bEl.getBoundingClientRect() : null;
-        if (bRect && bRect.bottom > TOP_ANCHOR_PX + 1) {
+        if (bRect && bRect.bottom > anchorY + 1) {
           firstBlockRect = bRect;
           break;
         }
@@ -1652,23 +1661,37 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         continue;
       }
       var rect = el.getBoundingClientRect();
-      if (rect.bottom <= TOP_ANCHOR_PX + 1) continue;
+      if (rect.bottom <= anchorY + 1) continue;
       if (firstBlockRect && rect.top >= firstBlockRect.top - 1) {
         return null;
       }
       var slotId = el.getAttribute("data-slot-id") || "";
       if (!slotId) continue;
       var fraction =
-        rect.height > 1 && rect.top < TOP_ANCHOR_PX
-          ? Math.max(0, Math.min(1, (TOP_ANCHOR_PX - rect.top) / rect.height))
+        rect.height > 1 && rect.top < anchorY
+          ? Math.max(0, Math.min(1, (anchorY - rect.top) / rect.height))
           : 0;
-      var offsetFromAnchor = rect.top > TOP_ANCHOR_PX ? rect.top - TOP_ANCHOR_PX : 0;
+      var offsetFromAnchor = rect.top > anchorY ? rect.top - anchorY : 0;
       return { slotId: slotId, fraction: fraction, offsetFromAnchor: offsetFromAnchor };
     }
     return null;
   }
 
-  function restoreMediaAnchor(mediaAnchor, fallbackProgress) {
+  function captureTopVisibleMediaAnchor() {
+    return captureTopVisibleMediaAnchorAtAnchor(TOP_ANCHOR_PX);
+  }
+
+  function captureMediaAnchorAtScrollFraction(scrollFraction) {
+    var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    if (maxScroll <= 1) return null;
+    var clamped = Math.max(0, Math.min(1, scrollFraction));
+    if (clamped <= 0.000001 || clamped >= 0.999999) return null;
+    var targetY = maxScroll * clamped;
+    var effectiveAnchorY = TOP_ANCHOR_PX + (targetY - (window.scrollY || 0));
+    return captureTopVisibleMediaAnchorAtAnchor(effectiveAnchorY);
+  }
+
+  function scrollToMediaAnchor(mediaAnchor) {
     if (mediaAnchor && prose) {
       var slots = prose.querySelectorAll("[data-reader-media-slot]");
       for (var i = 0; i < slots.length; i += 1) {
@@ -1684,9 +1707,16 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
           var clampedY = Math.max(0, Math.min(maxScroll, targetY));
           window.scrollTo({ top: clampedY, behavior: "auto" });
           lastScrollY = window.scrollY || 0;
-          return;
+          return true;
         }
       }
+    }
+    return false;
+  }
+
+  function restoreMediaAnchor(mediaAnchor, fallbackProgress) {
+    if (scrollToMediaAnchor(mediaAnchor)) {
+      return;
     }
     scrollToReadingProgress(fallbackProgress, "scroll");
   }
@@ -1763,11 +1793,15 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         lastReportedProgress = deferredSettled.progress;
         programmaticScrollGuardY = window.scrollY || 0;
         if (initialized) {
-          post({
+          var deferredPayload = {
             type: "initial_progress_settled",
             progress: deferredSettled.progress,
             scrollable: deferredSettled.scrollable
-          });
+          };
+          if (deferredSettled.scrollable && !isBottomAnchored && lastMediaAnchor !== null) {
+            deferredPayload.mediaAnchor = lastMediaAnchor;
+          }
+          post(deferredPayload);
           post({
             type: "reflow_done",
             anchorOffset: lastAnchoredOffset,
@@ -1790,15 +1824,21 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         restoreMediaAnchor(null, prevProgress);
       }
       if (pendingDeferredLegacyRebaseFraction !== null && nextMaxScroll > 1) {
-        var deferredRebase = computeUtf16ProgressAtScrollFraction(pendingDeferredLegacyRebaseFraction);
+        var deferredRebaseFraction = pendingDeferredLegacyRebaseFraction;
+        var deferredRebase = computeUtf16ProgressAtScrollFraction(deferredRebaseFraction);
         if (deferredRebase.scrollable) {
           pendingDeferredLegacyRebaseFraction = null;
           if (initialized) {
-            post({
+            var deferredRebaseMedia = captureMediaAnchorAtScrollFraction(deferredRebaseFraction);
+            var deferredRebasePayload = {
               type: "initial_progress_settled",
               progress: deferredRebase.progress,
               scrollable: true
-            });
+            };
+            if (deferredRebaseMedia !== null) {
+              deferredRebasePayload.mediaAnchor = deferredRebaseMedia;
+            }
+            post(deferredRebasePayload);
           }
         }
       }
@@ -2253,7 +2293,41 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       try {
         var isOffsetJump = false;
         var targetOffset = 0;
-        if (typeof request.progress === "number" && isFinite(request.progress)) {
+        var restoredRequestMedia = false;
+        if (
+          request.mediaAnchor &&
+          typeof request.mediaAnchor.slotId === "string" &&
+          request.mediaAnchor.slotId.length > 0 &&
+          typeof request.mediaAnchor.fraction === "number" &&
+          isFinite(request.mediaAnchor.fraction) &&
+          !(typeof request.progress === "number" && request.progress >= 0.999999)
+        ) {
+          var normalizedRequestMedia = {
+            slotId: request.mediaAnchor.slotId,
+            fraction: Math.max(0, Math.min(1, request.mediaAnchor.fraction)),
+            offsetFromAnchor:
+              typeof request.mediaAnchor.offsetFromAnchor === "number" &&
+              isFinite(request.mediaAnchor.offsetFromAnchor)
+                ? Math.max(0, request.mediaAnchor.offsetFromAnchor)
+                : 0
+          };
+          if (scrollToMediaAnchor(normalizedRequestMedia)) {
+            restoredRequestMedia = true;
+            lastMediaAnchor = normalizedRequestMedia;
+            lastAnchoredOffset = captureTopVisibleOffset();
+            pinnedProgrammaticOffset = null;
+            if (
+              typeof request.progress === "number" &&
+              isFinite(request.progress) &&
+              request.progress > 0.000001 &&
+              request.progress < 0.999999
+            ) {
+              pinnedProgrammaticProgress = Math.max(0, Math.min(1, request.progress));
+            }
+          }
+        }
+        if (restoredRequestMedia) {
+        } else if (typeof request.progress === "number" && isFinite(request.progress)) {
           scrollToReadingProgress(request.progress, request.progressUnit);
           lastMediaAnchor = isBottomAnchored ? null : captureTopVisibleMediaAnchor();
         } else if (typeof request.offset === "number" && isFinite(request.offset)) {
@@ -2280,14 +2354,20 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
             pendingDeferredLegacyRestoreFraction = null;
           }
           if (pendingDeferredLegacyRebaseFraction !== null && settled.scrollable) {
-            var jumpRebased = computeUtf16ProgressAtScrollFraction(pendingDeferredLegacyRebaseFraction);
+            var jumpRebaseFraction = pendingDeferredLegacyRebaseFraction;
+            var jumpRebased = computeUtf16ProgressAtScrollFraction(jumpRebaseFraction);
             if (jumpRebased.scrollable) {
               pendingDeferredLegacyRebaseFraction = null;
-              post({
+              var jumpRebaseMedia = captureMediaAnchorAtScrollFraction(jumpRebaseFraction);
+              var jumpRebasePayload = {
                 type: "initial_progress_settled",
                 progress: jumpRebased.progress,
                 scrollable: true
-              });
+              };
+              if (jumpRebaseMedia !== null) {
+                jumpRebasePayload.mediaAnchor = jumpRebaseMedia;
+              }
+              post(jumpRebasePayload);
             }
           }
         }
@@ -2303,12 +2383,16 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
           };
         }
         if (typeof request.requestId === "number" && request.requestId >= 1) {
-          post({
+          var jumpSettledPayload = {
             type: "jump_settled",
             requestId: Math.floor(request.requestId),
             progress: settled.progress,
             scrollable: settled.scrollable
-          });
+          };
+          if (isLegacyScrollJump && settled.scrollable && !isBottomAnchored && lastMediaAnchor !== null) {
+            jumpSettledPayload.mediaAnchor = lastMediaAnchor;
+          }
+          post(jumpSettledPayload);
         }
       } finally {
         releaseReflowSoon();
@@ -2416,11 +2500,16 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       pendingDeferredLegacyRebaseFraction = null;
       var scrollRebased = computeUtf16ProgressAtScrollFraction(scrollRebaseFraction);
       if (scrollRebased.scrollable) {
-        post({
+        var scrollRebaseMedia = captureMediaAnchorAtScrollFraction(scrollRebaseFraction);
+        var scrollRebasePayload = {
           type: "initial_progress_settled",
           progress: scrollRebased.progress,
           scrollable: true
-        });
+        };
+        if (scrollRebaseMedia !== null) {
+          scrollRebasePayload.mediaAnchor = scrollRebaseMedia;
+        }
+        post(scrollRebasePayload);
       }
     }
     isBottomAnchored = curMaxScroll > 1 && curY >= curMaxScroll - 2;
@@ -2467,6 +2556,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       return;
     }
     var initialSettled = null;
+    var initialSettledMediaAnchor = null;
     if (!hasAppliedInitialRestore && cfg.initialProgress > 0) {
       hasAppliedInitialRestore = true;
       reflowLock += 1;
@@ -2478,6 +2568,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
           pendingDeferredLegacyRestoreFraction = cfg.initialProgress;
         } else if (cfg.initialProgressUnit === "scroll") {
           pinConvertedLegacyProgress(initialSettled);
+          if (initialSettled.scrollable && !isBottomAnchored && lastMediaAnchor !== null) {
+            initialSettledMediaAnchor = lastMediaAnchor;
+          }
         }
         lastVisualProgress = initialSettled.progress;
         lastReportedProgress = initialSettled.progress;
@@ -2489,6 +2582,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       initialSettled = computeUtf16ProgressAtScrollFraction(cfg.legacySavedProgress);
       if (!initialSettled.scrollable) {
         pendingDeferredLegacyRebaseFraction = cfg.legacySavedProgress;
+      } else {
+        initialSettledMediaAnchor = captureMediaAnchorAtScrollFraction(cfg.legacySavedProgress);
       }
       lastAnchoredOffset = captureTopVisibleOffset();
       lastMediaAnchor = captureTopVisibleMediaAnchor();
@@ -2501,11 +2596,15 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     watchMediaImages();
     initialized = true;
     if (initialSettled !== null) {
-      post({
+      var readyPayload = {
         type: "ready",
         progress: initialSettled.progress,
         scrollable: initialSettled.scrollable
-      });
+      };
+      if (initialSettledMediaAnchor !== null) {
+        readyPayload.mediaAnchor = initialSettledMediaAnchor;
+      }
+      post(readyPayload);
     } else {
       post({ type: "ready" });
     }
