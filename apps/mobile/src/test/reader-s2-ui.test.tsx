@@ -4776,4 +4776,297 @@ console.log("clamped-utf16-return-all-surfaces: ok");
     }
     expect(run.stdout).toContain("clamped-utf16-return-all-surfaces: ok");
   }, 30_000);
+
+  test("[criterion:READ-2] [criterion:READ-7] Return to an unclamped 41% UTF-16 bookmark on a 12-block Android document keeps 41% and hides Return and Set here", () => {
+    const mobileRoot = path.resolve(import.meta.dir, "../..");
+    const script = `
+import { mock } from "bun:test";
+import { JSDOM } from "jsdom";
+import * as React from "react";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { DEFAULT_READER_PREFERENCES } from "./src/components/reader/geist-theme";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setTestPlatformOs,
+  waitFor,
+} from "./src/test/native";
+
+const SPACE_ID = "44444444-4444-4444-8444-444444444444";
+const USER_ID = "55555555-5555-4555-8555-555555555555";
+const DOC_ID = "11111111-1111-4111-8111-111111111601";
+const SNAP_ID = "22222222-2222-4222-8222-222222222601";
+
+const markdown = Array.from(
+  { length: 12 },
+  (_, idx) =>
+    "Paragraph " + String(idx + 1).padStart(2, "0") + " body text with fifty total chars.",
+).join("\\n\\n");
+const projection = projectMarkdownToReaderText(markdown);
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+  requireNativeModule: () => ({}),
+}));
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async () => null,
+  setItemAsync: async () => {},
+  deleteItemAsync: async () => {},
+}));
+mock.module("expo-router", () => ({
+  Stack: { Screen: () => null },
+  useFocusEffect: (cb: () => void | (() => void)) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+  useLocalSearchParams: () => ({ id: DOC_ID }),
+  useRouter: () => ({ back: () => {}, push: () => {}, replace: () => {} }),
+}));
+mock.module("@/lib/auth/supabase", () => ({
+  DEFAULT_MOBILE_API_URL: "https://api.example.test",
+  getMobileSession: async () => null,
+}));
+mock.module("@/lib/auth/auth-context", () => ({
+  useMobileAuth: () => ({
+    session: { access_token: "test-token", user: { id: USER_ID } },
+    userEmail: "reader@example.test",
+  }),
+}));
+mock.module("@/theme/theme-context", () => ({
+  useMobileTheme: () => ({
+    scheme: "light",
+    tokens: { colors: { danger: "#c00" }, radii: {} },
+  }),
+}));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({
+  MobileMarkdownEditor: () => null,
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///cache/x.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => ({ ok: true }),
+}));
+
+const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
+let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
+mock.module("@/lib/local-db", () => ({
+  getMobileSpaceStore: () => {
+    if (!activeStore) throw new Error("Missing active store");
+    return activeStore;
+  },
+}));
+const { ReaderSurface: AndroidReaderSurface } = await import(
+  "./src/components/reader/ReaderSurface.android"
+);
+mock.module("@/components/reader/ReaderSurface", () => ({
+  ReaderSurface: (props: Parameters<typeof AndroidReaderSurface>[0]) =>
+    React.createElement(AndroidReaderSurface, props),
+}));
+const { default: DocumentReaderScreen } = await import("./app/document/[id]");
+
+resetMobileTestHarness();
+setTestPlatformOs("android");
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+activeStore = store;
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.setReaderPreferences({ ...DEFAULT_READER_PREFERENCES, fontSize: 17 });
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 1,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_ID,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Short Unclamped 41",
+      author: "Author",
+      canonicalUrl: null,
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0.41,
+      readingProgressUnit: "utf16",
+      syncSeq: 1,
+      deletedAt: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_ID,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      markdownContent: markdown,
+      extractedWith: "defuddle",
+      contentHash: "hash-" + DOC_ID,
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      syncSeq: 1,
+      deletedAt: null,
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+
+const view = render(React.createElement(DocumentReaderScreen));
+await waitFor(() => {
+  if (!getActiveMockWebView()) throw new Error("missing webview");
+});
+const html = ((getActiveMockWebView()?.props.source as { html?: string })?.html) ?? "";
+
+const pendingMessages: string[] = [];
+let domReady = false;
+const flush = () => {
+  if (!domReady) return;
+  while (pendingMessages.length > 0) {
+    const raw = pendingMessages.shift();
+    if (raw) {
+      act(() => {
+        getActiveMockWebView()?.sendMessage(raw);
+      });
+    }
+  }
+};
+let currentScrollY = 0;
+const viewportHeight = 380;
+const rowHeight = 44;
+const totalHeight = 24 + projection.blocks.length * rowHeight + 44;
+const dom = new JSDOM(html, {
+  runScripts: "dangerously",
+  beforeParse(win) {
+    Object.defineProperty(win, "ReactNativeWebView", {
+      value: {
+        postMessage: (data: string) => {
+          pendingMessages.push(data);
+          flush();
+        },
+      },
+      configurable: true,
+    });
+    Object.defineProperty(win, "innerHeight", {
+      get: () => viewportHeight,
+      configurable: true,
+    });
+    Object.defineProperty(win, "scrollY", {
+      get: () => currentScrollY,
+      configurable: true,
+    });
+    Object.defineProperty(win.HTMLElement.prototype, "scrollHeight", {
+      get: () => totalHeight,
+      configurable: true,
+    });
+    Object.defineProperty(win.Element.prototype, "getBoundingClientRect", {
+      value: function getBoundingClientRect(this: Element) {
+        const blockId = this.getAttribute("data-reader-block-id");
+        const idx =
+          blockId !== null
+            ? projection.blocks.findIndex((b) => b.id === blockId)
+            : -1;
+        const docTop = idx >= 0 ? 24 + idx * rowHeight : 0;
+        const height = idx >= 0 ? 24 : 0;
+        return {
+          top: docTop - currentScrollY,
+          bottom: docTop + height - currentScrollY,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          height,
+          x: 0,
+          y: docTop - currentScrollY,
+          toJSON: () => ({}),
+        };
+      },
+      configurable: true,
+    });
+    Object.defineProperty(win, "scrollTo", {
+      value: (arg: number | { readonly top?: number }) => {
+        const target = typeof arg === "number" ? arg : (arg.top ?? 0);
+        const maxScroll = Math.max(0, totalHeight - viewportHeight);
+        currentScrollY = Math.max(0, Math.min(maxScroll, target));
+      },
+      configurable: true,
+    });
+  },
+});
+domReady = true;
+flush();
+let executed = 0;
+const runInjected = () => {
+  const active = getActiveMockWebView();
+  if (!active) return;
+  while (executed < active.injectedScripts.length) {
+    const code = active.injectedScripts[executed];
+    executed += 1;
+    if (code) {
+      dom.window.eval(code);
+      flush();
+    }
+  }
+};
+runInjected();
+await new Promise((r) => setTimeout(r, 50));
+currentScrollY = 0;
+dom.window.dispatchEvent(new dom.window.Event("scroll"));
+flush();
+const returnBtn = await waitFor(() =>
+  screen.getByLabelText("Return to saved position"),
+);
+act(() => {
+  fireEvent.click(returnBtn);
+});
+runInjected();
+if (store.listOutbox().filter((r) => r.kind === "document.update_progress").length !== 0) {
+  throw new Error("Expected 0 SQLite writes after unclamped Return");
+}
+if (screen.queryAllByText("41%").length === 0) {
+  throw new Error("Expected 41% on screen after unclamped Return");
+}
+if (screen.queryByLabelText("Return to saved position") !== null) {
+  throw new Error("Expected Return button to hide after unclamped Return");
+}
+if (screen.queryByText("Set here") !== null) {
+  throw new Error("Expected Set here button to hide after unclamped Return");
+}
+dom.window.close();
+view.unmount();
+cleanup();
+store.close();
+activeStore = null;
+console.log("unclamped-41-return: ok");
+`;
+    const run = spawnSync("bun", ["-e", script], {
+      cwd: mobileRoot,
+      encoding: "utf8",
+    });
+    if (run.status !== 0) {
+      throw new Error(
+        `Subprocess failed (${String(run.status)}): ${run.stderr || run.stdout}`,
+      );
+    }
+    expect(run.stdout).toContain("unclamped-41-return: ok");
+  }, 30_000);
 });

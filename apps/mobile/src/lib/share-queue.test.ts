@@ -1679,6 +1679,64 @@ assertEq(
   "clamped live reflow caches pre-clamp offset for round-trip resize"
 )
 
+var shortUnclamped = ReaderScrollRestoreState()
+_ = shortUnclamped.setDocumentKey("doc-short-unclamped-41:snap-1")
+_ = shortUnclamped.setInitialProgressUnit("utf16")
+_ = shortUnclamped.setInitialProgress(0.41)
+let target41 = shortUnclamped.computePendingTargetPlainOffset(
+  boundsHeight: 380,
+  attributedLength: 574,
+  plainTextLength: 574
+)
+assertEq(target41, 235, "computes UTF-16 offset 235 for 41% bookmark")
+let initial41 = shortUnclamped.recordInitialProgressSettled(
+  contentOffsetY: 160,
+  contentHeight: 590,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574,
+  isBottomTarget: false,
+  targetPlainOffset: target41
+)
+assertEq(initial41.progress, 0.41, "initial unclamped UTF-16 restore preserves 0.41 despite line start 192/574")
+_ = shortUnclamped.enqueueScrollRequest(requestId: 1, offset: 0, progress: nil)
+let findTopReq = shortUnclamped.consumePendingScrollRequest(boundsHeight: 380, attributedLength: 574)!
+_ = shortUnclamped.recordSettledScrollRequest(
+  request: findTopReq,
+  contentOffsetY: 0,
+  contentHeight: 590,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 0,
+  plainTextLength: 574
+)
+_ = shortUnclamped.enqueueScrollRequest(requestId: 2, offset: 0, progress: 0.41, progressUnit: "utf16")
+let return41Req = shortUnclamped.consumePendingScrollRequest(boundsHeight: 380, attributedLength: 574)!
+let settledReturn41 = shortUnclamped.recordSettledScrollRequest(
+  request: return41Req,
+  contentOffsetY: 160,
+  contentHeight: 590,
+  boundsHeight: 380,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574
+)
+assertEq(settledReturn41.progress, 0.41, "unclamped UTF-16 Return preserves 0.41 instead of 0.334495")
+let reflowUnclamped41 = shortUnclamped.reconcileAfterReflow(
+  contentOffsetY: 160,
+  contentHeight: 590,
+  boundsHeight: 400,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574
+)
+assertEq(reflowUnclamped41.viewportChanged, nil, "unclamped resize keeps 0.41 without dropping to 0.334495")
+let reflowClamped41 = shortUnclamped.reconcileAfterReflow(
+  contentOffsetY: 130,
+  contentHeight: 590,
+  boundsHeight: 460,
+  topVisiblePlainOffset: 192,
+  plainTextLength: 574
+)
+assertEq(reflowClamped41.viewportChanged?.progress, 1.0, "clamped resize still updates progress to 1.0")
+
 print("reader-s2-swift: passed")
 `,
         "utf8",
@@ -2213,6 +2271,71 @@ struct ProbeMain {
     shortCompletedView.layoutSubviews()
     if abs(shortCompletedTv.contentOffset.y - shortCompletedMaxY) > 2.0 || !shortCompletedView.onScrollProgress.events.isEmpty {
       fputs("FAIL: short completed round-trip drifted y=\\(shortCompletedTv.contentOffset.y) maxY=\\(shortCompletedMaxY)\\n", stderr)
+      exit(1)
+    }
+
+    let shortUnclampedView = AlmetiaReaderTextView(appContext: nil)
+    shortUnclampedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 380)
+    shortUnclampedView.setDocumentKey("doc-uikit-short-unclamped-41:snap-1")
+    shortUnclampedView.setInitialProgressUnit("utf16")
+    shortUnclampedView.setInitialProgress(0.41)
+    shortUnclampedView.setPlainText(shortCompletedText)
+    shortUnclampedView.layoutSubviews()
+    guard let initial41Event = shortUnclampedView.onInitialProgressSettled.events.last else {
+      fputs("FAIL: short unclamped missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    if abs(((initial41Event["progress"] as? Double) ?? -1.0) - 0.41) > 0.0001 {
+      fputs("FAIL: short unclamped initial expected 0.41 got \\(String(describing: initial41Event["progress"]))\\n", stderr)
+      exit(1)
+    }
+    shortUnclampedView.setScrollRequest(["requestId": 1, "offset": 0])
+    shortUnclampedView.layoutSubviews()
+    shortUnclampedView.onScrollJumpSettled.events.removeAll()
+    shortUnclampedView.setScrollRequest(["requestId": 2, "offset": 0, "progress": 0.41, "progressUnit": "utf16"])
+    shortUnclampedView.layoutSubviews()
+    guard let return41Event = shortUnclampedView.onScrollJumpSettled.events.last else {
+      fputs("FAIL: short unclamped Return missing onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if abs(((return41Event["progress"] as? Double) ?? -1.0) - 0.41) > 0.0001 {
+      fputs("FAIL: short unclamped Return expected 0.41 got \\(String(describing: return41Event["progress"]))\\n", stderr)
+      exit(1)
+    }
+    shortUnclampedView.onViewportProgressChange.events.removeAll()
+    shortUnclampedView.frame = CGRect(x: 0, y: 0, width: 1024, height: 400)
+    shortUnclampedView.layoutSubviews()
+    if !shortUnclampedView.onViewportProgressChange.events.isEmpty {
+      fputs("FAIL: short unclamped resize unexpectedly changed progress \\(shortUnclampedView.onViewportProgressChange.events)\\n", stderr)
+      exit(1)
+    }
+
+    let clamped85View = AlmetiaReaderTextView(appContext: nil)
+    clamped85View.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+    clamped85View.setDocumentKey("doc-uikit-clamped-85:snap-1")
+    clamped85View.setInitialProgressUnit("utf16")
+    clamped85View.setInitialProgress(0.85)
+    clamped85View.setPlainText(resizeText)
+    clamped85View.layoutSubviews()
+    guard let clamped85Initial = clamped85View.onInitialProgressSettled.events.last else {
+      fputs("FAIL: clamped 85 open missing onInitialProgressSettled\\n", stderr)
+      exit(1)
+    }
+    if ((clamped85Initial["progress"] as? Double) ?? -1.0) != 1.0 || ((clamped85Initial["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: clamped 85 open expected 1.0 got \\(clamped85Initial)\\n", stderr)
+      exit(1)
+    }
+    clamped85View.setScrollRequest(["requestId": 1, "offset": 0])
+    clamped85View.layoutSubviews()
+    clamped85View.onScrollJumpSettled.events.removeAll()
+    clamped85View.setScrollRequest(["requestId": 2, "offset": 0, "progress": 0.85, "progressUnit": "utf16"])
+    clamped85View.layoutSubviews()
+    guard let clamped85Return = clamped85View.onScrollJumpSettled.events.last else {
+      fputs("FAIL: clamped 85 Return missing onScrollJumpSettled\\n", stderr)
+      exit(1)
+    }
+    if ((clamped85Return["progress"] as? Double) ?? -1.0) != 1.0 || ((clamped85Return["scrollable"] as? Bool) ?? false) != true {
+      fputs("FAIL: clamped 85 Return expected 1.0 got \\(clamped85Return)\\n", stderr)
       exit(1)
     }
     print("uikit-deep-jump: passed")

@@ -351,7 +351,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
           topVisiblePlainOffset: captureTopVisiblePlainOffset(),
           plainTextLength: plainLength,
           isBottomTarget: isBottomTarget,
-          targetPlainOffset: targetPlainOffset
+          targetPlainOffset: targetPlainOffset,
+          targetProgress: targetPlainOffset != nil ? scrollRestore.initialProgress : nil
         )
       : nil
     isRenderingText = false

@@ -1167,6 +1167,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var lastVisualProgress = 0;
   var activeSettledOffsetJump = null;
   var pinnedProgrammaticOffset = null;
+  var pinnedProgrammaticProgress = null;
   var isBottomAnchored = false;
   var programmaticScrollGuardY = null;
   var hasAppliedInitialRestore = false;
@@ -1528,18 +1529,29 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     lastScrollY = window.scrollY || 0;
   }
 
-  function computeViewportReadingProgress() {
+  function computeViewportReadingProgress(pinnedUtf16Progress) {
     var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     var scrollable = maxScroll > 1;
     if (!scrollable) {
       return { progress: 0, scrollable: false };
     }
     var curY = window.scrollY || 0;
+    if (curY > 1 && curY >= maxScroll - 2) {
+      return { progress: 1, scrollable: true };
+    }
+    if (
+      typeof pinnedUtf16Progress === "number" &&
+      isFinite(pinnedUtf16Progress) &&
+      pinnedUtf16Progress > 0.000001 &&
+      pinnedUtf16Progress < 0.999999
+    ) {
+      return {
+        progress: Math.min(0.999998, Math.round(pinnedUtf16Progress * 1000000) / 1000000),
+        scrollable: true
+      };
+    }
     if (curY <= 1) {
       return { progress: 0, scrollable: true };
-    }
-    if (curY >= maxScroll - 2) {
-      return { progress: 1, scrollable: true };
     }
     var raw;
     if (cfg.plainTextLength > 0) {
@@ -1557,6 +1569,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     var clamped = Math.max(0, Math.min(1, targetProgress));
     pinnedProgrammaticOffset = null;
+    pinnedProgrammaticProgress = null;
     if (maxScroll <= 1) {
       lastScrollY = window.scrollY || 0;
       if (clamped >= 0.999999) {
@@ -1566,6 +1579,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         if (progressUnit !== "scroll" && cfg.plainTextLength > 0 && clamped > 0.000001) {
           lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
           pinnedProgrammaticOffset = lastAnchoredOffset;
+          pinnedProgrammaticProgress = clamped;
         }
       }
       return;
@@ -1588,6 +1602,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     if (progressUnit !== "scroll" && cfg.plainTextLength > 0) {
       lastAnchoredOffset = Math.max(0, Math.min(cfg.plainTextLength, Math.round(clamped * cfg.plainTextLength)));
       pinnedProgrammaticOffset = lastAnchoredOffset;
+      pinnedProgrammaticProgress = clamped;
       scrollToUtf16Offset(lastAnchoredOffset);
       return;
     }
@@ -1663,7 +1678,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         }
       }
     }
-    scrollToReadingProgress(fallbackProgress);
+    scrollToReadingProgress(fallbackProgress, "scroll");
   }
 
   function applyReflowWithAnchor(mutateFn, options) {
@@ -1712,7 +1727,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       } else {
         restoreMediaAnchor(null, prevProgress);
       }
-      var postReflow = computeViewportReadingProgress();
+      var postReflow = computeViewportReadingProgress(
+        hasPinnedProgrammaticAnchor ? pinnedProgrammaticProgress : null
+      );
       lastVisualProgress = postReflow.progress;
       lastReportedProgress = postReflow.progress;
       programmaticScrollGuardY = window.scrollY || 0;
@@ -2153,6 +2170,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       hasAppliedInitialRestore = true;
       activeSettledOffsetJump = null;
       pinnedProgrammaticOffset = null;
+      pinnedProgrammaticProgress = null;
       isBottomAnchored = false;
       reflowLock += 1;
       try {
@@ -2170,7 +2188,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         } else {
           lastMediaAnchor = captureTopVisibleMediaAnchor();
         }
-        var settled = computeViewportReadingProgress();
+        var settled = computeViewportReadingProgress(pinnedProgrammaticProgress);
         lastVisualProgress = settled.progress;
         lastReportedProgress = settled.progress;
         programmaticScrollGuardY = window.scrollY || 0;
@@ -2278,6 +2296,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     isScrolling = true;
     activeSettledOffsetJump = null;
     pinnedProgrammaticOffset = null;
+    pinnedProgrammaticProgress = null;
     if (scrollIdleTimer !== null) {
       clearTimeout(scrollIdleTimer);
     }
@@ -2331,8 +2350,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       reflowLock += 1;
       try {
         scrollToReadingProgress(cfg.initialProgress, cfg.initialProgressUnit);
-        lastMediaAnchor = captureTopVisibleMediaAnchor();
-        initialSettled = computeViewportReadingProgress();
+        lastMediaAnchor = isBottomAnchored ? null : captureTopVisibleMediaAnchor();
+        initialSettled = computeViewportReadingProgress(pinnedProgrammaticProgress);
         lastVisualProgress = initialSettled.progress;
         lastReportedProgress = initialSettled.progress;
         programmaticScrollGuardY = window.scrollY || 0;

@@ -301,7 +301,11 @@ function resolveConsistentFallbackLayouts(params: {
 }
 
 type FallbackReflowAnchor =
-  | { readonly kind: "utf16"; readonly offset: number }
+  | {
+      readonly kind: "utf16";
+      readonly offset: number;
+      readonly pinnedProgress?: number | undefined;
+    }
   | {
       readonly kind: "media";
       readonly slotId: string;
@@ -560,6 +564,32 @@ export function resolveFallbackProgressFromScrollY(params: {
   const ratio = Math.max(0, Math.min(1, safeY / maxScroll));
   return {
     progress: Math.min(0.999998, Math.round(ratio * 1_000_000) / 1_000_000),
+    scrollable: true,
+  };
+}
+
+function resolvePinnedFallbackProgress(params: {
+  readonly targetY: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly pinnedProgress: number;
+}): { readonly progress: number; readonly scrollable: boolean } {
+  const maxScroll = Math.max(0, params.contentHeight - params.viewportHeight);
+  if (maxScroll <= 1) {
+    return { progress: 0, scrollable: false };
+  }
+  if (params.targetY > 1 && params.targetY >= maxScroll - 2) {
+    return { progress: 1, scrollable: true };
+  }
+  const clamped = Math.max(0, Math.min(1, params.pinnedProgress));
+  if (clamped <= 0.000001) {
+    return { progress: 0, scrollable: true };
+  }
+  if (clamped >= 0.999999) {
+    return { progress: 1, scrollable: true };
+  }
+  return {
+    progress: Math.min(0.999998, Math.round(clamped * 1_000_000) / 1_000_000),
     scrollable: true,
   };
 }
@@ -1785,15 +1815,26 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       ) {
         return;
       }
-      const measured = resolveFallbackProgressFromScrollY({
-        scrollY: targetY,
-        plainTextLength: plainText.length,
-        blocks,
-        blockLayouts: confirmedBlockLayouts,
-        contentHeight,
-        viewportHeight,
-        lineHeight,
-      });
+      const activeAnchor = fallbackCurrentAnchorRef.current;
+      const measured =
+        activeAnchor !== null &&
+        activeAnchor.kind === "utf16" &&
+        activeAnchor.pinnedProgress !== undefined
+          ? resolvePinnedFallbackProgress({
+              targetY,
+              contentHeight,
+              viewportHeight,
+              pinnedProgress: activeAnchor.pinnedProgress,
+            })
+          : resolveFallbackProgressFromScrollY({
+              scrollY: targetY,
+              plainTextLength: plainText.length,
+              blocks,
+              blockLayouts: confirmedBlockLayouts,
+              contentHeight,
+              viewportHeight,
+              lineHeight,
+            });
       const prev = fallbackLastViewportProgressRef.current;
       if (
         prev === null ||
@@ -2600,6 +2641,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           fallbackCurrentAnchorRef.current = {
             kind: "utf16",
             offset: targetOffset,
+            pinnedProgress: clamped,
           };
           confirmFallbackContentHeight();
           return;
@@ -2634,6 +2676,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             fallbackCurrentAnchorRef.current = {
               kind: "utf16",
               offset: targetOffset,
+              pinnedProgress: clamped,
             };
             confirmFallbackTargetOffset(targetOffset);
           }
@@ -2654,17 +2697,23 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           clamped < 0.999999 &&
           plainText.length > 0 &&
           blocks.length > 0
-            ? { kind: "utf16", offset: Math.round(clamped * plainText.length) }
-            : resolveFallbackAnchorFromScrollY({
-                scrollY: targetY,
-                plainTextLength: plainText.length,
-                blocks,
-                blockLayouts: confirmedBlockLayouts,
-                mediaLayouts: confirmedMediaLayouts,
-                contentHeight,
-                viewportHeight,
-                lineHeight,
-              });
+            ? {
+                kind: "utf16",
+                offset: Math.round(clamped * plainText.length),
+                pinnedProgress: clamped,
+              }
+            : clamped >= 0.999999
+              ? { kind: "fraction", fraction: 1 }
+              : resolveFallbackAnchorFromScrollY({
+                  scrollY: targetY,
+                  plainTextLength: plainText.length,
+                  blocks,
+                  blockLayouts: confirmedBlockLayouts,
+                  mediaLayouts: confirmedMediaLayouts,
+                  contentHeight,
+                  viewportHeight,
+                  lineHeight,
+                });
         if (exact) {
           fallbackHandledExactRequestIdRef.current = scrollRequest.requestId;
           if (
@@ -2686,7 +2735,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             });
             if (confirmedTarget === null || !confirmedTarget.exact) {
               fallbackTentativeReflowRef.current = {
-                anchor: { kind: "utf16", offset: targetOffset },
+                anchor: {
+                  kind: "utf16",
+                  offset: targetOffset,
+                  pinnedProgress: clamped,
+                },
                 targetEpoch: fallbackLayoutEpochRef.current,
               };
             }
@@ -2736,21 +2789,12 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
                 viewportHeight,
                 lineHeight,
               })
-            : maxScroll <= 1
-              ? { progress: 0, scrollable: false }
-              : targetY <= 1
-                ? { progress: 0, scrollable: true }
-                : targetY >= maxScroll - 2
-                  ? { progress: 1, scrollable: true }
-                  : {
-                      progress: Math.min(
-                        0.999998,
-                        Math.round(
-                          Math.max(0, Math.min(1, clamped)) * 1_000_000,
-                        ) / 1_000_000,
-                      ),
-                      scrollable: true,
-                    };
+            : resolvePinnedFallbackProgress({
+                targetY,
+                contentHeight,
+                viewportHeight,
+                pinnedProgress: clamped,
+              });
         if (
           scrollRequest.progressUnit === "scroll" &&
           fallbackLayoutEpochRef.current > 0
@@ -3093,29 +3137,32 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         clamped < 0.999999 &&
         plainText.length > 0 &&
         blocks.length > 0
-          ? { kind: "utf16", offset: Math.round(clamped * plainText.length) }
-          : resolveFallbackAnchorFromScrollY({
-              scrollY: targetY,
-              plainTextLength: plainText.length,
-              blocks,
-              blockLayouts: activeBlockLayouts,
-              mediaLayouts: activeMediaLayouts,
-              contentHeight,
-              viewportHeight,
-              lineHeight,
-            });
+          ? {
+              kind: "utf16",
+              offset: Math.round(clamped * plainText.length),
+              pinnedProgress: clamped,
+            }
+          : clamped >= 0.999999
+            ? { kind: "fraction", fraction: 1 }
+            : resolveFallbackAnchorFromScrollY({
+                scrollY: targetY,
+                plainTextLength: plainText.length,
+                blocks,
+                blockLayouts: activeBlockLayouts,
+                mediaLayouts: activeMediaLayouts,
+                contentHeight,
+                viewportHeight,
+                lineHeight,
+              });
       if (initialProgressUnit !== "scroll") {
-        onInitialProgressSettled?.(
-          resolveFallbackProgressFromScrollY({
-            scrollY: targetY,
-            plainTextLength: plainText.length,
-            blocks,
-            blockLayouts: activeBlockLayouts,
-            contentHeight,
-            viewportHeight,
-            lineHeight,
-          }),
-        );
+        const initialSettled = resolvePinnedFallbackProgress({
+          targetY,
+          contentHeight,
+          viewportHeight,
+          pinnedProgress: clamped,
+        });
+        fallbackLastViewportProgressRef.current = initialSettled;
+        onInitialProgressSettled?.(initialSettled);
       }
       return;
     }
@@ -3135,12 +3182,18 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackCurrentAnchorRef.current = {
           kind: "utf16",
           offset: Math.round(clamped * plainText.length),
+          pinnedProgress: clamped,
         };
       } else {
         fallbackCurrentAnchorRef.current = {
           kind: "fraction",
           fraction: clamped,
         };
+      }
+      if (initialProgressUnit !== "scroll") {
+        const nonScrollableInitial = { progress: 0, scrollable: false };
+        fallbackLastViewportProgressRef.current = nonScrollableInitial;
+        onInitialProgressSettled?.(nonScrollableInitial);
       }
     }
     fallbackRestoredRef.current = true;
