@@ -7824,4 +7824,204 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       }
     }
   });
+
+  test("[criterion:READ-2] confirms content height before settling clamped jumps after font-family growth below the target", async () => {
+    const paragraphs = Array.from(
+      { length: 60 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1).padStart(2, "0")} body text with fifty total chars.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+    const block50 = projection.blocks[50];
+    if (block50 === undefined) {
+      throw new Error("Expected block 50");
+    }
+    const block50Progress =
+      Math.round(
+        (block50.startOffset / projection.plainText.length) * 1_000_000,
+      ) / 1_000_000;
+
+    for (const jumpKind of ["return", "offset"] as const) {
+      for (const mode of [
+        "noMeasure",
+        "noMeasureAfterSettle",
+        "measureLayoutOnly",
+        "innerMeasureStale",
+        "innerMeasureFresh",
+      ] as const) {
+        resetMobileTestHarness();
+        setTestPlatformOs("ios");
+        const oldFrames = new Map<
+          string,
+          { readonly y: number; readonly height: number }
+        >();
+        const grownFrames = new Map<
+          string,
+          { readonly y: number; readonly height: number }
+        >();
+        let grownY = 0;
+        for (let i = 0; i < projection.blocks.length; i += 1) {
+          const block = projection.blocks[i];
+          if (block === undefined) continue;
+          oldFrames.set(`reader-block-${block.id}`, { y: i * 40, height: 40 });
+          const nextHeight = i <= 50 ? 40 : 100;
+          grownFrames.set(`reader-block-${block.id}`, {
+            y: grownY,
+            height: nextHeight,
+          });
+          grownY += nextHeight;
+        }
+        expect(grownY).toBe(2940);
+
+        if (
+          mode === "measureLayoutOnly" ||
+          mode === "innerMeasureStale" ||
+          mode === "innerMeasureFresh"
+        ) {
+          setMockMeasureLayoutResolver(
+            (testID) => grownFrames.get(testID) ?? null,
+          );
+        }
+        if (mode === "innerMeasureStale") {
+          setMockInnerViewMeasureResolver((cb) => {
+            cb(0, 0, 375, 2400, 0, 0);
+          });
+        } else if (mode === "innerMeasureFresh") {
+          setMockInnerViewMeasureResolver((cb) => {
+            cb(0, 0, 375, 2940, 0, 0);
+          });
+        }
+
+        const settled: {
+          readonly requestId: number;
+          readonly progress: number;
+          readonly scrollable: boolean;
+        }[] = [];
+        const view = render(
+          <ReaderSurface
+            documentKey={`doc-r17-below-target-${jumpKind}-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={null}
+            initialProgress={0}
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "serif" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+        act(() => {
+          triggerMockScrollViewLayout({ width: 375, height: 600 });
+          triggerMockScrollViewContentSize(375, 2400);
+          for (const [testID, frame] of oldFrames) {
+            triggerMockViewLayout(testID, frame);
+          }
+          triggerMockScrollViewBeginDrag();
+          triggerMockScrollViewScroll({
+            y: 80,
+            contentHeight: 2400,
+            viewportHeight: 600,
+            width: 375,
+          });
+        });
+
+        view.rerender(
+          <ReaderSurface
+            documentKey={`doc-r17-below-target-${jumpKind}-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={null}
+            initialProgress={0}
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+        if (mode === "noMeasureAfterSettle") {
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 60));
+          });
+        }
+
+        const callsBeforeJump = getRecordedScrollCalls().length;
+        const scrollRequest =
+          jumpKind === "return"
+            ? {
+                offset: 0,
+                progress: block50Progress,
+                progressUnit: "utf16" as const,
+                requestId: 1,
+              }
+            : {
+                offset: block50.startOffset,
+                requestId: 1,
+              };
+        view.rerender(
+          <ReaderSurface
+            documentKey={`doc-r17-below-target-${jumpKind}-${mode}:snap-1`}
+            plainText={projection.plainText}
+            blocks={projection.blocks}
+            highlights={[]}
+            matches={[]}
+            scrollRequest={scrollRequest}
+            initialProgress={0}
+            preferences={{ ...DEFAULT_READER_PREFERENCES, fontFamily: "mono" }}
+            palette={GEIST_MOBILE_PALETTES.light}
+            onSelectionChange={() => {}}
+            onHighlightAction={() => {}}
+            onScrollProgress={() => {}}
+            onScrollJumpSettled={(payload) => {
+              settled.push(payload);
+            }}
+          />,
+        );
+
+        if (mode !== "innerMeasureFresh") {
+          expect(getRecordedScrollCalls().slice(callsBeforeJump)).toEqual([]);
+          expect(settled).toEqual([]);
+          act(() => {
+            for (let i = 51; i < projection.blocks.length; i += 1) {
+              const block = projection.blocks[i];
+              if (block === undefined) continue;
+              const frame = grownFrames.get(`reader-block-${block.id}`);
+              if (frame !== undefined) {
+                triggerMockViewLayout(`reader-block-${block.id}`, frame);
+              }
+            }
+            triggerMockScrollViewContentSize(375, 2940);
+          });
+          if (mode === "noMeasure" || mode === "noMeasureAfterSettle") {
+            await act(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+            });
+          }
+        }
+
+        const jumpCalls = getRecordedScrollCalls().slice(callsBeforeJump);
+        expect(jumpCalls).toHaveLength(1);
+        expect(jumpCalls[0]?.y).toBeCloseTo(2000, 1);
+        expect(settled).toEqual([
+          {
+            requestId: 1,
+            progress: block50Progress,
+            scrollable: true,
+          },
+        ]);
+        view.unmount();
+      }
+    }
+  });
 });

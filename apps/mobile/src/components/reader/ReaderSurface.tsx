@@ -1879,11 +1879,31 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       }
       if (scrollRequest.progress !== undefined) {
         if (
-          (scrollRequest.progressUnit === "scroll" ||
-            (scrollRequest.progress >= 0.999999 &&
-              fallbackEpochExpectsRelayoutRef.current)) &&
+          scrollRequest.progressUnit === "scroll" &&
           fallbackContentHeightEpochRef.current < fallbackLayoutEpochRef.current
         ) {
+          confirmFallbackContentHeight();
+          return;
+        }
+        if (
+          scrollRequest.progress >= 0.999999 &&
+          fallbackLayoutEpochRef.current > 0 &&
+          fallbackContentHeightEpochRef.current < fallbackLayoutEpochRef.current
+        ) {
+          if (
+            fallbackHandledProportionalRequestIdRef.current ===
+              scrollRequest.requestId &&
+            fallbackUserScrollingRef.current
+          ) {
+            return;
+          }
+          fallbackHandledProportionalRequestIdRef.current =
+            scrollRequest.requestId;
+          fallbackRestoredRef.current = true;
+          fallbackInitialProportionalDoneRef.current = false;
+          fallbackPendingUserScrollRef.current = null;
+          fallbackUserScrollingRef.current = false;
+          fallbackCurrentAnchorRef.current = { kind: "fraction", fraction: 1 };
           confirmFallbackContentHeight();
           return;
         }
@@ -1934,6 +1954,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           targetBlockLayoutForClamp !== undefined &&
           targetBlockLayoutForClamp.y + targetBlockLayoutForClamp.height >
             contentHeight + 0.5;
+        const targetClampedToMaxScroll =
+          (targetY > 0.5 ||
+            (targetBlockLayoutForClamp !== undefined &&
+              targetBlockLayoutForClamp.y > 0.5)) &&
+          targetY >= maxScroll - 1;
         const waitingForContentHeight =
           exact &&
           targetOffset !== null &&
@@ -1941,8 +1966,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
             (fallbackLayoutEpochRef.current > 0 &&
               fallbackContentHeightEpochRef.current <
                 fallbackLayoutEpochRef.current &&
-              targetY >= maxScroll - 1 &&
-              fallbackEpochExpectsRelayoutRef.current));
+              targetClampedToMaxScroll));
         if (waitingForContentHeight) {
           if (
             fallbackHandledProportionalRequestIdRef.current ===
@@ -2140,14 +2164,17 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       const offsetTargetContradictsHeight =
         offsetTargetLayout !== undefined &&
         offsetTargetLayout.y + offsetTargetLayout.height > contentHeight + 0.5;
+      const offsetTargetClampedToMaxScroll =
+        (resolved.targetY > 0.5 ||
+          (offsetTargetLayout !== undefined && offsetTargetLayout.y > 0.5)) &&
+        resolved.targetY >= offsetMaxScroll - 1;
       const waitingForOffsetContentHeight =
         resolved.exact &&
         (offsetTargetContradictsHeight ||
           (fallbackLayoutEpochRef.current > 0 &&
             fallbackContentHeightEpochRef.current <
               fallbackLayoutEpochRef.current &&
-            resolved.targetY >= offsetMaxScroll - 1 &&
-            fallbackEpochExpectsRelayoutRef.current));
+            offsetTargetClampedToMaxScroll));
       if (waitingForOffsetContentHeight) {
         if (
           fallbackHandledProportionalRequestIdRef.current ===
@@ -2323,6 +2350,47 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         } else {
           exact = false;
         }
+      }
+      const initialTargetOffset =
+        initialProgressUnit !== "scroll" &&
+        clamped > 0.000001 &&
+        clamped < 0.999999 &&
+        plainText.length > 0 &&
+        blocks.length > 0
+          ? Math.round(clamped * plainText.length)
+          : null;
+      const initialTargetBlock =
+        initialTargetOffset !== null
+          ? findFallbackBlockForOffset(
+              blocks,
+              plainText.length,
+              initialTargetOffset,
+            )
+          : undefined;
+      const initialTargetLayout =
+        initialTargetBlock !== undefined
+          ? activeBlockLayouts.get(initialTargetBlock.id)
+          : undefined;
+      const initialTargetContradictsHeight =
+        initialTargetLayout !== undefined &&
+        initialTargetLayout.y + initialTargetLayout.height >
+          contentHeight + 0.5;
+      const initialTargetClampedToMaxScroll =
+        (targetY > 0.5 ||
+          (initialTargetLayout !== undefined && initialTargetLayout.y > 0.5)) &&
+        targetY >= maxScroll - 1;
+      const waitingForInitialContentHeight =
+        exact &&
+        (initialTargetContradictsHeight ||
+          (fallbackLayoutEpochRef.current > 0 &&
+            fallbackContentHeightEpochRef.current <
+              fallbackLayoutEpochRef.current &&
+            (initialProgressUnit === "scroll" ||
+              clamped >= 0.999999 ||
+              initialTargetClampedToMaxScroll)));
+      if (waitingForInitialContentHeight) {
+        confirmFallbackContentHeight();
+        return;
       }
       if (!exact && fallbackInitialProportionalDoneRef.current) {
         if (
