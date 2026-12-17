@@ -3041,4 +3041,234 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       store.close();
     }
   });
+
+  test("releases revisionless highlight.create and highlight.standalone.create dependents immediately when the authoritative revision is already local", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId(SPACE_ID);
+
+      const projId = "55555555-5555-4555-8555-555555555571";
+      const existingDocHlId = "77777777-7777-4777-8777-777777777798";
+      const existingStandaloneId = "77777777-7777-4777-8777-777777777799";
+      const docDraftId = "66666666-6666-4666-8666-666666666691";
+      const docCreateOpId = "88888888-8888-4888-8888-888888888891";
+      const docUpdateOpId = "88888888-8888-4888-8888-888888888892";
+      const docProjOpId = "88888888-8888-4888-8888-888888888893";
+      const docEnrolOpId = "88888888-8888-4888-8888-888888888894";
+      const standaloneCreateOpId = "op-local-standalone-revless";
+      const standaloneUpdateOpId = "88888888-8888-4888-8888-888888888895";
+
+      // An earlier delta pull already delivered both Highlights with authoritative revisions.
+      store.applyDelta({
+        cursorSeq: 88,
+        cursorXid: 188,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: existingDocHlId,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: "Already pulled highlight",
+            note: null,
+            color: "yellow",
+            locationStart: null,
+            provenance: "document",
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "hash-already-pulled-doc",
+            syncSeq: 87,
+            syncXid: 187,
+            updatedAt: "2026-12-18T11:30:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: existingStandaloneId,
+            spaceId: SPACE_ID,
+            documentId: null,
+            text: "Already pulled standalone",
+            note: null,
+            color: "yellow",
+            locationStart: null,
+            provenance: "unverified",
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "hash-already-pulled-standalone",
+            syncSeq: 88,
+            syncXid: 188,
+            updatedAt: "2026-12-18T11:31:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [],
+        notes: [],
+      });
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: docCreateOpId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Already pulled highlight",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:32:00.000Z",
+          pendingHighlightId: docDraftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: docUpdateOpId,
+          kind: "highlight.update",
+          id: docDraftId,
+          baseSyncSeq: 0,
+          note: "Follow-up after lost create ack",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:32:01.000Z",
+          dependsOnOpId: docCreateOpId,
+          pendingHighlightId: docDraftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: docProjOpId,
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: docDraftId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:32:02.000Z",
+          dependsOnOpId: docCreateOpId,
+          pendingHighlightId: docDraftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: docEnrolOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: docDraftId },
+          status: "active",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:32:03.000Z",
+          dependsOnOpId: docCreateOpId,
+          pendingHighlightId: docDraftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: standaloneCreateOpId,
+          kind: "highlight.standalone.create",
+          text: "Already pulled standalone",
+          provenance: "unverified",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:32:04.000Z",
+          pendingHighlightId: standaloneCreateOpId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: standaloneUpdateOpId,
+          kind: "highlight.standalone.update",
+          id: standaloneCreateOpId,
+          baseSyncSeq: 0,
+          note: "Standalone follow-up",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:32:05.000Z",
+          dependsOnOpId: standaloneCreateOpId,
+          pendingHighlightId: standaloneCreateOpId,
+        },
+      );
+
+      const sentOps: z.infer<typeof SyncPushInputSchema>["ops"] = [];
+      const report = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T11:33:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          sentOps.push(...parsed.ops);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => {
+                if (op.kind === "highlight.create") {
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: true,
+                    entityId: existingDocHlId,
+                  };
+                }
+                if (op.kind === "highlight.standalone.create") {
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: true,
+                    entityId: existingStandaloneId,
+                  };
+                }
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: existingDocHlId,
+                };
+              }),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      expect(report.flushedCount).toBe(6);
+      expect(report.failedCount).toBe(0);
+      expect(report.queuedCount).toBe(0);
+      expect(store.listOutbox({ spaceId: SPACE_ID })).toEqual([]);
+      expect(
+        sentOps.find((op) => op.clientOpId === docUpdateOpId),
+      ).toMatchObject({
+        kind: "highlight.update",
+        id: existingDocHlId,
+        baseSyncSeq: 87,
+        baseUpdatedAt: "2026-12-18T11:30:00.000Z",
+      });
+      expect(
+        sentOps.find((op) => op.clientOpId === standaloneUpdateOpId),
+      ).toMatchObject({
+        kind: "highlight.standalone.update",
+        id: existingStandaloneId,
+        baseSyncSeq: 88,
+        baseUpdatedAt: "2026-12-18T11:31:00.000Z",
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

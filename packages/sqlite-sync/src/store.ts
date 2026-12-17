@@ -5989,13 +5989,22 @@ export function createLocalSpaceStore(
       .map((row) => DependentOutboxRowSchema.parse(row));
     if (awaitingRows.length === 0) return;
 
-    const [hlRow] = driver.all(
-      `select document_id, sync_seq, sync_xid, updated_at, deleted_at
-       from highlights
-       where id = ? and space_id = ?
-       limit 1`,
-      [highlightId, spaceId],
-    );
+    const [hlRow] =
+      spaceId.length > 0
+        ? driver.all(
+            `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+             from highlights
+             where id = ? and space_id = ?
+             limit 1`,
+            [highlightId, spaceId],
+          )
+        : driver.all(
+            `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+             from highlights
+             where id = ?
+             limit 1`,
+            [highlightId],
+          );
     if (hlRow === undefined) return;
     const state = HighlightDeltaStateRowSchema.parse(hlRow);
 
@@ -8447,6 +8456,39 @@ export function createLocalSpaceStore(
              where id = ?`,
             [nextPayloadJson, dep.id],
           );
+        }
+
+        if (!hasAuthoritativeRevision) {
+          const [localHighlightRow] =
+            params.spaceId.length > 0
+              ? driver.all(
+                  `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+                   from highlights
+                   where id = ? and space_id = ?
+                   limit 1`,
+                  [params.entityId, params.spaceId],
+                )
+              : driver.all(
+                  `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+                   from highlights
+                   where id = ?
+                   limit 1`,
+                  [params.entityId],
+                );
+          if (localHighlightRow !== undefined) {
+            const localState =
+              HighlightDeltaStateRowSchema.parse(localHighlightRow);
+            if (
+              localState.deleted_at !== null ||
+              localState.sync_xid > 0 ||
+              localState.sync_seq > 0
+            ) {
+              resolveAwaitingHighlightDependentsInTx(
+                params.spaceId,
+                params.entityId,
+              );
+            }
+          }
         }
 
         if (params.spaceId.length > 0) {
