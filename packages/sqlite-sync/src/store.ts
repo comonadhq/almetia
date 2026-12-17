@@ -965,6 +965,7 @@ export interface AcknowledgeProjectItemsOutboxItemParams {
   readonly replayed?: boolean | undefined;
   readonly canonicalProjectItems?:
     readonly CanonicalProjectItemAck[] | undefined;
+  readonly onAmbiguousLegacyReplay?: (() => void) | undefined;
 }
 
 export interface AcknowledgeCreatedProjectOutboxItemParams {
@@ -9841,6 +9842,14 @@ export function createLocalSpaceStore(
             }
           }
         } else if (params.spaceId.length > 0 && params.projectId.length > 0) {
+          if (
+            isReplayed &&
+            params.canonicalProjectItems === undefined &&
+            enqueuedCursor !== null &&
+            compareSyncCursor(getSyncCursor(), enqueuedCursor) > 0
+          ) {
+            params.onAmbiguousLegacyReplay?.();
+          }
           if (params.mode === "add") {
             const [liveProject] = driver.all(
               "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",

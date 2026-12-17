@@ -19,7 +19,7 @@ import {
 } from "@almetia/db";
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { SyncPushInputSchema } from "@almetia/schemas";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
 import { pullSpaceDelta, pushSpaceOps, validatePushOpScope } from "./sync";
@@ -1995,6 +1995,52 @@ describe("sync.push capture.create title_embedding", () => {
     expect(standaloneItem2.replayed).toBe(true);
     expect(standaloneItem2.serverRecord?.["projectItems"]).toEqual(
       standaloneRows1,
+    );
+
+    const legacyAddOpId = `pi-legacy-add-${randomUUID()}`;
+    const legacyAddInput = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: legacyAddOpId,
+          kind: "project.items.add",
+          projectId,
+          items: [{ kind: "highlight", highlightId }],
+        },
+      ],
+    });
+    const freshLegacyAdd = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      legacyAddInput,
+    );
+    expect(freshLegacyAdd.results[0]?.status).toBe("applied");
+    await spaceDb.db.execute(sql`
+      update public.sync_ops
+      set result_json = jsonb_set(
+        result_json,
+        '{serverRecord}',
+        (result_json->'serverRecord') - 'projectItems'
+      )
+      where space_id = ${spaceId}::uuid
+        and client_op_id = ${legacyAddOpId}
+    `);
+    const replayedLegacyAdd = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      legacyAddInput,
+    );
+    const replayedLegacyAddItem = replayedLegacyAdd.results[0];
+    expect(replayedLegacyAddItem?.status).toBe("applied");
+    if (replayedLegacyAddItem?.status !== "applied") {
+      throw new Error("expected applied");
+    }
+    expect(replayedLegacyAddItem.replayed).toBe(true);
+    const hydratedAddRows =
+      replayedLegacyAddItem.serverRecord?.["projectItems"];
+    expect(Array.isArray(hydratedAddRows) && hydratedAddRows.length === 1).toBe(
+      true,
     );
   });
 });

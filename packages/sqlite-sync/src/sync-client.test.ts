@@ -6112,4 +6112,243 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("reconciles ambiguous legacy project.items replays via delta pull when another client changed membership while the push was in flight", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-legacy-inflight-replay-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projAddAfterRemoteRemove = "55555555-5555-4555-8555-555555555801";
+    const projRemoveAfterRemoteAdd = "55555555-5555-4555-8555-555555555802";
+    const hlId = "77777777-7777-4777-8777-777777777801";
+    const remoteRemovedRowId = "66666666-6666-4666-8666-666666666801";
+    const localAddedRowId = "66666666-6666-4666-8666-666666666802";
+    const remoteAddedRowId = "66666666-6666-4666-8666-666666666803";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.applyDelta({
+          cursorXid: 110,
+          cursorSeq: 10,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: hlId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "In-flight legacy replay highlight",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-inflight-legacy",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+          projects: [projAddAfterRemoteRemove, projRemoveAfterRemoteAdd].map(
+            (id, idx) => ({
+              id,
+              spaceId: SPACE_ID,
+              name: `Inflight Legacy Project ${idx}`,
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: idx + 1,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            }),
+          ),
+          projectItems: [
+            {
+              id: remoteRemovedRowId,
+              spaceId: SPACE_ID,
+              projectId: projAddAfterRemoteRemove,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          captureEvents: [],
+          learningEnrolments: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-inflight-legacy-add",
+            kind: "project.items.add",
+            projectId: projAddAfterRemoteRemove,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:00.000Z" },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-inflight-legacy-remove",
+            kind: "project.items.remove",
+            projectId: projRemoveAfterRemoteAdd,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:01.000Z" },
+        );
+
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:02:00.000Z",
+          fetchFn: async () => {
+            store1.applyDelta({
+              cursorXid: 111,
+              cursorSeq: 11,
+              hasMore: false,
+              documents: [],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+              projects: [],
+              projectItems: [
+                {
+                  id: remoteRemovedRowId,
+                  spaceId: SPACE_ID,
+                  projectId: projAddAfterRemoteRemove,
+                  documentId: null,
+                  highlightId: hlId,
+                  noteId: null,
+                  syncSeq: 11,
+                  syncXid: 111,
+                  updatedAt: "2026-12-18T12:02:01.000Z",
+                  deletedAt: "2026-12-18T12:02:01.000Z",
+                },
+                {
+                  id: remoteAddedRowId,
+                  spaceId: SPACE_ID,
+                  projectId: projRemoveAfterRemoteAdd,
+                  documentId: null,
+                  highlightId: hlId,
+                  noteId: null,
+                  syncSeq: 11,
+                  syncXid: 111,
+                  updatedAt: "2026-12-18T12:02:01.000Z",
+                  deletedAt: null,
+                },
+              ],
+              captureEvents: [],
+              learningEnrolments: [],
+            });
+            throw new Error("dropped response after commit");
+          },
+        });
+
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        const retryRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:02:10.000Z",
+          fetchFn: async (url, init) => {
+            if (url.includes("/v1/sync/pull")) {
+              return new Response(
+                JSON.stringify({
+                  cursorXid: 112,
+                  cursorSeq: 12,
+                  hasMore: false,
+                  documents: [],
+                  snapshots: [],
+                  highlights: [],
+                  recallCards: [],
+                  notes: [],
+                  projects: [],
+                  projectItems: [
+                    {
+                      id: localAddedRowId,
+                      spaceId: SPACE_ID,
+                      projectId: projAddAfterRemoteRemove,
+                      documentId: null,
+                      highlightId: hlId,
+                      noteId: null,
+                      syncSeq: 12,
+                      syncXid: 112,
+                      updatedAt: "2026-12-18T12:02:02.000Z",
+                      deletedAt: null,
+                    },
+                    {
+                      id: remoteAddedRowId,
+                      spaceId: SPACE_ID,
+                      projectId: projRemoveAfterRemoteAdd,
+                      documentId: null,
+                      highlightId: hlId,
+                      noteId: null,
+                      syncSeq: 12,
+                      syncXid: 112,
+                      updatedAt: "2026-12-18T12:02:02.000Z",
+                      deletedAt: "2026-12-18T12:02:02.000Z",
+                    },
+                  ],
+                  captureEvents: [],
+                  learningEnrolments: [],
+                }),
+                { status: 200 },
+              );
+            }
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T12:02:10.000Z",
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: true,
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(retryRes.flushedCount).toBe(2);
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(
+          store2
+            .listProjectItems(projAddAfterRemoteRemove)
+            .map((row) => row.id),
+        ).toEqual([localAddedRowId]);
+        expect(store2.listProjectItems(projRemoveAfterRemoteAdd)).toEqual([]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -350,7 +350,7 @@ async function loadCommittedProjectItemRecords(
     | { readonly kind: "highlight"; readonly highlightId: string }
     | { readonly kind: "note"; readonly noteId: string }
   )[],
-  mode: "add" | "remove",
+  mode: "add" | "remove" | "latest",
 ): Promise<
   readonly {
     readonly id: string;
@@ -398,19 +398,20 @@ async function loadCommittedProjectItemRecords(
   if (predicates.length === 0) {
     return [];
   }
+  const filters = [
+    eq(projectItems.spaceId, spaceId),
+    eq(projectItems.projectId, projectId),
+    or(...predicates),
+  ];
+  if (mode === "add") {
+    filters.push(isNull(projectItems.deletedAt));
+  } else if (mode === "remove") {
+    filters.push(isNotNull(projectItems.deletedAt));
+  }
   const rows = await sp
     .select()
     .from(projectItems)
-    .where(
-      and(
-        eq(projectItems.spaceId, spaceId),
-        eq(projectItems.projectId, projectId),
-        mode === "add"
-          ? isNull(projectItems.deletedAt)
-          : isNotNull(projectItems.deletedAt),
-        or(...predicates),
-      ),
-    )
+    .where(and(...filters))
     .orderBy(desc(projectItems.syncXid), desc(projectItems.syncSeq));
 
   const seenSubjects = new Set<string>();
@@ -2765,6 +2766,61 @@ function replayOrConflictFromStored(
   };
 }
 
+async function hydrateReplayedProjectItems(
+  tx: AlmetiaDb,
+  spaceId: string,
+  op: SyncPushOp,
+  outcome: SyncPushOpResult,
+): Promise<SyncPushOpResult> {
+  if (outcome.status !== "applied") {
+    return outcome;
+  }
+  if (
+    outcome.serverRecord !== undefined &&
+    outcome.serverRecord.projectItems !== undefined
+  ) {
+    return outcome;
+  }
+  let projectId: string | null = null;
+  let items:
+    | readonly (
+        | { readonly kind: "document"; readonly documentId: string }
+        | { readonly kind: "highlight"; readonly highlightId: string }
+        | { readonly kind: "note"; readonly noteId: string }
+      )[]
+    | null = null;
+  if (op.kind === "project.items.add" || op.kind === "project.items.remove") {
+    projectId = op.projectId;
+    items = op.items;
+  } else if (
+    op.kind === "highlight.standalone.create" &&
+    op.projectId !== undefined &&
+    outcome.resolvedToInbox !== true &&
+    typeof outcome.entityId === "string" &&
+    outcome.entityId.length > 0
+  ) {
+    projectId = op.projectId;
+    items = [{ kind: "highlight", highlightId: outcome.entityId }];
+  }
+  if (projectId === null || items === null || items.length === 0) {
+    return outcome;
+  }
+  const latestRows = await loadCommittedProjectItemRecords(
+    tx,
+    spaceId,
+    projectId,
+    items,
+    "latest",
+  );
+  return {
+    ...outcome,
+    serverRecord: {
+      ...outcome.serverRecord,
+      projectItems: latestRows,
+    },
+  };
+}
+
 /** Applies a batch of op-idempotent sync writes in per-op savepoints with per-op scopes and conflict reporting. */
 export async function pushSpaceOps(
   spaceDb: SpaceDb,
@@ -2839,13 +2895,22 @@ export async function pushSpaceOps(
         );
         if (stored !== undefined) {
           const resolved = replayOrConflictFromStored(op, payloadHash, stored);
-          seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
-          recordReplayedEntityRevision(
-            batchEntityRevisions,
+          const hydratedOutcome = await hydrateReplayedProjectItems(
+            tx,
+            principal.spaceId,
             op,
             resolved.outcome,
           );
-          batchResults.push(resolved.outcome);
+          seenInBatch.set(op.clientOpId, {
+            payloadHash: resolved.batchCacheEntry.payloadHash,
+            result: hydratedOutcome,
+          });
+          recordReplayedEntityRevision(
+            batchEntityRevisions,
+            op,
+            hydratedOutcome,
+          );
+          batchResults.push(hydratedOutcome);
           continue;
         }
 
@@ -2904,13 +2969,22 @@ export async function pushSpaceOps(
                 payloadHash,
                 raced,
               );
-              seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
-              recordReplayedEntityRevision(
-                batchEntityRevisions,
+              const hydratedOutcome = await hydrateReplayedProjectItems(
+                tx,
+                principal.spaceId,
                 op,
                 resolved.outcome,
               );
-              batchResults.push(resolved.outcome);
+              seenInBatch.set(op.clientOpId, {
+                payloadHash: resolved.batchCacheEntry.payloadHash,
+                result: hydratedOutcome,
+              });
+              recordReplayedEntityRevision(
+                batchEntityRevisions,
+                op,
+                hydratedOutcome,
+              );
+              batchResults.push(hydratedOutcome);
               continue;
             }
           }

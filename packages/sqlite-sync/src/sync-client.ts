@@ -751,6 +751,7 @@ function finalizeSucceededOutboxItem(params: {
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
   readonly entityTarget?: AcknowledgedEntityTarget | null | undefined;
   readonly serverRecord?: Record<string, unknown> | undefined;
+  readonly onAmbiguousLegacyProjectItemsReplay?: (() => void) | undefined;
 }): AcknowledgedEntityRevision | null {
   const spaceId =
     params.item.space_id.length > 0
@@ -996,6 +997,12 @@ function finalizeSucceededOutboxItem(params: {
         ...(canonicalProjectItems !== undefined
           ? { canonicalProjectItems }
           : {}),
+        ...(params.onAmbiguousLegacyProjectItemsReplay !== undefined
+          ? {
+              onAmbiguousLegacyReplay:
+                params.onAmbiguousLegacyProjectItemsReplay,
+            }
+          : {}),
       });
       return null;
     }
@@ -1020,6 +1027,12 @@ function finalizeSucceededOutboxItem(params: {
         replayed: params.replayed === true,
         ...(canonicalProjectItems !== undefined
           ? { canonicalProjectItems }
+          : {}),
+        ...(params.onAmbiguousLegacyProjectItemsReplay !== undefined
+          ? {
+              onAmbiguousLegacyReplay:
+                params.onAmbiguousLegacyProjectItemsReplay,
+            }
           : {}),
       });
       return null;
@@ -1475,6 +1488,7 @@ export async function flushOutbox(
   let failedCount = 0;
   let queuedCount = 0;
   let requiresSignIn = false;
+  let needsLegacyProjectItemsReconcile = false;
 
   const readyEntries: {
     readonly item: OutboxItem;
@@ -1870,6 +1884,9 @@ export async function flushOutbox(
                 reviewAck,
                 entityTarget,
                 serverRecord: normalizedServerRecord,
+                onAmbiguousLegacyProjectItemsReplay: () => {
+                  needsLegacyProjectItemsReconcile = true;
+                },
               });
               if (entityTarget !== null) {
                 const entityKey = formatAcknowledgedEntityKey(entityTarget);
@@ -2065,6 +2082,27 @@ export async function flushOutbox(
     } finally {
       options.store.clearOutboxInFlight(chunkIds);
     }
+  }
+
+  if (
+    needsLegacyProjectItemsReconcile &&
+    !options.signal?.aborted &&
+    options.store.isClosed?.() !== true &&
+    (activeSpaceId.length === 0 ||
+      options.store.getActiveSpaceId() === activeSpaceId)
+  ) {
+    try {
+      const reconciled = await pullSpacePages({
+        store: options.store,
+        apiBaseUrl: options.apiBaseUrl,
+        authToken: options.authToken,
+        fetchFn,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      if (reconciled.requiresSignIn) {
+        requiresSignIn = true;
+      }
+    } catch {}
   }
 
   return { flushedCount, failedCount, queuedCount, requiresSignIn };
