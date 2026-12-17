@@ -1403,4 +1403,201 @@ store.close();
     expect(notices).not.toContain("Shared Highlight as attributed text.");
     expect(notices.at(-1)).toBe("Share cancelled.");
   });
+
+  test("preserves open ReaderHighlightsDrawer note editor and unsaved text when a draft Highlight promotes to its server ID", async () => {
+    const mobileRoot = new URL("../../", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import React from "react";
+import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouteParams,
+  setMockRouterCanGoBack,
+  setTestPlatformOs,
+  waitFor,
+} from "./src/test/native";
+import { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } from "./src/lib/mobile-space-view";
+import { queueAnchoredHighlight } from "./src/lib/mobile-sync";
+import { resetMobileSessionUser } from "./src/lib/sync-lifecycle";
+
+installMobileAppTestMocks();
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { MobileThemeProvider } = await import("./src/theme/theme-context");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+const USER_ID = "${USER_ID}";
+const SPACE_ID = "${SPACE_ID}";
+const DOC_ID = "${DOC_ID}";
+const SNAP_ID = "66666666-6666-4666-8666-666666666691";
+const SERVER_ID = "55555555-5555-4555-8555-55555555ab91";
+const NOW = "2026-12-18T12:00:00.000Z";
+const MARKDOWN = "# Heading\\n\\nFirst paragraph.\\n\\nDraft passage edited during promotion.";
+
+resetMobileSpaceVerificationState();
+resetMobileSessionUser();
+setTestPlatformOs("ios");
+setMockRouteParams({ id: DOC_ID });
+setMockRouterCanGoBack(true);
+setMockMobileAuthState({
+  session: { access_token: "token-s3", user: { id: USER_ID, app_metadata: {} } },
+  userEmail: "reader@example.com",
+  configured: true,
+  loading: false,
+});
+
+const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.applyDelta({
+  cursorXid: 5,
+  cursorSeq: 5,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_ID, spaceId: SPACE_ID, kind: "article", title: "Promotion Reader Doc",
+      author: "M. Wolf", canonicalUrl: "https://example.com/promote", fetchStatus: "ready",
+      readingStatus: "inbox", brainStatus: "none", readingProgress: 0,
+      readingProgressUnit: "utf16", activeSnapshotId: SNAP_ID, syncSeq: 1,
+      deletedAt: null, createdAt: NOW, updatedAt: NOW,
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_ID, spaceId: SPACE_ID, documentId: DOC_ID, markdownContent: MARKDOWN,
+      extractedWith: "defuddle", contentHash: "h-snap-promote", capturedAt: NOW, syncSeq: 2,
+      deletedAt: null, createdAt: NOW, updatedAt: NOW,
+    },
+  ],
+  highlights: [],
+  projects: [],
+  projectItems: [],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+setMockMobileSpaceStore(store);
+
+const plain = projectMarkdownToReaderText(MARKDOWN).plainText;
+const exact = "Draft passage edited during promotion.";
+const start = plain.indexOf(exact);
+const created = queueAnchoredHighlight(store, {
+  documentId: DOC_ID,
+  selection: { snapshotId: SNAP_ID, plainText: plain, startOffset: start, endOffset: start + exact.length, exact },
+  color: "amber",
+  sessionUserId: USER_ID,
+  authorizeSpace: () => SPACE_ID,
+});
+if (!created.ok) throw new Error("Expected draft creation");
+
+render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+await waitFor(() => {
+  if (screen.queryByLabelText("Document Highlights") === null) {
+    throw new Error("Waiting for Document Highlights button");
+  }
+});
+fireEvent.click(screen.getByLabelText("Document Highlights"));
+fireEvent.click(screen.getByLabelText("Highlight actions for " + exact.slice(0, 32).trim()));
+fireEvent.click(screen.getByLabelText("Edit note & color"));
+fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+  target: { value: "reader drawer unsaved note" },
+});
+
+const flushRes = await flushOutbox({
+  store,
+  spaceId: SPACE_ID,
+  apiBaseUrl: "http://api.local",
+  authToken: "token-s3",
+  nowIso: "2026-12-18T12:30:00.000Z",
+  fetchFn: async (_url, init) => {
+    const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        results: parsed.ops.map((op) => ({
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          entityId: SERVER_ID,
+          serverRecord: {
+            id: SERVER_ID,
+            documentId: DOC_ID,
+            text: exact,
+            note: null,
+            color: "amber",
+            anchor: op.kind === "highlight.create" ? (op.anchor ?? null) : null,
+            syncSeq: 50,
+            syncXid: 50,
+            updatedAt: "2026-12-18T12:30:00.000Z",
+          },
+        })),
+      }),
+      { status: 200 },
+    );
+  },
+});
+if (flushRes.failedCount !== 0) throw new Error("Expected flush ok");
+act(() => {
+  notifyMobileSpaceViewChange();
+});
+await new Promise((done) => setTimeout(done, 50));
+
+const rows = Array.from(document.querySelectorAll("[data-testid^='reader-highlight-row-']")).map((el) =>
+  el.getAttribute("data-testid"),
+);
+const rawEl = screen.queryByLabelText("Highlight note editor raw Markdown");
+const rawValue = rawEl !== null && "value" in rawEl ? String(rawEl.value) : null;
+if (rawValue !== "reader drawer unsaved note") {
+  throw new Error("Editor lost unsaved text across promotion: " + JSON.stringify({ rawValue, rows }));
+}
+fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+await waitFor(() => {
+  const updates = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.update");
+  if (updates.length !== 1) throw new Error("Waiting for highlight.update");
+});
+const queued = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).find((r) => r.kind === "highlight.update");
+const payload = JSON.parse(queued?.payload_json ?? "{}");
+if (payload.id !== SERVER_ID || payload.note !== "reader drawer unsaved note" || payload.baseSyncSeq !== 50) {
+  throw new Error("Unexpected update payload: " + JSON.stringify(payload));
+}
+cleanup();
+store.close();
+console.log("READER_DRAWER_PROMOTE_OK:" + JSON.stringify(rows));
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining(
+        `READER_DRAWER_PROMOTE_OK:["reader-highlight-row-55555555-5555-4555-8555-55555555ab91"]`,
+      ),
+      stderr: expect.any(String),
+    });
+  });
 });

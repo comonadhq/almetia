@@ -11,6 +11,7 @@ import type { GeistMobilePalette } from "./geist-theme";
 
 export interface ResolvedMobileHighlightItem {
   readonly id: string;
+  readonly rowKey?: string | undefined;
   readonly text: string;
   readonly note: string | null;
   readonly color?: string | null | undefined;
@@ -114,7 +115,7 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
             const isFocused = focusedHighlightId === item.id;
             return (
               <View
-                key={item.id}
+                key={item.rowKey ?? item.id}
                 testID={`reader-highlight-row-${item.id}`}
                 onLayout={(event) => {
                   rowOffsetsRef.current.set(

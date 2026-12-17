@@ -67,6 +67,7 @@ import type { ReaderScrollProgressMeta } from "@/components/reader/reader-webvie
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import { mergePromotedHighlightRowKeys } from "@/lib/mobile-highlight-actions";
 import {
   buildNativeReaderMediaProps,
   drainPendingMediaDeletes,
@@ -241,8 +242,12 @@ export default function MobileDocumentReaderScreen() {
   const [seenRouteHighlightKey, setSeenRouteHighlightKey] = useState<
     string | null
   >(null);
+  const [stableHighlightRowKeys, setStableHighlightRowKeys] = useState<
+    Readonly<Record<string, string>>
+  >({});
 
   const schemeRef = useRef(scheme);
+  const prevHighlightIdsRef = useRef<readonly string[]>([]);
   const initializedProgressDocRef = useRef<string | null>(null);
   const savedProgressUnitRef = useRef<ReadingProgressUnit>("scroll");
   const rebasedLegacyScrollRequestIdRef = useRef<number | null>(null);
@@ -350,6 +355,28 @@ export default function MobileDocumentReaderScreen() {
       sessionUserId: sessionUserIdRef.current,
       getStore: getMobileSpaceStore,
     });
+    const nextSpaceId = next.spaceId;
+    if (nextSpaceId !== null) {
+      try {
+        const store = getMobileSpaceStore();
+        const prevIds = prevHighlightIdsRef.current;
+        setStableHighlightRowKeys((prev) =>
+          mergePromotedHighlightRowKeys({
+            current: prev,
+            spaceId: nextSpaceId,
+            previousIds: prevIds,
+            resolveCreatedHighlightId: (spaceId, draftId) =>
+              store.resolveCreatedHighlightId(spaceId, draftId),
+          }),
+        );
+        setFocusedHighlightId((prev) => {
+          if (prev === null) return null;
+          const resolved = store.resolveCreatedHighlightId(nextSpaceId, prev);
+          return resolved !== null && resolved !== prev ? resolved : prev;
+        });
+      } catch {}
+    }
+    prevHighlightIdsRef.current = next.highlights.map((hl) => hl.id);
     setView(next);
     if (next.document !== null) {
       progressControllerRef.current?.openDocument(
@@ -366,6 +393,7 @@ export default function MobileDocumentReaderScreen() {
         rebasedInitialLegacyRef.current = false;
         setChromeVisible(true);
         setFocusedHighlightId(null);
+        setStableHighlightRowKeys({});
         setBoundSelection(null);
         setNoteDraft("");
       }
@@ -384,6 +412,7 @@ export default function MobileDocumentReaderScreen() {
       setNoteDraft("");
       setStatusNotice(null);
       setFocusedHighlightId(null);
+      setStableHighlightRowKeys({});
     }
   }, [documentId, targetRouteHighlightId]);
 
@@ -807,6 +836,7 @@ export default function MobileDocumentReaderScreen() {
       }
       items.push({
         id: hl.id,
+        rowKey: stableHighlightRowKeys[hl.id] ?? hl.id,
         text: hl.text,
         note: hl.note,
         color: hl.color,
@@ -849,6 +879,7 @@ export default function MobileDocumentReaderScreen() {
     hasRouteHighlightInView,
     isRouteHighlightDeleted,
     projection,
+    stableHighlightRowKeys,
     targetRouteHighlightId,
     view.highlights,
     view.snapshot,

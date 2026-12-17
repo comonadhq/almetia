@@ -1787,3 +1787,29 @@ export async function highlightFlow(
   }
   return applyHighlightAction(env, resolved.value);
 }
+
+export function mergePromotedHighlightRowKeys(params: {
+  readonly current: Readonly<Record<string, string>>;
+  readonly spaceId: string | null;
+  readonly previousIds: readonly string[];
+  readonly resolveCreatedHighlightId: (
+    spaceId: string,
+    draftId: string,
+  ) => string | null;
+}): Readonly<Record<string, string>> {
+  if (params.spaceId === null) {
+    return params.current;
+  }
+  let next: Record<string, string> | null = null;
+  for (const prevId of params.previousIds) {
+    const resolved = params.resolveCreatedHighlightId(params.spaceId, prevId);
+    if (resolved !== null && resolved !== prevId) {
+      const stableKey = params.current[prevId] ?? prevId;
+      if (params.current[resolved] !== stableKey) {
+        next ??= { ...params.current };
+        next[resolved] = stableKey;
+      }
+    }
+  }
+  return next ?? params.current;
+}
