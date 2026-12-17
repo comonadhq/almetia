@@ -3690,4 +3690,224 @@ console.log("HIGHLIGHTS_INLINE_AND_MODAL_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("passes the Document author into HighlightShareCard across Highlights list, tablet detail pane, Today, and Project detail", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/highlights",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileHighlightsScreen } = await import("./app/highlights.tsx");
+const { default: MobileTodayScreen } = await import("./app/(tabs)/index.tsx");
+const { default: MobileProjectDetailScreen } = await import("./app/projects/[id].tsx");
+
+const USER_ID = "user-codex-card-author";
+const SPACE_ID = "11111111-1111-4111-8111-111111111940";
+const DOC_ID = "22222222-2222-4222-8222-222222222940";
+const HL_ID = "44444444-4444-4444-8444-444444444940";
+const PROJECT_ID = "66666666-6666-4666-8666-666666666940";
+const NOW = "2026-12-18T12:00:00.000Z";
+const PASSAGE = "Deep reading builds cognitive patience over time.";
+const ACTION_LABEL = "Highlight actions for " + PASSAGE.slice(0, 32).trim();
+
+async function checkSurface(surface) {
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("android");
+  setTestWindowDimensions(
+    surface === "highlights_detail"
+      ? { width: 1200, height: 844 }
+      : { width: 390, height: 844 },
+  );
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Deep Reading",
+        author: "Maryanne Wolf",
+        canonicalUrl: "https://example.com/deep-reading",
+        fetchStatus: "ready",
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+        readingProgress: 0.5,
+        syncSeq: 1,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    snapshots: [],
+    highlights: [
+      {
+        id: HL_ID,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: PASSAGE,
+        note: null,
+        color: "amber",
+        locationStart: "p. 42",
+        attributedTo: null,
+        contentHash: "h-doc-author",
+        anchor: null,
+        syncSeq: 3,
+        syncXid: 3,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    projects: [
+      {
+        id: PROJECT_ID,
+        spaceId: SPACE_ID,
+        name: "Reading Craft",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+        syncSeq: 4,
+        syncXid: 4,
+        updatedAt: NOW,
+        deletedAt: null,
+      },
+    ],
+    projectItems: [
+      {
+        id: "77777777-7777-4777-8777-777777777940",
+        spaceId: SPACE_ID,
+        projectId: PROJECT_ID,
+        documentId: null,
+        highlightId: HL_ID,
+        noteId: null,
+        position: 0,
+        syncSeq: 4,
+        syncXid: 4,
+        createdAt: NOW,
+        updatedAt: NOW,
+        deletedAt: null,
+      },
+    ],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+
+  try {
+    if (surface === "highlights_list") {
+      activeRouteParams = {};
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileHighlightsScreen)));
+    } else if (surface === "highlights_detail") {
+      activeRouteParams = { highlightId: HL_ID };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileHighlightsScreen)));
+    } else if (surface === "today") {
+      activeRouteParams = {};
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileTodayScreen)));
+    } else {
+      activeRouteParams = { id: PROJECT_ID };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileProjectDetailScreen)));
+    }
+
+    await waitFor(() => {
+      const triggers = screen.queryAllByLabelText(ACTION_LABEL);
+      if (surface === "highlights_detail" ? triggers.length < 2 : triggers.length < 1) {
+        throw new Error(surface + ": waiting for Highlight actions trigger");
+      }
+    });
+    const triggers = screen.getAllByLabelText(ACTION_LABEL);
+    const trigger = surface === "highlights_detail" ? triggers[1] : triggers[0];
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    const card = screen.getByTestId("highlight-share-card");
+    const cardText = card.textContent ?? "";
+    if (!cardText.includes("Maryanne Wolf")) {
+      throw new Error(surface + ": HighlightShareCard omitted Document author, got " + JSON.stringify(cardText));
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+for (const surface of ["highlights_list", "highlights_detail", "today", "project"]) {
+  await checkSurface(surface);
+}
+console.log("SHARE_CARD_DOC_AUTHOR_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("SHARE_CARD_DOC_AUTHOR_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });

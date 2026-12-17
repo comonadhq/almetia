@@ -649,7 +649,7 @@ export default function MobileTodayScreen() {
                       note: hl.note,
                       color: hl.color,
                       sourceTitle: hl.sourceTitle,
-                      author: hl.attributedTo,
+                      author: hl.sourceAuthor,
                       locator: hl.locationStart ?? hl.attributedLocator,
                       enrolled: hl.enrolled,
                       projectIds: hl.projectIds,

@@ -77,6 +77,7 @@ export interface MobileHighlightItem {
   readonly convertedFromDocumentId?: string | null | undefined;
   readonly anchorJson?: string | null | undefined;
   readonly sourceTitle: string;
+  readonly sourceAuthor: string | null;
   readonly isStandalone: boolean;
   readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
@@ -376,6 +377,8 @@ function listOverlayHighlights(
 
     const byId = new Map<string, MobileHighlightItem>();
     for (const row of store.listHighlights()) {
+      const doc =
+        row.document_id !== null ? docsById.get(row.document_id) : undefined;
       byId.set(row.id, {
         id: row.id,
         documentId: row.document_id,
@@ -391,6 +394,7 @@ function listOverlayHighlights(
         convertedFromDocumentId: row.converted_from_document_id,
         anchorJson: row.anchor_json,
         sourceTitle: resolveHighlightSourceTitle(row, docsById),
+        sourceAuthor: doc?.author ?? row.attributed_to ?? null,
         isStandalone: row.document_id === null,
         isLocalDraft: false,
         pendingSync: false,
@@ -430,6 +434,7 @@ function listOverlayHighlights(
                 ? JSON.stringify(parsed.data.anchor)
                 : null,
             sourceTitle: doc?.title ?? "Document",
+            sourceAuthor: doc?.author ?? null,
             isStandalone: false,
             isLocalDraft: true,
             pendingSync: true,
@@ -465,6 +470,7 @@ function listOverlayHighlights(
             convertedFromDocumentId: null,
             anchorJson: null,
             sourceTitle,
+            sourceAuthor: parsed.data.attributedTo ?? null,
             isStandalone: true,
             isLocalDraft: true,
             pendingSync: true,
@@ -522,6 +528,8 @@ function listOverlayHighlights(
               attributedTo: nextTo,
               sourceTitle:
                 nextWork?.trim() || nextTo?.trim() || "Standalone Highlight",
+              sourceAuthor:
+                current.documentId !== null ? current.sourceAuthor : nextTo,
               pendingSync: true,
             });
           }

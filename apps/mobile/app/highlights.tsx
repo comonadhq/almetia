@@ -961,7 +961,7 @@ export default function MobileHighlightsScreen() {
                     note: item.note,
                     color: item.color,
                     sourceTitle: item.sourceTitle,
-                    author: item.attributedTo,
+                    author: item.sourceAuthor,
                     locator: item.locationStart ?? item.attributedLocator,
                     enrolled: item.enrolled,
                     projectIds: item.projectIds,
@@ -1033,7 +1033,7 @@ export default function MobileHighlightsScreen() {
               note: selectedHighlight.note,
               color: selectedHighlight.color,
               sourceTitle: selectedHighlight.sourceTitle,
-              author: selectedHighlight.attributedTo,
+              author: selectedHighlight.sourceAuthor,
               locator:
                 selectedHighlight.locationStart ??
                 selectedHighlight.attributedLocator,
