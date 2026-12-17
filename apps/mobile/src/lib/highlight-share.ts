@@ -54,6 +54,13 @@ export type HighlightShareOutcome =
       readonly replayed?: boolean | undefined;
     }
   | {
+      readonly kind: "shared_card_unconfirmed";
+      readonly fileUri: string;
+      readonly fallbackText: string;
+      readonly cleanedUp: boolean;
+      readonly replayed?: boolean | undefined;
+    }
+  | {
       readonly kind: "error";
       readonly code: "invalid_input" | "share_failed";
       readonly message: string;
@@ -221,7 +228,11 @@ async function defaultDeleteTempFile(fileUri: string): Promise<void> {
 }
 
 function replayOutcome(outcome: HighlightShareOutcome): HighlightShareOutcome {
-  if (outcome.kind === "shared_card" || outcome.kind === "shared_text") {
+  if (
+    outcome.kind === "shared_card" ||
+    outcome.kind === "shared_card_unconfirmed" ||
+    outcome.kind === "shared_text"
+  ) {
     return { ...outcome, replayed: true };
   }
   return outcome;
@@ -365,6 +376,7 @@ export async function shareHighlightCardPng(
     let tempUri: string | null = null;
     let cleanedUp = true;
     let fallbackReason: string | null = null;
+    let confirmedCardShare = false;
 
     try {
       const captured = (await captureCard(options.viewRef)).trim();
@@ -385,10 +397,13 @@ export async function shareHighlightCardPng(
           if (
             shareResult !== undefined &&
             typeof shareResult === "object" &&
-            shareResult !== null &&
-            shareResult.cancelled === true
+            shareResult !== null
           ) {
-            fallbackReason = "Image share was cancelled.";
+            if (shareResult.cancelled === true) {
+              fallbackReason = "Image share was cancelled.";
+            } else if (shareResult.cancelled === false) {
+              confirmedCardShare = true;
+            }
           }
         }
       }
@@ -407,11 +422,18 @@ export async function shareHighlightCardPng(
     }
 
     if (fallbackReason === null && tempUri !== null) {
-      const outcome: HighlightShareOutcome = {
-        kind: "shared_card",
-        fileUri: tempUri,
-        cleanedUp,
-      };
+      const outcome: HighlightShareOutcome = confirmedCardShare
+        ? {
+            kind: "shared_card",
+            fileUri: tempUri,
+            cleanedUp,
+          }
+        : {
+            kind: "shared_card_unconfirmed",
+            fileUri: tempUri,
+            fallbackText: formatted,
+            cleanedUp,
+          };
       if (requestId !== undefined && requestId.length > 0) {
         guard.recordCompleted(requestId, outcome);
       }

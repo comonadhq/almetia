@@ -193,6 +193,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const [editColor, setEditColor] = useState(highlight.color ?? "amber");
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [cardShareOpen, setCardShareOpen] = useState(false);
+  const [cardShareUnconfirmed, setCardShareUnconfirmed] = useState(false);
   const [sharingCard, setSharingCard] = useState(false);
   const { height: windowHeight } = useWindowDimensions();
   const modalMaxHeight = Math.max(280, Math.floor(windowHeight * 0.85));
@@ -210,6 +211,8 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const closeCardShare = useCallback(() => {
     setCardShareOpen(false);
+    setCardShareUnconfirmed(false);
+    shareCardRequestIdRef.current = null;
     restoreMenuFocus();
   }, [restoreMenuFocus]);
 
@@ -236,7 +239,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           kind: "modal",
           active: cardShareOpen,
           id: "highlight-card-share",
-          dismiss: () => setCardShareOpen(false),
+          dismiss: () => {
+            setCardShareOpen(false);
+            setCardShareUnconfirmed(false);
+            shareCardRequestIdRef.current = null;
+          },
           returnFocus: restoreMenuFocus,
         },
         {
@@ -326,6 +333,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         }
         case "share_card": {
           shareCardRequestIdRef.current = `card:${highlight.id}:${String(Date.now())}`;
+          setCardShareUnconfirmed(false);
           setCardShareOpen(true);
           return;
         }
@@ -437,22 +445,76 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         highlightId: highlight.id,
         requestId,
       });
-      setCardShareOpen(false);
-      shareCardRequestIdRef.current = null;
       if (res.ok && res.value.event.kind === "shared") {
         const outcome = res.value.event.outcome;
-        onNotice?.(
-          outcome.kind === "shared_text" && outcome.fallbackFromCard
-            ? "Shared Highlight as attributed text."
-            : "Shared Highlight card.",
-        );
+        switch (outcome.kind) {
+          case "shared_card": {
+            setCardShareOpen(false);
+            setCardShareUnconfirmed(false);
+            shareCardRequestIdRef.current = null;
+            onNotice?.("Shared Highlight card.");
+            break;
+          }
+          case "shared_card_unconfirmed": {
+            setCardShareUnconfirmed(true);
+            onNotice?.(
+              "Share sheet closed. You can also share as attributed text.",
+            );
+            break;
+          }
+          case "shared_text": {
+            setCardShareOpen(false);
+            setCardShareUnconfirmed(false);
+            shareCardRequestIdRef.current = null;
+            onNotice?.(
+              outcome.fallbackFromCard
+                ? "Shared Highlight as attributed text."
+                : "Shared Highlight text.",
+            );
+            break;
+          }
+          case "copied": {
+            setCardShareOpen(false);
+            setCardShareUnconfirmed(false);
+            shareCardRequestIdRef.current = null;
+            onNotice?.("Copied Highlight with attribution.");
+            break;
+          }
+          case "error": {
+            setCardShareOpen(false);
+            setCardShareUnconfirmed(false);
+            shareCardRequestIdRef.current = null;
+            onNotice?.(outcome.message);
+            break;
+          }
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
       } else if (!res.ok) {
+        setCardShareOpen(false);
+        setCardShareUnconfirmed(false);
+        shareCardRequestIdRef.current = null;
         onNotice?.(res.error.message);
       }
     } finally {
       sharingCardRef.current = false;
       setSharingCard(false);
     }
+  }, [buildEnv, highlight.id, onNotice]);
+
+  const handleShareAttributedTextFallback = useCallback(async () => {
+    const res = await highlightFlow(buildEnv(), {
+      kind: "share_text",
+      highlightId: highlight.id,
+    });
+    setCardShareOpen(false);
+    setCardShareUnconfirmed(false);
+    shareCardRequestIdRef.current = null;
+    onNotice?.(
+      res.ok ? "Shared Highlight as attributed text." : res.error.message,
+    );
   }, [buildEnv, highlight.id, onNotice]);
 
   const projectsList = useMemo(() => {
@@ -786,6 +848,50 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
                 locator={highlight.locator}
               />
             </ScrollView>
+            {cardShareUnconfirmed ? (
+              <View
+                style={[
+                  styles.fallbackBanner,
+                  {
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderColor: tokens.colors.border,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.fallbackText,
+                    { color: tokens.colors.textMuted },
+                  ]}
+                >
+                  If you cancelled the image share sheet, you can share this
+                  Highlight as attributed text instead.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Share attributed text fallback"
+                  onPress={() => void handleShareAttributedTextFallback()}
+                  style={[
+                    styles.secondaryButton,
+                    {
+                      borderColor: tokens.colors.accent,
+                      backgroundColor: tokens.colors.surface,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.secondaryLabel,
+                      { color: tokens.colors.accent },
+                    ]}
+                  >
+                    Share attributed text
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
             <View style={styles.modalButtons}>
               <Pressable
                 accessibilityRole="button"
@@ -920,6 +1026,15 @@ const styles = StyleSheet.create({
   modalButtons: {
     flexDirection: "row",
     gap: 8,
+  },
+  fallbackBanner: {
+    borderWidth: 1,
+    padding: 10,
+    gap: 8,
+  },
+  fallbackText: {
+    fontSize: 12,
+    lineHeight: 17,
   },
   primaryButton: {
     paddingHorizontal: 14,

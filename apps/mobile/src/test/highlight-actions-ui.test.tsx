@@ -295,7 +295,7 @@ describe("mounted Highlight actions menu, card share, enrolment, and Undo UI", (
     });
     expect(getRecordedClipboardTexts()[0]).toContain("Slow Reading Craft");
 
-    // 3. Share card PNG happy path -> captures & cleans temp file
+    // 3. Share card PNG via Expo -> captures, cleans temp file, and offers attributed text fallback on native void result
     openMenu();
     fireEvent.click(screen.getByLabelText("Share card image"));
     expect(screen.getByTestId("highlight-share-card")).toBeTruthy();
@@ -306,6 +306,15 @@ describe("mounted Highlight actions menu, card share, enrolment, and Undo UI", (
     expect(getRecordedReleasedCaptures()).toEqual([
       "file:///tmp/almetia-highlight-card.png",
     ]);
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText("Share attributed text fallback"),
+      ).toBeTruthy();
+    });
+    fireEvent.click(screen.getByLabelText("Cancel share card"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+    });
 
     // 4. Share card PNG failure -> falls back to attributed text
     setMockCaptureRefHandler(async () => {
@@ -844,8 +853,60 @@ store.close();
     }
 
     await waitFor(() => {
-      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+      expect(
+        screen.getByLabelText("Share attributed text fallback"),
+      ).toBeTruthy();
     });
     expect(getRecordedFileShares()).toHaveLength(1);
+  });
+
+  test("offers attributed text fallback in the Share Card modal when Expo shareAsync resolves void", async () => {
+    await createSeededStore();
+    const notices: string[] = [];
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: null,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+        onNotice={(msg) => notices.push(msg)}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    fireEvent.click(screen.getByLabelText("Share PNG card"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText("Share attributed text fallback"),
+      ).toBeTruthy();
+    });
+    expect(notices).not.toContain("Shared Highlight card.");
+
+    fireEvent.click(screen.getByLabelText("Share attributed text fallback"));
+    await waitFor(() => {
+      expect(getRecordedTextShares()).toHaveLength(1);
+    });
+    expect(getRecordedTextShares()[0]?.message).toContain(
+      "Attention deepens when passages are revisited.",
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+    });
   });
 });

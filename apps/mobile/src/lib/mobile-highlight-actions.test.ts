@@ -468,6 +468,7 @@ describe("mobile Highlight actions, card share, context verification, and tombst
         isFileSharingAvailable: async () => true,
         shareFile: async () => {
           fileShares += 1;
+          return { cancelled: false };
         },
         deleteTempFile: async (uri) => {
           deletedFiles.push(uri);
@@ -491,6 +492,7 @@ describe("mobile Highlight actions, card share, context verification, and tombst
         isFileSharingAvailable: async () => true,
         shareFile: async () => {
           fileShares += 1;
+          return { cancelled: false };
         },
       },
     });
@@ -1744,6 +1746,7 @@ describe("mobile Highlight actions, card share, context verification, and tombst
         await new Promise<void>((resolve) => {
           releaseFileShares.push(resolve);
         });
+        return { cancelled: false };
       },
       deleteTempFile: async () => undefined,
       shareText: async () => ({ action: "sharedAction" as const }),
@@ -1800,5 +1803,38 @@ describe("mobile Highlight actions, card share, context verification, and tombst
     if (tr2.kind === "shared_text") {
       expect(tr2.replayed).toBe(true);
     }
+  });
+
+  test("reports shared_card_unconfirmed with attributed fallbackText when Expo shareAsync resolves void", async () => {
+    const attribution = {
+      text: "Cancelable card quote",
+      sourceTitle: "Slow Reading Craft",
+      author: "Maryanne Wolf",
+    };
+    const formatted = formatAttributedHighlightText(attribution);
+    const guard = createHighlightShareGuard();
+    const deleted: string[] = [];
+
+    const outcome = await shareHighlightCardPng(attribution, {
+      viewRef: 17,
+      requestId: "req-expo-void",
+      guard,
+      runtime: {
+        captureCard: async () => "file:///tmp/expo-void-card.png",
+        isFileSharingAvailable: async () => true,
+        shareFile: async () => undefined,
+        deleteTempFile: async (uri) => {
+          deleted.push(uri);
+        },
+      },
+    });
+
+    expect(outcome).toEqual({
+      kind: "shared_card_unconfirmed",
+      fileUri: "file:///tmp/expo-void-card.png",
+      fallbackText: formatted,
+      cleanedUp: true,
+    });
+    expect(deleted).toEqual(["file:///tmp/expo-void-card.png"]);
   });
 });
