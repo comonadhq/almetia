@@ -2354,4 +2354,381 @@ console.log("COEXISTING_HIGHLIGHT_EDITORS_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("blocks deleting or removing Projects from an existing server Highlight when a menu or picker opened on draft D collapses via deduplicated ack", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouterCanGoBack,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/document/doc",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { queueAnchoredHighlight, queueOfflineHighlight } = await import("./src/lib/mobile-sync.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id].tsx");
+
+const USER_ID = "user-r9-dedup-guard";
+const SPACE_ID = "11111111-1111-4111-8111-111111111901";
+const DOC_ID = "22222222-2222-4222-8222-222222222901";
+const SNAP_ID = "33333333-3333-4333-8333-333333333901";
+const PROJECT_ID = "66666666-6666-4666-8666-666666666901";
+const SERVER_ID = "44444444-4444-4444-8444-444444444901";
+const SERVER_ID_2 = "44444444-4444-4444-8444-444444444902";
+const NOW = "2026-12-18T12:00:00.000Z";
+const P1 = "Feedback loops stabilize adaptive reading environments.";
+const P2 = "Second independent draft passage for normal promotion delete.";
+const MARKDOWN = "# Heading\\n\\n" + P1 + "\\n\\n" + P2;
+const PLAIN = projectMarkdownToReaderText(MARKDOWN).plainText;
+
+async function setupReader(withSnapshot, drafts) {
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("android");
+  setTestWindowDimensions({ width: 390, height: 844 });
+  setMockRouterCanGoBack(true);
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  const start = PLAIN.indexOf(P1);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Adaptive Reader",
+        author: "M. Reader",
+        canonicalUrl: "https://example.com/a",
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: 0,
+        readingProgressUnit: "utf16",
+        activeSnapshotId: withSnapshot ? SNAP_ID : null,
+        syncSeq: 1,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    snapshots: withSnapshot
+      ? [
+          {
+            id: SNAP_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            markdownContent: MARKDOWN,
+            extractedWith: "defuddle",
+            contentHash: "h-snap",
+            capturedAt: NOW,
+            syncSeq: 2,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ]
+      : [],
+    highlights: [
+      {
+        id: SERVER_ID,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: P1,
+        note: "Existing thesis",
+        color: "amber",
+        locationStart: "offset:" + start,
+        contentHash: "h-s1",
+        anchor: withSnapshot
+          ? { snapshotId: SNAP_ID, startOffset: start, endOffset: start + P1.length, exact: P1 }
+          : null,
+        syncSeq: 3,
+        syncXid: 3,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    projects: [
+      {
+        id: PROJECT_ID,
+        spaceId: SPACE_ID,
+        name: "Reading Craft",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+        syncSeq: 4,
+        syncXid: 4,
+        updatedAt: NOW,
+        deletedAt: null,
+      },
+    ],
+    projectItems: [
+      {
+        id: "77777777-7777-4777-8777-777777777901",
+        spaceId: SPACE_ID,
+        projectId: PROJECT_ID,
+        documentId: null,
+        highlightId: SERVER_ID,
+        noteId: null,
+        position: 0,
+        syncSeq: 4,
+        syncXid: 4,
+        createdAt: NOW,
+        updatedAt: NOW,
+        deletedAt: null,
+      },
+    ],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+
+  const draftIds = [];
+  for (let i = 0; i < drafts.length; i += 1) {
+    const text = drafts[i];
+    const s = PLAIN.indexOf(text);
+    if (withSnapshot) {
+      const created = queueAnchoredHighlight(store, {
+        documentId: DOC_ID,
+        selection: { snapshotId: SNAP_ID, plainText: PLAIN, startOffset: s, endOffset: s + text.length, exact: text },
+        color: "amber",
+        sessionUserId: USER_ID,
+        authorizeSpace: () => SPACE_ID,
+      });
+      if (!created.ok) throw new Error("queueAnchoredHighlight failed");
+      draftIds.push(created.value.highlightId ?? created.value.outboxId);
+    } else {
+      const id = "99999999-9999-4999-8999-99999999990" + String(i + 1);
+      queueOfflineHighlight(store, { id, documentId: DOC_ID, text, spaceId: SPACE_ID });
+      draftIds.push(id);
+    }
+  }
+
+  activeRouteParams = { id: DOC_ID };
+  render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+  if (withSnapshot) {
+    await waitFor(() => {
+      if (getActiveMockWebView() === null) throw new Error("waiting webview");
+    });
+    fireEvent.click(screen.getByLabelText("Document Highlights"));
+  }
+  await waitFor(() => {
+    const rows = document.querySelectorAll("[data-testid^='reader-highlight-row-']");
+    if (rows.length < 1 + drafts.length) throw new Error("waiting rows");
+  });
+  return { store, draftIds };
+}
+
+function clickRowMenu(rowId, text) {
+  const row = document.querySelector("[data-testid='reader-highlight-row-" + rowId + "']");
+  if (row === null) throw new Error("missing row " + rowId);
+  const btn = row.querySelector("[aria-label='Highlight actions for " + text.slice(0, 32).trim() + "']");
+  if (btn === null) throw new Error("missing trigger in row " + rowId);
+  fireEvent.click(btn);
+}
+
+async function flushAck(store, serverId, text, deduplicated) {
+  const report = await flushOutbox({
+    store,
+    spaceId: SPACE_ID,
+    apiBaseUrl: "http://api.local",
+    authToken: "tok",
+    nowIso: "2026-12-18T12:30:00.000Z",
+    fetchFn: async (_url, init) => {
+      const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          results: parsed.ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: serverId,
+            ...(deduplicated ? { deduplicated: true } : {}),
+            serverRecord: {
+              id: serverId,
+              documentId: DOC_ID,
+              text,
+              note: deduplicated ? "Existing thesis" : null,
+              color: "amber",
+              anchor: op.kind === "highlight.create" ? (op.anchor ?? null) : null,
+              syncSeq: deduplicated ? 3 : 40,
+              syncXid: deduplicated ? 3 : 40,
+              updatedAt: NOW,
+            },
+          })),
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  if (report.failedCount !== 0) throw new Error("flush failed: " + JSON.stringify(report));
+  act(() => {
+    notifyMobileSpaceViewChange();
+  });
+  await new Promise((r) => setTimeout(r, 50));
+}
+
+for (const withSnapshot of [true, false]) {
+  const mode = withSnapshot ? "live" : "offline";
+  const { store, draftIds } = await setupReader(withSnapshot, [P1]);
+  try {
+    clickRowMenu(draftIds[0], P1);
+    await flushAck(store, SERVER_ID, P1, true);
+    fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    await new Promise((r) => setTimeout(r, 50));
+    const deletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+    if (deletes.length !== 0) {
+      throw new Error(mode + ": dedup menu delete bypassed OPS-9 guard and queued highlight.delete");
+    }
+    if (store.getHighlightById(SERVER_ID, SPACE_ID) === null) {
+      throw new Error(mode + ": existing server Highlight S was removed");
+    }
+    if (screen.queryByText("This capture matched an existing Highlight. Open the synced Highlight to delete it.") === null) {
+      throw new Error(mode + ": missing deduplicated delete conflict notice");
+    }
+    // Control: opening the menu directly on S deletes S and Undo restores it.
+    clickRowMenu(SERVER_ID, P1);
+    fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    await waitFor(() => {
+      if (screen.queryByLabelText("Undo delete Highlight") === null) throw new Error("waiting undo");
+    });
+    const serverDeletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+    if (serverDeletes.length !== 1) {
+      throw new Error(mode + ": expected direct S delete to queue 1 op");
+    }
+    fireEvent.click(screen.getByLabelText("Undo delete Highlight"));
+    await waitFor(() => {
+      const remaining = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+      if (remaining.length !== 0) throw new Error("waiting undo cleanup");
+    });
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+// Assign-to-Project picker opened on draft D refuses removing S from a Project after dedup collapse.
+{
+  const { store, draftIds } = await setupReader(true, [P1]);
+  try {
+    clickRowMenu(draftIds[0], P1);
+    fireEvent.click(screen.getByLabelText("Assign to Project"));
+    await flushAck(store, SERVER_ID, P1, true);
+    fireEvent.click(screen.getByLabelText("Remove from Project Reading Craft"));
+    await new Promise((r) => setTimeout(r, 50));
+    const removals = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "project.items.remove");
+    if (removals.length !== 0) {
+      throw new Error("dedup project picker queued project.items.remove for S");
+    }
+    if (screen.queryByText("This capture matched an existing Highlight. Open the synced Highlight to remove it from a Project.") === null) {
+      throw new Error("missing dedup project removal conflict notice");
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+// Control: non-deduplicated promotion allows deleting the promoted server Highlight and Undo targets S2.
+{
+  const { store, draftIds } = await setupReader(true, [P2]);
+  try {
+    clickRowMenu(draftIds[0], P2);
+    await flushAck(store, SERVER_ID_2, P2, false);
+    fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    await waitFor(() => {
+      if (screen.queryByLabelText("Undo delete Highlight") === null) throw new Error("waiting undo");
+    });
+    const deletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+    if (deletes.length !== 1 || JSON.parse(deletes[0].payload_json).id !== SERVER_ID_2) {
+      throw new Error("expected promoted delete to target S2");
+    }
+    fireEvent.click(screen.getByLabelText("Undo delete Highlight"));
+    await waitFor(() => {
+      const remaining = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+      if (remaining.length !== 0) throw new Error("waiting undo cleanup for S2");
+    });
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+console.log("DEDUP_MENU_AND_PROJECT_GUARD_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("DEDUP_MENU_AND_PROJECT_GUARD_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });

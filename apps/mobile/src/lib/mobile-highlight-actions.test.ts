@@ -2459,4 +2459,78 @@ describe("mobile Highlight actions, card share, context verification, and tombst
     });
     expect(collisionPrevented).toEqual({ rowKeys: {}, activeTransfers: [] });
   });
+
+  test("blocks Project removal and Daily Review pause via a deduplicated draft alias while allowing them on the live server ID", async () => {
+    const { store, env } = await createSeededStore();
+    try {
+      const draftId = "99999999-9999-4999-8999-999999999977";
+      queueOfflineHighlight(store, {
+        id: draftId,
+        documentId: DOC_ID,
+        text: "Attention deepens when passages are revisited.",
+        spaceId: SPACE_ID,
+      });
+      const createOp = store
+        .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+        .find((row) => row.kind === "highlight.create");
+      expect(createOp).toBeDefined();
+      store.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: createOp?.id ?? draftId,
+        clientOpId: createOp?.id ?? draftId,
+        spaceId: SPACE_ID,
+        entityId: HL_LIVE_ID,
+        documentId: DOC_ID,
+        text: "Attention deepens when passages are revisited.",
+        note: "Existing note",
+        color: "amber",
+        locationStart: null,
+        anchorJson: null,
+        contentHash: "h-dedup-proj",
+        syncSeq: 12,
+        syncXid: 12,
+        updatedAt: "2026-12-18T12:00:30.000Z",
+        hasAuthoritativeRevision: true,
+        deduplicated: true,
+      });
+
+      const blockedRemove = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: draftId,
+        projectId: PROJECT_ID,
+        mode: "remove",
+      });
+      expect(blockedRemove).toMatchObject({
+        ok: false,
+        error: {
+          kind: "conflict",
+          message:
+            "This capture matched an existing Highlight. Open the synced Highlight to remove it from a Project.",
+        },
+      });
+
+      const blockedPause = await highlightFlow(env, {
+        kind: "set_enrolment",
+        highlightId: draftId,
+        status: "paused",
+      });
+      expect(blockedPause).toMatchObject({
+        ok: false,
+        error: {
+          kind: "conflict",
+          message:
+            "This capture matched an existing Highlight. Open the synced Highlight to pause Daily Review.",
+        },
+      });
+
+      const allowedRemove = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: HL_LIVE_ID,
+        projectId: PROJECT_ID,
+        mode: "remove",
+      });
+      expect(allowedRemove.ok).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -935,6 +935,19 @@ export function resolveHighlightAction(
         };
       }
       case "assign_project": {
+        if (
+          intent.mode === "remove" &&
+          target.resolvedViaDeduplicatedDraftAlias
+        ) {
+          return {
+            ok: false,
+            error: {
+              kind: "conflict",
+              message:
+                "This capture matched an existing Highlight. Open the synced Highlight to remove it from a Project.",
+            },
+          };
+        }
         if (intent.projectId.trim().length === 0) {
           return {
             ok: false,
@@ -974,6 +987,19 @@ export function resolveHighlightAction(
         };
       }
       case "set_enrolment": {
+        if (
+          intent.status === "paused" &&
+          target.resolvedViaDeduplicatedDraftAlias
+        ) {
+          return {
+            ok: false,
+            error: {
+              kind: "conflict",
+              message:
+                "This capture matched an existing Highlight. Open the synced Highlight to pause Daily Review.",
+            },
+          };
+        }
         const existing = store
           .listLearningEnrolments()
           .find((row) => row.highlight_id === target.id);

@@ -354,6 +354,8 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const onModalActiveChangeRef = useRef(onModalActiveChange);
   const reportedActiveIdRef = useRef<string | null>(null);
   const menuOpenRef = useRef(false);
+  const menuOpenedHighlightIdRef = useRef<string | null>(null);
+  const projectsOpenedHighlightIdRef = useRef<string | null>(null);
   const projectsOpenRef = useRef(false);
   const cardShareOpenRef = useRef(false);
 
@@ -455,6 +457,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const handleContextMenuOpenChange = useCallback(
     (open: boolean) => {
       menuOpenRef.current = open;
+      if (open) {
+        menuOpenedHighlightIdRef.current = highlight.id;
+      }
       notifyModalActive(highlight.id);
     },
     [highlight.id, notifyModalActive],
@@ -489,6 +494,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   }, [restoreMenuFocus, setActiveEditDraft]);
 
   const closeProjectsModal = useCallback(() => {
+    projectsOpenedHighlightIdRef.current = null;
     setProjectsOpen(false);
     restoreMenuFocus();
   }, [restoreMenuFocus, setProjectsOpen]);
@@ -496,6 +502,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
 
   useEffect(() => {
+    if (!menuOpenRef.current) {
+      menuOpenedHighlightIdRef.current = null;
+    }
     notifyModalActive(highlight.id);
   }, [anyModalOpen, highlight.id, notifyModalActive]);
 
@@ -523,7 +532,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         kind: "modal",
         active: projectsOpen,
         id: "highlight-project-picker",
-        dismiss: () => setProjectsOpen(false),
+        dismiss: () => {
+          projectsOpenedHighlightIdRef.current = null;
+          setProjectsOpen(false);
+        },
         returnFocus: restoreMenuFocus,
       },
       {
@@ -579,6 +591,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const handleAction = useCallback(
     async (actionId: string) => {
+      const actionHighlightId =
+        menuOpenedHighlightIdRef.current ?? highlight.id;
+      menuOpenedHighlightIdRef.current = null;
       switch (actionId) {
         case "edit": {
           const initialNote = highlight.note ?? "";
@@ -636,6 +651,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           return;
         }
         case "assign_project": {
+          projectsOpenedHighlightIdRef.current = actionHighlightId;
           setProjectsOpen(true);
           return;
         }
@@ -643,7 +659,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           const nextStatus = isEnrolled ? "paused" : "active";
           const res = await highlightFlow(buildEnv(), {
             kind: "set_enrolment",
-            highlightId: highlight.id,
+            highlightId: actionHighlightId,
             status: nextStatus,
           });
           if (res.ok) {
@@ -674,12 +690,12 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         case "delete": {
           const res = await highlightFlow(buildEnv(), {
             kind: "delete",
-            highlightId: highlight.id,
+            highlightId: actionHighlightId,
           });
           if (res.ok && res.value.event.kind === "deleted") {
             onDeleted?.({
               outboxOpId: res.value.event.clientOpId,
-              highlightId: highlight.id,
+              highlightId: res.value.event.highlightId,
               message: "Highlight deleted.",
             });
             onChanged?.();
@@ -937,10 +953,13 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const handleToggleProject = useCallback(
     async (projectId: string) => {
+      const targetHighlightId =
+        projectsOpenedHighlightIdRef.current ?? highlight.id;
+      projectsOpenedHighlightIdRef.current = null;
       const mode = assignedProjectIds.has(projectId) ? "remove" : "add";
       const res = await highlightFlow(buildEnv(), {
         kind: "assign_project",
-        highlightId: highlight.id,
+        highlightId: targetHighlightId,
         projectId,
         mode,
       });
