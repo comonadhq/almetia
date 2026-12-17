@@ -20,6 +20,7 @@ import {
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { SyncPushInputSchema } from "@almetia/schemas";
 import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
 import { pullSpaceDelta, pushSpaceOps, validatePushOpScope } from "./sync";
@@ -2042,5 +2043,194 @@ describe("sync.push capture.create title_embedding", () => {
     expect(Array.isArray(hydratedAddRows) && hydratedAddRows.length === 1).toBe(
       true,
     );
+  });
+
+  test("hydrates the live Project Membership row on legacy replay even when a dead sibling has a higher sync_xid", async () => {
+    const transport: JobTransport = createInMemoryJobTransport();
+    const [projectRow] = await spaceDb.db
+      .insert(projects)
+      .values({
+        spaceId,
+        name: `Xid Order Hydration ${randomUUID().slice(0, 8)}`,
+        descriptionMarkdown: "",
+      })
+      .returning({ id: projects.id });
+    const projectId = projectRow?.id ?? "";
+    expect(projectId.length).toBeGreaterThan(0);
+
+    const hlRes = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `xid-hyd-hl-${randomUUID()}`,
+            kind: "highlight.standalone.create",
+            text: `Xid order hydration highlight ${randomUUID()}`,
+            provenance: "unverified",
+          },
+        ],
+      }),
+    );
+    const hlItem = hlRes.results[0];
+    expect(hlItem?.status).toBe("applied");
+    if (hlItem?.status !== "applied") throw new Error("expected applied");
+    const highlightId = hlItem.entityId ?? "";
+
+    const legacyAddOpId = `xid-hyd-legacy-${randomUUID()}`;
+    const legacyAddInput = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: legacyAddOpId,
+          kind: "project.items.add",
+          projectId,
+          items: [{ kind: "highlight", highlightId }],
+        },
+      ],
+    });
+    const initialAdd = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      legacyAddInput,
+    );
+    expect(initialAdd.results[0]?.status).toBe("applied");
+    await spaceDb.db.execute(sql`
+      update public.sync_ops
+      set result_json = jsonb_set(
+        result_json,
+        '{serverRecord}',
+        (result_json->'serverRecord') - 'projectItems'
+      )
+      where space_id = ${spaceId}::uuid
+        and client_op_id = ${legacyAddOpId}
+    `);
+
+    let releaseLock = () => {};
+    const lockReleased = new Promise<void>((resolveLock) => {
+      releaseLock = resolveLock;
+    });
+    let markLocked = () => {};
+    const locked = new Promise<void>((resolveLock) => {
+      markLocked = resolveLock;
+    });
+    const holder = spaceDb.client.begin(async (tx) => {
+      await tx`select id from public.highlights where id = ${highlightId}::uuid for update`;
+      markLocked();
+      await lockReleased;
+    });
+    await locked;
+
+    const readdBatch = pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `xid-hyd-side-proj-${randomUUID()}`,
+            kind: "project.create",
+            name: `Xid Side Project ${randomUUID().slice(0, 8)}`,
+            descriptionMarkdown: "",
+          },
+          {
+            clientOpId: `xid-hyd-readd-${randomUUID()}`,
+            kind: "project.items.add",
+            projectId,
+            items: [{ kind: "highlight", highlightId }],
+          },
+        ],
+      }),
+    );
+    try {
+      let waiting = false;
+      for (let i = 0; i < 200 && !waiting; i += 1) {
+        await new Promise((done) => setTimeout(done, 25));
+        const [waitRow] = await spaceDb.client`
+          select count(*)::int as n from pg_stat_activity
+          where wait_event_type = 'Lock' and datname = current_database()
+        `;
+        waiting = z.number().parse(waitRow?.["n"] ?? 0) > 0;
+      }
+      expect(waiting).toBe(true);
+
+      const removeRes = await pushSpaceOps(
+        spaceDb,
+        principal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `xid-hyd-remove-${randomUUID()}`,
+              kind: "project.items.remove",
+              projectId,
+              items: [{ kind: "highlight", highlightId }],
+            },
+          ],
+        }),
+      );
+      expect(removeRes.results[0]?.status).toBe("applied");
+    } finally {
+      releaseLock();
+      await holder;
+    }
+
+    const readdRes = await readdBatch;
+    expect(readdRes.results.map((r) => r.status)).toEqual([
+      "applied",
+      "applied",
+    ]);
+
+    const dbRows = (
+      await spaceDb.client`
+        select id::text as id, sync_xid::text as sync_xid, sync_seq::text as sync_seq, (deleted_at is null) as live
+        from public.project_items
+        where space_id = ${spaceId}::uuid
+          and project_id = ${projectId}::uuid
+          and highlight_id = ${highlightId}::uuid
+      `
+    ).map((row) =>
+      z
+        .object({
+          id: z.string(),
+          sync_xid: z.string(),
+          sync_seq: z.string(),
+          live: z.boolean(),
+        })
+        .parse(row),
+    );
+    const liveRow = dbRows.find((row) => row.live);
+    const deadRow = dbRows.find((row) => !row.live);
+    expect(liveRow).toBeDefined();
+    expect(deadRow).toBeDefined();
+    expect(Number(liveRow?.sync_xid)).toBeLessThan(Number(deadRow?.sync_xid));
+    expect(Number(liveRow?.sync_seq)).toBeGreaterThan(
+      Number(deadRow?.sync_seq),
+    );
+
+    const replayed = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      legacyAddInput,
+    );
+    const replayedItem = replayed.results[0];
+    expect(replayedItem?.status).toBe("applied");
+    if (replayedItem?.status !== "applied") {
+      throw new Error("expected applied");
+    }
+    expect(replayedItem.replayed).toBe(true);
+    const hydrated = z
+      .array(
+        z.object({
+          id: z.string(),
+          deletedAt: z.string().nullable(),
+        }),
+      )
+      .parse(replayedItem.serverRecord?.["projectItems"]);
+    expect(hydrated).toHaveLength(1);
+    expect(hydrated[0]?.id).toBe(liveRow?.id);
+    expect(hydrated[0]?.deletedAt).toBeNull();
   });
 });

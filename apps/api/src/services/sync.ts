@@ -412,7 +412,11 @@ async function loadCommittedProjectItemRecords(
     .select()
     .from(projectItems)
     .where(and(...filters))
-    .orderBy(desc(projectItems.syncXid), desc(projectItems.syncSeq));
+    .orderBy(
+      asc(sql`case when ${projectItems.deletedAt} is null then 0 else 1 end`),
+      desc(projectItems.syncSeq),
+      desc(projectItems.syncXid),
+    );
 
   const seenSubjects = new Set<string>();
   const committed = [];
