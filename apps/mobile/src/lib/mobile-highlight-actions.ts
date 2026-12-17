@@ -1788,28 +1788,77 @@ export async function highlightFlow(
   return applyHighlightAction(env, resolved.value);
 }
 
+export interface HighlightPromotionMapping {
+  readonly draftId: string;
+  readonly serverId: string;
+}
+
+export interface PromotedHighlightRowKeyResult {
+  readonly rowKeys: Readonly<Record<string, string>>;
+  readonly activeTransfers: readonly HighlightPromotionMapping[];
+}
+
 export function mergePromotedHighlightRowKeys(params: {
   readonly current: Readonly<Record<string, string>>;
-  readonly spaceId: string | null;
   readonly previousIds: readonly string[];
-  readonly resolveCreatedHighlightId: (
-    spaceId: string,
-    draftId: string,
-  ) => string | null;
-}): Readonly<Record<string, string>> {
-  if (params.spaceId === null) {
-    return params.current;
+  readonly nextIds: readonly string[];
+  readonly promotions: readonly HighlightPromotionMapping[];
+  readonly activeIds?: ReadonlySet<string> | undefined;
+}): PromotedHighlightRowKeyResult {
+  if (params.promotions.length === 0) {
+    return { rowKeys: params.current, activeTransfers: [] };
   }
+  const prevIdSet = new Set(params.previousIds);
+  const nextIdSet = new Set(params.nextIds);
+  const activeSet = params.activeIds;
   let next: Record<string, string> | null = null;
-  for (const prevId of params.previousIds) {
-    const resolved = params.resolveCreatedHighlightId(params.spaceId, prevId);
-    if (resolved !== null && resolved !== prevId) {
-      const stableKey = params.current[prevId] ?? prevId;
-      if (params.current[resolved] !== stableKey) {
-        next ??= { ...params.current };
-        next[resolved] = stableKey;
+  const claimedByActive = new Set<string>();
+  const activeTransfers: HighlightPromotionMapping[] = [];
+
+  for (const promotion of params.promotions) {
+    const { draftId, serverId } = promotion;
+    if (draftId === serverId) continue;
+    if (!prevIdSet.has(draftId)) continue;
+    if (nextIdSet.has(draftId)) continue;
+
+    const serverAlreadyMounted = prevIdSet.has(serverId);
+    const serverIsActive = activeSet?.has(serverId) === true;
+    const draftIsActive = activeSet?.has(draftId) === true;
+
+    if (serverAlreadyMounted && (serverIsActive || !draftIsActive)) {
+      continue;
+    }
+    if (!draftIsActive && claimedByActive.has(serverId)) {
+      continue;
+    }
+
+    const stableKey = params.current[draftId] ?? draftId;
+    let keyInUseByOther = false;
+    for (const nextId of nextIdSet) {
+      if (nextId === serverId) continue;
+      const otherKey = (next ?? params.current)[nextId] ?? nextId;
+      if (otherKey === stableKey) {
+        keyInUseByOther = true;
+        break;
       }
     }
+    if (keyInUseByOther) {
+      continue;
+    }
+
+    const existingServerKey = (next ?? params.current)[serverId];
+    if (existingServerKey !== stableKey) {
+      next ??= { ...params.current };
+      next[serverId] = stableKey;
+    }
+    if (draftIsActive) {
+      claimedByActive.add(serverId);
+      activeTransfers.push({ draftId, serverId });
+    }
   }
-  return next ?? params.current;
+
+  return {
+    rowKeys: next ?? params.current,
+    activeTransfers,
+  };
 }

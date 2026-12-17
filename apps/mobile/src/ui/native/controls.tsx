@@ -182,13 +182,22 @@ export function NativeContextMenu(
     readonly triggerRef?: {
       current: ComponentRef<typeof Pressable> | null;
     };
+    readonly onOpenChange?: ((open: boolean) => void) | undefined;
   },
 ) {
   const tokens = useControlTokens(props.colorScheme);
   const reduceMotion = useReducedMotion();
   const [open, setOpen] = useState(false);
+  const onOpenChange = props.onOpenChange;
   const triggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
   const externalTriggerRef = props.triggerRef;
+  const setMenuOpen = useCallback(
+    (next: boolean) => {
+      setOpen(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
   const setTriggerNode = useCallback(
     (node: ComponentRef<typeof Pressable> | null) => {
       triggerRef.current = node;
@@ -200,7 +209,7 @@ export function NativeContextMenu(
   );
 
   const closeMenu = useCallback(() => {
-    setOpen(false);
+    setMenuOpen(false);
     returnAccessibilityFocus({
       node: triggerRef.current,
       findNodeHandle: () => findNodeHandle(triggerRef.current),
@@ -208,7 +217,7 @@ export function NativeContextMenu(
         AccessibilityInfo.setAccessibilityFocus(tag);
       },
     });
-  }, []);
+  }, [setMenuOpen]);
 
   useAndroidBackLayers(
     () => [
@@ -216,7 +225,7 @@ export function NativeContextMenu(
         kind: "modal",
         active: true,
         id: props.accessibilityLabel ?? props.label,
-        dismiss: () => setOpen(false),
+        dismiss: () => setMenuOpen(false),
         returnFocus: () => {
           returnAccessibilityFocus({
             node: triggerRef.current,
@@ -242,7 +251,7 @@ export function NativeContextMenu(
         accessibilityRole="button"
         accessibilityLabel={props.accessibilityLabel ?? props.label}
         accessibilityState={{ expanded: open }}
-        onPress={() => setOpen(true)}
+        onPress={() => setMenuOpen(true)}
         style={[
           styles.chip,
           {

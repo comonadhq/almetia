@@ -20,6 +20,7 @@ import {
   HighlightActionsMenu,
   HighlightUndoBar,
   type PendingHighlightUndo,
+  useStableHighlightRowKeys,
 } from "@/components/HighlightActionsMenu";
 import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
@@ -29,7 +30,6 @@ import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type HighlightContextLinkResolution,
-  mergePromotedHighlightRowKeys,
   verifyHighlightContextLink,
 } from "@/lib/mobile-highlight-actions";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
@@ -56,12 +56,14 @@ export default function MobileProjectDetailScreen() {
   const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const activeProjectIdRef = useRef(projectId);
   const trackedDraftNameRef = useRef<string | null>(null);
-  const prevHighlightIdsRef = useRef<readonly string[]>([]);
 
   const [detail, setDetail] = useState<MobileProjectDetailView | null>(null);
-  const [stableHighlightRowKeys, setStableHighlightRowKeys] = useState<
-    Readonly<Record<string, string>>
-  >({});
+  const {
+    rowKeys: stableHighlightRowKeys,
+    trackActiveHighlight,
+    reconcilePromotions: reconcileHighlightRowKeys,
+    reset: resetHighlightRowKeys,
+  } = useStableHighlightRowKeys();
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
   const [showAddDoc, setShowAddDoc] = useState(false);
@@ -101,29 +103,20 @@ export default function MobileProjectDetailScreen() {
       const nextSpaceId = reloaded.detail.authorized
         ? reloaded.detail.spaceId
         : null;
+      const nextHighlightIds = reloaded.detail.highlights.map((hl) => hl.id);
       if (nextSpaceId !== null) {
-        try {
-          const store = getMobileSpaceStore();
-          const prevIds = prevHighlightIdsRef.current;
-          setStableHighlightRowKeys((prev) =>
-            mergePromotedHighlightRowKeys({
-              current: prev,
-              spaceId: nextSpaceId,
-              previousIds: prevIds,
-              resolveCreatedHighlightId: (spaceId, draftId) =>
-                store.resolveCreatedHighlightId(spaceId, draftId),
-            }),
-          );
-        } catch {}
+        reconcileHighlightRowKeys({
+          spaceId: nextSpaceId,
+          nextIds: nextHighlightIds,
+          resolveCreatedHighlightId: (spaceId, draftId) =>
+            getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+        });
       } else {
-        setStableHighlightRowKeys({});
+        resetHighlightRowKeys();
       }
-      prevHighlightIdsRef.current = reloaded.detail.highlights.map(
-        (hl) => hl.id,
-      );
       setDetail(reloaded.detail);
     },
-    [replaceActiveRoute],
+    [reconcileHighlightRowKeys, replaceActiveRoute, resetHighlightRowKeys],
   );
 
   useEffect(() => subscribeMobileSpaceView(() => reload()), [reload]);
@@ -142,11 +135,16 @@ export default function MobileProjectDetailScreen() {
     if (sessionChanged || activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       trackedDraftNameRef.current = null;
-      prevHighlightIdsRef.current = [];
-      setStableHighlightRowKeys({});
+      resetHighlightRowKeys();
     }
     reload(projectId);
-  }, [projectId, reload, session?.access_token, sessionUserId]);
+  }, [
+    projectId,
+    reload,
+    resetHighlightRowKeys,
+    session?.access_token,
+    sessionUserId,
+  ]);
 
   const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
   const getAuthToken = useCallback(() => accessTokenRef.current, []);
@@ -574,6 +572,7 @@ export default function MobileProjectDetailScreen() {
                   }}
                   onOpenContext={handleHighlightContext}
                   onChanged={() => reload()}
+                  onModalActiveChange={trackActiveHighlight}
                 />
               </View>
             </View>

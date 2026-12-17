@@ -33,9 +33,11 @@ import {
   type HighlightContextLinkResolution,
   type HighlightEditRevisionAnchor,
   type HighlightEditSessionBase,
+  type HighlightPromotionMapping,
   type HighlightUpdatePatch,
   highlightFlow,
   listAssignableProjectsForHighlight,
+  mergePromotedHighlightRowKeys,
   normalizeComparableHighlightNote,
   resolveHighlightEditSaveBase,
 } from "@/lib/mobile-highlight-actions";
@@ -98,6 +100,146 @@ export interface HighlightActionsMenuProps {
   readonly onOpenContext?:
     ((resolution: HighlightContextLinkResolution) => void) | undefined;
   readonly onChanged?: (() => void) | undefined;
+  readonly onModalActiveChange?:
+    ((highlightId: string, active: boolean) => void) | undefined;
+}
+
+export function useStableHighlightRowKeys() {
+  const prevIdsRef = useRef<readonly string[]>([]);
+  const rowKeysRef = useRef<Readonly<Record<string, string>>>({});
+  const activeIdsRef = useRef<Set<string>>(new Set());
+  const transferredActiveTargetRef = useRef<Map<string, string>>(new Map());
+  const [rowKeys, setRowKeys] = useState<Readonly<Record<string, string>>>({});
+
+  const trackActiveHighlight = useCallback(
+    (highlightId: string, active: boolean) => {
+      if (active) {
+        activeIdsRef.current.add(highlightId);
+        return;
+      }
+      activeIdsRef.current.delete(highlightId);
+      let currentId: string | undefined = highlightId;
+      const visited = new Set<string>();
+      while (currentId !== undefined && !visited.has(currentId)) {
+        visited.add(currentId);
+        const transferredTarget =
+          transferredActiveTargetRef.current.get(currentId);
+        transferredActiveTargetRef.current.delete(currentId);
+        if (transferredTarget !== undefined) {
+          activeIdsRef.current.delete(transferredTarget);
+        }
+        currentId = transferredTarget;
+      }
+    },
+    [],
+  );
+
+  const reset = useCallback((initialIds: readonly string[] = []) => {
+    prevIdsRef.current = initialIds;
+    rowKeysRef.current = {};
+    activeIdsRef.current.clear();
+    transferredActiveTargetRef.current.clear();
+    setRowKeys((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, []);
+
+  const reconcilePromotions = useCallback(
+    (params: {
+      readonly spaceId: string | null;
+      readonly nextIds: readonly string[];
+      readonly resolveCreatedHighlightId: (
+        spaceId: string,
+        draftId: string,
+      ) => string | null;
+      readonly extraActiveIds?:
+        readonly (string | null | undefined)[] | undefined;
+      readonly extraResolveIds?:
+        readonly (string | null | undefined)[] | undefined;
+    }): ReadonlyMap<string, string> => {
+      const resolvedIds = new Map<string, string>();
+      const prevIds = prevIdsRef.current;
+      if (params.spaceId !== null) {
+        const promotions: HighlightPromotionMapping[] = [];
+        try {
+          for (const prevId of prevIds) {
+            const resolved = params.resolveCreatedHighlightId(
+              params.spaceId,
+              prevId,
+            );
+            if (resolved !== null && resolved !== prevId) {
+              resolvedIds.set(prevId, resolved);
+              promotions.push({ draftId: prevId, serverId: resolved });
+            }
+          }
+          if (params.extraResolveIds !== undefined) {
+            for (const candidateId of params.extraResolveIds) {
+              if (
+                candidateId === null ||
+                candidateId === undefined ||
+                resolvedIds.has(candidateId)
+              ) {
+                continue;
+              }
+              const resolved = params.resolveCreatedHighlightId(
+                params.spaceId,
+                candidateId,
+              );
+              if (resolved !== null && resolved !== candidateId) {
+                resolvedIds.set(candidateId, resolved);
+              }
+            }
+          }
+        } catch {}
+
+        if (promotions.length > 0) {
+          let activeSet: ReadonlySet<string> = activeIdsRef.current;
+          if (params.extraActiveIds !== undefined) {
+            let combined: Set<string> | null = null;
+            for (const extraId of params.extraActiveIds) {
+              if (extraId !== null && extraId !== undefined) {
+                combined ??= new Set(activeIdsRef.current);
+                combined.add(extraId);
+              }
+            }
+            if (combined !== null) {
+              activeSet = combined;
+            }
+          }
+
+          const merged = mergePromotedHighlightRowKeys({
+            current: rowKeysRef.current,
+            previousIds: prevIds,
+            nextIds: params.nextIds,
+            promotions,
+            activeIds: activeSet,
+          });
+          if (merged.rowKeys !== rowKeysRef.current) {
+            rowKeysRef.current = merged.rowKeys;
+            setRowKeys(merged.rowKeys);
+          }
+          for (const transfer of merged.activeTransfers) {
+            if (activeIdsRef.current.has(transfer.draftId)) {
+              activeIdsRef.current.delete(transfer.draftId);
+              activeIdsRef.current.add(transfer.serverId);
+              transferredActiveTargetRef.current.set(
+                transfer.draftId,
+                transfer.serverId,
+              );
+            }
+          }
+        }
+      }
+      prevIdsRef.current = params.nextIds;
+      return resolvedIds;
+    },
+    [],
+  );
+
+  return {
+    rowKeys,
+    trackActiveHighlight,
+    reconcilePromotions,
+    reset,
+  };
 }
 
 export function HighlightUndoBar(props: {
@@ -198,6 +340,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     onDeleted,
     onOpenContext,
     onChanged,
+    onModalActiveChange,
   } = props;
   const { tokens } = useMobileTheme();
   const reduceMotion = useReducedMotion();
@@ -208,6 +351,27 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const sharingFallbackTextRef = useRef(false);
   const shareCardRequestIdRef = useRef<string | null>(null);
   const editSessionSeqRef = useRef(0);
+  const onModalActiveChangeRef = useRef(onModalActiveChange);
+  const reportedActiveIdRef = useRef<string | null>(null);
+  const menuOpenRef = useRef(false);
+  const projectsOpenRef = useRef(false);
+  const cardShareOpenRef = useRef(false);
+
+  useEffect(() => {
+    onModalActiveChangeRef.current = onModalActiveChange;
+  }, [onModalActiveChange]);
+
+  const syncReportedActive = useCallback((nextId: string | null) => {
+    const prevId = reportedActiveIdRef.current;
+    if (prevId === nextId) return;
+    reportedActiveIdRef.current = nextId;
+    if (prevId !== null) {
+      onModalActiveChangeRef.current?.(prevId, false);
+    }
+    if (nextId !== null) {
+      onModalActiveChangeRef.current?.(nextId, true);
+    }
+  }, []);
 
   const [localEditDraft, setLocalEditDraft] =
     useState<HighlightEditDraftSession | null>(null);
@@ -221,6 +385,17 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   useEffect(() => {
     activeEditDraftRef.current = activeEditDraft;
   }, [activeEditDraft]);
+  const notifyModalActive = useCallback(
+    (highlightId: string) => {
+      const isOpen =
+        menuOpenRef.current ||
+        activeEditDraftRef.current?.open === true ||
+        projectsOpenRef.current ||
+        cardShareOpenRef.current;
+      syncReportedActive(isOpen ? highlightId : null);
+    },
+    [syncReportedActive],
+  );
   const setActiveEditDraft = useCallback(
     (
       next:
@@ -233,13 +408,14 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       const resolved =
         typeof next === "function" ? next(activeEditDraftRef.current) : next;
       activeEditDraftRef.current = resolved;
+      notifyModalActive(highlight.id);
       if (controlledEditDraft !== undefined) {
         controlledEditDraft.onChange(resolved);
         return;
       }
       setLocalEditDraft(resolved);
     },
-    [controlledEditDraft],
+    [controlledEditDraft, highlight.id, notifyModalActive],
   );
   const editOpen = activeEditDraft?.open === true;
   const editNote = activeEditDraft?.note ?? highlight.note ?? "";
@@ -258,8 +434,31 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     },
     [setActiveEditDraft],
   );
-  const [projectsOpen, setProjectsOpen] = useState(false);
-  const [cardShareOpen, setCardShareOpen] = useState(false);
+  const [projectsOpen, setProjectsOpenState] = useState(false);
+  const [cardShareOpen, setCardShareOpenState] = useState(false);
+  const setProjectsOpen = useCallback(
+    (next: boolean) => {
+      projectsOpenRef.current = next;
+      setProjectsOpenState(next);
+      notifyModalActive(highlight.id);
+    },
+    [highlight.id, notifyModalActive],
+  );
+  const setCardShareOpen = useCallback(
+    (next: boolean) => {
+      cardShareOpenRef.current = next;
+      setCardShareOpenState(next);
+      notifyModalActive(highlight.id);
+    },
+    [highlight.id, notifyModalActive],
+  );
+  const handleContextMenuOpenChange = useCallback(
+    (open: boolean) => {
+      menuOpenRef.current = open;
+      notifyModalActive(highlight.id);
+    },
+    [highlight.id, notifyModalActive],
+  );
   const [cardShareUnconfirmed, setCardShareUnconfirmed] = useState(false);
   const [sharingCard, setSharingCard] = useState(false);
   const [sharingFallbackText, setSharingFallbackText] = useState(false);
@@ -282,7 +481,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     setCardShareUnconfirmed(false);
     shareCardRequestIdRef.current = null;
     restoreMenuFocus();
-  }, [restoreMenuFocus]);
+  }, [restoreMenuFocus, setCardShareOpen]);
 
   const closeEditModal = useCallback(() => {
     setActiveEditDraft(null);
@@ -292,9 +491,20 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const closeProjectsModal = useCallback(() => {
     setProjectsOpen(false);
     restoreMenuFocus();
-  }, [restoreMenuFocus]);
+  }, [restoreMenuFocus, setProjectsOpen]);
 
   const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
+
+  useEffect(() => {
+    notifyModalActive(highlight.id);
+  }, [anyModalOpen, highlight.id, notifyModalActive]);
+
+  useEffect(
+    () => () => {
+      syncReportedActive(null);
+    },
+    [syncReportedActive],
+  );
 
   useAndroidBackLayers(
     () => [
@@ -494,6 +704,8 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       onNotice,
       onOpenContext,
       setActiveEditDraft,
+      setCardShareOpen,
+      setProjectsOpen,
     ],
   );
 
@@ -674,7 +886,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       sharingCardRef.current = false;
       setSharingCard(false);
     }
-  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus]);
+  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus, setCardShareOpen]);
 
   const handleShareAttributedTextFallback = useCallback(async () => {
     if (sharingFallbackTextRef.current) return;
@@ -704,7 +916,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       sharingFallbackTextRef.current = false;
       setSharingFallbackText(false);
     }
-  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus]);
+  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus, setCardShareOpen]);
 
   const projectsList = useMemo(() => {
     if (!projectsOpen) return [];
@@ -752,6 +964,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       onChanged,
       onNotice,
       restoreMenuFocus,
+      setProjectsOpen,
     ],
   );
 
@@ -763,6 +976,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         accessibilityLabel={`Highlight actions for ${highlight.text.slice(0, 32).trim()}`}
         actions={actions}
         onAction={(actionId) => void handleAction(actionId)}
+        onOpenChange={handleContextMenuOpenChange}
       />
 
       <Modal

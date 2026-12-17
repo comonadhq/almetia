@@ -14,6 +14,7 @@ import {
   HighlightActionsMenu,
   HighlightUndoBar,
   type PendingHighlightUndo,
+  useStableHighlightRowKeys,
 } from "@/components/HighlightActionsMenu";
 import { MobileQuoteOfTheDayCard } from "@/components/MobileQuoteOfTheDayCard";
 import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
@@ -27,7 +28,6 @@ import {
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type HighlightContextLinkResolution,
-  mergePromotedHighlightRowKeys,
   verifyHighlightContextLink,
 } from "@/lib/mobile-highlight-actions";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
@@ -54,13 +54,16 @@ export default function MobileTodayScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
-  const prevRecentHighlightIdsRef = useRef<readonly string[]>([]);
 
   const [today, setToday] = useState<MobileTodayView | null>(null);
-  const [stableHighlightRowKeys, setStableHighlightRowKeys] = useState<
-    Readonly<Record<string, string>>
-  >({});
+  const {
+    rowKeys: stableHighlightRowKeys,
+    trackActiveHighlight,
+    reconcilePromotions: reconcileHighlightRowKeys,
+    reset: resetHighlightRowKeys,
+  } = useStableHighlightRowKeys();
   const [refreshing, setRefreshing] = useState(false);
   const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -84,28 +87,19 @@ export default function MobileTodayScreen() {
       getStore: getMobileSpaceStore,
     });
     const nextSpaceId = nextToday.authorized ? nextToday.spaceId : null;
+    const nextHighlightIds = nextToday.recentHighlights.map((hl) => hl.id);
     if (nextSpaceId !== null) {
-      try {
-        const store = getMobileSpaceStore();
-        const prevIds = prevRecentHighlightIdsRef.current;
-        setStableHighlightRowKeys((prev) =>
-          mergePromotedHighlightRowKeys({
-            current: prev,
-            spaceId: nextSpaceId,
-            previousIds: prevIds,
-            resolveCreatedHighlightId: (spaceId, draftId) =>
-              store.resolveCreatedHighlightId(spaceId, draftId),
-          }),
-        );
-      } catch {}
+      reconcileHighlightRowKeys({
+        spaceId: nextSpaceId,
+        nextIds: nextHighlightIds,
+        resolveCreatedHighlightId: (spaceId, draftId) =>
+          getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+      });
     } else {
-      setStableHighlightRowKeys({});
+      resetHighlightRowKeys();
     }
-    prevRecentHighlightIdsRef.current = nextToday.recentHighlights.map(
-      (hl) => hl.id,
-    );
     setToday(nextToday);
-  }, []);
+  }, [reconcileHighlightRowKeys, resetHighlightRowKeys]);
 
   useEffect(() => subscribeMobileSpaceView(reload), [reload]);
 
@@ -116,8 +110,12 @@ export default function MobileTodayScreen() {
   );
 
   useEffect(() => {
+    if (lastSessionUserIdRef.current !== sessionUserId) {
+      lastSessionUserIdRef.current = sessionUserId;
+      resetHighlightRowKeys();
+    }
     reload();
-  }, [reload, sessionUserId]);
+  }, [reload, resetHighlightRowKeys, sessionUserId]);
 
   const handleSync = useCallback(async () => {
     const activeUserId = sessionUserIdRef.current;
@@ -630,6 +628,7 @@ export default function MobileTodayScreen() {
                     }}
                     onOpenContext={handleHighlightContext}
                     onChanged={reload}
+                    onModalActiveChange={trackActiveHighlight}
                   />
                 </View>
               </View>

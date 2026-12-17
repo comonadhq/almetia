@@ -1841,4 +1841,517 @@ console.log("PROJECT_AND_TODAY_PROMOTE_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("preserves open Highlight editors on either server or draft row when coexisting rows collapse via dedup or replayed ack across Reader, Project, Today, and Highlights", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouterCanGoBack,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/highlights",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { queueAnchoredHighlight, queueOfflineHighlight } = await import("./src/lib/mobile-sync.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { highlightFlow } = await import("./src/lib/mobile-highlight-actions.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id].tsx");
+const { default: MobileProjectDetailScreen } = await import("./app/projects/[id].tsx");
+const { default: MobileTodayScreen } = await import("./app/(tabs)/index.tsx");
+const { default: MobileHighlightsScreen } = await import("./app/highlights.tsx");
+
+const USER_ID = "user-r8-dedup-matrix";
+const SPACE_ID = "11111111-1111-4111-8111-111111111801";
+const DOC_ID = "22222222-2222-4222-8222-222222222801";
+const SNAP_ID = "33333333-3333-4333-8333-333333333801";
+const PROJECT_ID = "66666666-6666-4666-8666-666666666801";
+const SERVER_ID = "44444444-4444-4444-8444-444444444801";
+const DRAFT_ID = "99999999-9999-4999-8999-999999999801";
+const NOW = "2026-12-18T12:00:00.000Z";
+const PASSAGE = "Feedback loops stabilize adaptive reading environments.";
+const MARKDOWN = "# Heading\\n\\n" + PASSAGE + "\\n\\nSecond paragraph for context.";
+const PLAIN = projectMarkdownToReaderText(MARKDOWN).plainText;
+const ACTION_LABEL = "Highlight actions for " + PASSAGE.slice(0, 32).trim();
+
+const consoleErrors = [];
+const origError = console.error;
+console.error = (...args) => {
+  consoleErrors.push(args.map((a) => String(a)).join(" "));
+};
+
+function assertNoDupKeyWarnings(label) {
+  const dups = consoleErrors.filter((e) => /same key|unique "key"/i.test(e));
+  if (dups.length > 0) {
+    throw new Error(label + " emitted duplicate key warnings: " + JSON.stringify(dups));
+  }
+}
+
+function rowOf(btn) {
+  let el = btn;
+  while (el !== null && !(el.textContent ?? "").includes(PASSAGE)) {
+    el = el.parentElement;
+  }
+  return el;
+}
+
+function openEditor(btn, value) {
+  fireEvent.click(btn);
+  fireEvent.click(screen.getByLabelText("Edit note & color"));
+  fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+  fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+    target: { value },
+  });
+}
+
+function editorValue() {
+  const el = screen.queryByLabelText("Highlight note editor raw Markdown");
+  return el !== null && "value" in el ? String(el.value) : null;
+}
+
+async function seedBaseStore(opts) {
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("android");
+  setTestWindowDimensions({ width: 390, height: 844 });
+  setMockRouterCanGoBack(true);
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  const start = PLAIN.indexOf(PASSAGE);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Adaptive Reader",
+        author: "M. Reader",
+        canonicalUrl: "https://example.com/a",
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: 0,
+        readingProgressUnit: "utf16",
+        activeSnapshotId: opts.withSnapshot ? SNAP_ID : null,
+        syncSeq: 1,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    snapshots: opts.withSnapshot
+      ? [
+          {
+            id: SNAP_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            markdownContent: MARKDOWN,
+            extractedWith: "defuddle",
+            contentHash: "h-snap",
+            capturedAt: NOW,
+            syncSeq: 2,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ]
+      : [],
+    highlights: opts.includeExistingServer
+      ? [
+          {
+            id: SERVER_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: PASSAGE,
+            note: "Existing thesis",
+            color: "amber",
+            locationStart: "offset:" + start,
+            contentHash: "h-server",
+            anchor: opts.withSnapshot
+              ? { snapshotId: SNAP_ID, startOffset: start, endOffset: start + PASSAGE.length, exact: PASSAGE }
+              : null,
+            syncSeq: 3,
+            syncXid: 3,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ]
+      : [],
+    projects: [
+      {
+        id: PROJECT_ID,
+        spaceId: SPACE_ID,
+        name: "Adaptive Project",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+        syncSeq: 4,
+        syncXid: 4,
+        updatedAt: NOW,
+        deletedAt: null,
+      },
+    ],
+    projectItems: opts.includeExistingServer
+      ? [
+          {
+            id: "77777777-7777-4777-8777-777777777801",
+            spaceId: SPACE_ID,
+            projectId: PROJECT_ID,
+            documentId: null,
+            highlightId: SERVER_ID,
+            noteId: null,
+            position: 0,
+            syncSeq: 4,
+            syncXid: 4,
+            createdAt: NOW,
+            updatedAt: NOW,
+            deletedAt: null,
+          },
+        ]
+      : [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+  return store;
+}
+
+async function runCase(surface, mode, editOn) {
+  const label = surface + ":" + mode + ":" + editOn;
+  consoleErrors.length = 0;
+  const withSnapshot = surface === "reader_live";
+  const store = await seedBaseStore({
+    withSnapshot,
+    includeExistingServer: mode === "dedup",
+  });
+  try {
+    let draftId = DRAFT_ID;
+    if (withSnapshot) {
+      const start = PLAIN.indexOf(PASSAGE);
+      const created = queueAnchoredHighlight(store, {
+        documentId: DOC_ID,
+        selection: {
+          snapshotId: SNAP_ID,
+          plainText: PLAIN,
+          startOffset: start,
+          endOffset: start + PASSAGE.length,
+          exact: PASSAGE,
+        },
+        color: "amber",
+        sessionUserId: USER_ID,
+        authorizeSpace: () => SPACE_ID,
+      });
+      if (!created.ok) throw new Error(label + ": queueAnchoredHighlight failed");
+      draftId = created.value.highlightId ?? created.value.outboxId;
+    } else {
+      queueOfflineHighlight(store, {
+        id: DRAFT_ID,
+        documentId: DOC_ID,
+        text: PASSAGE,
+        spaceId: SPACE_ID,
+      });
+    }
+    if (surface === "project") {
+      const assigned = await highlightFlow(
+        { sessionUserId: USER_ID, getStore: () => store },
+        { kind: "assign_project", highlightId: draftId, projectId: PROJECT_ID, mode: "add" },
+      );
+      if (!assigned.ok) throw new Error(label + ": assign_project failed");
+    }
+
+    if (surface === "reader_live" || surface === "reader_offline") {
+      activeRouteParams = { id: DOC_ID };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+      if (withSnapshot) {
+        await waitFor(() => {
+          if (getActiveMockWebView() === null) throw new Error("waiting webview");
+        });
+        fireEvent.click(screen.getByLabelText("Document Highlights"));
+      }
+    } else if (surface === "project") {
+      activeRouteParams = { id: PROJECT_ID };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileProjectDetailScreen)));
+    } else if (surface === "today") {
+      activeRouteParams = {};
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileTodayScreen)));
+    } else {
+      activeRouteParams = {};
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileHighlightsScreen)));
+    }
+
+    if (mode === "lost_ack") {
+      await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok",
+        nowIso: "2026-12-18T12:20:00.000Z",
+        fetchFn: async () => {
+          throw new TypeError("Network request failed");
+        },
+      });
+      const start = PLAIN.indexOf(PASSAGE);
+      store.applyDelta({
+        cursorXid: 40,
+        cursorSeq: 40,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: SERVER_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: PASSAGE,
+            note: "Existing thesis",
+            color: "amber",
+            locationStart: "offset:" + start,
+            contentHash: "h-server-pull",
+            anchor: withSnapshot
+              ? { snapshotId: SNAP_ID, startOffset: start, endOffset: start + PASSAGE.length, exact: PASSAGE }
+              : null,
+            syncSeq: 40,
+            syncXid: 40,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: "2026-12-18T12:20:00.000Z",
+          },
+        ],
+        projects: [],
+        projectItems:
+          surface === "project"
+            ? [
+                {
+                  id: "77777777-7777-4777-8777-777777777840",
+                  spaceId: SPACE_ID,
+                  projectId: PROJECT_ID,
+                  documentId: null,
+                  highlightId: SERVER_ID,
+                  noteId: null,
+                  position: 0,
+                  syncSeq: 41,
+                  syncXid: 41,
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                  deletedAt: null,
+                },
+              ]
+            : [],
+        notes: [],
+        recallCards: [],
+        reviewEvents: [],
+      });
+      act(() => {
+        notifyMobileSpaceViewChange();
+      });
+    }
+
+    await waitFor(() => {
+      if (screen.queryAllByLabelText(ACTION_LABEL).length < 2) {
+        throw new Error(label + ": waiting for coexisting server and draft rows");
+      }
+    });
+
+    const buttons = screen.getAllByLabelText(ACTION_LABEL);
+    const serverBtn = buttons.find((b) => (rowOf(b)?.textContent ?? "").includes("Existing thesis"));
+    const draftBtn = buttons.find((b) => !(rowOf(b)?.textContent ?? "").includes("Existing thesis"));
+    if (serverBtn === undefined || draftBtn === undefined) {
+      throw new Error(label + ": missing server or draft trigger");
+    }
+
+    const expectedText = "unsaved-" + label;
+    openEditor(editOn === "server" ? serverBtn : draftBtn, expectedText);
+
+    const flushRes = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-19T12:30:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) =>
+              op.kind === "highlight.create"
+                ? {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: mode === "lost_ack",
+                    entityId: SERVER_ID,
+                    ...(mode === "dedup" ? { deduplicated: true } : {}),
+                    serverRecord: {
+                      id: SERVER_ID,
+                      documentId: DOC_ID,
+                      text: PASSAGE,
+                      note: "Existing thesis",
+                      color: "amber",
+                      anchor: op.anchor ?? null,
+                      syncSeq: mode === "dedup" ? 3 : 40,
+                      syncXid: mode === "dedup" ? 3 : 40,
+                      updatedAt: NOW,
+                    },
+                  }
+                : {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: mode === "lost_ack",
+                  },
+            ),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    if (flushRes.failedCount !== 0) {
+      throw new Error(label + ": flush failed " + JSON.stringify(flushRes));
+    }
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    if (screen.queryAllByLabelText(ACTION_LABEL).length !== 1) {
+      throw new Error(label + ": expected collapsed single row, got " + screen.queryAllByLabelText(ACTION_LABEL).length);
+    }
+    const actualValue = editorValue();
+    if (actualValue !== expectedText) {
+      throw new Error(label + ": editor lost unsaved text, got " + JSON.stringify(actualValue));
+    }
+    assertNoDupKeyWarnings(label);
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+for (const surface of ["reader_live", "reader_offline", "project", "today", "highlights"]) {
+  await runCase(surface, "dedup", "server");
+  await runCase(surface, "dedup", "draft");
+}
+await runCase("reader_live", "lost_ack", "server");
+await runCase("reader_live", "lost_ack", "draft");
+await runCase("project", "lost_ack", "server");
+await runCase("today", "lost_ack", "server");
+
+{
+  consoleErrors.length = 0;
+  const store = await seedBaseStore({ withSnapshot: true, includeExistingServer: true });
+  try {
+    let throwResolve = false;
+    const proxied = new Proxy(store, {
+      get(target, prop) {
+        if (prop === "resolveCreatedHighlightId") {
+          return (spaceId, draftId) => {
+            if (throwResolve) throw new Error("resolver boom");
+            return target.resolveCreatedHighlightId(spaceId, draftId);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    setMockMobileSpaceStore(proxied);
+    activeRouteParams = { id: DOC_ID };
+    render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+    await waitFor(() => {
+      if (getActiveMockWebView() === null) throw new Error("waiting webview");
+    });
+    fireEvent.click(screen.getByLabelText("Document Highlights"));
+    await waitFor(() => {
+      if (screen.queryAllByLabelText(ACTION_LABEL).length === 0) throw new Error("waiting row");
+    });
+    openEditor(screen.getAllByLabelText(ACTION_LABEL)[0], "k12-survives");
+    throwResolve = true;
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    if (editorValue() !== "k12-survives") {
+      throw new Error("k12: editor did not survive throwing resolver");
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+console.error = origError;
+console.log("COEXISTING_HIGHLIGHT_EDITORS_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("COEXISTING_HIGHLIGHT_EDITORS_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });

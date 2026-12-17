@@ -20,6 +20,7 @@ import {
   type HighlightActionEnv,
   highlightFlow,
   listAssignableProjectsForHighlight,
+  mergePromotedHighlightRowKeys,
   resolveHighlightAction,
   resolveHighlightEditSaveBase,
   verifyHighlightContextLink,
@@ -2371,5 +2372,91 @@ describe("mobile Highlight actions, card share, context verification, and tombst
     } finally {
       store.close();
     }
+  });
+
+  test("mergePromotedHighlightRowKeys preserves the active row across coexisting server/draft collapse, multi-draft dedup, and prevents key collisions", () => {
+    const normal = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["draft-1"],
+      nextIds: ["server-1"],
+      promotions: [{ draftId: "draft-1", serverId: "server-1" }],
+      activeIds: new Set(["draft-1"]),
+    });
+    expect(normal).toEqual({
+      rowKeys: { "server-1": "draft-1" },
+      activeTransfers: [{ draftId: "draft-1", serverId: "server-1" }],
+    });
+
+    const serverActive = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["server-1", "draft-1"],
+      nextIds: ["server-1"],
+      promotions: [{ draftId: "draft-1", serverId: "server-1" }],
+      activeIds: new Set(["server-1"]),
+    });
+    expect(serverActive).toEqual({ rowKeys: {}, activeTransfers: [] });
+
+    const neitherActive = mergePromotedHighlightRowKeys({
+      current: { "server-1": "earlier-draft" },
+      previousIds: ["server-1", "draft-2"],
+      nextIds: ["server-1"],
+      promotions: [{ draftId: "draft-2", serverId: "server-1" }],
+      activeIds: new Set(),
+    });
+    expect(neitherActive).toEqual({
+      rowKeys: { "server-1": "earlier-draft" },
+      activeTransfers: [],
+    });
+
+    const draftActiveCoexisting = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["server-1", "draft-1"],
+      nextIds: ["server-1"],
+      promotions: [{ draftId: "draft-1", serverId: "server-1" }],
+      activeIds: new Set(["draft-1"]),
+    });
+    expect(draftActiveCoexisting).toEqual({
+      rowKeys: { "server-1": "draft-1" },
+      activeTransfers: [{ draftId: "draft-1", serverId: "server-1" }],
+    });
+
+    const multiDraftFirstActive = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["draft-1", "draft-2"],
+      nextIds: ["server-1"],
+      promotions: [
+        { draftId: "draft-1", serverId: "server-1" },
+        { draftId: "draft-2", serverId: "server-1" },
+      ],
+      activeIds: new Set(["draft-1"]),
+    });
+    expect(multiDraftFirstActive).toEqual({
+      rowKeys: { "server-1": "draft-1" },
+      activeTransfers: [{ draftId: "draft-1", serverId: "server-1" }],
+    });
+
+    const multiDraftSecondActive = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["draft-1", "draft-2"],
+      nextIds: ["server-1"],
+      promotions: [
+        { draftId: "draft-1", serverId: "server-1" },
+        { draftId: "draft-2", serverId: "server-1" },
+      ],
+      activeIds: new Set(["draft-2"]),
+    });
+    expect(multiDraftSecondActive).toEqual({
+      rowKeys: { "server-1": "draft-2" },
+      activeTransfers: [{ draftId: "draft-2", serverId: "server-1" }],
+    });
+
+    const collisionPrevented = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["draft-1"],
+      nextIds: ["draft-1", "server-1"],
+      promotions: [{ draftId: "draft-1", serverId: "server-1" }],
+      activeIds: new Set(["draft-1"]),
+    });
+    expect(collisionPrevented).toEqual({ rowKeys: {}, activeTransfers: [] });
   });
 });

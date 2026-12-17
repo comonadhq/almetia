@@ -23,6 +23,7 @@ import {
   type HighlightEditDraftSession,
   HighlightUndoBar,
   type PendingHighlightUndo,
+  useStableHighlightRowKeys,
 } from "@/components/HighlightActionsMenu";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
@@ -68,6 +69,7 @@ export default function MobileHighlightsScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const listRef = useRef<FlatList<MobileHighlightItem> | null>(null);
   const navigationTokenRef = useRef(0);
   const pendingHydrateKeyRef = useRef<string | null>(null);
@@ -75,12 +77,16 @@ export default function MobileHighlightsScreen() {
   const mountedRef = useRef(true);
   const reloadRef = useRef<() => void>(() => {});
   const isDefaultUnfilteredViewRef = useRef(true);
-  const prevItemsRef = useRef<readonly MobileHighlightItem[]>([]);
-  const stableRowKeyByIdRef = useRef<Map<string, string>>(new Map());
   const rowButtonRefs = useRef<Map<string, ComponentRef<typeof Pressable>>>(
     new Map(),
   );
   const lastDismissedHighlightIdRef = useRef<string | null>(null);
+  const {
+    rowKeys: stableHighlightRowKeys,
+    trackActiveHighlight,
+    reconcilePromotions: reconcileHighlightRowKeys,
+    reset: resetHighlightRowKeys,
+  } = useStableHighlightRowKeys();
 
   const [filter, setFilter] = useState<HighlightFilter>("all");
   const [query, setQuery] = useState("");
@@ -98,20 +104,46 @@ export default function MobileHighlightsScreen() {
   const [workTitle, setWorkTitle] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [composerKey, setComposerKey] = useState(0);
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingId, setEditingIdState] = useState<string | null>(null);
+  const editingIdRef = useRef<string | null>(null);
+  const setEditingId = useCallback((next: string | null) => {
+    editingIdRef.current = next;
+    setEditingIdState(next);
+  }, []);
   const [editNoteDraft, setEditNoteDraft] = useState("");
   const editNoteSessionRef = useRef<HighlightEditSessionBase | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingUndo, setPendingUndo] = useState<PendingHighlightUndo | null>(
     null,
   );
-  const [selectedHighlightId, setSelectedHighlightId] = useState<string | null>(
-    targetHighlightId,
-  );
-  const [detailEditDraft, setDetailEditDraft] = useState<{
+  const [selectedHighlightId, setSelectedHighlightIdState] = useState<
+    string | null
+  >(targetHighlightId);
+  const selectedHighlightIdRef = useRef<string | null>(targetHighlightId);
+  const setSelectedHighlightId = useCallback((next: string | null) => {
+    selectedHighlightIdRef.current = next;
+    setSelectedHighlightIdState(next);
+  }, []);
+  const [detailEditDraft, setDetailEditDraftState] = useState<{
     readonly highlightId: string;
     readonly session: HighlightEditDraftSession;
   } | null>(null);
+  const detailEditDraftRef = useRef<{
+    readonly highlightId: string;
+    readonly session: HighlightEditDraftSession;
+  } | null>(null);
+  const setDetailEditDraft = useCallback(
+    (
+      next: {
+        readonly highlightId: string;
+        readonly session: HighlightEditDraftSession;
+      } | null,
+    ) => {
+      detailEditDraftRef.current = next;
+      setDetailEditDraftState(next);
+    },
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -132,61 +164,76 @@ export default function MobileHighlightsScreen() {
       query,
     });
     const nextSpaceId = nextView.spaceId;
-    if (nextSpaceId !== null) {
-      try {
-        const store = getMobileSpaceStore();
-        for (const prevItem of prevItemsRef.current) {
-          const resolved = store.resolveCreatedHighlightId(
-            nextSpaceId,
-            prevItem.id,
-          );
-          if (resolved !== null && resolved !== prevItem.id) {
-            stableRowKeyByIdRef.current.set(
-              resolved,
-              stableRowKeyByIdRef.current.get(prevItem.id) ?? prevItem.id,
+    const nextIds = nextView.items.map((item) => item.id);
+    if (nextSpaceId === null) {
+      resetHighlightRowKeys();
+    } else {
+      const resolvedIds = reconcileHighlightRowKeys({
+        spaceId: nextSpaceId,
+        nextIds,
+        resolveCreatedHighlightId: (spaceId, draftId) =>
+          getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+        extraActiveIds:
+          editingIdRef.current !== null ? [editingIdRef.current] : undefined,
+        extraResolveIds: [
+          selectedHighlightIdRef.current,
+          editingIdRef.current,
+          detailEditDraftRef.current?.highlightId,
+        ],
+      });
+      if (resolvedIds.size > 0) {
+        const currentSelected = selectedHighlightIdRef.current;
+        if (currentSelected !== null) {
+          const resolvedSelected = resolvedIds.get(currentSelected);
+          if (
+            resolvedSelected !== undefined &&
+            resolvedSelected !== currentSelected
+          ) {
+            selectedHighlightIdRef.current = resolvedSelected;
+            setSelectedHighlightIdState((prev) =>
+              prev !== null ? (resolvedIds.get(prev) ?? prev) : null,
             );
           }
         }
-        setSelectedHighlightId((prev) => {
-          if (prev === null) return null;
-          const resolved = store.resolveCreatedHighlightId(nextSpaceId, prev);
-          if (resolved !== null && resolved !== prev) {
-            stableRowKeyByIdRef.current.set(
-              resolved,
-              stableRowKeyByIdRef.current.get(prev) ?? prev,
+        const currentEditing = editingIdRef.current;
+        if (currentEditing !== null) {
+          const resolvedEditing = resolvedIds.get(currentEditing);
+          if (
+            resolvedEditing !== undefined &&
+            resolvedEditing !== currentEditing
+          ) {
+            editingIdRef.current = resolvedEditing;
+            setEditingIdState((prev) =>
+              prev !== null ? (resolvedIds.get(prev) ?? prev) : null,
             );
-            return resolved;
           }
-          return prev;
-        });
-        setEditingId((prev) => {
-          if (prev === null) return null;
-          const resolved = store.resolveCreatedHighlightId(nextSpaceId, prev);
-          if (resolved !== null && resolved !== prev) {
-            stableRowKeyByIdRef.current.set(
-              resolved,
-              stableRowKeyByIdRef.current.get(prev) ?? prev,
-            );
-            return resolved;
-          }
-          return prev;
-        });
-        setDetailEditDraft((prev) => {
-          if (prev === null) return null;
-          const resolved = store.resolveCreatedHighlightId(
-            nextSpaceId,
-            prev.highlightId,
+        }
+        const currentDetailDraft = detailEditDraftRef.current;
+        if (currentDetailDraft !== null) {
+          const resolvedDetail = resolvedIds.get(
+            currentDetailDraft.highlightId,
           );
-          if (resolved !== null && resolved !== prev.highlightId) {
-            return { ...prev, highlightId: resolved };
+          if (
+            resolvedDetail !== undefined &&
+            resolvedDetail !== currentDetailDraft.highlightId
+          ) {
+            detailEditDraftRef.current = {
+              ...currentDetailDraft,
+              highlightId: resolvedDetail,
+            };
+            setDetailEditDraftState((prev) => {
+              if (prev === null) return null;
+              const resolved = resolvedIds.get(prev.highlightId);
+              return resolved !== undefined && resolved !== prev.highlightId
+                ? { ...prev, highlightId: resolved }
+                : prev;
+            });
           }
-          return prev;
-        });
-      } catch {}
+        }
+      }
     }
-    prevItemsRef.current = nextView.items;
     setView(nextView);
-  }, [filter, query]);
+  }, [filter, query, reconcileHighlightRowKeys, resetHighlightRowKeys]);
 
   useEffect(() => {
     reloadRef.current = reload;
@@ -201,8 +248,12 @@ export default function MobileHighlightsScreen() {
   );
 
   useEffect(() => {
+    if (lastSessionUserIdRef.current !== sessionUserId) {
+      lastSessionUserIdRef.current = sessionUserId;
+      resetHighlightRowKeys();
+    }
     reload();
-  }, [reload, sessionUserId]);
+  }, [reload, resetHighlightRowKeys, sessionUserId]);
 
   useEffect(() => {
     navigationTokenRef.current += 1;
@@ -500,9 +551,7 @@ export default function MobileHighlightsScreen() {
     <FlatList
       ref={listRef}
       data={orderedItems}
-      keyExtractor={(item) =>
-        stableRowKeyByIdRef.current.get(item.id) ?? item.id
-      }
+      keyExtractor={(item) => stableHighlightRowKeys[item.id] ?? item.id}
       contentContainerStyle={styles.listContent}
       ListHeaderComponent={
         <View style={styles.headerBlock}>
@@ -790,7 +839,7 @@ export default function MobileHighlightsScreen() {
                 <MobileMarkdownEditor
                   value={editNoteDraft}
                   onChange={setEditNoteDraft}
-                  documentKey={`edit-hl:${stableRowKeyByIdRef.current.get(item.id) ?? item.id}`}
+                  documentKey={`edit-hl:${stableHighlightRowKeys[item.id] ?? item.id}`}
                   placeholder="Highlight note..."
                   variant="compact"
                   minHeight={96}
@@ -929,6 +978,7 @@ export default function MobileHighlightsScreen() {
                   }}
                   onOpenContext={handleContextNavigation}
                   onChanged={reload}
+                  onModalActiveChange={trackActiveHighlight}
                 />
               </View>
             </View>
