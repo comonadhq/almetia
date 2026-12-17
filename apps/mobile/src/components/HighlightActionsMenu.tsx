@@ -137,8 +137,6 @@ export function useStableHighlightRowKeys() {
   const reset = useCallback((initialIds: readonly string[] = []) => {
     prevIdsRef.current = initialIds;
     rowKeysRef.current = {};
-    activeIdsRef.current.clear();
-    transferredActiveTargetRef.current.clear();
     setRowKeys((prev) => (Object.keys(prev).length === 0 ? prev : {}));
   }, []);
 
@@ -159,8 +157,8 @@ export function useStableHighlightRowKeys() {
       const prevIds = prevIdsRef.current;
       if (params.spaceId !== null) {
         const promotions: HighlightPromotionMapping[] = [];
-        try {
-          for (const prevId of prevIds) {
+        for (const prevId of prevIds) {
+          try {
             const resolved = params.resolveCreatedHighlightId(
               params.spaceId,
               prevId,
@@ -169,16 +167,18 @@ export function useStableHighlightRowKeys() {
               resolvedIds.set(prevId, resolved);
               promotions.push({ draftId: prevId, serverId: resolved });
             }
-          }
-          if (params.extraResolveIds !== undefined) {
-            for (const candidateId of params.extraResolveIds) {
-              if (
-                candidateId === null ||
-                candidateId === undefined ||
-                resolvedIds.has(candidateId)
-              ) {
-                continue;
-              }
+          } catch {}
+        }
+        if (params.extraResolveIds !== undefined) {
+          for (const candidateId of params.extraResolveIds) {
+            if (
+              candidateId === null ||
+              candidateId === undefined ||
+              resolvedIds.has(candidateId)
+            ) {
+              continue;
+            }
+            try {
               const resolved = params.resolveCreatedHighlightId(
                 params.spaceId,
                 candidateId,
@@ -186,9 +186,9 @@ export function useStableHighlightRowKeys() {
               if (resolved !== null && resolved !== candidateId) {
                 resolvedIds.set(candidateId, resolved);
               }
-            }
+            } catch {}
           }
-        } catch {}
+        }
 
         if (promotions.length > 0) {
           let activeSet: ReadonlySet<string> = activeIdsRef.current;

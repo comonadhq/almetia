@@ -3058,4 +3058,368 @@ console.log("TODAY_PINNED_ACTIVE_EDITOR_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("preserves active draft tracking across Project detail route id changes and isolates per-item resolver throws", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/projects/p",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { queueOfflineHighlight } = await import("./src/lib/mobile-sync.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { highlightFlow } = await import("./src/lib/mobile-highlight-actions.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileProjectDetailScreen } = await import("./app/projects/[id].tsx");
+
+const USER_ID = "user-r9-p3-project-reset";
+const SPACE_ID = "11111111-1111-4111-8111-111111111920";
+const DOC_ID = "22222222-2222-4222-8222-222222222920";
+const PROJECT_A = "66666666-6666-4666-8666-666666666921";
+const PROJECT_B = "66666666-6666-4666-8666-666666666922";
+const SERVER_ID = "44444444-4444-4444-8444-444444444921";
+const OTHER_SERVER_ID = "44444444-4444-4444-8444-444444444922";
+const DRAFT_ID = "99999999-9999-4999-8999-999999999921";
+const NOW = "2026-12-18T12:00:00.000Z";
+const PASSAGE = "Shared passage present across both Projects.";
+const ACTION_LABEL = "Highlight actions for " + PASSAGE.slice(0, 32).trim();
+
+function rowOf(btn) {
+  let el = btn;
+  while (el !== null && !(el.textContent ?? "").includes(PASSAGE)) {
+    el = el.parentElement;
+  }
+  return el;
+}
+
+resetMobileTestHarness();
+resetMobileSpaceVerificationState();
+resetMobileSessionUser();
+setTestPlatformOs("android");
+setTestWindowDimensions({ width: 390, height: 844 });
+setMockMobileAuthState({
+  session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+  userEmail: "reader@example.com",
+  configured: true,
+  loading: false,
+});
+
+const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+store.applyDelta({
+  cursorXid: 5,
+  cursorSeq: 5,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_ID,
+      spaceId: SPACE_ID,
+      kind: "article",
+      title: "Project Doc",
+      author: "M. Reader",
+      canonicalUrl: "https://example.com/p",
+      fetchStatus: "ready",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      readingProgress: 0,
+      readingProgressUnit: "utf16",
+      activeSnapshotId: null,
+      syncSeq: 1,
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+  ],
+  snapshots: [],
+  highlights: [
+    {
+      id: OTHER_SERVER_ID,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      text: "Unrelated Highlight whose lookup throws during sync.",
+      note: null,
+      color: "amber",
+      locationStart: null,
+      contentHash: "h-other",
+      anchor: null,
+      syncSeq: 2,
+      syncXid: 2,
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: "2026-12-18T12:05:00.000Z",
+    },
+    {
+      id: SERVER_ID,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      text: PASSAGE,
+      note: "Existing thesis",
+      color: "amber",
+      locationStart: null,
+      contentHash: "h-s",
+      anchor: null,
+      syncSeq: 3,
+      syncXid: 3,
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+  ],
+  projects: [
+    {
+      id: PROJECT_A,
+      spaceId: SPACE_ID,
+      name: "Project Alpha",
+      descriptionMarkdown: "",
+      status: "active",
+      learningPaused: false,
+      syncSeq: 4,
+      syncXid: 4,
+      updatedAt: NOW,
+      deletedAt: null,
+    },
+    {
+      id: PROJECT_B,
+      spaceId: SPACE_ID,
+      name: "Project Beta",
+      descriptionMarkdown: "",
+      status: "active",
+      learningPaused: false,
+      syncSeq: 5,
+      syncXid: 5,
+      updatedAt: NOW,
+      deletedAt: null,
+    },
+  ],
+  projectItems: [
+    {
+      id: "77777777-7777-4777-8777-777777777921",
+      spaceId: SPACE_ID,
+      projectId: PROJECT_A,
+      documentId: null,
+      highlightId: SERVER_ID,
+      noteId: null,
+      position: 0,
+      syncSeq: 4,
+      syncXid: 4,
+      createdAt: NOW,
+      updatedAt: NOW,
+      deletedAt: null,
+    },
+    {
+      id: "77777777-7777-4777-8777-777777777922",
+      spaceId: SPACE_ID,
+      projectId: PROJECT_B,
+      documentId: null,
+      highlightId: OTHER_SERVER_ID,
+      noteId: null,
+      position: 0,
+      syncSeq: 5,
+      syncXid: 5,
+      createdAt: NOW,
+      updatedAt: NOW,
+      deletedAt: null,
+    },
+    {
+      id: "77777777-7777-4777-8777-777777777923",
+      spaceId: SPACE_ID,
+      projectId: PROJECT_B,
+      documentId: null,
+      highlightId: SERVER_ID,
+      noteId: null,
+      position: 1,
+      syncSeq: 5,
+      syncXid: 5,
+      createdAt: NOW,
+      updatedAt: NOW,
+      deletedAt: null,
+    },
+  ],
+  notes: [],
+  recallCards: [],
+  reviewEvents: [],
+});
+
+let throwForOther = false;
+const proxied = new Proxy(store, {
+  get(target, prop) {
+    if (prop === "resolveCreatedHighlightId") {
+      return (spaceId, draftId) => {
+        if (throwForOther && draftId === OTHER_SERVER_ID) {
+          throw new Error("isolated lookup boom");
+        }
+        return target.resolveCreatedHighlightId(spaceId, draftId);
+      };
+    }
+    const v = Reflect.get(target, prop);
+    return typeof v === "function" ? v.bind(target) : v;
+  },
+});
+setMockMobileSpaceStore(proxied);
+
+queueOfflineHighlight(store, {
+  id: DRAFT_ID,
+  documentId: DOC_ID,
+  text: PASSAGE,
+  spaceId: SPACE_ID,
+});
+for (const pid of [PROJECT_A, PROJECT_B]) {
+  const res = await highlightFlow(
+    { sessionUserId: USER_ID, getStore: () => store },
+    { kind: "assign_project", highlightId: DRAFT_ID, projectId: pid, mode: "add" },
+  );
+  if (!res.ok) throw new Error("assign_project failed for " + pid);
+}
+
+try {
+  activeRouteParams = { id: PROJECT_A };
+  const view = render(
+    React.createElement(MobileThemeProvider, null, React.createElement(MobileProjectDetailScreen)),
+  );
+  await waitFor(() => {
+    if (screen.queryAllByLabelText(ACTION_LABEL).length < 2) throw new Error("waiting rows on A");
+  });
+  const btns = screen.getAllByLabelText(ACTION_LABEL);
+  const draftBtn = btns.find((b) => !(rowOf(b)?.textContent ?? "").includes("Existing thesis"));
+  if (draftBtn === undefined) throw new Error("missing D button on A");
+  fireEvent.click(draftBtn);
+  fireEvent.click(screen.getByLabelText("Edit note & color"));
+  fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+  fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+    target: { value: "survives project route change" },
+  });
+
+  // Switch route param id from PROJECT_A to PROJECT_B while D stays mounted.
+  activeRouteParams = { id: PROJECT_B };
+  view.rerender(
+    React.createElement(MobileThemeProvider, null, React.createElement(MobileProjectDetailScreen)),
+  );
+  await waitFor(() => {
+    if (screen.queryByText("Project Beta") === null) throw new Error("waiting for Project Beta");
+  });
+
+  throwForOther = true;
+  const flushRes = await flushOutbox({
+    store,
+    spaceId: SPACE_ID,
+    apiBaseUrl: "http://api.local",
+    authToken: "tok",
+    nowIso: "2026-12-18T12:30:00.000Z",
+    fetchFn: async (_url, init) => {
+      const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          results: parsed.ops.map((op) =>
+            op.kind === "highlight.create"
+              ? {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: SERVER_ID,
+                  deduplicated: true,
+                  serverRecord: {
+                    id: SERVER_ID,
+                    documentId: DOC_ID,
+                    text: PASSAGE,
+                    note: "Existing thesis",
+                    color: "amber",
+                    anchor: null,
+                    syncSeq: 3,
+                    syncXid: 3,
+                    updatedAt: NOW,
+                  },
+                }
+              : {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                },
+          ),
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  if (flushRes.failedCount !== 0) throw new Error("flush failed");
+  act(() => {
+    notifyMobileSpaceViewChange();
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  const el = screen.queryByLabelText("Highlight note editor raw Markdown");
+  const val = el !== null && "value" in el ? String(el.value) : null;
+  if (val !== "survives project route change") {
+    throw new Error("editor lost after project route change + dedup, got " + JSON.stringify(val));
+  }
+} finally {
+  cleanup();
+  store.close();
+}
+
+console.log("PROJECT_ROUTE_RESET_ACTIVE_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("PROJECT_ROUTE_RESET_ACTIVE_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });
