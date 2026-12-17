@@ -3584,4 +3584,189 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("retains re-attached standalone Highlight Project membership after deduplicated save following a pulled removal tombstone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r2-f2-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projectId = "55555555-5555-4555-8555-555555555592";
+    const hlId = "77777777-7777-4777-8777-777777777792";
+    const opReattachId = "88888888-8888-4888-8888-888888888892";
+    const opReplayedOldId = "88888888-8888-4888-8888-888888888893";
+    const otherProjectId = "55555555-5555-4555-8555-555555555593";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.applyDelta({
+          cursorSeq: 30,
+          cursorXid: 130,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: hlId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Previously saved standalone passage",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-r2-f2",
+              syncSeq: 25,
+              syncXid: 125,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+          projects: [
+            {
+              id: projectId,
+              spaceId: SPACE_ID,
+              name: "Reattach Project",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 25,
+              syncXid: 125,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: otherProjectId,
+              spaceId: SPACE_ID,
+              name: "Do Not Resurrect Project",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 25,
+              syncXid: 125,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projectItems: [
+            {
+              id: "99999999-9999-4999-8999-999999999992",
+              spaceId: SPACE_ID,
+              projectId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 30,
+              syncXid: 130,
+              updatedAt: "2026-12-18T11:00:00.000Z",
+              deletedAt: "2026-12-18T11:00:00.000Z",
+            },
+            {
+              id: "99999999-9999-4999-8999-999999999993",
+              spaceId: SPACE_ID,
+              projectId: otherProjectId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 30,
+              syncXid: 130,
+              updatedAt: "2026-12-18T11:00:00.000Z",
+              deletedAt: "2026-12-18T11:00:00.000Z",
+            },
+          ],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opReattachId,
+            kind: "highlight.standalone.create",
+            text: "Previously saved standalone passage",
+            provenance: "unverified",
+            projectId,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:00.000Z",
+            pendingHighlightId: opReattachId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opReplayedOldId,
+            kind: "highlight.standalone.create",
+            text: "Previously saved standalone passage",
+            provenance: "unverified",
+            projectId: otherProjectId,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:01.000Z",
+            pendingHighlightId: opReplayedOldId,
+          },
+        );
+
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        const flushRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:05:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T12:05:00.000Z",
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: op.clientOpId === opReplayedOldId,
+                  deduplicated: true,
+                  resolvedToInbox: false,
+                  entityId: hlId,
+                  serverRecord: {
+                    id: hlId,
+                    documentId: null,
+                    text: "Previously saved standalone passage",
+                    provenance: "unverified",
+                    syncSeq: 25,
+                    syncXid: 125,
+                    updatedAt: "2026-12-18T10:00:00.000Z",
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(flushRes.flushedCount).toBe(2);
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(
+          store2.listProjectItems(projectId).map((item) => item.highlight_id),
+        ).toEqual([hlId]);
+        expect(store2.listProjectItems(otherProjectId)).toEqual([]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

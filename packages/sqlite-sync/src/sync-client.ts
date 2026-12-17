@@ -673,13 +673,32 @@ const AcknowledgedBulkPauseServerRecordSchema = z.object({
   enrolmentIds: z.array(z.string().min(1)).optional(),
 });
 
+function latestIsoTimestamp(
+  fallbackIso: string,
+  ...candidates: readonly (string | undefined)[]
+): string {
+  let bestIso = fallbackIso;
+  let bestMs = Date.parse(fallbackIso);
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate.length === 0) continue;
+    const ms = Date.parse(candidate);
+    if (Number.isFinite(ms) && (!Number.isFinite(bestMs) || ms > bestMs)) {
+      bestMs = ms;
+      bestIso = candidate;
+    }
+  }
+  return bestIso;
+}
+
 function finalizeSucceededOutboxItem(params: {
   readonly store: LocalSpaceStore;
   readonly item: OutboxItem;
   readonly op?: TranslatedSyncPushOp | undefined;
   readonly activeSpaceId: string;
   readonly nowIso: string;
+  readonly serverTime?: string | undefined;
   readonly entityId?: string | undefined;
+  readonly replayed?: boolean | undefined;
   readonly deduplicated?: boolean | undefined;
   readonly resolvedToInbox?: boolean | undefined;
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
@@ -827,7 +846,16 @@ function finalizeSucceededOutboxItem(params: {
           ? {
               projectId: parsedOp.data.projectId,
               projectAttachedAt:
-                authoritativeRevision?.updatedAt ?? params.nowIso,
+                params.replayed === true
+                  ? "1970-01-01T00:00:00.000Z"
+                  : latestIsoTimestamp(
+                      params.nowIso,
+                      params.serverTime,
+                      params.deduplicated === true
+                        ? undefined
+                        : authoritativeRevision?.updatedAt,
+                    ),
+              projectAllowAfterTombstone: params.replayed !== true,
             }
           : {}),
       });
@@ -1715,7 +1743,9 @@ export async function flushOutbox(
                 op: entry.op,
                 activeSpaceId,
                 nowIso,
+                serverTime: parsedPush.serverTime,
                 entityId: opResult.entityId ?? undefined,
+                replayed: opResult.replayed,
                 deduplicated: opResult.deduplicated,
                 resolvedToInbox: opResult.resolvedToInbox,
                 reviewAck,

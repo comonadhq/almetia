@@ -863,6 +863,7 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly deduplicated?: boolean | undefined;
   readonly projectId?: string | null | undefined;
   readonly projectAttachedAt?: string | undefined;
+  readonly projectAllowAfterTombstone?: boolean | undefined;
 }
 
 export interface AcknowledgeDeletedHighlightOutboxItemParams {
@@ -8403,7 +8404,7 @@ export function createLocalSpaceStore(
             attachedAt: normalizeComparableIso(
               params.projectAttachedAt ?? params.updatedAt,
             ),
-            allowAfterTombstone: true,
+            allowAfterTombstone: params.projectAllowAfterTombstone !== false,
           };
           if (
             liveHighlight !== undefined &&
