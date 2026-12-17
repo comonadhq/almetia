@@ -627,8 +627,7 @@ export default function MobileHighlightsScreen() {
       renderItem={({ item }) => {
         const isEditing = editingId === item.id;
         const isSelectedTarget =
-          (selectedHighlightId !== null && item.id === selectedHighlightId) ||
-          (targetHighlightId !== null && item.id === targetHighlightId);
+          selectedHighlightId !== null && item.id === selectedHighlightId;
         return (
           <View
             style={[

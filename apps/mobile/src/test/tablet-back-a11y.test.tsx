@@ -712,4 +712,54 @@ console.log("reader-back-stack: ok");
     expect(findInput.getAttribute("data-min-height")).toBe("38");
     expect(findInput.getAttribute("data-height")).toBeNull();
   });
+
+  test("opening Highlight A by route link then selecting B selects B alone across all six widths and Android Back clears both", async () => {
+    await seedHighlightsStore();
+    setTestPlatformOs("android");
+    setMockRouteParams({ highlightId: HL_A });
+    setTestWindowDimensions({ width: 1024, height: 900 });
+
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    const labelA = "Select Highlight Feedback loops stabilize adaptiv";
+    const labelB = "Select Highlight Clear roles and focus return kee";
+
+    expect(screen.getByLabelText(labelA).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(screen.getByLabelText(labelB).getAttribute("aria-selected")).toBe(
+      "false",
+    );
+
+    fireEvent.click(screen.getByLabelText(labelB));
+
+    for (const width of [767, 768, 769, 1023, 1024, 1025] as const) {
+      act(() => {
+        setTestWindowDimensions({ width, height: 900 });
+      });
+      expect(screen.getByLabelText(labelA).getAttribute("aria-selected")).toBe(
+        "false",
+      );
+      expect(screen.getByLabelText(labelB).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+    }
+
+    let handled = false;
+    act(() => {
+      handled = triggerMockHardwareBackPress();
+    });
+    expect(handled).toBe(true);
+    expect(screen.getByLabelText(labelA).getAttribute("aria-selected")).toBe(
+      "false",
+    );
+    expect(screen.getByLabelText(labelB).getAttribute("aria-selected")).toBe(
+      "false",
+    );
+    expect(screen.queryByText("Highlight detail")).toBeNull();
+  });
 });
