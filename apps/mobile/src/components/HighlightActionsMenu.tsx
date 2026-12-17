@@ -148,8 +148,6 @@ export function useStableHighlightRowKeys() {
         spaceId: string,
         draftId: string,
       ) => string | null;
-      readonly extraActiveIds?:
-        readonly (string | null | undefined)[] | undefined;
       readonly extraResolveIds?:
         readonly (string | null | undefined)[] | undefined;
     }): ReadonlyMap<string, string> => {
@@ -191,26 +189,12 @@ export function useStableHighlightRowKeys() {
         }
 
         if (promotions.length > 0) {
-          let activeSet: ReadonlySet<string> = activeIdsRef.current;
-          if (params.extraActiveIds !== undefined) {
-            let combined: Set<string> | null = null;
-            for (const extraId of params.extraActiveIds) {
-              if (extraId !== null && extraId !== undefined) {
-                combined ??= new Set(activeIdsRef.current);
-                combined.add(extraId);
-              }
-            }
-            if (combined !== null) {
-              activeSet = combined;
-            }
-          }
-
           const merged = mergePromotedHighlightRowKeys({
             current: rowKeysRef.current,
             previousIds: prevIds,
             nextIds: params.nextIds,
             promotions,
-            activeIds: activeSet,
+            activeIds: activeIdsRef.current,
           });
           if (merged.rowKeys !== rowKeysRef.current) {
             rowKeysRef.current = merged.rowKeys;

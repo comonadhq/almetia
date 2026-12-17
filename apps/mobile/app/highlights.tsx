@@ -173,8 +173,6 @@ export default function MobileHighlightsScreen() {
         nextIds,
         resolveCreatedHighlightId: (spaceId, draftId) =>
           getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
-        extraActiveIds:
-          editingIdRef.current !== null ? [editingIdRef.current] : undefined,
         extraResolveIds: [
           selectedHighlightIdRef.current,
           editingIdRef.current,

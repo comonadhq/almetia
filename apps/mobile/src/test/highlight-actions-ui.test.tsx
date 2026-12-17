@@ -3422,4 +3422,272 @@ console.log("PROJECT_ROUTE_RESET_ACTIVE_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("preserves both the Highlights inline editor on S and an open modal on draft D across deduplicated collapse", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/highlights",
+  useLocalSearchParams: () => ({}),
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { queueMobileStandaloneHighlight } = await import("./src/lib/mobile-parity.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileHighlightsScreen } = await import("./app/highlights.tsx");
+
+const USER_ID = "user-r9-p3-hl-inline";
+const SPACE_ID = "11111111-1111-4111-8111-111111111930";
+const SERVER_ID = "44444444-4444-4444-8444-444444444930";
+const NOW = "2026-12-18T12:00:00.000Z";
+const PASSAGE = "Standalone passage edited inline while duplicate draft opens modal.";
+const ACTION_LABEL = "Highlight actions for " + PASSAGE.slice(0, 32).trim();
+
+function rowOf(btn) {
+  let el = btn;
+  while (el !== null && !(el.textContent ?? "").includes(PASSAGE)) {
+    el = el.parentElement;
+  }
+  return el;
+}
+
+async function setupHighlights() {
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("android");
+  setTestWindowDimensions({ width: 390, height: 844 });
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [],
+    snapshots: [],
+    highlights: [
+      {
+        id: SERVER_ID,
+        spaceId: SPACE_ID,
+        documentId: null,
+        text: PASSAGE,
+        note: "Existing thesis",
+        color: "amber",
+        locationStart: null,
+        provenance: "unverified",
+        attributedWork: "Notebook",
+        contentHash: "h-standalone-s",
+        anchor: null,
+        syncSeq: 3,
+        syncXid: 3,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+  const queued = queueMobileStandaloneHighlight({
+    sessionUserId: USER_ID,
+    getStore: () => store,
+    text: PASSAGE,
+    attributedWork: "Notebook",
+    clientOpId: "99999999-9999-4999-8999-999999999930",
+    nowIso: "2026-12-18T12:05:00.000Z",
+  });
+  if (queued.kind !== "ok") throw new Error("queueMobileStandaloneHighlight failed");
+  render(React.createElement(MobileThemeProvider, null, React.createElement(MobileHighlightsScreen)));
+  await waitFor(() => {
+    if (screen.queryAllByLabelText(ACTION_LABEL).length < 2) throw new Error("waiting rows");
+  });
+  return store;
+}
+
+async function ackDedup(store) {
+  const report = await flushOutbox({
+    store,
+    spaceId: SPACE_ID,
+    apiBaseUrl: "http://api.local",
+    authToken: "tok",
+    nowIso: "2026-12-18T12:30:00.000Z",
+    fetchFn: async (_url, init) => {
+      const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          results: parsed.ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: SERVER_ID,
+            deduplicated: true,
+            serverRecord: {
+              id: SERVER_ID,
+              documentId: null,
+              text: PASSAGE,
+              note: "Existing thesis",
+              color: "amber",
+              provenance: "unverified",
+              attributedWork: "Notebook",
+              syncSeq: 3,
+              syncXid: 3,
+              updatedAt: NOW,
+            },
+          })),
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  if (report.failedCount !== 0) throw new Error("ackDedup failed");
+  act(() => {
+    notifyMobileSpaceViewChange();
+  });
+  await new Promise((r) => setTimeout(r, 50));
+}
+
+// Case 1: inline editor open on S AND modal open on D -> both survive dedup collapse.
+{
+  const store = await setupHighlights();
+  try {
+    fireEvent.click(screen.getByText("Edit note"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(screen.getByLabelText("Edit Highlight note raw Markdown"), {
+      target: { value: "inline draft on S" },
+    });
+
+    const btns = screen.getAllByLabelText(ACTION_LABEL);
+    const draftBtn = btns.find((b) => !(rowOf(b)?.textContent ?? "").includes("Save Note"));
+    if (draftBtn === undefined) throw new Error("missing draft row button");
+    fireEvent.click(draftBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+      target: { value: "modal draft on D" },
+    });
+
+    await ackDedup(store);
+
+    const modalEl = screen.queryByLabelText("Highlight note editor raw Markdown");
+    const modalVal = modalEl !== null && "value" in modalEl ? String(modalEl.value) : null;
+    if (modalVal !== "modal draft on D") {
+      throw new Error("modal on D lost after collapse, got " + JSON.stringify(modalVal));
+    }
+    if (screen.queryByText("Save Note") === null) {
+      throw new Error("inline editor on S closed after collapse");
+    }
+    // Verify the inline draft text is also preserved when switched back to raw.
+    const inlineRaw = screen.queryByLabelText("Edit Highlight note raw Markdown");
+    if (inlineRaw !== null && "value" in inlineRaw) {
+      if (String(inlineRaw.value) !== "inline draft on S") {
+        throw new Error("inline draft value mismatch: " + String(inlineRaw.value));
+      }
+    } else {
+      fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+      const rawAfterSwitch = screen.queryByLabelText("Edit Highlight note raw Markdown");
+      const val = rawAfterSwitch !== null && "value" in rawAfterSwitch ? String(rawAfterSwitch.value) : null;
+      if (val !== "inline draft on S") {
+        throw new Error("inline draft lost after collapse, got " + JSON.stringify(val));
+      }
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+// Case 2 control: ONLY inline editor open on S -> stays in raw mode without remounting.
+{
+  const store = await setupHighlights();
+  try {
+    fireEvent.click(screen.getByText("Edit note"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(screen.getByLabelText("Edit Highlight note raw Markdown"), {
+      target: { value: "inline only on S" },
+    });
+    await ackDedup(store);
+    const inlineRaw = screen.queryByLabelText("Edit Highlight note raw Markdown");
+    const val = inlineRaw !== null && "value" in inlineRaw ? String(inlineRaw.value) : null;
+    if (val !== "inline only on S") {
+      throw new Error("control inline-only editor lost raw mode/value, got " + JSON.stringify(val));
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+console.log("HIGHLIGHTS_INLINE_AND_MODAL_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("HIGHLIGHTS_INLINE_AND_MODAL_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });
