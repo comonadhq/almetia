@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { SyncPushInputSchema, type TodayQuote } from "@almetia/schemas";
 import {
   createLocalSpaceStore,
@@ -28,7 +28,10 @@ import {
   toggleMobileLearningEnrolment,
 } from "./mobile-review";
 import { createMobileSearchController } from "./mobile-search";
-import { readVerifiedDocumentReaderView } from "./mobile-space-view";
+import {
+  readVerifiedDocumentReaderView,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
 import { queueOfflineHighlight } from "./mobile-sync";
 import {
   resetMobileSessionUser,
@@ -48,6 +51,8 @@ const DELETED_PROJECT_ID = "44444444-4444-4444-8444-444444444442";
 const CARD_LIVE_ID = "55555555-5555-4555-8555-555555555551";
 
 async function createSeededStore() {
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
   const driver = await openAutoSqlite(":memory:");
   const store = createLocalSpaceStore(driver);
   store.initSchema();
@@ -274,7 +279,13 @@ async function createSeededStore() {
   return { store, env };
 }
 
+beforeEach(() => {
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+});
+
 afterEach(() => {
+  resetMobileSpaceVerificationState();
   resetMobileSessionUser();
 });
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import path from "node:path";
 import { createInitialDualProgressState } from "@almetia/schemas";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
@@ -9,6 +9,8 @@ import {
   type BackLayerRegistration,
   dispatchBackLayer,
 } from "../lib/back-layer";
+import { resetMobileSpaceVerificationState } from "../lib/mobile-space-view";
+import { resetMobileSessionUser } from "../lib/sync-lifecycle";
 import {
   createTabletShellState,
   reconcileTabletShellState,
@@ -67,6 +69,8 @@ const { default: MobileHighlightsScreen } =
 const { default: MobileLoginScreen } = await import("../../app/login");
 
 async function seedHighlightsStore() {
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
   const db = await openAutoSqlite(":memory:");
   const store = createLocalSpaceStore(db);
   store.initSchema();
@@ -175,9 +179,16 @@ async function seedHighlightsStore() {
   return store;
 }
 
+beforeEach(() => {
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+});
+
 afterEach(() => {
   cleanup();
   resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
   if (currentStore !== null) {
     currentStore.close();
     currentStore = null;
