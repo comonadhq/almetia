@@ -2802,4 +2802,243 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       store.close();
     }
   });
+
+  test("rebases queued learning.enrolment.set changes after an in-flight enrolment acknowledgement while preserving stale_base for remote edits", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId(SPACE_ID);
+      const hlId = "77777777-7777-4777-8777-777777777795";
+      const enrolId = "99999999-9999-4999-8999-999999999995";
+      const opPauseId = "88888888-8888-4888-8888-888888888871";
+      const opReenrolId = "88888888-8888-4888-8888-888888888872";
+      const opRemoteStaleId = "88888888-8888-4888-8888-888888888873";
+
+      store.applyDelta({
+        cursorSeq: 5,
+        cursorXid: 105,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: hlId,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: "Rebase enrolment target",
+            note: null,
+            color: "yellow",
+            locationStart: null,
+            provenance: "document",
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "hash-enrol-rebase",
+            syncSeq: 4,
+            syncXid: 104,
+            updatedAt: "2026-12-18T09:59:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [],
+        notes: [],
+        learningEnrolments: [
+          {
+            id: enrolId,
+            spaceId: SPACE_ID,
+            highlightId: hlId,
+            noteId: null,
+            status: "active",
+            enrolledAt: "2026-12-18T09:00:00.000Z",
+            syncSeq: 5,
+            syncXid: 105,
+            updatedAt: "2026-12-18T10:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+      });
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: opPauseId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: hlId },
+          status: "paused",
+          baseSyncSeq: 5,
+          baseUpdatedAt: "2026-12-18T10:00:00.000Z",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:00:10.000Z",
+        },
+      );
+
+      let serverSeq = 5;
+      let serverUpdatedAt = "2026-12-18T10:00:00.000Z";
+      let serverStatus: "active" | "paused" = "active";
+      const observedBases: {
+        readonly clientOpId: string;
+        readonly baseSyncSeq?: number | undefined;
+        readonly baseUpdatedAt?: string | undefined;
+      }[] = [];
+
+      const strictServerFetch = async (_url: string, init?: RequestInit) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(String(init?.body ?? "{}")),
+        );
+        const results = parsed.ops.map((op) => {
+          if (op.kind !== "learning.enrolment.set") {
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            };
+          }
+          observedBases.push({
+            clientOpId: op.clientOpId,
+            baseSyncSeq: op.baseSyncSeq,
+            baseUpdatedAt: op.baseUpdatedAt,
+          });
+          // Simulate user re-enrolling while pause op is still in flight.
+          if (op.clientOpId === opPauseId) {
+            store.enqueueSyncOp(
+              {
+                clientOpId: opReenrolId,
+                kind: "learning.enrolment.set",
+                subject: { kind: "highlight", highlightId: hlId },
+                status: "active",
+                baseSyncSeq: 5,
+                baseUpdatedAt: "2026-12-18T10:00:00.000Z",
+              },
+              {
+                spaceId: SPACE_ID,
+                createdAtIso: "2026-12-18T10:00:15.000Z",
+              },
+            );
+          }
+          const seqStale =
+            op.baseSyncSeq !== undefined && op.baseSyncSeq < serverSeq;
+          const timeStale =
+            op.baseUpdatedAt !== undefined &&
+            Date.parse(op.baseUpdatedAt) < Date.parse(serverUpdatedAt);
+          if (seqStale || timeStale) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "stale_base",
+              message: "Learning Enrolment has a newer version on the server",
+              serverRecord: {
+                id: enrolId,
+                highlightId: hlId,
+                noteId: null,
+                status: serverStatus,
+                enrolledAt: "2026-12-18T09:00:00.000Z",
+                syncSeq: serverSeq,
+                syncXid: 100 + serverSeq,
+                updatedAt: serverUpdatedAt,
+              },
+            };
+          }
+          serverSeq += 1;
+          serverUpdatedAt = `2026-12-18T10:0${serverSeq}:00.000Z`;
+          serverStatus = op.status;
+          return {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: enrolId,
+            serverRecord: {
+              id: enrolId,
+              highlightId: hlId,
+              noteId: null,
+              status: serverStatus,
+              enrolledAt: "2026-12-18T09:00:00.000Z",
+              syncSeq: serverSeq,
+              syncXid: 100 + serverSeq,
+              updatedAt: serverUpdatedAt,
+            },
+          };
+        });
+        return new Response(JSON.stringify({ results }), { status: 200 });
+      };
+
+      const r1 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T10:01:00.000Z",
+        fetchFn: strictServerFetch,
+      });
+      expect(r1.flushedCount).toBe(1);
+      expect(r1.failedCount).toBe(0);
+
+      const r2 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T10:02:00.000Z",
+        fetchFn: strictServerFetch,
+      });
+      expect(r2.flushedCount).toBe(1);
+      expect(r2.failedCount).toBe(0);
+      expect(observedBases).toEqual([
+        {
+          clientOpId: opPauseId,
+          baseSyncSeq: 5,
+          baseUpdatedAt: "2026-12-18T10:00:00.000Z",
+        },
+        {
+          clientOpId: opReenrolId,
+          baseSyncSeq: 6,
+          baseUpdatedAt: "2026-12-18T10:06:00.000Z",
+        },
+      ]);
+      expect(store.listLearningEnrolments()).toMatchObject([
+        { id: enrolId, status: "active", sync_seq: 7 },
+      ]);
+
+      // A remote concurrent edit on another device must still fail with stale_base.
+      serverSeq = 12;
+      serverUpdatedAt = "2026-12-18T10:12:00.000Z";
+      store.enqueueSyncOp(
+        {
+          clientOpId: opRemoteStaleId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: hlId },
+          status: "paused",
+          baseSyncSeq: 7,
+          baseUpdatedAt: "2026-12-18T10:07:00.000Z",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:12:30.000Z",
+        },
+      );
+      const r3 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T10:13:00.000Z",
+        fetchFn: strictServerFetch,
+      });
+      expect(r3.flushedCount).toBe(0);
+      expect(r3.failedCount).toBe(1);
+      expect(store.getOutboxItem(opRemoteStaleId)?.error_reason).toContain(
+        "stale_base",
+      );
+    } finally {
+      store.close();
+    }
+  });
 });

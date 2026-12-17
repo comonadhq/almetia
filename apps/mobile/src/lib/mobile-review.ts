@@ -1424,7 +1424,8 @@ export function toggleMobileLearningEnrolment(params: {
       kind: "learning.enrolment.set",
       subject: params.subject,
       status: params.status,
-      ...(existing !== undefined
+      ...(existing !== undefined &&
+      (existing.sync_seq > 0 || existing.sync_xid > 0)
         ? {
             baseSyncSeq: existing.sync_seq,
             baseUpdatedAt: existing.updated_at,

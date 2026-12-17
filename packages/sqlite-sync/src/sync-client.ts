@@ -158,6 +158,33 @@ function lwwEntityTargetForTranslatedOp(
             slug: op.slug,
           }
         : null;
+    case "learning.enrolment.set": {
+      const subject = JsonRecordSchema.safeParse(op.subject);
+      if (!subject.success) return null;
+      if (
+        subject.data.kind === "highlight" &&
+        typeof subject.data.highlightId === "string" &&
+        subject.data.highlightId.length > 0
+      ) {
+        return {
+          kind: "learning_enrolment",
+          subjectKind: "highlight",
+          subjectId: subject.data.highlightId,
+        };
+      }
+      if (
+        subject.data.kind === "note" &&
+        typeof subject.data.noteId === "string" &&
+        subject.data.noteId.length > 0
+      ) {
+        return {
+          kind: "learning_enrolment",
+          subjectKind: "note",
+          subjectId: subject.data.noteId,
+        };
+      }
+      return null;
+    }
     default:
       return null;
   }
@@ -197,7 +224,8 @@ function lwwEntityKeyForOutboxItem(item: OutboxItem): string | null {
     case "project.learning_pause.set":
     case "highlight.update":
     case "highlight.standalone.update":
-    case "note.upsert": {
+    case "note.upsert":
+    case "learning.enrolment.set": {
       let parsedRaw: unknown;
       try {
         parsedRaw = JSON.parse(item.payload_json);
@@ -868,7 +896,7 @@ function finalizeSucceededOutboxItem(params: {
         (params.entityId !== undefined && params.entityId.length > 0
           ? params.entityId
           : undefined);
-      params.store.acknowledgeLearningEnrolmentOutboxItem({
+      return params.store.acknowledgeLearningEnrolmentOutboxItem({
         outboxId: params.item.id,
         spaceId,
         ...(resolvedEntityId !== undefined
@@ -881,8 +909,15 @@ function finalizeSucceededOutboxItem(params: {
         syncSeq: record?.syncSeq ?? 0,
         syncXid: record?.syncXid ?? 0,
         updatedAt: record?.updatedAt ?? params.nowIso,
+        acknowledgedAtIso: params.nowIso,
+        hasServerUpdatedAt: record?.updatedAt !== undefined,
+        ...(parsedOp.data.baseSyncSeq !== undefined
+          ? { baseSyncSeq: parsedOp.data.baseSyncSeq }
+          : {}),
+        ...(parsedOp.data.baseUpdatedAt !== undefined
+          ? { baseUpdatedAt: parsedOp.data.baseUpdatedAt }
+          : {}),
       });
-      return null;
     }
   }
   if (params.op?.kind === "learning.enrolment.bulk_pause") {

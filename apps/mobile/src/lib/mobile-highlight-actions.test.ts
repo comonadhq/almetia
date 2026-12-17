@@ -991,4 +991,148 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       store.close();
     }
   });
+
+  test("rebases highlightFlow re-enrolment queued while toggleMobileLearningEnrolment pause is in flight", async () => {
+    const { store, env } = await createSeededStore();
+    try {
+      const enrolId = "99999999-9999-4999-8999-999999999901";
+      store.applyDelta({
+        cursorSeq: 20,
+        cursorXid: 120,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        learningEnrolments: [
+          {
+            id: enrolId,
+            spaceId: SPACE_ID,
+            highlightId: HL_LIVE_ID,
+            noteId: null,
+            status: "active",
+            enrolledAt: "2026-12-18T11:00:00.000Z",
+            syncSeq: 20,
+            syncXid: 120,
+            updatedAt: "2026-12-18T11:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+      });
+
+      const pauseOutcome = toggleMobileLearningEnrolment({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        subject: { kind: "highlight", highlightId: HL_LIVE_ID },
+        status: "paused",
+        clientOpId: "88888888-8888-4888-8888-888888888881",
+        createdAtIso: "2026-12-18T12:00:01.000Z",
+      });
+      expect(pauseOutcome.kind).toBe("ok");
+
+      let serverSeq = 20;
+      let serverUpdatedAt = "2026-12-18T11:00:00.000Z";
+      let queuedReenrol = false;
+
+      const fetchFn = async (_url: string, init?: RequestInit) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(String(init?.body ?? "{}")),
+        );
+        if (!queuedReenrol) {
+          queuedReenrol = true;
+          const reenrol = await highlightFlow(
+            { ...env, nowIso: () => "2026-12-18T12:00:02.000Z" },
+            {
+              kind: "set_enrolment",
+              highlightId: HL_LIVE_ID,
+              status: "active",
+              clientOpId: "88888888-8888-4888-8888-888888888882",
+            },
+          );
+          expect(reenrol.ok).toBe(true);
+        }
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => {
+              if (op.kind !== "learning.enrolment.set") {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                };
+              }
+              if (
+                (op.baseSyncSeq !== undefined && op.baseSyncSeq < serverSeq) ||
+                (op.baseUpdatedAt !== undefined &&
+                  Date.parse(op.baseUpdatedAt) < Date.parse(serverUpdatedAt))
+              ) {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "conflict",
+                  replayed: false,
+                  reason: "stale_base",
+                  message: "Stale enrolment base",
+                };
+              }
+              serverSeq += 1;
+              serverUpdatedAt = `2026-12-18T12:${String(serverSeq).padStart(2, "0")}:00.000Z`;
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+                entityId: enrolId,
+                serverRecord: {
+                  id: enrolId,
+                  highlightId: HL_LIVE_ID,
+                  noteId: null,
+                  status: op.status,
+                  enrolledAt: "2026-12-18T11:00:00.000Z",
+                  syncSeq: serverSeq,
+                  syncXid: 100 + serverSeq,
+                  updatedAt: serverUpdatedAt,
+                },
+              };
+            }),
+          }),
+          { status: 200 },
+        );
+      };
+
+      const r1 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok",
+        nowIso: "2026-12-18T12:01:00.000Z",
+        fetchFn,
+      });
+      expect(r1.flushedCount).toBe(1);
+      expect(r1.failedCount).toBe(0);
+
+      const r2 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok",
+        nowIso: "2026-12-18T12:02:00.000Z",
+        fetchFn,
+      });
+      expect(r2.flushedCount).toBe(1);
+      expect(r2.failedCount).toBe(0);
+      expect(
+        store
+          .listLearningEnrolments()
+          .find((row) => row.highlight_id === HL_LIVE_ID),
+      ).toMatchObject({
+        status: "active",
+        sync_seq: 22,
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

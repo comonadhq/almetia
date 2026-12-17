@@ -548,6 +548,11 @@ export type AcknowledgedEntityTarget =
       readonly kind: "note";
       readonly id?: string | undefined;
       readonly slug: string;
+    }
+  | {
+      readonly kind: "learning_enrolment";
+      readonly subjectKind: "highlight" | "note";
+      readonly subjectId: string;
     };
 
 export interface AcknowledgeEntityOutboxItemParams {
@@ -574,6 +579,8 @@ export function formatAcknowledgedEntityKey(
       return target.id !== undefined && target.id.length > 0
         ? `note:${target.id}`
         : `note:${target.slug}`;
+    case "learning_enrolment":
+      return `learning_enrolment:${target.subjectKind}:${target.subjectId}`;
     default: {
       const unhandled: never = target;
       return unhandled;
@@ -888,6 +895,10 @@ export interface AcknowledgeLearningEnrolmentOutboxItemParams {
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
+  readonly acknowledgedAtIso?: string | undefined;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
+  readonly hasServerUpdatedAt?: boolean | undefined;
 }
 
 export interface AcknowledgeBulkPauseEnrolmentsOutboxItemParams {
@@ -1248,7 +1259,7 @@ export interface LocalSpaceStore {
   ) => void;
   readonly acknowledgeLearningEnrolmentOutboxItem: (
     params: AcknowledgeLearningEnrolmentOutboxItemParams,
-  ) => void;
+  ) => AcknowledgedEntityRevision | null;
   readonly acknowledgeBulkPauseEnrolmentsOutboxItem: (
     params: AcknowledgeBulkPauseEnrolmentsOutboxItemParams,
   ) => void;
@@ -2739,6 +2750,21 @@ export function createLocalSpaceStore(
         }
         break;
       }
+      case "learning_enrolment": {
+        const subjectColumn =
+          target.subjectKind === "highlight" ? "highlight_id" : "note_id";
+        rows =
+          spaceId.length > 0
+            ? driver.all(
+                `select id, sync_seq, sync_xid from learning_enrolments where ${subjectColumn} = ? and space_id = ? and deleted_at is null limit 1`,
+                [target.subjectId, spaceId],
+              )
+            : driver.all(
+                `select id, sync_seq, sync_xid from learning_enrolments where ${subjectColumn} = ? and deleted_at is null limit 1`,
+                [target.subjectId],
+              );
+        break;
+      }
       default: {
         const unhandled: never = target;
         return unhandled;
@@ -2962,6 +2988,23 @@ export function createLocalSpaceStore(
         refreshSearchIndexInTx(driver, { noteIds: [localRow.id] });
         break;
       }
+      case "learning_enrolment": {
+        const status =
+          params.serverRecord.status === "active" ||
+          params.serverRecord.status === "paused"
+            ? params.serverRecord.status
+            : undefined;
+        if (status !== undefined) {
+          updates.push("status = ?");
+          updateParams.push(status);
+        }
+        updateParams.push(localRow.id);
+        driver.run(
+          `update learning_enrolments set ${updates.join(", ")} where id = ?`,
+          updateParams,
+        );
+        break;
+      }
       default: {
         const unhandled: never = params.target;
         return unhandled;
@@ -2971,15 +3014,166 @@ export function createLocalSpaceStore(
     return localRow.sync_seq;
   }
 
+  function recordAcknowledgedEntityRevisionInTx(params: {
+    readonly entityKey: string;
+    readonly spaceId: string;
+    readonly acknowledgedAtIso: string;
+    readonly baseSyncSeq?: number | undefined;
+    readonly baseUpdatedAt?: string | undefined;
+    readonly nextSyncSeq?: number | undefined;
+    readonly nextUpdatedAt?: string | undefined;
+    readonly preUpdateLocalSyncSeq: number | null;
+  }): AcknowledgedEntityRevision | null {
+    const hasBaseGuard =
+      params.baseSyncSeq !== undefined ||
+      (params.baseUpdatedAt !== undefined && params.baseUpdatedAt.length > 0);
+    if (!hasBaseGuard) {
+      clearAcknowledgedEntityRevision(params.entityKey);
+      return null;
+    }
+    const { nextSyncSeq, nextUpdatedAt } = params;
+    if (nextSyncSeq === undefined && nextUpdatedAt === undefined) {
+      return readAcknowledgedEntityRevision(params.entityKey);
+    }
+
+    const existingAck = readAcknowledgedEntityRevision(params.entityKey);
+
+    if (
+      existingAck === null &&
+      params.preUpdateLocalSyncSeq !== null &&
+      nextSyncSeq !== undefined &&
+      params.preUpdateLocalSyncSeq > nextSyncSeq
+    ) {
+      return null;
+    }
+
+    const existingMs =
+      existingAck?.latestUpdatedAt !== null &&
+      existingAck?.latestUpdatedAt !== undefined
+        ? Date.parse(existingAck.latestUpdatedAt)
+        : Number.NaN;
+    const nextMs =
+      nextUpdatedAt !== undefined ? Date.parse(nextUpdatedAt) : Number.NaN;
+
+    if (existingAck !== null) {
+      const isOlderOrSameSeq =
+        existingAck.latestSyncSeq !== null &&
+        nextSyncSeq !== undefined &&
+        nextSyncSeq <= existingAck.latestSyncSeq;
+      const isOlderOrSameTimestamp =
+        existingAck.latestSyncSeq === null &&
+        nextSyncSeq === undefined &&
+        Number.isFinite(existingMs) &&
+        Number.isFinite(nextMs) &&
+        nextMs <= existingMs;
+      if (isOlderOrSameSeq || isOlderOrSameTimestamp) {
+        return existingAck;
+      }
+    }
+
+    const seqChains =
+      existingAck !== null &&
+      existingAck.latestSyncSeq !== null &&
+      params.baseSyncSeq !== undefined &&
+      (params.baseSyncSeq === existingAck.latestSyncSeq ||
+        existingAck.knownBaseSeqs.includes(params.baseSyncSeq));
+    const nextKnownBaseSeqs = new Set<number>(
+      seqChains ? existingAck.knownBaseSeqs : [],
+    );
+    if (seqChains && existingAck.latestSyncSeq !== null) {
+      nextKnownBaseSeqs.add(existingAck.latestSyncSeq);
+    }
+    if (params.baseSyncSeq !== undefined) {
+      nextKnownBaseSeqs.add(params.baseSyncSeq);
+    }
+
+    const updatedAtChains =
+      existingAck !== null &&
+      existingAck.latestUpdatedAt !== null &&
+      params.baseUpdatedAt !== undefined &&
+      (params.baseUpdatedAt === existingAck.latestUpdatedAt ||
+        existingAck.knownBaseUpdatedAts.includes(params.baseUpdatedAt));
+    const nextKnownBaseUpdatedAts = new Set<string>(
+      updatedAtChains ? existingAck.knownBaseUpdatedAts : [],
+    );
+    if (updatedAtChains && existingAck.latestUpdatedAt !== null) {
+      nextKnownBaseUpdatedAts.add(existingAck.latestUpdatedAt);
+    }
+    if (params.baseUpdatedAt !== undefined && params.baseUpdatedAt.length > 0) {
+      nextKnownBaseUpdatedAts.add(params.baseUpdatedAt);
+    }
+
+    const nextLatestSyncSeq =
+      nextSyncSeq ?? (seqChains ? existingAck.latestSyncSeq : null);
+    const nextLatestUpdatedAt =
+      nextUpdatedAt !== undefined &&
+      (existingAck === null ||
+        existingAck.latestUpdatedAt === null ||
+        !updatedAtChains ||
+        (Number.isFinite(nextMs) &&
+          (!Number.isFinite(existingMs) || nextMs >= existingMs)))
+        ? nextUpdatedAt
+        : updatedAtChains
+          ? existingAck.latestUpdatedAt
+          : null;
+
+    const sortedKnownBaseSeqs = Array.from(nextKnownBaseSeqs).sort(
+      (left, right) => left - right,
+    );
+    const sortedKnownBaseUpdatedAts = Array.from(
+      nextKnownBaseUpdatedAts,
+    ).sort();
+
+    driver.run(
+      `insert into acknowledged_entity_revisions (
+         entity_key, space_id, known_base_seqs_json, known_base_updated_ats_json,
+         latest_sync_seq, latest_updated_at, acknowledged_at
+       ) values (?, ?, ?, ?, ?, ?, ?)
+       on conflict(entity_key) do update set
+         space_id = excluded.space_id,
+         known_base_seqs_json = excluded.known_base_seqs_json,
+         known_base_updated_ats_json = excluded.known_base_updated_ats_json,
+         latest_sync_seq = excluded.latest_sync_seq,
+         latest_updated_at = excluded.latest_updated_at,
+         acknowledged_at = excluded.acknowledged_at`,
+      [
+        params.entityKey,
+        params.spaceId,
+        JSON.stringify(sortedKnownBaseSeqs),
+        JSON.stringify(sortedKnownBaseUpdatedAts),
+        nextLatestSyncSeq,
+        nextLatestUpdatedAt,
+        params.acknowledgedAtIso,
+      ],
+    );
+    driver.run(
+      `delete from acknowledged_entity_revisions
+       where entity_key not in (
+         select entity_key
+         from acknowledged_entity_revisions
+         order by acknowledged_at desc, entity_key desc
+         limit ?
+       )`,
+      [MAX_ACKNOWLEDGED_ENTITY_REVISIONS],
+    );
+
+    return {
+      entityKey: params.entityKey,
+      spaceId: params.spaceId,
+      knownBaseSeqs: sortedKnownBaseSeqs,
+      knownBaseUpdatedAts: sortedKnownBaseUpdatedAts,
+      latestSyncSeq: nextLatestSyncSeq,
+      latestUpdatedAt: nextLatestUpdatedAt,
+      acknowledgedAt: params.acknowledgedAtIso,
+    };
+  }
+
   function acknowledgeEntityOutboxItem(
     params: AcknowledgeEntityOutboxItemParams,
   ): AcknowledgedEntityRevision | null {
     return driver.transaction(() => {
       driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       const entityKey = formatAcknowledgedEntityKey(params.target);
-      const hasBaseGuard =
-        params.baseSyncSeq !== undefined ||
-        (params.baseUpdatedAt !== undefined && params.baseUpdatedAt.length > 0);
       const parsedRevision =
         params.serverRecord !== undefined
           ? ServerRecordRevisionUpdateSchema.safeParse(params.serverRecord)
@@ -3054,152 +3248,16 @@ export function createLocalSpaceStore(
         }
       }
 
-      if (!hasBaseGuard) {
-        clearAcknowledgedEntityRevision(entityKey);
-        return null;
-      }
-      if (
-        revision === null ||
-        (revision.syncSeq === undefined && revision.updatedAt === undefined)
-      ) {
-        return readAcknowledgedEntityRevision(entityKey);
-      }
-
-      const nextSyncSeq = revision.syncSeq;
-      const nextUpdatedAt = revision.updatedAt;
-      const existingAck = readAcknowledgedEntityRevision(entityKey);
-
-      if (
-        existingAck === null &&
-        preUpdateLocalSyncSeq !== null &&
-        nextSyncSeq !== undefined &&
-        preUpdateLocalSyncSeq > nextSyncSeq
-      ) {
-        return null;
-      }
-
-      const existingMs =
-        existingAck?.latestUpdatedAt !== null &&
-        existingAck?.latestUpdatedAt !== undefined
-          ? Date.parse(existingAck.latestUpdatedAt)
-          : Number.NaN;
-      const nextMs =
-        nextUpdatedAt !== undefined ? Date.parse(nextUpdatedAt) : Number.NaN;
-
-      if (existingAck !== null) {
-        const isOlderOrSameSeq =
-          existingAck.latestSyncSeq !== null &&
-          nextSyncSeq !== undefined &&
-          nextSyncSeq <= existingAck.latestSyncSeq;
-        const isOlderOrSameTimestamp =
-          existingAck.latestSyncSeq === null &&
-          nextSyncSeq === undefined &&
-          Number.isFinite(existingMs) &&
-          Number.isFinite(nextMs) &&
-          nextMs <= existingMs;
-        if (isOlderOrSameSeq || isOlderOrSameTimestamp) {
-          return existingAck;
-        }
-      }
-
-      const seqChains =
-        existingAck !== null &&
-        existingAck.latestSyncSeq !== null &&
-        params.baseSyncSeq !== undefined &&
-        (params.baseSyncSeq === existingAck.latestSyncSeq ||
-          existingAck.knownBaseSeqs.includes(params.baseSyncSeq));
-      const nextKnownBaseSeqs = new Set<number>(
-        seqChains ? existingAck.knownBaseSeqs : [],
-      );
-      if (seqChains && existingAck.latestSyncSeq !== null) {
-        nextKnownBaseSeqs.add(existingAck.latestSyncSeq);
-      }
-      if (params.baseSyncSeq !== undefined) {
-        nextKnownBaseSeqs.add(params.baseSyncSeq);
-      }
-
-      const updatedAtChains =
-        existingAck !== null &&
-        existingAck.latestUpdatedAt !== null &&
-        params.baseUpdatedAt !== undefined &&
-        (params.baseUpdatedAt === existingAck.latestUpdatedAt ||
-          existingAck.knownBaseUpdatedAts.includes(params.baseUpdatedAt));
-      const nextKnownBaseUpdatedAts = new Set<string>(
-        updatedAtChains ? existingAck.knownBaseUpdatedAts : [],
-      );
-      if (updatedAtChains && existingAck.latestUpdatedAt !== null) {
-        nextKnownBaseUpdatedAts.add(existingAck.latestUpdatedAt);
-      }
-      if (
-        params.baseUpdatedAt !== undefined &&
-        params.baseUpdatedAt.length > 0
-      ) {
-        nextKnownBaseUpdatedAts.add(params.baseUpdatedAt);
-      }
-
-      const nextLatestSyncSeq =
-        nextSyncSeq ?? (seqChains ? existingAck.latestSyncSeq : null);
-      const nextLatestUpdatedAt =
-        nextUpdatedAt !== undefined &&
-        (existingAck === null ||
-          existingAck.latestUpdatedAt === null ||
-          !updatedAtChains ||
-          (Number.isFinite(nextMs) &&
-            (!Number.isFinite(existingMs) || nextMs >= existingMs)))
-          ? nextUpdatedAt
-          : updatedAtChains
-            ? existingAck.latestUpdatedAt
-            : null;
-
-      const sortedKnownBaseSeqs = Array.from(nextKnownBaseSeqs).sort(
-        (left, right) => left - right,
-      );
-      const sortedKnownBaseUpdatedAts = Array.from(
-        nextKnownBaseUpdatedAts,
-      ).sort();
-
-      driver.run(
-        `insert into acknowledged_entity_revisions (
-           entity_key, space_id, known_base_seqs_json, known_base_updated_ats_json,
-           latest_sync_seq, latest_updated_at, acknowledged_at
-         ) values (?, ?, ?, ?, ?, ?, ?)
-         on conflict(entity_key) do update set
-           space_id = excluded.space_id,
-           known_base_seqs_json = excluded.known_base_seqs_json,
-           known_base_updated_ats_json = excluded.known_base_updated_ats_json,
-           latest_sync_seq = excluded.latest_sync_seq,
-           latest_updated_at = excluded.latest_updated_at,
-           acknowledged_at = excluded.acknowledged_at`,
-        [
-          entityKey,
-          params.spaceId,
-          JSON.stringify(sortedKnownBaseSeqs),
-          JSON.stringify(sortedKnownBaseUpdatedAts),
-          nextLatestSyncSeq,
-          nextLatestUpdatedAt,
-          params.acknowledgedAtIso,
-        ],
-      );
-      driver.run(
-        `delete from acknowledged_entity_revisions
-         where entity_key not in (
-           select entity_key
-           from acknowledged_entity_revisions
-           order by acknowledged_at desc, entity_key desc
-           limit ?
-         )`,
-        [MAX_ACKNOWLEDGED_ENTITY_REVISIONS],
-      );
-
-      return {
+      return recordAcknowledgedEntityRevisionInTx({
         entityKey,
         spaceId: params.spaceId,
-        knownBaseSeqs: sortedKnownBaseSeqs,
-        knownBaseUpdatedAts: sortedKnownBaseUpdatedAts,
-        latestSyncSeq: nextLatestSyncSeq,
-        latestUpdatedAt: nextLatestUpdatedAt,
-        acknowledgedAt: params.acknowledgedAtIso,
-      };
+        acknowledgedAtIso: params.acknowledgedAtIso,
+        baseSyncSeq: params.baseSyncSeq,
+        baseUpdatedAt: params.baseUpdatedAt,
+        nextSyncSeq: revision?.syncSeq,
+        nextUpdatedAt: revision?.updatedAt,
+        preUpdateLocalSyncSeq,
+      });
     });
   }
 
@@ -5714,6 +5772,20 @@ export function createLocalSpaceStore(
             enrolment.deletedAt,
           ],
         );
+        const enrolmentEntityKey =
+          enrolment.highlightId !== null
+            ? `learning_enrolment:highlight:${enrolment.highlightId}`
+            : enrolment.noteId !== null
+              ? `learning_enrolment:note:${enrolment.noteId}`
+              : null;
+        if (enrolmentEntityKey !== null) {
+          pruneAcknowledgedEntityFromDelta({
+            entityKey: enrolmentEntityKey,
+            syncSeq: enrolment.syncSeq,
+            updatedAt: enrolment.updatedAt,
+            deletedAt: enrolment.deletedAt,
+          });
+        }
       }
 
       for (const rev of payload.reviewEvents) {
@@ -8426,6 +8498,9 @@ export function createLocalSpaceStore(
         }
         refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
         clearAcknowledgedEntityRevision(`highlight:${params.entityId}`);
+        clearAcknowledgedEntityRevision(
+          `learning_enrolment:highlight:${params.entityId}`,
+        );
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },
@@ -8556,7 +8631,7 @@ export function createLocalSpaceStore(
       });
     },
     acknowledgeLearningEnrolmentOutboxItem(params) {
-      driver.transaction(() => {
+      return driver.transaction(() => {
         const existingRows =
           params.highlightId !== null
             ? driver.all(
@@ -8586,6 +8661,9 @@ export function createLocalSpaceStore(
                 })
                 .safeParse(existingFirst)
             : null;
+        const preUpdateLocalSyncSeq = existing?.success
+          ? existing.data.sync_seq
+          : null;
         const hasRevision = params.syncXid > 0 || params.syncSeq > 0;
         const resolvedId =
           params.entityId ?? existing?.data?.id ?? params.outboxId;
@@ -8680,6 +8758,26 @@ export function createLocalSpaceStore(
           );
         }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+        const entityKey =
+          params.highlightId !== null
+            ? `learning_enrolment:highlight:${params.highlightId}`
+            : params.noteId !== null
+              ? `learning_enrolment:note:${params.noteId}`
+              : null;
+        if (entityKey === null) {
+          return null;
+        }
+        return recordAcknowledgedEntityRevisionInTx({
+          entityKey,
+          spaceId: params.spaceId,
+          acknowledgedAtIso: params.acknowledgedAtIso ?? params.updatedAt,
+          baseSyncSeq: params.baseSyncSeq,
+          baseUpdatedAt: params.baseUpdatedAt,
+          nextSyncSeq: hasRevision ? params.syncSeq : undefined,
+          nextUpdatedAt:
+            params.hasServerUpdatedAt !== false ? params.updatedAt : undefined,
+          preUpdateLocalSyncSeq,
+        });
       });
     },
     acknowledgeBulkPauseEnrolmentsOutboxItem(params) {
