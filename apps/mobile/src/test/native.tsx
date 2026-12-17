@@ -1174,6 +1174,10 @@ mock.module("react-native", () => ({
       return { action: "sharedAction" as const };
     },
   },
+  AppState: {
+    currentState: "active",
+    addEventListener: () => ({ remove: () => {} }),
+  },
   StatusBar: {
     currentHeight: 24,
   },

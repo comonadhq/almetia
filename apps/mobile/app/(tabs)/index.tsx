@@ -27,6 +27,7 @@ import {
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type HighlightContextLinkResolution,
+  mergePromotedHighlightRowKeys,
   verifyHighlightContextLink,
 } from "@/lib/mobile-highlight-actions";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
@@ -54,8 +55,12 @@ export default function MobileTodayScreen() {
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
   const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
+  const prevRecentHighlightIdsRef = useRef<readonly string[]>([]);
 
   const [today, setToday] = useState<MobileTodayView | null>(null);
+  const [stableHighlightRowKeys, setStableHighlightRowKeys] = useState<
+    Readonly<Record<string, string>>
+  >({});
   const [refreshing, setRefreshing] = useState(false);
   const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -74,12 +79,32 @@ export default function MobileTodayScreen() {
   }, [session?.access_token, sessionUserId]);
 
   const reload = useCallback(() => {
-    setToday(
-      readVerifiedMobileTodayView({
-        sessionUserId: sessionUserIdRef.current,
-        getStore: getMobileSpaceStore,
-      }),
+    const nextToday = readVerifiedMobileTodayView({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: getMobileSpaceStore,
+    });
+    const nextSpaceId = nextToday.authorized ? nextToday.spaceId : null;
+    if (nextSpaceId !== null) {
+      try {
+        const store = getMobileSpaceStore();
+        const prevIds = prevRecentHighlightIdsRef.current;
+        setStableHighlightRowKeys((prev) =>
+          mergePromotedHighlightRowKeys({
+            current: prev,
+            spaceId: nextSpaceId,
+            previousIds: prevIds,
+            resolveCreatedHighlightId: (spaceId, draftId) =>
+              store.resolveCreatedHighlightId(spaceId, draftId),
+          }),
+        );
+      } catch {}
+    } else {
+      setStableHighlightRowKeys({});
+    }
+    prevRecentHighlightIdsRef.current = nextToday.recentHighlights.map(
+      (hl) => hl.id,
     );
+    setToday(nextToday);
   }, []);
 
   useEffect(() => subscribeMobileSpaceView(reload), [reload]);
@@ -540,7 +565,7 @@ export default function MobileTodayScreen() {
           ) : (
             today.recentHighlights.map((hl) => (
               <View
-                key={hl.id}
+                key={stableHighlightRowKeys[hl.id] ?? hl.id}
                 style={[
                   styles.rowCard,
                   {

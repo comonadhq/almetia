@@ -1600,4 +1600,245 @@ console.log("READER_DRAWER_PROMOTE_OK:" + JSON.stringify(rows));
       stderr: expect.any(String),
     });
   });
+
+  test("preserves open Highlight note editor and unsaved text across draft promotion in Project detail and Today screens", async () => {
+    const mobileRoot = new URL("../../", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import React from "react";
+import { SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouteParams,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native";
+
+installMobileAppTestMocks();
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/projects/x",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view");
+const { queueOfflineHighlight } = await import("./src/lib/mobile-sync");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle");
+const { MobileThemeProvider } = await import("./src/theme/theme-context");
+const { default: MobileProjectDetailScreen } = await import("./app/projects/[id]");
+const { default: MobileTodayScreen } = await import("./app/(tabs)/index");
+const { highlightFlow } = await import("./src/lib/mobile-highlight-actions");
+
+const USER_ID = "${USER_ID}";
+const SPACE_ID = "${SPACE_ID}";
+const DOC_ID = "${DOC_ID}";
+const PROJECT_ID = "${PROJECT_ID}";
+const NOW = "2026-12-18T12:00:00.000Z";
+
+async function runScreenCheck(mode) {
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("ios");
+  setTestWindowDimensions({ width: 390, height: 844 });
+  setMockMobileAuthState({
+    session: { access_token: "token-s3", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+
+  const draftId = mode === "project"
+    ? "99999999-9999-4999-8999-99999999ab92"
+    : "99999999-9999-4999-8999-99999999ab93";
+  const serverId = mode === "project"
+    ? "55555555-5555-4555-8555-55555555ab92"
+    : "55555555-5555-4555-8555-55555555ab93";
+  const text = mode === "project"
+    ? "Project draft passage edited during promotion"
+    : "Today draft passage edited during promotion";
+  const unsavedNote = mode === "project" ? "project unsaved note" : "today unsaved note";
+
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID, spaceId: SPACE_ID, kind: "article", title: "Promotion Source Doc",
+        author: "M. Wolf", canonicalUrl: "https://example.com/p", fetchStatus: "ready",
+        readingStatus: "inbox", brainStatus: "none", readingProgress: 0,
+        readingProgressUnit: "utf16", activeSnapshotId: null, syncSeq: 1,
+        deletedAt: null, createdAt: NOW, updatedAt: NOW,
+      },
+    ],
+    snapshots: [],
+    highlights: [],
+    projects: [
+      {
+        id: PROJECT_ID, spaceId: SPACE_ID, name: "Promotion Project", descriptionMarkdown: "",
+        status: "active", learningPaused: false, syncSeq: 4, syncXid: 4, updatedAt: NOW, deletedAt: null,
+      },
+    ],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+
+  queueOfflineHighlight(store, {
+    id: draftId,
+    documentId: DOC_ID,
+    text,
+    note: null,
+    spaceId: SPACE_ID,
+  });
+  if (mode === "project") {
+    const assigned = await highlightFlow(
+      { sessionUserId: USER_ID, getStore: () => store },
+      { kind: "assign_project", highlightId: draftId, projectId: PROJECT_ID, mode: "add" },
+    );
+    if (!assigned.ok) throw new Error("Expected project assignment");
+    activeRouteParams = { id: PROJECT_ID };
+    render(React.createElement(MobileThemeProvider, null, React.createElement(MobileProjectDetailScreen)));
+  } else {
+    activeRouteParams = {};
+    render(React.createElement(MobileThemeProvider, null, React.createElement(MobileTodayScreen)));
+  }
+
+  const actionLabel = "Highlight actions for " + text.slice(0, 32).trim();
+  await waitFor(() => {
+    if (screen.queryAllByLabelText(actionLabel).length === 0) {
+      throw new Error("Waiting for highlight action trigger");
+    }
+  });
+  const btn = screen.getAllByLabelText(actionLabel)[0];
+  if (btn === undefined) throw new Error("Missing action trigger");
+  fireEvent.click(btn);
+  fireEvent.click(screen.getByLabelText("Edit note & color"));
+  fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+  fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+    target: { value: unsavedNote },
+  });
+
+  const flushRes = await flushOutbox({
+    store,
+    spaceId: SPACE_ID,
+    apiBaseUrl: "http://api.local",
+    authToken: "token-s3",
+    nowIso: "2026-12-18T12:30:00.000Z",
+    fetchFn: async (_url, init) => {
+      const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          results: parsed.ops.map((op) =>
+            op.kind === "highlight.create"
+              ? {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: serverId,
+                  serverRecord: {
+                    id: serverId,
+                    documentId: op.documentId,
+                    text: op.text,
+                    note: op.note ?? null,
+                    color: op.color ?? "amber",
+                    anchor: op.anchor ?? null,
+                    syncSeq: 50,
+                    syncXid: 50,
+                    updatedAt: "2026-12-18T12:30:00.000Z",
+                  },
+                }
+              : {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                },
+          ),
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  if (flushRes.failedCount !== 0) throw new Error("Expected flush ok in " + mode);
+  act(() => {
+    notifyMobileSpaceViewChange();
+  });
+  await new Promise((done) => setTimeout(done, 50));
+
+  const rawEl = screen.queryByLabelText("Highlight note editor raw Markdown");
+  const rawValue = rawEl !== null && "value" in rawEl ? String(rawEl.value) : null;
+  if (rawValue !== unsavedNote) {
+    throw new Error(mode + " lost unsaved text across promotion: " + JSON.stringify({ rawValue }));
+  }
+  fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+  await waitFor(() => {
+    const updates = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.update");
+    if (updates.length !== 1) throw new Error("Waiting for highlight.update in " + mode);
+  });
+  const queued = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).find((r) => r.kind === "highlight.update");
+  const payload = JSON.parse(queued?.payload_json ?? "{}");
+  if (payload.id !== serverId || payload.note !== unsavedNote || payload.baseSyncSeq !== 50) {
+    throw new Error("Unexpected payload in " + mode + ": " + JSON.stringify(payload));
+  }
+  cleanup();
+  store.close();
+}
+
+await runScreenCheck("project");
+await runScreenCheck("today");
+console.log("PROJECT_AND_TODAY_PROMOTE_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("PROJECT_AND_TODAY_PROMOTE_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });

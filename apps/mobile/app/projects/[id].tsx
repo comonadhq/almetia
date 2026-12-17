@@ -29,6 +29,7 @@ import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type HighlightContextLinkResolution,
+  mergePromotedHighlightRowKeys,
   verifyHighlightContextLink,
 } from "@/lib/mobile-highlight-actions";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
@@ -55,8 +56,12 @@ export default function MobileProjectDetailScreen() {
   const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const activeProjectIdRef = useRef(projectId);
   const trackedDraftNameRef = useRef<string | null>(null);
+  const prevHighlightIdsRef = useRef<readonly string[]>([]);
 
   const [detail, setDetail] = useState<MobileProjectDetailView | null>(null);
+  const [stableHighlightRowKeys, setStableHighlightRowKeys] = useState<
+    Readonly<Record<string, string>>
+  >({});
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
   const [showAddDoc, setShowAddDoc] = useState(false);
@@ -93,6 +98,29 @@ export default function MobileProjectDetailScreen() {
           ? reloaded.detail.project.name
           : null;
       }
+      const nextSpaceId = reloaded.detail.authorized
+        ? reloaded.detail.spaceId
+        : null;
+      if (nextSpaceId !== null) {
+        try {
+          const store = getMobileSpaceStore();
+          const prevIds = prevHighlightIdsRef.current;
+          setStableHighlightRowKeys((prev) =>
+            mergePromotedHighlightRowKeys({
+              current: prev,
+              spaceId: nextSpaceId,
+              previousIds: prevIds,
+              resolveCreatedHighlightId: (spaceId, draftId) =>
+                store.resolveCreatedHighlightId(spaceId, draftId),
+            }),
+          );
+        } catch {}
+      } else {
+        setStableHighlightRowKeys({});
+      }
+      prevHighlightIdsRef.current = reloaded.detail.highlights.map(
+        (hl) => hl.id,
+      );
       setDetail(reloaded.detail);
     },
     [replaceActiveRoute],
@@ -114,6 +142,8 @@ export default function MobileProjectDetailScreen() {
     if (sessionChanged || activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       trackedDraftNameRef.current = null;
+      prevHighlightIdsRef.current = [];
+      setStableHighlightRowKeys({});
     }
     reload(projectId);
   }, [projectId, reload, session?.access_token, sessionUserId]);
@@ -482,7 +512,7 @@ export default function MobileProjectDetailScreen() {
           </Text>
           {(detail?.highlights ?? []).map((hl) => (
             <View
-              key={hl.id}
+              key={stableHighlightRowKeys[hl.id] ?? hl.id}
               style={[
                 styles.itemCard,
                 {
