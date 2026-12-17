@@ -35,6 +35,9 @@ export function ReaderDualProgressBar(props: ReaderDualProgressBarProps) {
   return (
     <View>
       <View
+        accessibilityRole="progressbar"
+        accessibilityLabel="Reading progress"
+        accessibilityValue={{ min: 0, max: 100, now: currentPercent }}
         style={[
           styles.progressTrack,
           { backgroundColor: palette.surfaceSubtle },

@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import orientationPlugin from "./with-almetia-orientation.cjs";
 import plugin from "./with-almetia-share-extension.cjs";
 
 const MOBILE_ROOT = path.resolve(import.meta.dir, "..");
@@ -403,5 +404,88 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
     expect(
       evaluated.android.intentFilters.some((entry) => entry.action === "VIEW"),
     ).toBe(true);
+  });
+
+  test("[criterion:NAV-1] [control:reading-s3-orientation-introspect] unlocks tablet orientation while preserving iPhone portrait lock in expo config --type introspect --json", () => {
+    const directPlist = orientationPlugin.applyAlmetiaOrientationPlist({
+      UIBackgroundModes: ["processing"],
+    });
+    expect(directPlist.UISupportedInterfaceOrientations).toEqual([
+      "UIInterfaceOrientationPortrait",
+    ]);
+    expect(directPlist["UISupportedInterfaceOrientations~ipad"]).toEqual([
+      "UIInterfaceOrientationPortrait",
+      "UIInterfaceOrientationPortraitUpsideDown",
+      "UIInterfaceOrientationLandscapeLeft",
+      "UIInterfaceOrientationLandscapeRight",
+    ]);
+
+    const proc = spawnSync(
+      "bunx",
+      ["--no-install", "expo", "config", "--type", "introspect", "--json"],
+      {
+        cwd: MOBILE_ROOT,
+        env: { ...process.env, EXPO_NO_TELEMETRY: "1" },
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    expect(proc.status).toBe(0);
+
+    const introspected = z
+      .object({
+        orientation: z.literal("default"),
+        ios: z.object({
+          supportsTablet: z.literal(true),
+        }),
+        _internal: z.object({
+          modResults: z.object({
+            ios: z.object({
+              infoPlist: z.object({
+                UISupportedInterfaceOrientations: z.array(z.string()),
+                "UISupportedInterfaceOrientations~ipad": z.array(z.string()),
+                UIRequiresFullScreen: z.boolean().optional(),
+              }),
+            }),
+            android: z.object({
+              manifest: z.object({
+                manifest: z.object({
+                  application: z.array(
+                    z.object({
+                      activity: z.array(
+                        z.object({
+                          $: z.object({
+                            "android:name": z.string(),
+                            "android:screenOrientation": z.string().optional(),
+                          }),
+                        }),
+                      ),
+                    }),
+                  ),
+                }),
+              }),
+            }),
+          }),
+        }),
+      })
+      .parse(JSON.parse(proc.stdout));
+
+    const iosPlist = introspected._internal.modResults.ios.infoPlist;
+    expect(iosPlist.UISupportedInterfaceOrientations).toEqual([
+      "UIInterfaceOrientationPortrait",
+    ]);
+    expect(iosPlist["UISupportedInterfaceOrientations~ipad"]).toEqual([
+      "UIInterfaceOrientationPortrait",
+      "UIInterfaceOrientationPortraitUpsideDown",
+      "UIInterfaceOrientationLandscapeLeft",
+      "UIInterfaceOrientationLandscapeRight",
+    ]);
+    expect(iosPlist.UIRequiresFullScreen).toBe(false);
+
+    const mainActivity =
+      introspected._internal.modResults.android.manifest.manifest.application[0]?.activity.find(
+        (entry) => entry.$["android:name"] === ".MainActivity",
+      );
+    expect(mainActivity?.$["android:screenOrientation"]).toBe("unspecified");
   });
 });

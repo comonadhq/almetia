@@ -1,4 +1,5 @@
 import { mock } from "bun:test";
+import type { LocalSpaceStore } from "@almetia/sqlite-sync";
 import { JSDOM } from "jsdom";
 import * as React from "react";
 
@@ -33,7 +34,66 @@ let testWindowDimensions: TestWindowDimensions = {
   scale: 3,
   fontScale: 1,
 };
+const windowDimensionListeners = new Set<() => void>();
+let nextMockNodeTag = 101;
+const mockNodeTags = new WeakMap<object, number>();
 let testReduceMotion = false;
+const reduceMotionListeners = new Set<(enabled: boolean) => void>();
+const recordedAnnouncements: string[] = [];
+const recordedAccessibilityFocusTags: number[] = [];
+const backHandlerListeners: (() => boolean)[] = [];
+const recordedClipboardTexts: string[] = [];
+const recordedTextShares: {
+  readonly message: string;
+  readonly title?: string | undefined;
+}[] = [];
+const recordedFileShares: {
+  readonly uri: string;
+  readonly options?: Record<string, unknown> | undefined;
+}[] = [];
+const recordedReleasedCaptures: string[] = [];
+let mockShareTextHandler:
+  | ((input: {
+      readonly message: string;
+      readonly title?: string | undefined;
+    }) => Promise<{ readonly action: "sharedAction" | "dismissedAction" }>)
+  | null = null;
+let mockCaptureRefHandler:
+  | ((viewRef: unknown, options?: Record<string, unknown>) => Promise<string>)
+  | null = null;
+let mockSharingAvailable = true;
+let mockShareFileHandler:
+  ((uri: string, options?: Record<string, unknown>) => Promise<void>) | null =
+  null;
+let mockMobileSpaceStore: LocalSpaceStore | null = null;
+let mockMobileAuthState: {
+  readonly session: {
+    readonly access_token: string;
+    readonly user: {
+      readonly id: string;
+      readonly app_metadata: Record<string, unknown>;
+    };
+  } | null;
+  readonly userEmail: string | null;
+  readonly configured: boolean;
+  readonly loading: boolean;
+} = {
+  session: {
+    access_token: "token-mobile-test",
+    user: { id: "user-mobile-test", app_metadata: { provider: "apple" } },
+  },
+  userEmail: "reader@example.com",
+  configured: true,
+  loading: false,
+};
+let mockRouteParams: Record<string, string | undefined> = {};
+let mockPathname = "/";
+let mockScreenFocused = true;
+const mockScreenFocusListeners = new Set<() => void>();
+let mockRouterCanGoBack = true;
+let mockRouterBackCount = 0;
+const recordedRouterPushes: unknown[] = [];
+let lastTabsTabBarStyle: Record<string, unknown> | undefined;
 const recordedAlerts: RecordedAlert[] = [];
 export interface RecordedScrollToCall {
   readonly x?: number | undefined;
@@ -206,10 +266,124 @@ export function setTestWindowDimensions(
     ...testWindowDimensions,
     ...dimensions,
   };
+  for (const listener of windowDimensionListeners) {
+    listener();
+  }
 }
 
 export function setTestReduceMotion(enabled: boolean): void {
   testReduceMotion = enabled;
+  for (const listener of reduceMotionListeners) {
+    listener(enabled);
+  }
+}
+
+export function getRecordedAnnouncements(): readonly string[] {
+  return recordedAnnouncements;
+}
+
+export function getRecordedAccessibilityFocusTags(): readonly number[] {
+  return recordedAccessibilityFocusTags;
+}
+
+export function triggerMockHardwareBackPress(): boolean {
+  for (let i = backHandlerListeners.length - 1; i >= 0; i -= 1) {
+    const handler = backHandlerListeners[i];
+    if (handler !== undefined && handler() === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getRecordedClipboardTexts(): readonly string[] {
+  return recordedClipboardTexts;
+}
+
+export function getRecordedTextShares(): readonly {
+  readonly message: string;
+  readonly title?: string | undefined;
+}[] {
+  return recordedTextShares;
+}
+
+export function getRecordedFileShares(): readonly {
+  readonly uri: string;
+  readonly options?: Record<string, unknown> | undefined;
+}[] {
+  return recordedFileShares;
+}
+
+export function getRecordedReleasedCaptures(): readonly string[] {
+  return recordedReleasedCaptures;
+}
+
+export function setMockShareTextHandler(
+  handler: typeof mockShareTextHandler,
+): void {
+  mockShareTextHandler = handler;
+}
+
+export function setMockCaptureRefHandler(
+  handler: typeof mockCaptureRefHandler,
+): void {
+  mockCaptureRefHandler = handler;
+}
+
+export function setMockSharingAvailable(available: boolean): void {
+  mockSharingAvailable = available;
+}
+
+export function setMockShareFileHandler(
+  handler: typeof mockShareFileHandler,
+): void {
+  mockShareFileHandler = handler;
+}
+
+export function setMockMobileSpaceStore(store: LocalSpaceStore | null): void {
+  mockMobileSpaceStore = store;
+}
+
+export function setMockMobileAuthState(
+  next: Partial<typeof mockMobileAuthState>,
+): void {
+  mockMobileAuthState = {
+    ...mockMobileAuthState,
+    ...next,
+  };
+}
+
+export function setMockRouteParams(
+  params: Record<string, string | undefined>,
+): void {
+  mockRouteParams = params;
+}
+
+export function setMockPathname(pathname: string): void {
+  mockPathname = pathname;
+}
+
+export function setMockScreenFocused(focused: boolean): void {
+  mockScreenFocused = focused;
+  for (const listener of mockScreenFocusListeners) {
+    listener();
+  }
+}
+
+export function setMockRouterCanGoBack(canGoBack: boolean): void {
+  mockRouterCanGoBack = canGoBack;
+}
+
+export function getRecordedRouterPushes(): readonly unknown[] {
+  return recordedRouterPushes;
+}
+
+export function getRecordedRouterBackCount(): number {
+  return mockRouterBackCount;
+}
+
+export function getLastTabsTabBarStyle(): Record<string, unknown> | undefined {
+  return lastTabsTabBarStyle;
 }
 
 export function getRecordedAlerts(): readonly RecordedAlert[] {
@@ -247,7 +421,39 @@ export function resetMobileTestHarness(): void {
     scale: 3,
     fontScale: 1,
   };
+  windowDimensionListeners.clear();
+  nextMockNodeTag = 101;
   testReduceMotion = false;
+  reduceMotionListeners.clear();
+  recordedAnnouncements.length = 0;
+  recordedAccessibilityFocusTags.length = 0;
+  backHandlerListeners.length = 0;
+  recordedClipboardTexts.length = 0;
+  recordedTextShares.length = 0;
+  recordedFileShares.length = 0;
+  recordedReleasedCaptures.length = 0;
+  mockShareTextHandler = null;
+  mockCaptureRefHandler = null;
+  mockSharingAvailable = true;
+  mockShareFileHandler = null;
+  mockMobileSpaceStore = null;
+  mockMobileAuthState = {
+    session: {
+      access_token: "token-mobile-test",
+      user: { id: "user-mobile-test", app_metadata: { provider: "apple" } },
+    },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  };
+  mockRouteParams = {};
+  mockPathname = "/";
+  mockScreenFocused = true;
+  mockScreenFocusListeners.clear();
+  mockRouterCanGoBack = true;
+  mockRouterBackCount = 0;
+  recordedRouterPushes.length = 0;
+  lastTabsTabBarStyle = undefined;
   recordedAlerts.length = 0;
   recordedScrollCalls.length = 0;
   activeScrollViewLayoutHandler = undefined;
@@ -461,6 +667,12 @@ function mapLayoutMetadata(style: unknown): Record<string, string> {
   if (typeof flat.maxHeight === "number") {
     metadata["data-max-height"] = String(flat.maxHeight);
   }
+  if (typeof flat.minHeight === "number") {
+    metadata["data-min-height"] = String(flat.minHeight);
+  }
+  if (typeof flat.height === "number") {
+    metadata["data-height"] = String(flat.height);
+  }
   if (typeof flat.flexGrow === "number") {
     metadata["data-flex-grow"] = String(flat.flexGrow);
   }
@@ -633,31 +845,34 @@ interface MockPressableProps extends Omit<NativeCommonProps, "children"> {
   readonly onLongPress?: () => void;
 }
 
-function MockPressable(props: MockPressableProps) {
-  const isDisabled = Boolean(props.disabled);
-  const renderedChildren =
-    typeof props.children === "function"
-      ? props.children({ pressed: false })
-      : props.children;
-  const aria = mapAccessibilityProps(props);
-  return React.createElement(
-    "button",
-    {
-      type: "button",
-      ...aria,
-      disabled: isDisabled,
-      "aria-disabled": isDisabled ? "true" : aria["aria-disabled"],
-      onClick: isDisabled ? undefined : props.onPress,
-      onContextMenu: isDisabled
-        ? undefined
-        : (event: React.MouseEvent<HTMLButtonElement>) => {
-            event.preventDefault();
-            props.onLongPress?.();
-          },
-    },
-    renderedChildren,
-  );
-}
+const MockPressable = React.forwardRef<HTMLButtonElement, MockPressableProps>(
+  function MockPressable(props, ref) {
+    const isDisabled = Boolean(props.disabled);
+    const renderedChildren =
+      typeof props.children === "function"
+        ? props.children({ pressed: false })
+        : props.children;
+    const aria = mapAccessibilityProps(props);
+    return React.createElement(
+      "button",
+      {
+        ref,
+        type: "button",
+        ...aria,
+        disabled: isDisabled,
+        "aria-disabled": isDisabled ? "true" : aria["aria-disabled"],
+        onClick: isDisabled ? undefined : props.onPress,
+        onContextMenu: isDisabled
+          ? undefined
+          : (event: React.MouseEvent<HTMLButtonElement>) => {
+              event.preventDefault();
+              props.onLongPress?.();
+            },
+      },
+      renderedChildren,
+    );
+  },
+);
 
 interface MockTextInputProps extends NativeCommonProps {
   readonly value?: string;
@@ -689,6 +904,7 @@ function MockTextInput(props: MockTextInputProps) {
   return React.createElement("input", {
     type: "text",
     ...aria,
+    ...mapLayoutMetadata(props.style),
     value: props.value,
     defaultValue: props.value === undefined ? props.defaultValue : undefined,
     placeholder: props.placeholder,
@@ -736,6 +952,7 @@ function MockActivityIndicator(props: NativeCommonProps) {
 
 interface MockModalProps extends NativeCommonProps {
   readonly visible?: boolean;
+  readonly animationType?: "none" | "slide" | "fade";
   readonly onRequestClose?: () => void;
 }
 
@@ -748,6 +965,7 @@ function MockModal(props: MockModalProps) {
     {
       role: "dialog",
       "aria-modal": "true",
+      "data-animation-type": props.animationType ?? "none",
       ...mapAccessibilityProps(props),
     },
     props.children,
@@ -863,15 +1081,55 @@ mock.module("react-native", () => ({
     ): T | undefined => spec[testPlatformOs] ?? spec.default,
   },
   useColorScheme: () => testColorScheme,
-  useWindowDimensions: () => testWindowDimensions,
+  useWindowDimensions: () =>
+    React.useSyncExternalStore(
+      (listener) => {
+        windowDimensionListeners.add(listener);
+        return () => {
+          windowDimensionListeners.delete(listener);
+        };
+      },
+      () => testWindowDimensions,
+    ),
   Appearance: {
     getColorScheme: () => testColorScheme,
     addChangeListener: () => ({ remove: () => {} }),
   },
   AccessibilityInfo: {
     isReduceMotionEnabled: async () => testReduceMotion,
-    addEventListener: () => ({ remove: () => {} }),
-    announceForAccessibility: () => {},
+    addEventListener: (
+      eventName: string,
+      handler: (enabled: boolean) => void,
+    ) => {
+      if (eventName === "reduceMotionChanged") {
+        reduceMotionListeners.add(handler);
+        return {
+          remove: () => {
+            reduceMotionListeners.delete(handler);
+          },
+        };
+      }
+      return { remove: () => {} };
+    },
+    announceForAccessibility: (message: string) => {
+      recordedAnnouncements.push(message);
+    },
+    setAccessibilityFocus: (reactTag: number) => {
+      recordedAccessibilityFocusTags.push(reactTag);
+    },
+  },
+  findNodeHandle: (node: unknown) => {
+    if (node === null || node === undefined) return null;
+    if (typeof node === "number") return node;
+    if (typeof node === "object") {
+      const existing = mockNodeTags.get(node);
+      if (existing !== undefined) return existing;
+      const assigned = nextMockNodeTag;
+      nextMockNodeTag += 1;
+      mockNodeTags.set(node, assigned);
+      return assigned;
+    }
+    return 101;
   },
   Alert: {
     alert: (
@@ -883,7 +1141,18 @@ mock.module("react-native", () => ({
     },
   },
   BackHandler: {
-    addEventListener: () => ({ remove: () => {} }),
+    addEventListener: (eventName: string, handler: () => boolean) => {
+      if (eventName === "hardwareBackPress") {
+        backHandlerListeners.push(handler);
+        return {
+          remove: () => {
+            const idx = backHandlerListeners.indexOf(handler);
+            if (idx >= 0) backHandlerListeners.splice(idx, 1);
+          },
+        };
+      }
+      return { remove: () => {} };
+    },
   },
   Keyboard: {
     dismiss: () => {},
@@ -894,7 +1163,20 @@ mock.module("react-native", () => ({
     canOpenURL: async () => true,
   },
   Share: {
-    share: async () => ({ action: "sharedAction" }),
+    share: async (content: {
+      readonly message: string;
+      readonly title?: string | undefined;
+    }) => {
+      recordedTextShares.push(content);
+      if (mockShareTextHandler !== null) {
+        return mockShareTextHandler(content);
+      }
+      return { action: "sharedAction" as const };
+    },
+  },
+  AppState: {
+    currentState: "active",
+    addEventListener: () => ({ remove: () => {} }),
   },
   StatusBar: {
     currentHeight: 24,
@@ -958,6 +1240,209 @@ mock.module("react-native-webview", () => {
     default: MockWebView,
   };
 });
+
+mock.module("expo-clipboard", () => ({
+  setStringAsync: async (text: string) => {
+    recordedClipboardTexts.push(text);
+    return true;
+  },
+  getStringAsync: async () =>
+    recordedClipboardTexts[recordedClipboardTexts.length - 1] ?? "",
+}));
+
+mock.module("expo-sharing", () => ({
+  isAvailableAsync: async () => mockSharingAvailable,
+  shareAsync: async (uri: string, options?: Record<string, unknown>) => {
+    recordedFileShares.push({ uri, options });
+    if (mockShareFileHandler !== null) {
+      await mockShareFileHandler(uri, options);
+    }
+  },
+}));
+
+mock.module("react-native-view-shot", () => {
+  const MockViewShot = React.forwardRef<HTMLDivElement, NativeCommonProps>(
+    function MockViewShot(props, ref) {
+      return React.createElement("div", {
+        ...mapAccessibilityProps(props),
+        ref,
+      });
+    },
+  );
+  const captureRef = async (
+    viewRef: unknown,
+    options?: Record<string, unknown>,
+  ) => {
+    if (mockCaptureRefHandler !== null) {
+      return mockCaptureRefHandler(viewRef, options);
+    }
+    return "file:///tmp/almetia-highlight-card.png";
+  };
+  const releaseCapture = (uri: string) => {
+    recordedReleasedCaptures.push(uri);
+  };
+  return {
+    default: Object.assign(MockViewShot, { captureRef, releaseCapture }),
+    captureRef,
+    releaseCapture,
+  };
+});
+
+let appTestMocksInstalled = false;
+
+export function installMobileAppTestMocks(): void {
+  if (appTestMocksInstalled) {
+    return;
+  }
+  appTestMocksInstalled = true;
+
+  mock.module("expo", () => ({
+    CodedError: Error,
+    UnavailabilityError: Error,
+    NativeModule: class {},
+    EventEmitter: class {},
+    SharedObject: class {},
+    requireNativeView: () => null,
+    requireOptionalNativeModule: () => null,
+    requireNativeModule: () => ({}),
+  }));
+
+  mock.module("expo-secure-store", () => ({
+    getItemAsync: async () => null,
+    setItemAsync: async () => {},
+    deleteItemAsync: async () => {},
+  }));
+
+  mock.module("expo-linking", () => ({
+    createURL: (path: string) => `almetia://${path}`,
+    openURL: async () => true,
+    canOpenURL: async () => true,
+  }));
+
+  mock.module("expo-web-browser", () => ({
+    openBrowserAsync: async () => ({ type: "opened" }),
+  }));
+
+  mock.module("expo-router", () => ({
+    Link: ({ children }: { readonly children?: React.ReactNode }) =>
+      children ?? null,
+    Stack: Object.assign(
+      ({
+        children,
+        screenOptions,
+      }: {
+        readonly children?: React.ReactNode;
+        readonly screenOptions?: Record<string, unknown>;
+      }) =>
+        React.createElement(
+          "div",
+          {
+            "data-testid": "mock-stack",
+            "data-animation": String(screenOptions?.animation ?? "default"),
+          },
+          children,
+        ),
+      { Screen: () => null },
+    ),
+    Tabs: Object.assign(
+      ({
+        children,
+        screenOptions,
+      }: {
+        readonly children?: React.ReactNode;
+        readonly screenOptions?: {
+          readonly tabBarStyle?: Record<string, unknown>;
+        };
+      }) => {
+        lastTabsTabBarStyle = screenOptions?.tabBarStyle;
+        return React.createElement(
+          "div",
+          {
+            "data-testid": "mock-tabs",
+            "data-tabbar-display": String(
+              screenOptions?.tabBarStyle?.display ?? "flex",
+            ),
+          },
+          children,
+        );
+      },
+      { Screen: () => null },
+    ),
+    useRouter: () => ({
+      push: (target: unknown) => {
+        recordedRouterPushes.push(target);
+      },
+      replace: (target: unknown) => {
+        recordedRouterPushes.push(target);
+      },
+      back: () => {
+        mockRouterBackCount += 1;
+      },
+      canGoBack: () => mockRouterCanGoBack,
+    }),
+    usePathname: () => mockPathname,
+    useLocalSearchParams: () => mockRouteParams,
+    useFocusEffect: (cb: () => void | (() => void)) => {
+      const focused = React.useSyncExternalStore(
+        (listener) => {
+          mockScreenFocusListeners.add(listener);
+          return () => {
+            mockScreenFocusListeners.delete(listener);
+          };
+        },
+        () => mockScreenFocused,
+      );
+      React.useEffect(() => {
+        if (!focused) return undefined;
+        return cb();
+      }, [cb, focused]);
+    },
+  }));
+
+  mock.module("@/lib/local-db", () => ({
+    getMobileSpaceStore: () => {
+      if (mockMobileSpaceStore === null) {
+        throw new Error("Mock mobile space store is not initialized");
+      }
+      return mockMobileSpaceStore;
+    },
+    getOpenMobileSpaceStore: () => mockMobileSpaceStore,
+    deleteMobileSpaceDatabase: async () => {},
+    getExpoShareKeyStore: () => ({
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    }),
+    clearExpoShareKeyStore: () => {},
+  }));
+
+  mock.module("@/lib/auth/auth-context", () => ({
+    useMobileAuth: () => ({
+      ...mockMobileAuthState,
+      signOut: async () => ({ status: "signed_out" as const }),
+    }),
+  }));
+
+  mock.module("@/lib/auth/supabase", () => ({
+    DEFAULT_MOBILE_API_URL: "https://api.almetia.test",
+    sendMobileEmailOtp: async () => {},
+    verifyMobileEmailOtp: async () => {},
+    signInWithMobileApple: async () => null,
+    signInWithMobileGoogle: async () => null,
+  }));
+
+  mock.module("@/lib/sync-active-space", () => ({
+    confirmPendingSpaceSwitchChanges: async () => true,
+    syncActiveMobileSpace: async () => ({
+      ok: true,
+      result: { cancelled: false, requiresSignIn: false, failedCount: 0 },
+    }),
+  }));
+
+  mock.module("@/components/auth/AppleSignInButton", () => ({
+    AppleSignInButton: () => null,
+  }));
+}
 
 const testingLibrary = await import("@testing-library/react/pure");
 

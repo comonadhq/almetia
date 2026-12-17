@@ -396,4 +396,91 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
 
     store.close();
   });
+
+  test("marks deduplicated-delete protection failures non-retryable and refuses retry without running sync", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId("space-a");
+
+      const draftId = "66666666-6666-4666-8666-666666666699";
+      const createOpId = "88888888-8888-4888-8888-888888888891";
+      const deleteOpId = "88888888-8888-4888-8888-888888888892";
+      const existingServerId = "77777777-7777-4777-8777-777777777799";
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: DOC_1_ID,
+          text: "Existing passage",
+        },
+        {
+          spaceId: "space-a",
+          createdAtIso: "2026-12-18T12:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: deleteOpId,
+          kind: "highlight.delete",
+          id: draftId,
+        },
+        {
+          spaceId: "space-a",
+          createdAtIso: "2026-12-18T12:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: createOpId,
+        clientOpId: createOpId,
+        spaceId: "space-a",
+        entityId: existingServerId,
+        documentId: DOC_1_ID,
+        text: "Existing passage",
+        note: null,
+        color: "yellow",
+        locationStart: null,
+        anchorJson: null,
+        contentHash: "hash-existing",
+        syncSeq: 55,
+        syncXid: 155,
+        updatedAt: "2026-12-18T11:50:00.000Z",
+        deduplicated: true,
+      });
+
+      const failed = listFailedOutboxEntries(store, "space-a");
+      expect(failed).toHaveLength(1);
+      expect(failed[0]?.id).toBe(deleteOpId);
+      expect(failed[0]?.retryable).toBe(false);
+
+      let syncCalls = 0;
+      const afterRetry = await retryFailedOutboxEntry({
+        store,
+        id: deleteOpId,
+        spaceId: "space-a",
+        sync: async () => {
+          syncCalls += 1;
+        },
+      });
+      expect(syncCalls).toBe(0);
+      expect(afterRetry).toHaveLength(1);
+      expect(afterRetry[0]?.id).toBe(deleteOpId);
+      expect(store.getOutboxItem(deleteOpId)?.status).toBe("failed");
+
+      const afterDiscard = discardFailedOutboxEntry(
+        store,
+        deleteOpId,
+        "space-a",
+      );
+      expect(afterDiscard).toEqual([]);
+      expect(store.getOutboxItem(deleteOpId)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
 });

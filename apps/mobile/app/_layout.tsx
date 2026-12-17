@@ -19,6 +19,10 @@ import {
   recoverMobileMediaStorage,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
+import {
+  resolveStackAnimation,
+  useReducedMotion,
+} from "@/lib/use-reduced-motion";
 import { MobileThemeProvider, useMobileTheme } from "@/theme/theme-context";
 
 export async function bootstrap(isSignedIn: boolean): Promise<boolean> {
@@ -96,6 +100,7 @@ function AndroidShareIntentRouter() {
 
 function RootStackShell() {
   const { scheme, tokens } = useMobileTheme();
+  const reduceMotion = useReducedMotion();
 
   return (
     <ShareIntentProvider
@@ -106,6 +111,7 @@ function RootStackShell() {
       <Stack
         screenOptions={{
           headerShown: false,
+          animation: resolveStackAnimation(reduceMotion),
           headerStyle: { backgroundColor: tokens.colors.surface },
           headerTintColor: tokens.colors.text,
           contentStyle: { backgroundColor: tokens.colors.background },

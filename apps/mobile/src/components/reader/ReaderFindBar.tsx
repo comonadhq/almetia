@@ -59,11 +59,15 @@ export function ReaderFindBar(props: ReaderFindBarProps) {
         ]}
       />
       {counterLabel.length > 0 ? (
-        <Text style={[styles.counter, { color: palette.textMuted }]}>
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[styles.counter, { color: palette.textMuted }]}
+        >
           {counterLabel}
         </Text>
       ) : null}
       <Pressable
+        accessibilityRole="button"
         accessibilityLabel="Previous match"
         disabled={matchCount === 0}
         onPress={onPrev}
@@ -78,6 +82,7 @@ export function ReaderFindBar(props: ReaderFindBarProps) {
         <Text style={[styles.navText, { color: palette.text }]}>Prev</Text>
       </Pressable>
       <Pressable
+        accessibilityRole="button"
         accessibilityLabel="Next match"
         disabled={matchCount === 0}
         onPress={onNext}
@@ -92,6 +97,7 @@ export function ReaderFindBar(props: ReaderFindBarProps) {
         <Text style={[styles.navText, { color: palette.text }]}>Next</Text>
       </Pressable>
       <Pressable
+        accessibilityRole="button"
         accessibilityLabel="Close Find bar"
         onPress={onClose}
         style={[styles.navButton, { borderColor: palette.border }]}
@@ -115,7 +121,8 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    height: 34,
+    minHeight: 38,
+    paddingVertical: 6,
     borderRadius: 8,
     borderWidth: 1,
     paddingHorizontal: 10,

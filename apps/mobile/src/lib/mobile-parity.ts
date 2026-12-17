@@ -24,6 +24,7 @@ import {
   type LocalProjectRow,
   type LocalSpaceStore,
 } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
@@ -67,16 +68,23 @@ export interface MobileHighlightItem {
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
+  readonly locationStart?: string | null | undefined;
   readonly provenance: string | null;
   readonly attributedTo: string | null;
   readonly attributedWork: string | null;
   readonly attributedUrl: string | null;
   readonly attributedLocator: string | null;
+  readonly convertedFromDocumentId?: string | null | undefined;
+  readonly anchorJson?: string | null | undefined;
   readonly sourceTitle: string;
+  readonly sourceAuthor: string | null;
   readonly isStandalone: boolean;
   readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
+  readonly enrolled?: boolean | undefined;
+  readonly projectIds?: readonly string[] | undefined;
   readonly syncSeq: number;
+  readonly updatedAt?: string | undefined;
 }
 
 export interface MobileProjectSummary {
@@ -307,86 +315,195 @@ function resolveHighlightSourceTitle(
   return "Standalone Highlight";
 }
 
+const DraftHighlightUpdateOverlaySchema = z.object({
+  id: z.string().min(1),
+  text: z.string().optional(),
+  note: z.string().nullable().optional(),
+  color: z.string().nullable().optional(),
+  attributedWork: z.string().nullable().optional(),
+  attributedTo: z.string().nullable().optional(),
+});
+
+const DraftHighlightDeleteOverlaySchema = z.object({
+  id: z.string().min(1),
+});
+
+const DraftHighlightEnrolmentOverlaySchema = z.object({
+  subject: z.object({
+    kind: z.literal("highlight"),
+    highlightId: z.string().min(1),
+  }),
+  status: z.enum(["active", "paused"]),
+});
+
+const DraftProjectItemsOverlaySchema = z.object({
+  projectId: z.string().min(1),
+  items: z.array(
+    z.object({
+      kind: z.string(),
+      documentId: z.string().min(1).optional(),
+      highlightId: z.string().min(1).optional(),
+      noteId: z.string().min(1).optional(),
+    }),
+  ),
+});
+
 function listOverlayHighlights(
   store: LocalSpaceStore,
   spaceId: string,
   docsById: ReadonlyMap<string, LocalDocumentRow>,
 ): MobileHighlightItem[] {
   return store.readSnapshot(() => {
+    const activeEnrolledIds = new Set<string>();
+    for (const enrolment of store.listLearningEnrolments("active")) {
+      if (enrolment.highlight_id !== null) {
+        activeEnrolledIds.add(enrolment.highlight_id);
+      }
+    }
+    const projectIdsByHighlight = new Map<string, Set<string>>();
+    const addHighlightProject = (highlightId: string, projectId: string) => {
+      const set = projectIdsByHighlight.get(highlightId) ?? new Set<string>();
+      set.add(projectId);
+      projectIdsByHighlight.set(highlightId, set);
+    };
+    const removeHighlightProject = (highlightId: string, projectId: string) => {
+      projectIdsByHighlight.get(highlightId)?.delete(projectId);
+    };
+    for (const pi of store.listProjectItems()) {
+      if (pi.highlight_id !== null) {
+        addHighlightProject(pi.highlight_id, pi.project_id);
+      }
+    }
+
     const byId = new Map<string, MobileHighlightItem>();
     for (const row of store.listHighlights()) {
+      const doc =
+        row.document_id !== null ? docsById.get(row.document_id) : undefined;
       byId.set(row.id, {
         id: row.id,
         documentId: row.document_id,
         text: row.text,
         note: row.note,
         color: row.color,
+        locationStart: row.location_start,
         provenance: row.provenance,
         attributedTo: row.attributed_to,
         attributedWork: row.attributed_work,
         attributedUrl: row.attributed_url,
         attributedLocator: row.attributed_locator,
+        convertedFromDocumentId: row.converted_from_document_id,
+        anchorJson: row.anchor_json,
         sourceTitle: resolveHighlightSourceTitle(row, docsById),
+        sourceAuthor: doc?.author ?? row.attributed_to ?? null,
         isStandalone: row.document_id === null,
         isLocalDraft: false,
         pendingSync: false,
+        enrolled: activeEnrolledIds.has(row.id),
+        projectIds: [...(projectIdsByHighlight.get(row.id) ?? [])],
         syncSeq: row.sync_seq,
+        updatedAt: row.updated_at,
       });
     }
 
-    const pendingCreated: MobileHighlightItem[] = [];
+    const pendingOrder: string[] = [];
+    const deletedIds = new Set<string>();
     for (const item of store.listOutbox({ spaceId, status: "queued" })) {
       try {
         const raw: unknown = JSON.parse(item.payload_json);
         if (item.kind === "highlight.create") {
           const parsed = HighlightCreateSyncOpSchema.safeParse(raw);
           if (!parsed.success) continue;
+          const draftId = item.pending_highlight_id ?? item.id;
           const doc = docsById.get(parsed.data.documentId);
-          pendingCreated.unshift({
-            id: item.id,
+          pendingOrder.unshift(draftId);
+          byId.set(draftId, {
+            id: draftId,
             documentId: parsed.data.documentId,
             text: parsed.data.text,
             note: parsed.data.note ?? null,
             color: parsed.data.color ?? "amber",
+            locationStart: parsed.data.locationStart ?? null,
             provenance: "document",
             attributedTo: null,
             attributedWork: null,
             attributedUrl: null,
             attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchorJson:
+              parsed.data.anchor !== undefined && parsed.data.anchor !== null
+                ? JSON.stringify(parsed.data.anchor)
+                : null,
             sourceTitle: doc?.title ?? "Document",
+            sourceAuthor: doc?.author ?? null,
             isStandalone: false,
             isLocalDraft: true,
             pendingSync: true,
+            enrolled: activeEnrolledIds.has(draftId),
+            projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
+            updatedAt: item.created_at,
           });
         } else if (item.kind === "highlight.standalone.create") {
           const parsed = StandaloneHighlightCreateSyncOpSchema.safeParse(raw);
           if (!parsed.success) continue;
+          const draftId = item.pending_highlight_id ?? item.id;
           const sourceTitle =
             parsed.data.attributedWork?.trim() ||
             parsed.data.attributedTo?.trim() ||
             "Standalone Highlight";
-          pendingCreated.unshift({
-            id: item.id,
+          if (parsed.data.projectId !== undefined) {
+            addHighlightProject(draftId, parsed.data.projectId);
+          }
+          pendingOrder.unshift(draftId);
+          byId.set(draftId, {
+            id: draftId,
             documentId: null,
             text: parsed.data.text,
             note: parsed.data.note ?? null,
             color: parsed.data.color ?? "amber",
+            locationStart: null,
             provenance: parsed.data.provenance ?? "unverified",
             attributedTo: parsed.data.attributedTo ?? null,
             attributedWork: parsed.data.attributedWork ?? null,
             attributedUrl: parsed.data.attributedUrl ?? null,
             attributedLocator: parsed.data.attributedLocator ?? null,
+            convertedFromDocumentId: null,
+            anchorJson: null,
             sourceTitle,
+            sourceAuthor: parsed.data.attributedTo ?? null,
             isStandalone: true,
             isLocalDraft: true,
             pendingSync: true,
+            enrolled: activeEnrolledIds.has(draftId),
+            projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
+            updatedAt: item.created_at,
           });
-        } else if (item.kind === "highlight.standalone.update") {
-          const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse(raw);
+        } else if (item.kind === "highlight.update") {
+          const parsed = DraftHighlightUpdateOverlaySchema.safeParse(raw);
           if (!parsed.success) continue;
-          const current = byId.get(parsed.data.id);
+          const lookupId = item.pending_highlight_id ?? parsed.data.id;
+          const current = byId.get(parsed.data.id) ?? byId.get(lookupId);
+          if (current !== undefined) {
+            byId.set(current.id, {
+              ...current,
+              ...(parsed.data.text !== undefined
+                ? { text: parsed.data.text }
+                : {}),
+              ...(parsed.data.note !== undefined
+                ? { note: parsed.data.note }
+                : {}),
+              ...(parsed.data.color !== undefined
+                ? { color: parsed.data.color }
+                : {}),
+              pendingSync: true,
+            });
+          }
+        } else if (item.kind === "highlight.standalone.update") {
+          const parsed = DraftHighlightUpdateOverlaySchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const lookupId = item.pending_highlight_id ?? parsed.data.id;
+          const current = byId.get(parsed.data.id) ?? byId.get(lookupId);
           if (current !== undefined) {
             const nextWork =
               parsed.data.attributedWork !== undefined
@@ -411,14 +528,94 @@ function listOverlayHighlights(
               attributedTo: nextTo,
               sourceTitle:
                 nextWork?.trim() || nextTo?.trim() || "Standalone Highlight",
+              sourceAuthor:
+                current.documentId !== null ? current.sourceAuthor : nextTo,
               pendingSync: true,
             });
+          }
+        } else if (item.kind === "highlight.delete") {
+          const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
+          if (parsed.success) {
+            deletedIds.add(parsed.data.id);
+          }
+          if (item.pending_highlight_id !== null) {
+            deletedIds.add(item.pending_highlight_id);
+          }
+        } else if (item.kind === "learning.enrolment.set") {
+          const parsed = DraftHighlightEnrolmentOverlaySchema.safeParse(raw);
+          if (parsed.success) {
+            const targetId =
+              item.pending_highlight_id ?? parsed.data.subject.highlightId;
+            if (parsed.data.status === "active") {
+              activeEnrolledIds.add(parsed.data.subject.highlightId);
+              activeEnrolledIds.add(targetId);
+            } else {
+              activeEnrolledIds.delete(parsed.data.subject.highlightId);
+              activeEnrolledIds.delete(targetId);
+            }
+          }
+        } else if (item.kind === "project.items.add") {
+          const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
+          if (parsed.success) {
+            for (const subject of parsed.data.items) {
+              if (
+                subject.kind === "highlight" &&
+                subject.highlightId !== undefined
+              ) {
+                addHighlightProject(subject.highlightId, parsed.data.projectId);
+                if (item.pending_highlight_id !== null) {
+                  addHighlightProject(
+                    item.pending_highlight_id,
+                    parsed.data.projectId,
+                  );
+                }
+              }
+            }
+          }
+        } else if (item.kind === "project.items.remove") {
+          const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
+          if (parsed.success) {
+            for (const subject of parsed.data.items) {
+              if (
+                subject.kind === "highlight" &&
+                subject.highlightId !== undefined
+              ) {
+                removeHighlightProject(
+                  subject.highlightId,
+                  parsed.data.projectId,
+                );
+                if (item.pending_highlight_id !== null) {
+                  removeHighlightProject(
+                    item.pending_highlight_id,
+                    parsed.data.projectId,
+                  );
+                }
+              }
+            }
           }
         }
       } catch {}
     }
 
-    return [...pendingCreated, ...byId.values()];
+    const result: MobileHighlightItem[] = [];
+    const seen = new Set<string>();
+    const pushWithMeta = (entry: MobileHighlightItem) => {
+      if (deletedIds.has(entry.id) || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      result.push({
+        ...entry,
+        enrolled: activeEnrolledIds.has(entry.id),
+        projectIds: [...(projectIdsByHighlight.get(entry.id) ?? [])],
+      });
+    };
+    for (const draftId of pendingOrder) {
+      const entry = byId.get(draftId);
+      if (entry !== undefined) pushWithMeta(entry);
+    }
+    for (const entry of byId.values()) {
+      pushWithMeta(entry);
+    }
+    return result;
   });
 }
 
@@ -538,26 +735,46 @@ function listOverlayProjectsWithMemberships(
             });
           }
         } else if (item.kind === "project.items.add") {
-          const parsed = ProjectItemsAddSyncOpSchema.safeParse(raw);
+          const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
           if (!parsed.success) continue;
           const entry = ensureMembership(parsed.data.projectId);
           for (const subject of parsed.data.items) {
-            if (subject.kind === "document")
+            if (subject.kind === "document" && subject.documentId !== undefined)
               entry.documentIds.add(subject.documentId);
-            else if (subject.kind === "highlight")
+            else if (
+              subject.kind === "highlight" &&
+              subject.highlightId !== undefined
+            )
               entry.highlightIds.add(subject.highlightId);
-            else entry.noteIds.add(subject.noteId);
+            else if (subject.kind === "note" && subject.noteId !== undefined)
+              entry.noteIds.add(subject.noteId);
           }
         } else if (item.kind === "project.items.remove") {
-          const parsed = ProjectItemsRemoveSyncOpSchema.safeParse(raw);
+          const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
           if (!parsed.success) continue;
           const entry = ensureMembership(parsed.data.projectId);
           for (const subject of parsed.data.items) {
-            if (subject.kind === "document")
+            if (subject.kind === "document" && subject.documentId !== undefined)
               entry.documentIds.delete(subject.documentId);
-            else if (subject.kind === "highlight")
+            else if (
+              subject.kind === "highlight" &&
+              subject.highlightId !== undefined
+            )
               entry.highlightIds.delete(subject.highlightId);
-            else entry.noteIds.delete(subject.noteId);
+            else if (subject.kind === "note" && subject.noteId !== undefined)
+              entry.noteIds.delete(subject.noteId);
+          }
+        } else if (item.kind === "highlight.delete") {
+          const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
+          const targetIds = new Set<string>();
+          if (parsed.success) targetIds.add(parsed.data.id);
+          if (item.pending_highlight_id !== null) {
+            targetIds.add(item.pending_highlight_id);
+          }
+          for (const entry of memberships.values()) {
+            for (const targetId of targetIds) {
+              entry.highlightIds.delete(targetId);
+            }
           }
         }
       } catch {}
@@ -594,6 +811,7 @@ export function readVerifiedMobileTodayView(
   params: MobileAuthScopeParams & {
     readonly nowIso?: string | undefined;
     readonly seed?: number | undefined;
+    readonly pinnedHighlightIds?: readonly string[] | undefined;
   },
 ): MobileTodayView {
   const emptyReviewSession = (): VerifiedMobileReviewSession => ({
@@ -661,11 +879,30 @@ export function readVerifiedMobileTodayView(
               doc.reading_status === "later"),
         )
         .slice(0, 5);
-      const recentHighlights = listOverlayHighlights(
-        store,
-        spaceId,
-        docsById,
-      ).slice(0, 5);
+      const allHighlights = listOverlayHighlights(store, spaceId, docsById);
+      const recentHighlights = allHighlights.slice(0, 5);
+      if (
+        params.pinnedHighlightIds !== undefined &&
+        params.pinnedHighlightIds.length > 0
+      ) {
+        const includedIds = new Set(recentHighlights.map((hl) => hl.id));
+        const pinnedTargets = new Set<string>();
+        for (const rawId of params.pinnedHighlightIds) {
+          pinnedTargets.add(rawId);
+          try {
+            const resolved = store.resolveCreatedHighlightId(spaceId, rawId);
+            if (resolved !== null) {
+              pinnedTargets.add(resolved);
+            }
+          } catch {}
+        }
+        for (const hl of allHighlights.slice(5)) {
+          if (pinnedTargets.has(hl.id) && !includedIds.has(hl.id)) {
+            recentHighlights.push(hl);
+            includedIds.add(hl.id);
+          }
+        }
+      }
       const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
       const activeProjects = projects
         .filter((project) => project.status === "active")
@@ -1263,6 +1500,7 @@ export function queueMobileStandaloneHighlight(
   }
   store.enqueueSyncOp(parsed.data, {
     spaceId,
+    pendingHighlightId: clientOpId,
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
@@ -1274,6 +1512,8 @@ export function queueMobileStandaloneHighlightUpdate(
   params: MobileAuthScopeParams & {
     readonly highlightId: string;
     readonly note: string | null;
+    readonly expectedBaseSyncSeq?: number | undefined;
+    readonly expectedBaseUpdatedAt?: string | null | undefined;
     readonly clientOpId?: string | undefined;
     readonly nowIso?: string | undefined;
   },
@@ -1282,25 +1522,51 @@ export function queueMobileStandaloneHighlightUpdate(
   if (spaceId === null || store === null) {
     return { kind: "unauthorized" };
   }
-  const target = store
-    .listHighlights()
-    .find((hl) => hl.id === params.highlightId);
-  if (target === undefined || target.document_id !== null) {
+  const aliasedId = store.resolveCreatedHighlightId(
+    spaceId,
+    params.highlightId,
+  );
+  const resolvedId = aliasedId ?? params.highlightId;
+  const target = store.getHighlightById(resolvedId, spaceId);
+  if (target === null || target.document_id !== null) {
     return { kind: "not_found" };
   }
+  const awaitingRevision = target.sync_seq === 0 && target.sync_xid === 0;
+  const useExpectedBase =
+    !awaitingRevision &&
+    params.expectedBaseSyncSeq !== undefined &&
+    params.expectedBaseSyncSeq > 0;
+  const baseSyncSeq = useExpectedBase
+    ? params.expectedBaseSyncSeq
+    : target.sync_seq;
+  const baseUpdatedAt = useExpectedBase
+    ? (params.expectedBaseUpdatedAt ?? null)
+    : target.updated_at.length > 0
+      ? target.updated_at
+      : null;
   const clientOpId = params.clientOpId ?? createClientOpId();
   const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse({
     clientOpId,
     kind: "highlight.standalone.update",
     id: target.id,
     note: params.note,
-    ...(target.sync_seq > 0 ? { baseSyncSeq: target.sync_seq } : {}),
+    ...(!awaitingRevision && baseSyncSeq > 0
+      ? {
+          baseSyncSeq,
+          ...(baseUpdatedAt !== null && baseUpdatedAt.length > 0
+            ? { baseUpdatedAt }
+            : {}),
+        }
+      : {}),
   });
   if (!parsed.success) {
     return { kind: "invalid", message: "Invalid Highlight note." };
   }
   store.enqueueSyncOp(parsed.data, {
     spaceId,
+    ...(awaitingRevision
+      ? { awaitingRevision: true, pendingHighlightId: target.id }
+      : {}),
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();

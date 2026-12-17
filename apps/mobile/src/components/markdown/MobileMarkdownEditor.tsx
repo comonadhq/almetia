@@ -640,6 +640,7 @@ export function MobileMarkdownEditor({
             onChangeText={setLinkDraft}
             placeholder="https://... or almetia://..."
             placeholderTextColor={tokens.colors.textFaint}
+            accessibilityLabel="Link URL"
             autoCapitalize="none"
             autoCorrect={false}
             style={[
@@ -653,6 +654,8 @@ export function MobileMarkdownEditor({
             ]}
           />
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Apply link"
             onPress={applyLink}
             style={[
               styles.applyButton,
@@ -684,6 +687,7 @@ export function MobileMarkdownEditor({
             onChangeText={setCitationQuery}
             placeholder="Search notes, highlights, or documents..."
             placeholderTextColor={tokens.colors.textFaint}
+            accessibilityLabel="Search citations"
             style={[
               styles.inlineInput,
               {
@@ -697,6 +701,8 @@ export function MobileMarkdownEditor({
           {filteredCandidates.map((item) => (
             <Pressable
               key={`${item.entityType}:${item.entityId}`}
+              accessibilityRole="button"
+              accessibilityLabel={`Cite ${item.label}`}
               onPress={() => insertCitation(item)}
               style={[
                 styles.citationRow,

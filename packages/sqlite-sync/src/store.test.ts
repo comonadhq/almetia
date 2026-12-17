@@ -263,6 +263,9 @@ describe("@almetia/sqlite-sync", () => {
         attempt_count: 1,
         dispatched: 0,
         supersedes_op_id: null,
+        depends_on_op_id: null,
+        pending_highlight_id: null,
+        awaiting_revision: 0,
         next_attempt_at: null,
         created_at: "2026-11-30T01:00:00.000Z",
       },
@@ -542,6 +545,9 @@ describe("@almetia/sqlite-sync", () => {
         attempt_count: 0,
         dispatched: 0,
         supersedes_op_id: null,
+        depends_on_op_id: null,
+        pending_highlight_id: null,
+        awaiting_revision: 0,
         next_attempt_at: null,
         created_at: "2026-11-29T00:01:00.000Z",
       },
@@ -2219,6 +2225,7 @@ describe("@almetia/sqlite-sync", () => {
         text: "Legacy pre-B02 quote",
         note: "Keep note",
         color: "yellow",
+        location_start: "p. 12",
         provenance: null,
         attributed_to: null,
         attributed_work: null,
@@ -2227,6 +2234,8 @@ describe("@almetia/sqlite-sync", () => {
         converted_from_document_id: null,
         anchor_json: null,
         sync_seq: 5,
+        sync_xid: 0,
+        updated_at: "2026-11-29T10:00:00.000Z",
       },
     ]);
     preStore.close();
@@ -2406,6 +2415,7 @@ describe("@almetia/sqlite-sync", () => {
       text: "Harrison built H4 to solve longitude",
       note: "Crucial note",
       color: "amber",
+      location_start: null,
       provenance: "verified",
       attributed_to: "Dava Sobel",
       attributed_work: "Latitude",
@@ -2414,6 +2424,8 @@ describe("@almetia/sqlite-sync", () => {
       converted_from_document_id: "doc-1",
       anchor_json: null,
       sync_seq: 21,
+      sync_xid: 51,
+      updated_at: "2026-11-30T02:00:00.000Z",
     });
 
     const due = postStore.listDueRecallCards("2026-11-30T03:00:00.000Z");
@@ -7147,6 +7159,604 @@ console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
     } finally {
       store2.close();
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:OPS-8] [control:reading-s3-outbox-deps-store] persists Highlight dependencies across reopen, resolves server IDs atomically, and fails orphaned children on discard", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-hl-deps-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docId = "22222222-2222-4222-8222-222222222222";
+    const projId = "33333333-3333-4333-8333-333333333333";
+    const draftId = "44444444-4444-4444-8444-444444444444";
+    const serverId = "55555555-5555-4555-8555-555555555555";
+    const createOpId = "66666666-6666-4666-8666-666666666661";
+    const updateOpId = "66666666-6666-4666-8666-666666666662";
+    const projOpId = "66666666-6666-4666-8666-666666666663";
+    const enrolOpId = "66666666-6666-4666-8666-666666666664";
+    const discardCreateId = "66666666-6666-4666-8666-666666666665";
+    const discardChildId = "66666666-6666-4666-8666-666666666666";
+    const discardDraftId = "44444444-4444-4444-8444-444444444445";
+
+    const driver1 = await openAutoSqlite(dbPath);
+    const store1 = createLocalSpaceStore(driver1);
+    try {
+      store1.initSchema();
+      store1.setActiveSpaceId(spaceId);
+      store1.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: docId,
+          text: "Offline quote",
+          color: "yellow",
+        },
+        {
+          spaceId,
+          createdAtIso: "2026-12-18T10:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: updateOpId,
+          kind: "highlight.update",
+          id: draftId,
+          baseSyncSeq: 0,
+          note: "Draft note",
+          color: "blue",
+        },
+        {
+          spaceId,
+          createdAtIso: "2026-12-18T10:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: projOpId,
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: draftId }],
+        },
+        {
+          spaceId,
+          createdAtIso: "2026-12-18T10:00:02.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: enrolOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: draftId },
+          status: "active",
+        },
+        {
+          spaceId,
+          createdAtIso: "2026-12-18T10:00:03.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: discardCreateId,
+          kind: "highlight.create",
+          documentId: docId,
+          text: "Abandoned draft",
+        },
+        {
+          spaceId,
+          createdAtIso: "2026-12-18T10:00:04.000Z",
+          pendingHighlightId: discardDraftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: discardChildId,
+          kind: "highlight.update",
+          id: discardDraftId,
+          baseSyncSeq: 0,
+          note: "Never dispatch draft UUID",
+        },
+        {
+          spaceId,
+          createdAtIso: "2026-12-18T10:00:05.000Z",
+          dependsOnOpId: discardCreateId,
+          pendingHighlightId: discardDraftId,
+        },
+      );
+    } finally {
+      store1.close();
+    }
+
+    const driver2 = await openAutoSqlite(dbPath);
+    const store2 = createLocalSpaceStore(driver2);
+    try {
+      store2.initSchema();
+      expect(store2.getOutboxItem(updateOpId)?.depends_on_op_id).toBe(
+        createOpId,
+      );
+      expect(store2.getOutboxItem(updateOpId)?.pending_highlight_id).toBe(
+        draftId,
+      );
+      expect(store2.getOutboxItem(updateOpId)?.awaiting_revision).toBe(0);
+
+      store2.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: createOpId,
+        clientOpId: createOpId,
+        spaceId,
+        entityId: serverId,
+        documentId: docId,
+        text: "Offline quote",
+        note: null,
+        color: "yellow",
+        locationStart: "p1",
+        anchorJson: null,
+        contentHash: "hash-1",
+        syncSeq: 42,
+        syncXid: 100,
+        updatedAt: "2026-12-18T10:01:00.000Z",
+        hasAuthoritativeRevision: true,
+        deduplicated: false,
+      });
+
+      expect(store2.getOutboxItem(createOpId)).toBeNull();
+      expect(store2.resolveCreatedHighlightId(spaceId, draftId)).toBe(serverId);
+      expect(store2.resolveCreatedHighlightId(spaceId, createOpId)).toBe(
+        serverId,
+      );
+
+      const resolvedUpdate = store2.getOutboxItem(updateOpId);
+      expect(resolvedUpdate?.depends_on_op_id).toBeNull();
+      expect(resolvedUpdate?.pending_highlight_id).toBeNull();
+      expect(resolvedUpdate?.awaiting_revision).toBe(0);
+      expect(JSON.parse(resolvedUpdate?.payload_json ?? "{}")).toMatchObject({
+        id: serverId,
+        baseSyncSeq: 42,
+        baseUpdatedAt: "2026-12-18T10:01:00.000Z",
+        note: "Draft note",
+        color: "blue",
+      });
+
+      const resolvedProj = store2.getOutboxItem(projOpId);
+      expect(resolvedProj?.depends_on_op_id).toBeNull();
+      expect(JSON.parse(resolvedProj?.payload_json ?? "{}")).toMatchObject({
+        projectId: projId,
+        items: [{ kind: "highlight", highlightId: serverId }],
+      });
+
+      const resolvedEnrol = store2.getOutboxItem(enrolOpId);
+      expect(resolvedEnrol?.depends_on_op_id).toBeNull();
+      expect(JSON.parse(resolvedEnrol?.payload_json ?? "{}")).toMatchObject({
+        subject: { kind: "highlight", highlightId: serverId },
+        status: "active",
+      });
+
+      store2.discard(discardCreateId);
+      const orphanedChild = store2.getOutboxItem(discardChildId);
+      expect(orphanedChild?.status).toBe("failed");
+      expect(orphanedChild?.depends_on_op_id).toBeNull();
+      expect(orphanedChild?.error_reason).toContain("parent_create_discarded");
+    } finally {
+      store2.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:ACT-1] [criterion:ACT-3] [control:reading-s3-tombstone-enrolment-store] hides tombstoned and queued-deleted Highlights from Search and Recall and overlays offline enrolment without moving FSRS", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      const spaceId = "11111111-1111-4111-8111-111111111111";
+      const docId = "22222222-2222-4222-8222-222222222222";
+      const hlLiveId = "33333333-3333-4333-8333-333333333331";
+      const hlTombId = "33333333-3333-4333-8333-333333333332";
+      const hlQueuedDelId = "33333333-3333-4333-8333-333333333333";
+      const cardLiveId = "44444444-4444-4444-8444-444444444441";
+      const cardTombId = "44444444-4444-4444-8444-444444444442";
+      const cardQueuedDelId = "44444444-4444-4444-8444-444444444443";
+      store.setActiveSpaceId(spaceId);
+
+      store.applyDelta({
+        cursorSeq: 10,
+        cursorXid: 10,
+        hasMore: false,
+        documents: [
+          {
+            id: docId,
+            spaceId,
+            kind: "web",
+            title: "Recall Source",
+            author: "Ada",
+            canonicalUrl: "https://example.com/recall",
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0.5,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-18T09:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [
+          {
+            id: hlLiveId,
+            spaceId,
+            documentId: docId,
+            text: "Almetia live passage alpha",
+            note: null,
+            color: "yellow",
+            locationStart: "p1",
+            provenance: null,
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "h1",
+            syncSeq: 2,
+            syncXid: 2,
+            updatedAt: "2026-12-18T09:01:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: hlTombId,
+            spaceId,
+            documentId: docId,
+            text: "Almetia tombstoned passage beta",
+            note: null,
+            color: "yellow",
+            locationStart: "p2",
+            provenance: null,
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "h2",
+            syncSeq: 3,
+            syncXid: 3,
+            updatedAt: "2026-12-18T09:02:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: hlQueuedDelId,
+            spaceId,
+            documentId: docId,
+            text: "Almetia queued delete passage gamma",
+            note: null,
+            color: "yellow",
+            locationStart: "p3",
+            provenance: null,
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "h3",
+            syncSeq: 4,
+            syncXid: 4,
+            updatedAt: "2026-12-18T09:03:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [
+          {
+            id: cardLiveId,
+            spaceId,
+            highlightId: hlLiveId,
+            noteId: null,
+            mode: "cloze",
+            front: "Live?",
+            back: "Alpha",
+            dueAt: "2026-12-18T08:00:00.000Z",
+            stability: 4.5,
+            difficulty: 5.25,
+            elapsedDays: 3,
+            scheduledDays: 7,
+            reps: 2,
+            lapses: 1,
+            state: 2,
+            lastReviewAt: "2026-12-15T08:00:00.000Z",
+            muted: false,
+            syncSeq: 5,
+            syncXid: 5,
+            createdAt: "2026-12-10T08:00:00.000Z",
+            updatedAt: "2026-12-18T09:04:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: cardTombId,
+            spaceId,
+            highlightId: hlTombId,
+            noteId: null,
+            mode: "cloze",
+            front: "Tomb?",
+            back: "Beta",
+            dueAt: "2026-12-18T08:00:00.000Z",
+            stability: 2,
+            difficulty: 5,
+            elapsedDays: 1,
+            scheduledDays: 2,
+            reps: 1,
+            lapses: 0,
+            state: 2,
+            lastReviewAt: "2026-12-17T08:00:00.000Z",
+            muted: false,
+            syncSeq: 6,
+            syncXid: 6,
+            createdAt: "2026-12-10T08:00:00.000Z",
+            updatedAt: "2026-12-18T09:04:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: cardQueuedDelId,
+            spaceId,
+            highlightId: hlQueuedDelId,
+            noteId: null,
+            mode: "cloze",
+            front: "QueuedDel?",
+            back: "Gamma",
+            dueAt: "2026-12-18T08:00:00.000Z",
+            stability: 2,
+            difficulty: 5,
+            elapsedDays: 1,
+            scheduledDays: 2,
+            reps: 1,
+            lapses: 0,
+            state: 2,
+            lastReviewAt: "2026-12-17T08:00:00.000Z",
+            muted: false,
+            syncSeq: 7,
+            syncXid: 7,
+            createdAt: "2026-12-10T08:00:00.000Z",
+            updatedAt: "2026-12-18T09:04:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        notes: [],
+        learningEnrolments: [
+          {
+            id: "55555555-5555-4555-8555-555555555552",
+            spaceId,
+            highlightId: hlTombId,
+            noteId: null,
+            status: "active",
+            enrolledAt: "2026-12-18T09:00:00.000Z",
+            syncSeq: 8,
+            syncXid: 8,
+            updatedAt: "2026-12-18T09:05:00.000Z",
+            deletedAt: null,
+          },
+          {
+            id: "55555555-5555-4555-8555-555555555553",
+            spaceId,
+            highlightId: hlQueuedDelId,
+            noteId: null,
+            status: "active",
+            enrolledAt: "2026-12-18T09:00:00.000Z",
+            syncSeq: 9,
+            syncXid: 9,
+            updatedAt: "2026-12-18T09:05:00.000Z",
+            deletedAt: null,
+          },
+        ],
+      });
+
+      const nowIso = "2026-12-18T12:00:00.000Z";
+      expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+        cardTombId,
+        cardQueuedDelId,
+      ]);
+
+      // Tombstone hlTombId directly (even with stale FTS row if present)
+      driver.run(
+        "update highlights set deleted_at = '2026-12-18T11:00:00.000Z' where id = ?",
+        [hlTombId],
+      );
+      expect(
+        store
+          .searchLocalLibrary({ query: "tombstoned", spaceId })
+          .map((h) => h.id),
+      ).toEqual([]);
+      expect(store.listRecallCards().map((c) => c.id)).not.toContain(
+        cardTombId,
+      );
+      expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+        cardQueuedDelId,
+      ]);
+
+      // Queue highlight.delete for hlQueuedDelId offline -> hidden from Recall immediately
+      store.enqueueSyncOp(
+        {
+          clientOpId: "77777777-7777-4777-8777-777777777771",
+          kind: "highlight.delete",
+          id: hlQueuedDelId,
+        },
+        { spaceId, createdAtIso: "2026-12-18T11:05:00.000Z" },
+      );
+      expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+      expect(store.listRecallCards().map((c) => c.id)).toEqual([cardLiveId]);
+
+      // Queue explicit learning.enrolment.set active for hlLiveId offline -> becomes due without moving FSRS
+      store.enqueueSyncOp(
+        {
+          clientOpId: "77777777-7777-4777-8777-777777777772",
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: hlLiveId },
+          status: "active",
+        },
+        { spaceId, createdAtIso: "2026-12-18T11:06:00.000Z" },
+      );
+      const dueAfterEnrol = store.listDueRecallCards(nowIso, 15);
+      expect(dueAfterEnrol.map((c) => c.id)).toEqual([cardLiveId]);
+      expect(dueAfterEnrol[0]).toMatchObject({
+        stability: 4.5,
+        difficulty: 5.25,
+        elapsed_days: 3,
+        scheduled_days: 7,
+        reps: 2,
+        lapses: 1,
+        state: 2,
+        last_review_at: "2026-12-15T08:00:00.000Z",
+        due_at: "2026-12-18T08:00:00.000Z",
+      });
+
+      // Pause hlLiveId offline -> removed from due list immediately, FSRS still untouched
+      store.enqueueSyncOp(
+        {
+          clientOpId: "77777777-7777-4777-8777-777777777773",
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: hlLiveId },
+          status: "paused",
+        },
+        { spaceId, createdAtIso: "2026-12-18T11:07:00.000Z" },
+      );
+      expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+      expect(store.listRecallCards()[0]).toMatchObject({
+        id: cardLiveId,
+        stability: 4.5,
+        difficulty: 5.25,
+        reps: 2,
+        lapses: 1,
+      });
+
+      // Acknowledge highlight.delete -> tombstones locally and clears FTS immediately
+      store.acknowledgeDeletedHighlightOutboxItem({
+        outboxId: "77777777-7777-4777-8777-777777777771",
+        spaceId,
+        entityId: hlQueuedDelId,
+        deletedAtIso: "2026-12-18T11:08:00.000Z",
+      });
+      expect(store.getHighlightById(hlQueuedDelId)).toBeNull();
+      expect(store.getHighlightDocumentPresence(hlQueuedDelId, docId)).toBe(
+        "deleted",
+      );
+      expect(
+        store.searchLocalLibrary({ query: "gamma", spaceId }).map((h) => h.id),
+      ).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("hides queued and in-flight highlight.delete Highlights from both listHighlights forms across restart until Undo discard", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r1-f5-"));
+    const dbPath = join(dir, "space.sqlite");
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docId = "22222222-2222-4222-8222-222222222221";
+    const hlKeepId = "33333333-3333-4333-8333-333333333311";
+    const hlDelId = "33333333-3333-4333-8333-333333333312";
+    const delOpId = "77777777-7777-4777-8777-777777777795";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(spaceId);
+        store1.applyDelta({
+          cursorSeq: 15,
+          cursorXid: 115,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: hlKeepId,
+              spaceId,
+              documentId: docId,
+              text: "Visible highlight",
+              note: null,
+              color: "yellow",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-r1-f5-keep",
+              syncSeq: 14,
+              syncXid: 114,
+              updatedAt: "2026-12-18T11:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: hlDelId,
+              spaceId,
+              documentId: docId,
+              text: "Pending delete highlight",
+              note: null,
+              color: "blue",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-r1-f5-del",
+              syncSeq: 15,
+              syncXid: 115,
+              updatedAt: "2026-12-18T11:01:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: delOpId,
+            kind: "highlight.delete",
+            id: hlDelId,
+          },
+          { spaceId, createdAtIso: "2026-12-18T11:02:00.000Z" },
+        );
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(store2.listHighlights().map((row) => row.id)).toEqual([
+          hlKeepId,
+        ]);
+        expect(store2.listHighlights(docId).map((row) => row.id)).toEqual([
+          hlKeepId,
+        ]);
+
+        store2.discard(delOpId);
+
+        expect(
+          store2
+            .listHighlights()
+            .map((row) => row.id)
+            .sort(),
+        ).toEqual([hlKeepId, hlDelId]);
+        expect(
+          store2
+            .listHighlights(docId)
+            .map((row) => row.id)
+            .sort(),
+        ).toEqual([hlKeepId, hlDelId]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

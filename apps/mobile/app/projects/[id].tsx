@@ -16,12 +16,22 @@ import {
   View,
 } from "react-native";
 import { DocumentRow } from "@/components/DocumentRow";
+import {
+  HighlightActionsMenu,
+  HighlightUndoBar,
+  type PendingHighlightUndo,
+  useStableHighlightRowKeys,
+} from "@/components/HighlightActionsMenu";
 import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  type HighlightContextLinkResolution,
+  verifyHighlightContextLink,
+} from "@/lib/mobile-highlight-actions";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
   filterAvailableProjectDocuments,
@@ -48,11 +58,19 @@ export default function MobileProjectDetailScreen() {
   const trackedDraftNameRef = useRef<string | null>(null);
 
   const [detail, setDetail] = useState<MobileProjectDetailView | null>(null);
+  const {
+    rowKeys: stableHighlightRowKeys,
+    trackActiveHighlight,
+    reconcilePromotions: reconcileHighlightRowKeys,
+    reset: resetHighlightRowKeys,
+  } = useStableHighlightRowKeys();
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
   const [showAddDoc, setShowAddDoc] = useState(false);
   const [docFilter, setDocFilter] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingHighlightUndo, setPendingHighlightUndo] =
+    useState<PendingHighlightUndo | null>(null);
 
   const replaceActiveRoute = useCallback(
     (nextProjectId: string) => {
@@ -82,9 +100,28 @@ export default function MobileProjectDetailScreen() {
           ? reloaded.detail.project.name
           : null;
       }
+      const nextSpaceId = reloaded.detail.authorized
+        ? reloaded.detail.spaceId
+        : null;
+      const nextHighlightIds = reloaded.detail.highlights.map((hl) => hl.id);
+      if (nextSpaceId !== null) {
+        reconcileHighlightRowKeys({
+          spaceId: nextSpaceId,
+          nextIds: nextHighlightIds,
+          resolveCreatedHighlightId: (spaceId, draftId) =>
+            getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+          isCreatedHighlightDeduplicated: (spaceId, draftId) =>
+            getMobileSpaceStore().isCreatedHighlightDeduplicated(
+              spaceId,
+              draftId,
+            ),
+        });
+      } else {
+        resetHighlightRowKeys([], { clearActiveKeys: true });
+      }
       setDetail(reloaded.detail);
     },
-    [replaceActiveRoute],
+    [reconcileHighlightRowKeys, replaceActiveRoute, resetHighlightRowKeys],
   );
 
   useEffect(() => subscribeMobileSpaceView(() => reload()), [reload]);
@@ -103,9 +140,16 @@ export default function MobileProjectDetailScreen() {
     if (sessionChanged || activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       trackedDraftNameRef.current = null;
+      resetHighlightRowKeys([], { clearActiveKeys: sessionChanged });
     }
     reload(projectId);
-  }, [projectId, reload, session?.access_token, sessionUserId]);
+  }, [
+    projectId,
+    reload,
+    resetHighlightRowKeys,
+    session?.access_token,
+    sessionUserId,
+  ]);
 
   const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
   const getAuthToken = useCallback(() => accessTokenRef.current, []);
@@ -123,6 +167,41 @@ export default function MobileProjectDetailScreen() {
   const handleOpenDocument = useCallback(
     (documentId: string) => {
       router.push({ pathname: "/document/[id]", params: { id: documentId } });
+    },
+    [router],
+  );
+
+  const handleHighlightContext = useCallback(
+    (resolution: HighlightContextLinkResolution) => {
+      switch (resolution.kind) {
+        case "document_highlight":
+          if (resolution.warning === "snapshot_evicted") {
+            setNotice(
+              "Article body was evicted locally. Opening Document to re-download.",
+            );
+          }
+          router.push({
+            pathname: "/document/[id]",
+            params: {
+              id: resolution.documentId,
+              highlightId: resolution.highlightId,
+            },
+          });
+          return;
+        case "standalone_highlight":
+          router.push({
+            pathname: "/highlights",
+            params: { highlightId: resolution.highlightId },
+          });
+          return;
+        case "unavailable":
+          setNotice(resolution.message);
+          return;
+        default: {
+          const exhaustive: never = resolution;
+          return exhaustive;
+        }
+      }
     },
     [router],
   );
@@ -420,12 +499,23 @@ export default function MobileProjectDetailScreen() {
             />
           ))}
 
+          <HighlightUndoBar
+            entry={pendingHighlightUndo}
+            sessionUserId={sessionUserId}
+            onRestored={(message) => {
+              setNotice(message);
+              reload();
+            }}
+            onError={(message) => setNotice(message)}
+            onDismiss={() => setPendingHighlightUndo(null)}
+          />
+
           <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>
             Highlights ({String(detail?.highlights.length ?? 0)})
           </Text>
           {(detail?.highlights ?? []).map((hl) => (
             <View
-              key={hl.id}
+              key={stableHighlightRowKeys[hl.id] ?? hl.id}
               style={[
                 styles.itemCard,
                 {
@@ -441,6 +531,56 @@ export default function MobileProjectDetailScreen() {
               {hl.note !== null && hl.note.trim().length > 0 ? (
                 <MobileMarkdownContent markdown={hl.note} compact />
               ) : null}
+              <View style={styles.rowBetween}>
+                <Pressable
+                  accessibilityRole="link"
+                  onPress={() => {
+                    const resolution = verifyHighlightContextLink(
+                      {
+                        sessionUserId: sessionUserIdRef.current,
+                        getStore: getMobileSpaceStore,
+                      },
+                      {
+                        highlightId: hl.id,
+                        expectedDocumentId: hl.documentId,
+                      },
+                    );
+                    handleHighlightContext(resolution);
+                  }}
+                >
+                  <Text
+                    style={[styles.linkText, { color: tokens.colors.accent }]}
+                  >
+                    {hl.sourceTitle}
+                  </Text>
+                </Pressable>
+                <HighlightActionsMenu
+                  highlight={{
+                    id: hl.id,
+                    documentId: hl.documentId,
+                    text: hl.text,
+                    note: hl.note,
+                    color: hl.color,
+                    sourceTitle: hl.sourceTitle,
+                    author: hl.sourceAuthor,
+                    locator: hl.locationStart ?? hl.attributedLocator,
+                    enrolled: hl.enrolled,
+                    projectIds: hl.projectIds,
+                    isStandalone: hl.isStandalone,
+                  }}
+                  sessionUserId={sessionUserId}
+                  showOpenContext
+                  onNotice={setNotice}
+                  onDeleted={(undo) => {
+                    setPendingHighlightUndo(undo);
+                    setNotice(undo.message);
+                  }}
+                  onOpenContext={handleHighlightContext}
+                  onChanged={() => reload()}
+                  menuKey={stableHighlightRowKeys[hl.id] ?? hl.id}
+                  onModalActiveChange={trackActiveHighlight}
+                />
+              </View>
             </View>
           ))}
 

@@ -5,7 +5,7 @@
     "owner": "comonad",
     "scheme": "almetia",
     "version": "0.1.0",
-    "orientation": "portrait",
+    "orientation": "default",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
     "splash": {
@@ -65,6 +65,7 @@
     },
     "plugins": [
       "./plugins/dedupe-entitlements.cjs",
+      "./plugins/with-almetia-orientation.cjs",
       "expo-apple-authentication",
       "expo-router",
       "expo-sqlite",

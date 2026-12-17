@@ -52,8 +52,10 @@ import {
 import {
   and,
   asc,
+  desc,
   eq,
   gt,
+  inArray,
   isNotNull,
   isNull,
   lt,
@@ -68,7 +70,9 @@ import {
   createHighlightAndIndex,
   createStandaloneHighlight,
   deleteDocumentConvertingHighlights,
+  deleteHighlightById,
   submitRecallReview,
+  updateHighlightById,
   updateStandaloneHighlight,
   upsertEvergreenNote,
 } from "./brain";
@@ -192,6 +196,7 @@ function entityRevisionKeyForOp(
       return `project:${op.id}`;
     case "project.learning_pause.set":
       return `project:${op.projectId}`;
+    case "highlight.update":
     case "highlight.standalone.update":
       return `highlight:${op.id}`;
     case "note.upsert": {
@@ -336,6 +341,114 @@ function resolveReviewEventId(
   return UuidSchema.safeParse(clientOpId).success ? clientOpId : undefined;
 }
 
+async function loadCommittedProjectItemRecords(
+  sp: AlmetiaDb,
+  spaceId: string,
+  projectId: string,
+  items: readonly (
+    | { readonly kind: "document"; readonly documentId: string }
+    | { readonly kind: "highlight"; readonly highlightId: string }
+    | { readonly kind: "note"; readonly noteId: string }
+  )[],
+  mode: "add" | "remove" | "latest",
+): Promise<
+  readonly {
+    readonly id: string;
+    readonly spaceId: string;
+    readonly projectId: string;
+    readonly documentId: string | null;
+    readonly highlightId: string | null;
+    readonly noteId: string | null;
+    readonly syncSeq: number;
+    readonly syncXid: number;
+    readonly updatedAt: string;
+    readonly deletedAt: string | null;
+  }[]
+> {
+  const docIds: string[] = [];
+  const hlIds: string[] = [];
+  const noteIds: string[] = [];
+  for (const item of items) {
+    switch (item.kind) {
+      case "document":
+        docIds.push(item.documentId);
+        break;
+      case "highlight":
+        hlIds.push(item.highlightId);
+        break;
+      case "note":
+        noteIds.push(item.noteId);
+        break;
+      default: {
+        const exhaustive: never = item;
+        return exhaustive;
+      }
+    }
+  }
+  const predicates = [];
+  if (docIds.length > 0) {
+    predicates.push(inArray(projectItems.documentId, docIds));
+  }
+  if (hlIds.length > 0) {
+    predicates.push(inArray(projectItems.highlightId, hlIds));
+  }
+  if (noteIds.length > 0) {
+    predicates.push(inArray(projectItems.noteId, noteIds));
+  }
+  if (predicates.length === 0) {
+    return [];
+  }
+  const filters = [
+    eq(projectItems.spaceId, spaceId),
+    eq(projectItems.projectId, projectId),
+    or(...predicates),
+  ];
+  if (mode === "add") {
+    filters.push(isNull(projectItems.deletedAt));
+  } else if (mode === "remove") {
+    filters.push(isNotNull(projectItems.deletedAt));
+  }
+  const rows = await sp
+    .select()
+    .from(projectItems)
+    .where(and(...filters))
+    .orderBy(
+      asc(sql`case when ${projectItems.deletedAt} is null then 0 else 1 end`),
+      desc(projectItems.syncSeq),
+      desc(projectItems.syncXid),
+    );
+
+  const seenSubjects = new Set<string>();
+  const committed = [];
+  for (const row of rows) {
+    const subjectKey =
+      row.highlightId !== null
+        ? `h:${row.highlightId}`
+        : row.documentId !== null
+          ? `d:${row.documentId}`
+          : row.noteId !== null
+            ? `n:${row.noteId}`
+            : `id:${row.id}`;
+    if (seenSubjects.has(subjectKey)) {
+      continue;
+    }
+    seenSubjects.add(subjectKey);
+    committed.push({
+      id: row.id,
+      spaceId: row.spaceId,
+      projectId: row.projectId,
+      documentId: row.documentId,
+      highlightId: row.highlightId,
+      noteId: row.noteId,
+      syncSeq: Number(row.syncSeq),
+      syncXid: Number(row.syncXid),
+      updatedAt: row.updatedAt.toISOString(),
+      deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
+    });
+  }
+  return committed;
+}
+
 function serializeProjectConflictRecord(
   row: typeof projects.$inferSelect,
 ): Record<string, unknown> {
@@ -396,6 +509,9 @@ function serializeHighlightConflictRecord(
     text: row.text,
     note: row.note,
     color: row.color,
+    locationStart: row.locationStart,
+    chapter: row.chapter,
+    isFavorite: row.isFavorite,
     provenance: row.provenance,
     attributedTo: row.attributedTo,
     attributedWork: row.attributedWork,
@@ -996,7 +1112,14 @@ async function executeOnePushOp(
         items: op.items,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const committedProjectItems = await loadCommittedProjectItemRecords(
+            sp,
+            spaceId,
+            op.projectId,
+            op.items,
+            "add",
+          );
           return {
             entityId: outcome.value.projectId,
             result: {
@@ -1008,9 +1131,13 @@ async function executeOnePushOp(
               deduplicated:
                 outcome.value.addedCount === 0 &&
                 outcome.value.alreadyPresentCount > 0,
-              serverRecord: { ...outcome.value },
+              serverRecord: {
+                ...outcome.value,
+                projectItems: committedProjectItems,
+              },
             },
           };
+        }
         case "not_found":
           return {
             entityId: null,
@@ -1048,7 +1175,14 @@ async function executeOnePushOp(
         items: op.items,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const committedProjectItems = await loadCommittedProjectItemRecords(
+            sp,
+            spaceId,
+            op.projectId,
+            op.items,
+            "remove",
+          );
           return {
             entityId: outcome.value.projectId,
             result: {
@@ -1058,9 +1192,13 @@ async function executeOnePushOp(
               replayed: false,
               entityId: outcome.value.projectId,
               deduplicated: outcome.value.removedCount === 0,
-              serverRecord: { ...outcome.value },
+              serverRecord: {
+                ...outcome.value,
+                projectItems: committedProjectItems,
+              },
             },
           };
+        }
         case "not_found":
           return {
             entityId: null,
@@ -1148,6 +1286,232 @@ async function executeOnePushOp(
       }
     }
 
+    case "highlight.update": {
+      const existingRows = await sp
+        .select()
+        .from(highlights)
+        .where(
+          and(
+            eq(highlights.spaceId, spaceId),
+            eq(highlights.id, op.id),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined || existing.documentId === null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      const highlightRevisionKey = `highlight:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(highlightRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Highlight has a newer version on the server",
+            serverRecord: serializeHighlightConflictRecord(existing),
+          },
+        };
+      }
+      const outcome = await updateHighlightById(sp, spaceId, {
+        id: op.id,
+        text: op.text,
+        note: op.note,
+        color: op.color,
+        chapter: op.chapter,
+        isFavorite: op.isFavorite,
+      });
+      switch (outcome.kind) {
+        case "ok": {
+          const latestRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.value.highlight.id),
+              ),
+            )
+            .limit(1);
+          const latest = latestRows[0];
+          return {
+            entityId: outcome.value.highlight.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.highlight.id,
+              serverRecord:
+                latest !== undefined
+                  ? serializeHighlightConflictRecord(latest)
+                  : { ...outcome.value.highlight },
+            },
+            ...(latest !== undefined
+              ? {
+                  entityRevision: {
+                    key: highlightRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: latest.syncSeq,
+                      updatedAt: latest.updatedAt,
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "conflict": {
+          const colliderRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.existingHighlightId),
+                isNull(highlights.deletedAt),
+              ),
+            )
+            .limit(1);
+          const collider = colliderRows[0];
+          return {
+            entityId: outcome.existingHighlightId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "target_conflict",
+              existingHighlightId: outcome.existingHighlightId,
+              message: outcome.message,
+              ...(collider !== undefined
+                ? { serverRecord: serializeHighlightConflictRecord(collider) }
+                : {}),
+            },
+          };
+        }
+        case "bad_request":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "bad_request",
+              message: outcome.message,
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "highlight.delete": {
+      const existingRows = await sp
+        .select({
+          id: highlights.id,
+          documentId: highlights.documentId,
+          deletedAt: highlights.deletedAt,
+        })
+        .from(highlights)
+        .where(and(eq(highlights.spaceId, spaceId), eq(highlights.id, op.id)))
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined || existing.documentId === null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      if (existing.deletedAt !== null) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: existing.id,
+            deduplicated: true,
+          },
+        };
+      }
+      const deleted = await deleteHighlightById(sp, spaceId, op.id);
+      if (deleted === null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      return {
+        entityId: deleted.highlightId,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          entityId: deleted.highlightId,
+          serverRecord: { ...deleted },
+        },
+      };
+    }
+
     case "highlight.standalone.create": {
       let resolvedProjectId: string | null = null;
       let resolvedToInbox = false;
@@ -1197,6 +1561,9 @@ async function executeOnePushOp(
       });
       switch (outcome.kind) {
         case "ok": {
+          let committedProjectItems:
+            | Awaited<ReturnType<typeof loadCommittedProjectItemRecords>>
+            | undefined;
           if (resolvedProjectId !== null) {
             const attached = await attachHighlightToProject(
               sp,
@@ -1206,6 +1573,19 @@ async function executeOnePushOp(
             );
             if (attached === "project_not_found") {
               resolvedToInbox = true;
+            } else {
+              committedProjectItems = await loadCommittedProjectItemRecords(
+                sp,
+                spaceId,
+                resolvedProjectId,
+                [
+                  {
+                    kind: "highlight",
+                    highlightId: outcome.value.highlight.id,
+                  },
+                ],
+                "add",
+              );
             }
           }
           return {
@@ -1218,7 +1598,13 @@ async function executeOnePushOp(
               entityId: outcome.value.highlight.id,
               deduplicated: outcome.value.deduplicated,
               ...(op.projectId !== undefined ? { resolvedToInbox } : {}),
-              serverRecord: { ...outcome.value.highlight },
+              serverRecord: {
+                ...outcome.value.highlight,
+                ...(committedProjectItems !== undefined &&
+                committedProjectItems.length > 0
+                  ? { projectItems: committedProjectItems }
+                  : {}),
+              },
             },
           };
         }
@@ -2384,6 +2770,61 @@ function replayOrConflictFromStored(
   };
 }
 
+async function hydrateReplayedProjectItems(
+  tx: AlmetiaDb,
+  spaceId: string,
+  op: SyncPushOp,
+  outcome: SyncPushOpResult,
+): Promise<SyncPushOpResult> {
+  if (outcome.status !== "applied") {
+    return outcome;
+  }
+  if (
+    outcome.serverRecord !== undefined &&
+    outcome.serverRecord.projectItems !== undefined
+  ) {
+    return outcome;
+  }
+  let projectId: string | null = null;
+  let items:
+    | readonly (
+        | { readonly kind: "document"; readonly documentId: string }
+        | { readonly kind: "highlight"; readonly highlightId: string }
+        | { readonly kind: "note"; readonly noteId: string }
+      )[]
+    | null = null;
+  if (op.kind === "project.items.add" || op.kind === "project.items.remove") {
+    projectId = op.projectId;
+    items = op.items;
+  } else if (
+    op.kind === "highlight.standalone.create" &&
+    op.projectId !== undefined &&
+    outcome.resolvedToInbox !== true &&
+    typeof outcome.entityId === "string" &&
+    outcome.entityId.length > 0
+  ) {
+    projectId = op.projectId;
+    items = [{ kind: "highlight", highlightId: outcome.entityId }];
+  }
+  if (projectId === null || items === null || items.length === 0) {
+    return outcome;
+  }
+  const latestRows = await loadCommittedProjectItemRecords(
+    tx,
+    spaceId,
+    projectId,
+    items,
+    "latest",
+  );
+  return {
+    ...outcome,
+    serverRecord: {
+      ...outcome.serverRecord,
+      projectItems: latestRows,
+    },
+  };
+}
+
 /** Applies a batch of op-idempotent sync writes in per-op savepoints with per-op scopes and conflict reporting. */
 export async function pushSpaceOps(
   spaceDb: SpaceDb,
@@ -2428,10 +2869,19 @@ export async function pushSpaceOps(
         const seen = seenInBatch.get(op.clientOpId);
         if (seen !== undefined) {
           if (seen.payloadHash === payloadHash) {
-            const replayedOutcome: SyncPushOpResult = {
-              ...seen.result,
-              replayed: true,
-            };
+            const replayedOutcome = await hydrateReplayedProjectItems(
+              tx,
+              principal.spaceId,
+              op,
+              {
+                ...seen.result,
+                replayed: true,
+              },
+            );
+            seenInBatch.set(op.clientOpId, {
+              payloadHash: seen.payloadHash,
+              result: replayedOutcome,
+            });
             recordReplayedEntityRevision(
               batchEntityRevisions,
               op,
@@ -2458,13 +2908,27 @@ export async function pushSpaceOps(
         );
         if (stored !== undefined) {
           const resolved = replayOrConflictFromStored(op, payloadHash, stored);
-          seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
-          recordReplayedEntityRevision(
-            batchEntityRevisions,
+          const hydratedOutcome = await hydrateReplayedProjectItems(
+            tx,
+            principal.spaceId,
             op,
             resolved.outcome,
           );
-          batchResults.push(resolved.outcome);
+          seenInBatch.set(
+            op.clientOpId,
+            resolved.batchCacheEntry.payloadHash === payloadHash
+              ? {
+                  payloadHash: resolved.batchCacheEntry.payloadHash,
+                  result: hydratedOutcome,
+                }
+              : resolved.batchCacheEntry,
+          );
+          recordReplayedEntityRevision(
+            batchEntityRevisions,
+            op,
+            hydratedOutcome,
+          );
+          batchResults.push(hydratedOutcome);
           continue;
         }
 
@@ -2523,13 +2987,27 @@ export async function pushSpaceOps(
                 payloadHash,
                 raced,
               );
-              seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
-              recordReplayedEntityRevision(
-                batchEntityRevisions,
+              const hydratedOutcome = await hydrateReplayedProjectItems(
+                tx,
+                principal.spaceId,
                 op,
                 resolved.outcome,
               );
-              batchResults.push(resolved.outcome);
+              seenInBatch.set(
+                op.clientOpId,
+                resolved.batchCacheEntry.payloadHash === payloadHash
+                  ? {
+                      payloadHash: resolved.batchCacheEntry.payloadHash,
+                      result: hydratedOutcome,
+                    }
+                  : resolved.batchCacheEntry,
+              );
+              recordReplayedEntityRevision(
+                batchEntityRevisions,
+                op,
+                hydratedOutcome,
+              );
+              batchResults.push(hydratedOutcome);
               continue;
             }
           }

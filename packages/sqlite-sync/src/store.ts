@@ -43,6 +43,45 @@ export * from "./search-index";
 export type { DocumentDownloadState, SyncCursor };
 
 export const DEFAULT_SNAPSHOT_CACHE_CAP_BYTES = 500 * 1024 * 1024;
+export const DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX =
+  "deduplicated_highlight_protected";
+export const DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON =
+  "deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked";
+const DEDUPLICATED_DELETE_PROTECTED_META_PREFIX = "dedup_protected_delete_op:";
+
+export function deduplicatedProtectedReasonForOp(kind: OutboxKind): string {
+  if (kind === "project.items.remove") {
+    return `${DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX}: Existing server highlight matched this capture; queued project removal was blocked`;
+  }
+  if (kind === "learning.enrolment.set") {
+    return `${DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX}: Existing server highlight matched this capture; queued Daily Review pause was blocked`;
+  }
+  return DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+}
+
+const EnrolmentStatusPayloadSchema = z.object({
+  status: z.string().optional(),
+});
+
+function isDeduplicatedProtectedDependentOp(
+  kind: OutboxKind,
+  payloadJson: string,
+): boolean {
+  if (kind === "highlight.delete" || kind === "project.items.remove") {
+    return true;
+  }
+  if (kind === "learning.enrolment.set") {
+    try {
+      const parsed = EnrolmentStatusPayloadSchema.safeParse(
+        JSON.parse(payloadJson),
+      );
+      return parsed.success && parsed.data.status === "paused";
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 const utf8Encoder = new TextEncoder();
 
@@ -104,6 +143,7 @@ const LocalHighlightRowSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable(),
+  location_start: z.string().nullable(),
   provenance: z.string().nullable(),
   attributed_to: z.string().nullable(),
   attributed_work: z.string().nullable(),
@@ -112,6 +152,8 @@ const LocalHighlightRowSchema = z.object({
   converted_from_document_id: z.string().nullable(),
   anchor_json: z.string().nullable(),
   sync_seq: z.number(),
+  sync_xid: z.number(),
+  updated_at: z.string(),
 });
 export type LocalHighlightRow = z.infer<typeof LocalHighlightRowSchema>;
 
@@ -331,6 +373,9 @@ const OutboxRowSchema = z.object({
   attempt_count: z.number().int().nonnegative(),
   dispatched: z.number().int().nonnegative(),
   supersedes_op_id: z.string().nullable().optional().default(null),
+  depends_on_op_id: z.string().nullable().optional().default(null),
+  pending_highlight_id: z.string().nullable().optional().default(null),
+  awaiting_revision: z.number().int().nonnegative().optional().default(0),
   next_attempt_at: z.string().nullable(),
   created_at: z.string(),
 });
@@ -350,7 +395,12 @@ const OutboxAttemptRowSchema = z.object({
 
 const OutboxRetryRowSchema = z.object({
   status: OutboxStatusSchema,
+  kind: z.enum(OUTBOX_KINDS),
   payload_json: z.string(),
+  error_reason: z.string().nullable(),
+});
+const OutboxErrorReasonRowSchema = z.object({
+  error_reason: z.string().nullable(),
 });
 
 const OutboxPayloadRecordSchema = z.record(z.string(), z.unknown());
@@ -386,9 +436,27 @@ const HighlightRevisionStateRowSchema = z.object({
 const HighlightUpdatedAtRowSchema = LocalHighlightRowSchema.extend({
   updated_at: z.string(),
 });
-const CanonicalProjectItemRowSchema = z.object({
+const CanonicalProjectItemRevisionRowSchema = z.object({
   deleted_at: z.string().nullable(),
   updated_at: z.string(),
+  sync_xid: z.number(),
+  sync_seq: z.number(),
+});
+const ProjectItemsOpCursorSchema = z.object({
+  xid: z.number().int().nonnegative(),
+  seq: z.number().int().nonnegative(),
+  localSeq: z.number().int().nonnegative().optional(),
+});
+const ProvisionalProjectItemCausalMetaSchema = z.object({
+  localSeq: z.number().int().nonnegative(),
+  minSyncXid: z.number().int().nonnegative().nullable(),
+  minSyncSeq: z.number().int().nonnegative().nullable(),
+  observedCursorXid: z.number().int().nonnegative(),
+  observedCursorSeq: z.number().int().nonnegative(),
+  acknowledged: z.boolean().optional(),
+});
+const OutboxCreatedAtRowSchema = z.object({
+  created_at: z.string(),
 });
 const UpdatedAtRowSchema = z.object({
   updated_at: z.string(),
@@ -497,6 +565,7 @@ const HighlightProjectionPatchSchema = z.object({
   text: z.string().optional(),
   note: z.string().nullable().optional(),
   color: z.string().nullable().optional(),
+  locationStart: z.string().nullable().optional(),
   provenance: z.string().nullable().optional(),
   attributedTo: z.string().nullable().optional(),
   attributedWork: z.string().nullable().optional(),
@@ -532,7 +601,48 @@ export type AcknowledgedEntityTarget =
       readonly kind: "note";
       readonly id?: string | undefined;
       readonly slug: string;
+    }
+  | {
+      readonly kind: "learning_enrolment";
+      readonly subjectKind: "highlight" | "note";
+      readonly subjectId: string;
     };
+
+export interface CreatedHighlightRevision {
+  readonly entityId: string;
+  readonly syncSeq: number;
+  readonly updatedAt: string | null;
+  readonly note: string | null;
+  readonly draftBaseNote?: string | null | undefined;
+  readonly color: string | null;
+  readonly hasAuthoritativeRevision: boolean;
+  readonly deduplicated: boolean;
+}
+
+export interface AcknowledgedHighlightOpRevision {
+  readonly entityId: string;
+  readonly syncSeq: number;
+  readonly updatedAt: string | null;
+  readonly note?: string | null | undefined;
+}
+
+const CreatedHighlightRevisionSchema = z.object({
+  entityId: z.string().min(1),
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string().nullable(),
+  note: z.string().nullable(),
+  draftBaseNote: z.string().nullable().optional(),
+  color: z.string().nullable(),
+  hasAuthoritativeRevision: z.boolean(),
+  deduplicated: z.boolean(),
+});
+
+const AcknowledgedHighlightOpRevisionSchema = z.object({
+  entityId: z.string().min(1),
+  syncSeq: z.number().int().positive(),
+  updatedAt: z.string().nullable(),
+  note: z.string().nullable().optional(),
+});
 
 export interface AcknowledgeEntityOutboxItemParams {
   readonly outboxId: string;
@@ -558,6 +668,8 @@ export function formatAcknowledgedEntityKey(
       return target.id !== undefined && target.id.length > 0
         ? `note:${target.id}`
         : `note:${target.slug}`;
+    case "learning_enrolment":
+      return `learning_enrolment:${target.subjectKind}:${target.subjectId}`;
     default: {
       const unhandled: never = target;
       return unhandled;
@@ -676,6 +788,9 @@ export interface PageApplied {
 export interface EnqueueOutboxOptions {
   readonly spaceId?: string;
   readonly createdAtIso?: string;
+  readonly dependsOnOpId?: string | undefined;
+  readonly pendingHighlightId?: string | undefined;
+  readonly awaitingRevision?: boolean | undefined;
 }
 
 export interface ListOutboxFilter {
@@ -789,6 +904,8 @@ interface ProvisionalProjectAttachment {
   readonly projectId: string;
   readonly attachedAt: string;
   readonly allowAfterTombstone: boolean;
+  readonly minSyncXid: number | null;
+  readonly minSyncSeq: number | null;
 }
 
 interface PendingStandaloneHighlightEntry extends UpsertStandaloneHighlightParams {
@@ -814,18 +931,77 @@ function provisionalHighlightProjectItemId(
 
 export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly outboxId: string;
+  readonly clientOpId?: string | undefined;
   readonly spaceId: string;
   readonly entityId: string;
-  readonly documentId: string;
+  readonly documentId: string | null;
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
   readonly locationStart: string | null;
+  readonly provenance?: string | null | undefined;
+  readonly attributedTo?: string | null | undefined;
+  readonly attributedWork?: string | null | undefined;
+  readonly attributedUrl?: string | null | undefined;
+  readonly attributedLocator?: string | null | undefined;
+  readonly convertedFromDocumentId?: string | null | undefined;
   readonly anchorJson: string | null;
   readonly contentHash: string;
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
+  readonly hasAuthoritativeRevision?: boolean | undefined;
+  readonly deduplicated?: boolean | undefined;
+  readonly draftBaseNote?: string | null | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly projectAttachedAt?: string | undefined;
+  readonly projectAllowAfterTombstone?: boolean | undefined;
+  readonly canonicalProjectItems?:
+    readonly CanonicalProjectItemAck[] | undefined;
+}
+
+export interface AcknowledgeDeletedHighlightOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly deletedAtIso: string;
+}
+
+export interface AcknowledgeDeletedProjectOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly deletedAtIso: string;
+}
+
+export interface CanonicalProjectItemAck {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly projectId: string;
+  readonly documentId: string | null;
+  readonly highlightId: string | null;
+  readonly noteId: string | null;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+  readonly deletedAt: string | null;
+}
+
+export interface AcknowledgeProjectItemsOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly projectId: string;
+  readonly mode: "add" | "remove";
+  readonly items: readonly (
+    | { readonly kind: "highlight"; readonly highlightId: string }
+    | { readonly kind: "document"; readonly documentId: string }
+    | { readonly kind: "note"; readonly noteId: string }
+  )[];
+  readonly acknowledgedAtIso: string;
+  readonly replayed?: boolean | undefined;
+  readonly canonicalProjectItems?:
+    readonly CanonicalProjectItemAck[] | undefined;
+  readonly onAmbiguousLegacyReplay?: (() => void) | undefined;
 }
 
 export interface AcknowledgeCreatedProjectOutboxItemParams {
@@ -853,6 +1029,10 @@ export interface AcknowledgeLearningEnrolmentOutboxItemParams {
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
+  readonly acknowledgedAtIso?: string | undefined;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
+  readonly hasServerUpdatedAt?: boolean | undefined;
 }
 
 export interface AcknowledgeBulkPauseEnrolmentsOutboxItemParams {
@@ -1098,6 +1278,26 @@ export interface LocalSpaceStore {
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
+  readonly getHighlightById: (
+    highlightId: string,
+    spaceId?: string,
+  ) => LocalHighlightRow | null;
+  readonly resolveCreatedHighlightId: (
+    spaceId: string,
+    draftId: string,
+  ) => string | null;
+  readonly resolveCreatedHighlightRevision: (
+    spaceId: string,
+    draftId: string,
+  ) => CreatedHighlightRevision | null;
+  readonly resolveAcknowledgedHighlightOpRevision: (
+    spaceId: string,
+    opId: string,
+  ) => AcknowledgedHighlightOpRevision | null;
+  readonly isCreatedHighlightDeduplicated: (
+    spaceId: string,
+    draftId: string,
+  ) => boolean;
   readonly getHighlightDocumentPresence: (
     highlightId: string,
     documentId: string,
@@ -1166,6 +1366,7 @@ export interface LocalSpaceStore {
   readonly clearOutboxInFlight: (ids: readonly string[]) => void;
   readonly markOutboxDispatched: (ids: readonly string[]) => void;
   readonly isOutboxInFlight: (id: string) => boolean;
+  readonly isDeduplicatedDeleteProtected: (outboxId: string) => boolean;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -1193,15 +1394,24 @@ export interface LocalSpaceStore {
   readonly acknowledgeCreatedHighlightOutboxItem: (
     params: AcknowledgeCreatedHighlightOutboxItemParams,
   ) => void;
+  readonly acknowledgeDeletedHighlightOutboxItem: (
+    params: AcknowledgeDeletedHighlightOutboxItemParams,
+  ) => void;
   readonly upsertStandaloneHighlight: (
     params: UpsertStandaloneHighlightParams,
   ) => boolean;
   readonly acknowledgeCreatedProjectOutboxItem: (
     params: AcknowledgeCreatedProjectOutboxItemParams,
   ) => void;
+  readonly acknowledgeDeletedProjectOutboxItem: (
+    params: AcknowledgeDeletedProjectOutboxItemParams,
+  ) => void;
+  readonly acknowledgeProjectItemsOutboxItem: (
+    params: AcknowledgeProjectItemsOutboxItemParams,
+  ) => void;
   readonly acknowledgeLearningEnrolmentOutboxItem: (
     params: AcknowledgeLearningEnrolmentOutboxItemParams,
-  ) => void;
+  ) => AcknowledgedEntityRevision | null;
   readonly acknowledgeBulkPauseEnrolmentsOutboxItem: (
     params: AcknowledgeBulkPauseEnrolmentsOutboxItemParams,
   ) => void;
@@ -1288,6 +1498,9 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   { name: "attempt_count", ddl: "integer not null default 0" },
   { name: "dispatched", ddl: "integer not null default 0" },
   { name: "supersedes_op_id", ddl: "text" },
+  { name: "depends_on_op_id", ddl: "text" },
+  { name: "pending_highlight_id", ddl: "text" },
+  { name: "awaiting_revision", ddl: "integer not null default 0" },
   { name: "next_attempt_at", ddl: "text" },
 ];
 
@@ -1571,6 +1784,8 @@ export function createLocalSpaceStore(
         params.projectAttachedAt ?? params.updatedAt,
       ),
       allowAfterTombstone: params.projectAllowAfterTombstone !== false,
+      minSyncXid: null,
+      minSyncSeq: null,
     };
   }
 
@@ -1617,6 +1832,28 @@ export function createLocalSpaceStore(
     );
   }
 
+  function isCanonicalRevisionAtLeast(
+    row: { readonly sync_xid: number; readonly sync_seq: number },
+    minXid: number,
+    minSeq: number,
+  ): boolean {
+    return (
+      row.sync_xid > minXid ||
+      (row.sync_xid === minXid && row.sync_seq >= minSeq)
+    );
+  }
+
+  function isCanonicalRevisionAfter(
+    row: { readonly sync_xid: number; readonly sync_seq: number },
+    cursorXid: number,
+    cursorSeq: number,
+  ): boolean {
+    return (
+      row.sync_xid > cursorXid ||
+      (row.sync_xid === cursorXid && row.sync_seq > cursorSeq)
+    );
+  }
+
   function isProjectEligibleForProvisionalHighlight(
     spaceId: string,
     attachment: ProvisionalProjectAttachment,
@@ -1630,7 +1867,7 @@ export function createLocalSpaceStore(
       return false;
     }
     const canonicalRows = rawDriver.all(
-      `select deleted_at, updated_at
+      `select deleted_at, updated_at, sync_xid, sync_seq
        from project_items
        where space_id = ?
          and project_id = ?
@@ -1645,9 +1882,21 @@ export function createLocalSpaceStore(
     );
     const attachedAtIso = normalizeComparableIso(attachment.attachedAt);
     for (const row of canonicalRows) {
-      const parsed = CanonicalProjectItemRowSchema.parse(row);
+      const parsed = CanonicalProjectItemRevisionRowSchema.parse(row);
       if (!attachment.allowAfterTombstone) {
         return false;
+      }
+      if (attachment.minSyncXid !== null && attachment.minSyncSeq !== null) {
+        if (
+          isCanonicalRevisionAtLeast(
+            parsed,
+            attachment.minSyncXid,
+            attachment.minSyncSeq,
+          )
+        ) {
+          return false;
+        }
+        continue;
       }
       if (normalizeComparableIso(parsed.updated_at) >= attachedAtIso) {
         return false;
@@ -1768,6 +2017,19 @@ export function createLocalSpaceStore(
               params.id,
               normalizeComparableIso(attachment.attachedAt),
             ],
+          );
+          const cursor = getSyncCursor();
+          writeProvisionalProjectItemCausalMeta(
+            params.spaceId,
+            attachment.projectId,
+            params.id,
+            {
+              localSeq: nextLocalProjectMembershipSeq(),
+              minSyncXid: attachment.minSyncXid,
+              minSyncSeq: attachment.minSyncSeq,
+              observedCursorXid: cursor.xid,
+              observedCursorSeq: cursor.seq,
+            },
           );
           wrote = true;
         }
@@ -2618,11 +2880,11 @@ export function createLocalSpaceStore(
         rows =
           spaceId.length > 0
             ? driver.all(
-                "select id, sync_seq from documents where id = ? and space_id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from documents where id = ? and space_id = ? and deleted_at is null limit 1",
                 [target.id, spaceId],
               )
             : driver.all(
-                "select id, sync_seq from documents where id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from documents where id = ? and deleted_at is null limit 1",
                 [target.id],
               );
         break;
@@ -2630,11 +2892,11 @@ export function createLocalSpaceStore(
         rows =
           spaceId.length > 0
             ? driver.all(
-                "select id, sync_seq from projects where id = ? and space_id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from projects where id = ? and space_id = ? and deleted_at is null limit 1",
                 [target.id, spaceId],
               )
             : driver.all(
-                "select id, sync_seq from projects where id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from projects where id = ? and deleted_at is null limit 1",
                 [target.id],
               );
         break;
@@ -2642,11 +2904,11 @@ export function createLocalSpaceStore(
         rows =
           spaceId.length > 0
             ? driver.all(
-                "select id, sync_seq from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
                 [target.id, spaceId],
               )
             : driver.all(
-                "select id, sync_seq from highlights where id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from highlights where id = ? and deleted_at is null limit 1",
                 [target.id],
               );
         break;
@@ -2656,22 +2918,22 @@ export function createLocalSpaceStore(
           rows =
             spaceId.length > 0
               ? driver.all(
-                  "select id, sync_seq from notes where id = ? and space_id = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where id = ? and space_id = ? and deleted_at is null limit 1",
                   [lookupId, spaceId],
                 )
               : driver.all(
-                  "select id, sync_seq from notes where id = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where id = ? and deleted_at is null limit 1",
                   [lookupId],
                 );
           if (rows.length === 0) {
             rows =
               spaceId.length > 0
                 ? driver.all(
-                    "select id, sync_seq from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
+                    "select id, sync_seq, sync_xid from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
                     [target.slug, spaceId],
                   )
                 : driver.all(
-                    "select id, sync_seq from notes where slug = ? and deleted_at is null limit 1",
+                    "select id, sync_seq, sync_xid from notes where slug = ? and deleted_at is null limit 1",
                     [target.slug],
                   );
           }
@@ -2679,14 +2941,29 @@ export function createLocalSpaceStore(
           rows =
             spaceId.length > 0
               ? driver.all(
-                  "select id, sync_seq from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
                   [target.slug, spaceId],
                 )
               : driver.all(
-                  "select id, sync_seq from notes where slug = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where slug = ? and deleted_at is null limit 1",
                   [target.slug],
                 );
         }
+        break;
+      }
+      case "learning_enrolment": {
+        const subjectColumn =
+          target.subjectKind === "highlight" ? "highlight_id" : "note_id";
+        rows =
+          spaceId.length > 0
+            ? driver.all(
+                `select id, sync_seq, sync_xid from learning_enrolments where ${subjectColumn} = ? and space_id = ? and deleted_at is null limit 1`,
+                [target.subjectId, spaceId],
+              )
+            : driver.all(
+                `select id, sync_seq, sync_xid from learning_enrolments where ${subjectColumn} = ? and deleted_at is null limit 1`,
+                [target.subjectId],
+              );
         break;
       }
       default: {
@@ -2855,6 +3132,10 @@ export function createLocalSpaceStore(
             updates.push("color = ?");
             updateParams.push(patch.data.color);
           }
+          if (patch.data.locationStart !== undefined) {
+            updates.push("location_start = ?");
+            updateParams.push(patch.data.locationStart);
+          }
           if (patch.data.provenance !== undefined) {
             updates.push("provenance = ?");
             updateParams.push(patch.data.provenance);
@@ -2908,6 +3189,23 @@ export function createLocalSpaceStore(
         refreshSearchIndexInTx(driver, { noteIds: [localRow.id] });
         break;
       }
+      case "learning_enrolment": {
+        const status =
+          params.serverRecord.status === "active" ||
+          params.serverRecord.status === "paused"
+            ? params.serverRecord.status
+            : undefined;
+        if (status !== undefined) {
+          updates.push("status = ?");
+          updateParams.push(status);
+        }
+        updateParams.push(localRow.id);
+        driver.run(
+          `update learning_enrolments set ${updates.join(", ")} where id = ?`,
+          updateParams,
+        );
+        break;
+      }
       default: {
         const unhandled: never = params.target;
         return unhandled;
@@ -2917,21 +3215,221 @@ export function createLocalSpaceStore(
     return localRow.sync_seq;
   }
 
+  function recordAcknowledgedEntityRevisionInTx(params: {
+    readonly entityKey: string;
+    readonly spaceId: string;
+    readonly acknowledgedAtIso: string;
+    readonly baseSyncSeq?: number | undefined;
+    readonly baseUpdatedAt?: string | undefined;
+    readonly nextSyncSeq?: number | undefined;
+    readonly nextUpdatedAt?: string | undefined;
+    readonly preUpdateLocalSyncSeq: number | null;
+  }): AcknowledgedEntityRevision | null {
+    const hasBaseGuard =
+      params.baseSyncSeq !== undefined ||
+      (params.baseUpdatedAt !== undefined && params.baseUpdatedAt.length > 0);
+    if (!hasBaseGuard) {
+      clearAcknowledgedEntityRevision(params.entityKey);
+      return null;
+    }
+    const { nextSyncSeq, nextUpdatedAt } = params;
+    if (nextSyncSeq === undefined && nextUpdatedAt === undefined) {
+      return readAcknowledgedEntityRevision(params.entityKey);
+    }
+
+    const existingAck = readAcknowledgedEntityRevision(params.entityKey);
+
+    if (
+      existingAck === null &&
+      params.preUpdateLocalSyncSeq !== null &&
+      nextSyncSeq !== undefined &&
+      params.preUpdateLocalSyncSeq > nextSyncSeq
+    ) {
+      return null;
+    }
+
+    const existingMs =
+      existingAck?.latestUpdatedAt !== null &&
+      existingAck?.latestUpdatedAt !== undefined
+        ? Date.parse(existingAck.latestUpdatedAt)
+        : Number.NaN;
+    const nextMs =
+      nextUpdatedAt !== undefined ? Date.parse(nextUpdatedAt) : Number.NaN;
+
+    if (existingAck !== null) {
+      const isOlderOrSameSeq =
+        existingAck.latestSyncSeq !== null &&
+        nextSyncSeq !== undefined &&
+        nextSyncSeq <= existingAck.latestSyncSeq;
+      const isOlderOrSameTimestamp =
+        existingAck.latestSyncSeq === null &&
+        nextSyncSeq === undefined &&
+        Number.isFinite(existingMs) &&
+        Number.isFinite(nextMs) &&
+        nextMs <= existingMs;
+      if (isOlderOrSameSeq || isOlderOrSameTimestamp) {
+        return existingAck;
+      }
+    }
+
+    const seqChains =
+      existingAck !== null &&
+      existingAck.latestSyncSeq !== null &&
+      params.baseSyncSeq !== undefined &&
+      (params.baseSyncSeq === existingAck.latestSyncSeq ||
+        existingAck.knownBaseSeqs.includes(params.baseSyncSeq));
+    const nextKnownBaseSeqs = new Set<number>(
+      seqChains ? existingAck.knownBaseSeqs : [],
+    );
+    if (seqChains && existingAck.latestSyncSeq !== null) {
+      nextKnownBaseSeqs.add(existingAck.latestSyncSeq);
+    }
+    if (params.baseSyncSeq !== undefined) {
+      nextKnownBaseSeqs.add(params.baseSyncSeq);
+    }
+
+    const updatedAtChains =
+      existingAck !== null &&
+      existingAck.latestUpdatedAt !== null &&
+      params.baseUpdatedAt !== undefined &&
+      (params.baseUpdatedAt === existingAck.latestUpdatedAt ||
+        existingAck.knownBaseUpdatedAts.includes(params.baseUpdatedAt));
+    const nextKnownBaseUpdatedAts = new Set<string>(
+      updatedAtChains ? existingAck.knownBaseUpdatedAts : [],
+    );
+    if (updatedAtChains && existingAck.latestUpdatedAt !== null) {
+      nextKnownBaseUpdatedAts.add(existingAck.latestUpdatedAt);
+    }
+    if (params.baseUpdatedAt !== undefined && params.baseUpdatedAt.length > 0) {
+      nextKnownBaseUpdatedAts.add(params.baseUpdatedAt);
+    }
+
+    const nextLatestSyncSeq =
+      nextSyncSeq ?? (seqChains ? existingAck.latestSyncSeq : null);
+    const nextLatestUpdatedAt =
+      nextUpdatedAt !== undefined &&
+      (existingAck === null ||
+        existingAck.latestUpdatedAt === null ||
+        !updatedAtChains ||
+        (Number.isFinite(nextMs) &&
+          (!Number.isFinite(existingMs) || nextMs >= existingMs)))
+        ? nextUpdatedAt
+        : updatedAtChains
+          ? existingAck.latestUpdatedAt
+          : null;
+
+    const sortedKnownBaseSeqs = Array.from(nextKnownBaseSeqs).sort(
+      (left, right) => left - right,
+    );
+    const sortedKnownBaseUpdatedAts = Array.from(
+      nextKnownBaseUpdatedAts,
+    ).sort();
+
+    driver.run(
+      `insert into acknowledged_entity_revisions (
+         entity_key, space_id, known_base_seqs_json, known_base_updated_ats_json,
+         latest_sync_seq, latest_updated_at, acknowledged_at
+       ) values (?, ?, ?, ?, ?, ?, ?)
+       on conflict(entity_key) do update set
+         space_id = excluded.space_id,
+         known_base_seqs_json = excluded.known_base_seqs_json,
+         known_base_updated_ats_json = excluded.known_base_updated_ats_json,
+         latest_sync_seq = excluded.latest_sync_seq,
+         latest_updated_at = excluded.latest_updated_at,
+         acknowledged_at = excluded.acknowledged_at`,
+      [
+        params.entityKey,
+        params.spaceId,
+        JSON.stringify(sortedKnownBaseSeqs),
+        JSON.stringify(sortedKnownBaseUpdatedAts),
+        nextLatestSyncSeq,
+        nextLatestUpdatedAt,
+        params.acknowledgedAtIso,
+      ],
+    );
+    driver.run(
+      `delete from acknowledged_entity_revisions
+       where entity_key not in (
+         select entity_key
+         from acknowledged_entity_revisions
+         order by acknowledged_at desc, entity_key desc
+         limit ?
+       )`,
+      [MAX_ACKNOWLEDGED_ENTITY_REVISIONS],
+    );
+
+    return {
+      entityKey: params.entityKey,
+      spaceId: params.spaceId,
+      knownBaseSeqs: sortedKnownBaseSeqs,
+      knownBaseUpdatedAts: sortedKnownBaseUpdatedAts,
+      latestSyncSeq: nextLatestSyncSeq,
+      latestUpdatedAt: nextLatestUpdatedAt,
+      acknowledgedAt: params.acknowledgedAtIso,
+    };
+  }
+
   function acknowledgeEntityOutboxItem(
     params: AcknowledgeEntityOutboxItemParams,
   ): AcknowledgedEntityRevision | null {
     return driver.transaction(() => {
+      let acknowledgedHighlightClientOpId: string | null = null;
+      if (params.target.kind === "highlight" && params.outboxId.length > 0) {
+        const [opMetaRow] = driver.all(
+          "select client_op_id from sync_outbox where id = ? limit 1",
+          [params.outboxId],
+        );
+        if (opMetaRow !== undefined) {
+          acknowledgedHighlightClientOpId = z
+            .object({ client_op_id: z.string().nullable() })
+            .parse(opMetaRow).client_op_id;
+        }
+      }
       driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       const entityKey = formatAcknowledgedEntityKey(params.target);
-      const hasBaseGuard =
-        params.baseSyncSeq !== undefined ||
-        (params.baseUpdatedAt !== undefined && params.baseUpdatedAt.length > 0);
       const parsedRevision =
         params.serverRecord !== undefined
           ? ServerRecordRevisionUpdateSchema.safeParse(params.serverRecord)
           : null;
       const revision =
         parsedRevision?.success === true ? parsedRevision.data : null;
+
+      if (
+        params.target.kind === "highlight" &&
+        params.spaceId.length > 0 &&
+        revision !== null &&
+        revision.syncSeq !== undefined &&
+        revision.syncSeq > 0
+      ) {
+        const serverRecordNote =
+          params.serverRecord !== undefined && "note" in params.serverRecord
+            ? typeof params.serverRecord.note === "string"
+              ? params.serverRecord.note
+              : params.serverRecord.note === null
+                ? null
+                : undefined
+            : undefined;
+        const opRevPayload = JSON.stringify({
+          entityId: params.target.id,
+          syncSeq: revision.syncSeq,
+          updatedAt: revision.updatedAt ?? null,
+          ...(serverRecordNote !== undefined ? { note: serverRecordNote } : {}),
+        });
+        const opKeys = new Set<string>();
+        if (params.outboxId.length > 0) opKeys.add(params.outboxId);
+        if (
+          acknowledgedHighlightClientOpId !== null &&
+          acknowledgedHighlightClientOpId.length > 0
+        ) {
+          opKeys.add(acknowledgedHighlightClientOpId);
+        }
+        for (const opKey of opKeys) {
+          writeMeta(
+            `acknowledged_highlight_op_revision:${params.spaceId}:${opKey}`,
+            opRevPayload,
+          );
+        }
+      }
 
       let preUpdateLocalSyncSeq: number | null = null;
       if (
@@ -3000,152 +3498,16 @@ export function createLocalSpaceStore(
         }
       }
 
-      if (!hasBaseGuard) {
-        clearAcknowledgedEntityRevision(entityKey);
-        return null;
-      }
-      if (
-        revision === null ||
-        (revision.syncSeq === undefined && revision.updatedAt === undefined)
-      ) {
-        return readAcknowledgedEntityRevision(entityKey);
-      }
-
-      const nextSyncSeq = revision.syncSeq;
-      const nextUpdatedAt = revision.updatedAt;
-      const existingAck = readAcknowledgedEntityRevision(entityKey);
-
-      if (
-        existingAck === null &&
-        preUpdateLocalSyncSeq !== null &&
-        nextSyncSeq !== undefined &&
-        preUpdateLocalSyncSeq > nextSyncSeq
-      ) {
-        return null;
-      }
-
-      const existingMs =
-        existingAck?.latestUpdatedAt !== null &&
-        existingAck?.latestUpdatedAt !== undefined
-          ? Date.parse(existingAck.latestUpdatedAt)
-          : Number.NaN;
-      const nextMs =
-        nextUpdatedAt !== undefined ? Date.parse(nextUpdatedAt) : Number.NaN;
-
-      if (existingAck !== null) {
-        const isOlderOrSameSeq =
-          existingAck.latestSyncSeq !== null &&
-          nextSyncSeq !== undefined &&
-          nextSyncSeq <= existingAck.latestSyncSeq;
-        const isOlderOrSameTimestamp =
-          existingAck.latestSyncSeq === null &&
-          nextSyncSeq === undefined &&
-          Number.isFinite(existingMs) &&
-          Number.isFinite(nextMs) &&
-          nextMs <= existingMs;
-        if (isOlderOrSameSeq || isOlderOrSameTimestamp) {
-          return existingAck;
-        }
-      }
-
-      const seqChains =
-        existingAck !== null &&
-        existingAck.latestSyncSeq !== null &&
-        params.baseSyncSeq !== undefined &&
-        (params.baseSyncSeq === existingAck.latestSyncSeq ||
-          existingAck.knownBaseSeqs.includes(params.baseSyncSeq));
-      const nextKnownBaseSeqs = new Set<number>(
-        seqChains ? existingAck.knownBaseSeqs : [],
-      );
-      if (seqChains && existingAck.latestSyncSeq !== null) {
-        nextKnownBaseSeqs.add(existingAck.latestSyncSeq);
-      }
-      if (params.baseSyncSeq !== undefined) {
-        nextKnownBaseSeqs.add(params.baseSyncSeq);
-      }
-
-      const updatedAtChains =
-        existingAck !== null &&
-        existingAck.latestUpdatedAt !== null &&
-        params.baseUpdatedAt !== undefined &&
-        (params.baseUpdatedAt === existingAck.latestUpdatedAt ||
-          existingAck.knownBaseUpdatedAts.includes(params.baseUpdatedAt));
-      const nextKnownBaseUpdatedAts = new Set<string>(
-        updatedAtChains ? existingAck.knownBaseUpdatedAts : [],
-      );
-      if (updatedAtChains && existingAck.latestUpdatedAt !== null) {
-        nextKnownBaseUpdatedAts.add(existingAck.latestUpdatedAt);
-      }
-      if (
-        params.baseUpdatedAt !== undefined &&
-        params.baseUpdatedAt.length > 0
-      ) {
-        nextKnownBaseUpdatedAts.add(params.baseUpdatedAt);
-      }
-
-      const nextLatestSyncSeq =
-        nextSyncSeq ?? (seqChains ? existingAck.latestSyncSeq : null);
-      const nextLatestUpdatedAt =
-        nextUpdatedAt !== undefined &&
-        (existingAck === null ||
-          existingAck.latestUpdatedAt === null ||
-          !updatedAtChains ||
-          (Number.isFinite(nextMs) &&
-            (!Number.isFinite(existingMs) || nextMs >= existingMs)))
-          ? nextUpdatedAt
-          : updatedAtChains
-            ? existingAck.latestUpdatedAt
-            : null;
-
-      const sortedKnownBaseSeqs = Array.from(nextKnownBaseSeqs).sort(
-        (left, right) => left - right,
-      );
-      const sortedKnownBaseUpdatedAts = Array.from(
-        nextKnownBaseUpdatedAts,
-      ).sort();
-
-      driver.run(
-        `insert into acknowledged_entity_revisions (
-           entity_key, space_id, known_base_seqs_json, known_base_updated_ats_json,
-           latest_sync_seq, latest_updated_at, acknowledged_at
-         ) values (?, ?, ?, ?, ?, ?, ?)
-         on conflict(entity_key) do update set
-           space_id = excluded.space_id,
-           known_base_seqs_json = excluded.known_base_seqs_json,
-           known_base_updated_ats_json = excluded.known_base_updated_ats_json,
-           latest_sync_seq = excluded.latest_sync_seq,
-           latest_updated_at = excluded.latest_updated_at,
-           acknowledged_at = excluded.acknowledged_at`,
-        [
-          entityKey,
-          params.spaceId,
-          JSON.stringify(sortedKnownBaseSeqs),
-          JSON.stringify(sortedKnownBaseUpdatedAts),
-          nextLatestSyncSeq,
-          nextLatestUpdatedAt,
-          params.acknowledgedAtIso,
-        ],
-      );
-      driver.run(
-        `delete from acknowledged_entity_revisions
-         where entity_key not in (
-           select entity_key
-           from acknowledged_entity_revisions
-           order by acknowledged_at desc, entity_key desc
-           limit ?
-         )`,
-        [MAX_ACKNOWLEDGED_ENTITY_REVISIONS],
-      );
-
-      return {
+      return recordAcknowledgedEntityRevisionInTx({
         entityKey,
         spaceId: params.spaceId,
-        knownBaseSeqs: sortedKnownBaseSeqs,
-        knownBaseUpdatedAts: sortedKnownBaseUpdatedAts,
-        latestSyncSeq: nextLatestSyncSeq,
-        latestUpdatedAt: nextLatestUpdatedAt,
-        acknowledgedAt: params.acknowledgedAtIso,
-      };
+        acknowledgedAtIso: params.acknowledgedAtIso,
+        baseSyncSeq: params.baseSyncSeq,
+        baseUpdatedAt: params.baseUpdatedAt,
+        nextSyncSeq: revision?.syncSeq,
+        nextUpdatedAt: revision?.updatedAt,
+        preUpdateLocalSyncSeq,
+      });
     });
   }
 
@@ -5233,8 +5595,13 @@ export function createLocalSpaceStore(
                 hl.id,
               ],
             );
+            clearProvisionalProjectItemCausalMetaForHighlight(
+              hl.spaceId,
+              hl.id,
+            );
           }
         }
+        resolveAwaitingHighlightDependentsInTx(hl.spaceId, hl.id);
       }
 
       for (const card of payload.recallCards) {
@@ -5456,6 +5823,10 @@ export function createLocalSpaceStore(
                 project.id,
               ],
             );
+            clearProvisionalProjectItemCausalMetaForProject(
+              project.spaceId,
+              project.id,
+            );
           }
         }
       }
@@ -5480,35 +5851,7 @@ export function createLocalSpaceStore(
             },
           );
         }
-        driver.run(
-          `insert into project_items (
-            id, space_id, project_id, document_id, highlight_id, note_id,
-            sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          on conflict(id) do update set
-            project_id = excluded.project_id,
-            document_id = excluded.document_id,
-            highlight_id = excluded.highlight_id,
-            note_id = excluded.note_id,
-            sync_seq = excluded.sync_seq,
-            sync_xid = excluded.sync_xid,
-            updated_at = excluded.updated_at,
-            deleted_at = excluded.deleted_at
-          where excluded.sync_xid > project_items.sync_xid
-             or (excluded.sync_xid = project_items.sync_xid and excluded.sync_seq >= project_items.sync_seq)`,
-          [
-            item.id,
-            item.spaceId,
-            item.projectId,
-            item.documentId,
-            item.highlightId,
-            item.noteId,
-            item.syncSeq,
-            item.syncXid,
-            item.updatedAt,
-            item.deletedAt,
-          ],
-        );
+        upsertCanonicalProjectItemInTx(item, item.spaceId, "delta");
       }
       for (const pair of touchedHighlightProjectPairs.values()) {
         const provisionalId = provisionalHighlightProjectItemId(
@@ -5525,9 +5868,14 @@ export function createLocalSpaceStore(
         const provisionalUpdatedAt = normalizeComparableIso(
           UpdatedAtRowSchema.parse(provisionalRow).updated_at,
         );
+        const provisionalMeta = readProvisionalProjectItemCausalMeta(
+          pair.spaceId,
+          pair.projectId,
+          pair.highlightId,
+        );
         const canonicalRows = driver
           .all(
-            `select deleted_at, updated_at
+            `select deleted_at, updated_at, sync_xid, sync_seq
              from project_items
              where space_id = ?
                and project_id = ?
@@ -5540,24 +5888,70 @@ export function createLocalSpaceStore(
               `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
             ],
           )
-          .map((row) => CanonicalProjectItemRowSchema.parse(row));
-        let maxCanonicalUpdatedAt: string | null = null;
-        for (const row of canonicalRows) {
-          const normalized = normalizeComparableIso(row.updated_at);
+          .map((row) => CanonicalProjectItemRevisionRowSchema.parse(row));
+        let shouldDeleteProvisional = false;
+        if (
+          provisionalMeta !== null &&
+          provisionalMeta.minSyncXid !== null &&
+          provisionalMeta.minSyncSeq !== null
+        ) {
+          const minSyncXid = provisionalMeta.minSyncXid;
+          const minSyncSeq = provisionalMeta.minSyncSeq;
+          shouldDeleteProvisional = canonicalRows.some(
+            (row) =>
+              (minSyncSeq > 0 && row.sync_seq >= minSyncSeq) ||
+              isCanonicalRevisionAtLeast(row, minSyncXid, minSyncSeq),
+          );
+        } else if (provisionalMeta?.acknowledged === true) {
+          shouldDeleteProvisional = canonicalRows.some(
+            (row) =>
+              row.sync_seq > provisionalMeta.observedCursorSeq ||
+              isCanonicalRevisionAfter(
+                row,
+                provisionalMeta.observedCursorXid,
+                provisionalMeta.observedCursorSeq,
+              ),
+          );
+        } else {
           if (
-            maxCanonicalUpdatedAt === null ||
-            normalized > maxCanonicalUpdatedAt
+            provisionalMeta !== null &&
+            canonicalRows.some(
+              (row) =>
+                row.deleted_at === null &&
+                (row.sync_seq > provisionalMeta.observedCursorSeq ||
+                  isCanonicalRevisionAfter(
+                    row,
+                    provisionalMeta.observedCursorXid,
+                    provisionalMeta.observedCursorSeq,
+                  )),
+            )
           ) {
-            maxCanonicalUpdatedAt = normalized;
+            shouldDeleteProvisional = true;
+          } else {
+            let maxCanonicalUpdatedAt: string | null = null;
+            for (const row of canonicalRows) {
+              const normalized = normalizeComparableIso(row.updated_at);
+              if (
+                maxCanonicalUpdatedAt === null ||
+                normalized > maxCanonicalUpdatedAt
+              ) {
+                maxCanonicalUpdatedAt = normalized;
+              }
+            }
+            shouldDeleteProvisional =
+              maxCanonicalUpdatedAt !== null &&
+              provisionalUpdatedAt <= maxCanonicalUpdatedAt;
           }
         }
-        if (
-          maxCanonicalUpdatedAt !== null &&
-          provisionalUpdatedAt <= maxCanonicalUpdatedAt
-        ) {
+        if (shouldDeleteProvisional) {
           driver.run(
             "delete from project_items where id = ? and space_id = ?",
             [provisionalId, pair.spaceId],
+          );
+          clearProvisionalProjectItemCausalMeta(
+            pair.spaceId,
+            pair.projectId,
+            pair.highlightId,
           );
         }
       }
@@ -5659,6 +6053,20 @@ export function createLocalSpaceStore(
             enrolment.deletedAt,
           ],
         );
+        const enrolmentEntityKey =
+          enrolment.highlightId !== null
+            ? `learning_enrolment:highlight:${enrolment.highlightId}`
+            : enrolment.noteId !== null
+              ? `learning_enrolment:note:${enrolment.noteId}`
+              : null;
+        if (enrolmentEntityKey !== null) {
+          pruneAcknowledgedEntityFromDelta({
+            entityKey: enrolmentEntityKey,
+            syncSeq: enrolment.syncSeq,
+            updatedAt: enrolment.updatedAt,
+            deletedAt: enrolment.deletedAt,
+          });
+        }
       }
 
       for (const rev of payload.reviewEvents) {
@@ -5749,6 +6157,848 @@ export function createLocalSpaceStore(
       }
     }
     return cardIds;
+  }
+
+  const DependentOutboxRowSchema = z.object({
+    id: z.string(),
+    kind: z.enum(OUTBOX_KINDS),
+    payload_json: z.string(),
+    pending_highlight_id: z.string().nullable(),
+  });
+
+  const HighlightDeltaStateRowSchema = z.object({
+    document_id: z.string().nullable(),
+    note: z.string().nullable().optional(),
+    sync_seq: z.number(),
+    sync_xid: z.number(),
+    updated_at: z.string(),
+    deleted_at: z.string().nullable(),
+  });
+
+  const AWAITING_HIGHLIGHT_BASE_NOTE_META_PREFIX =
+    "awaiting_highlight_base_note:";
+  const PROJECT_ITEMS_OP_CURSOR_META_PREFIX = "project_items_op_cursor:";
+  const LOCAL_PROJECT_MEMBERSHIP_SEQ_META_KEY = "local_project_membership_seq";
+  const PROVISIONAL_PROJECT_ITEM_CAUSAL_META_PREFIX =
+    "provisional_project_item_causal:";
+
+  function readLocalProjectMembershipSeq(): number {
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [LOCAL_PROJECT_MEMBERSHIP_SEQ_META_KEY],
+    );
+    const first = rows[0];
+    if (first === undefined) return 0;
+    const parsed = Number.parseInt(MetaRowSchema.parse(first).value, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+
+  function nextLocalProjectMembershipSeq(): number {
+    const next = readLocalProjectMembershipSeq() + 1;
+    writeMeta(LOCAL_PROJECT_MEMBERSHIP_SEQ_META_KEY, String(next));
+    return next;
+  }
+
+  function provisionalProjectItemCausalMetaKey(
+    spaceId: string,
+    projectId: string,
+    highlightId: string,
+  ): string {
+    return `${PROVISIONAL_PROJECT_ITEM_CAUSAL_META_PREFIX}${spaceId}:${projectId}:${highlightId}`;
+  }
+
+  function writeProvisionalProjectItemCausalMeta(
+    spaceId: string,
+    projectId: string,
+    highlightId: string,
+    meta: z.infer<typeof ProvisionalProjectItemCausalMetaSchema>,
+  ): void {
+    writeMeta(
+      provisionalProjectItemCausalMetaKey(spaceId, projectId, highlightId),
+      JSON.stringify(meta),
+    );
+  }
+
+  function readProvisionalProjectItemCausalMeta(
+    spaceId: string,
+    projectId: string,
+    highlightId: string,
+  ): z.infer<typeof ProvisionalProjectItemCausalMetaSchema> | null {
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [provisionalProjectItemCausalMetaKey(spaceId, projectId, highlightId)],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = ProvisionalProjectItemCausalMetaSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearProvisionalProjectItemCausalMeta(
+    spaceId: string,
+    projectId: string,
+    highlightId: string,
+  ): void {
+    driver.run("delete from sync_meta where key = ?", [
+      provisionalProjectItemCausalMetaKey(spaceId, projectId, highlightId),
+    ]);
+  }
+
+  function clearProvisionalProjectItemCausalMetaForHighlight(
+    spaceId: string,
+    highlightId: string,
+  ): void {
+    const pattern =
+      spaceId.length > 0
+        ? `${PROVISIONAL_PROJECT_ITEM_CAUSAL_META_PREFIX}${spaceId}:%:${highlightId}`
+        : `${PROVISIONAL_PROJECT_ITEM_CAUSAL_META_PREFIX}%:${highlightId}`;
+    driver.run("delete from sync_meta where key like ?", [pattern]);
+  }
+
+  function clearProvisionalProjectItemCausalMetaForProject(
+    spaceId: string,
+    projectId: string,
+  ): void {
+    const pattern =
+      spaceId.length > 0
+        ? `${PROVISIONAL_PROJECT_ITEM_CAUSAL_META_PREFIX}${spaceId}:${projectId}:%`
+        : `${PROVISIONAL_PROJECT_ITEM_CAUSAL_META_PREFIX}%:${projectId}:%`;
+    driver.run("delete from sync_meta where key like ?", [pattern]);
+  }
+
+  function upsertCanonicalProjectItemInTx(
+    row: CanonicalProjectItemAck,
+    fallbackSpaceId: string,
+    source: "delta" | "ack",
+  ): boolean {
+    const rowSpaceId = row.spaceId.length > 0 ? row.spaceId : fallbackSpaceId;
+    const rowUpdatedIso = normalizeComparableIso(row.updatedAt);
+    if (source === "ack" && row.deletedAt === null) {
+      let hasNewerCanonical = false;
+      if (row.highlightId !== null) {
+        const newerRows = driver.all(
+          `select 1 as found
+           from project_items
+           where space_id = ?
+             and project_id = ?
+             and highlight_id = ?
+             and id not like ?
+             and (sync_seq > ? or (sync_seq = ? and sync_xid > ?))
+           limit 1`,
+          [
+            rowSpaceId,
+            row.projectId,
+            row.highlightId,
+            `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+        hasNewerCanonical = newerRows.length > 0;
+      } else if (row.documentId !== null) {
+        const newerRows = driver.all(
+          `select 1 as found
+           from project_items
+           where space_id = ?
+             and project_id = ?
+             and document_id = ?
+             and (sync_seq > ? or (sync_seq = ? and sync_xid > ?))
+           limit 1`,
+          [
+            rowSpaceId,
+            row.projectId,
+            row.documentId,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+        hasNewerCanonical = newerRows.length > 0;
+      } else if (row.noteId !== null) {
+        const newerRows = driver.all(
+          `select 1 as found
+           from project_items
+           where space_id = ?
+             and project_id = ?
+             and note_id = ?
+             and (sync_seq > ? or (sync_seq = ? and sync_xid > ?))
+           limit 1`,
+          [
+            rowSpaceId,
+            row.projectId,
+            row.noteId,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+        hasNewerCanonical = newerRows.length > 0;
+      }
+      if (hasNewerCanonical) {
+        return false;
+      }
+    }
+    const rowDeletedIso =
+      row.deletedAt !== null ? normalizeComparableIso(row.deletedAt) : null;
+    driver.run(
+      `insert into project_items (
+         id, space_id, project_id, document_id, highlight_id, note_id,
+         sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       on conflict(id) do update set
+         project_id = excluded.project_id,
+         document_id = excluded.document_id,
+         highlight_id = excluded.highlight_id,
+         note_id = excluded.note_id,
+         sync_seq = excluded.sync_seq,
+         sync_xid = excluded.sync_xid,
+         updated_at = excluded.updated_at,
+         deleted_at = excluded.deleted_at
+       where excluded.sync_seq > project_items.sync_seq
+          or (excluded.sync_seq = project_items.sync_seq and excluded.sync_xid >= project_items.sync_xid)`,
+      [
+        row.id,
+        rowSpaceId,
+        row.projectId,
+        row.documentId,
+        row.highlightId,
+        row.noteId,
+        row.syncSeq,
+        row.syncXid,
+        rowUpdatedIso,
+        rowDeletedIso,
+      ],
+    );
+    if (source === "ack" || row.deletedAt === null) {
+      const supersededAtIso = rowDeletedIso ?? rowUpdatedIso;
+      if (row.highlightId !== null) {
+        driver.run(
+          `update project_items
+           set deleted_at = coalesce(deleted_at, ?)
+           where space_id = ?
+             and project_id = ?
+             and highlight_id = ?
+             and id != ?
+             and id not like ?
+             and deleted_at is null
+             and (sync_seq < ? or (sync_seq = ? and sync_xid < ?))`,
+          [
+            supersededAtIso,
+            rowSpaceId,
+            row.projectId,
+            row.highlightId,
+            row.id,
+            `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+      } else if (row.documentId !== null) {
+        driver.run(
+          `update project_items
+           set deleted_at = coalesce(deleted_at, ?)
+           where space_id = ?
+             and project_id = ?
+             and document_id = ?
+             and id != ?
+             and deleted_at is null
+             and (sync_seq < ? or (sync_seq = ? and sync_xid < ?))`,
+          [
+            supersededAtIso,
+            rowSpaceId,
+            row.projectId,
+            row.documentId,
+            row.id,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+      } else if (row.noteId !== null) {
+        driver.run(
+          `update project_items
+           set deleted_at = coalesce(deleted_at, ?)
+           where space_id = ?
+             and project_id = ?
+             and note_id = ?
+             and id != ?
+             and deleted_at is null
+             and (sync_seq < ? or (sync_seq = ? and sync_xid < ?))`,
+          [
+            supersededAtIso,
+            rowSpaceId,
+            row.projectId,
+            row.noteId,
+            row.id,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+      }
+    }
+    return true;
+  }
+
+  function writeProjectItemsOpCursor(
+    outboxId: string,
+    cursor: SyncCursor = getSyncCursor(),
+  ): void {
+    if (outboxId.length === 0) return;
+    writeMeta(
+      `${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`,
+      JSON.stringify({
+        xid: cursor.xid,
+        seq: cursor.seq,
+        localSeq: readLocalProjectMembershipSeq(),
+      }),
+    );
+  }
+
+  function readProjectItemsOpCursor(
+    outboxId: string,
+  ): z.infer<typeof ProjectItemsOpCursorSchema> | null {
+    if (outboxId.length === 0) return null;
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = ProjectItemsOpCursorSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearProjectItemsOpCursor(outboxId: string): void {
+    if (outboxId.length === 0) return;
+    driver.run("delete from sync_meta where key = ?", [
+      `${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`,
+    ]);
+  }
+
+  const AwaitingHighlightBaseNoteSchema = z.object({
+    note: z.string().nullable(),
+  });
+
+  function writeAwaitingHighlightBaseNote(
+    outboxId: string,
+    note: string | null,
+  ): void {
+    if (outboxId.length === 0) return;
+    writeMeta(
+      `${AWAITING_HIGHLIGHT_BASE_NOTE_META_PREFIX}${outboxId}`,
+      JSON.stringify({ note }),
+    );
+  }
+
+  function readAwaitingHighlightBaseNote(
+    outboxId: string,
+  ): { readonly note: string | null } | null {
+    if (outboxId.length === 0) return null;
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`${AWAITING_HIGHLIGHT_BASE_NOTE_META_PREFIX}${outboxId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = AwaitingHighlightBaseNoteSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearAwaitingHighlightBaseNote(outboxId: string): void {
+    if (outboxId.length === 0) return;
+    driver.run("delete from sync_meta where key = ?", [
+      `${AWAITING_HIGHLIGHT_BASE_NOTE_META_PREFIX}${outboxId}`,
+    ]);
+  }
+
+  function normalizeComparableHighlightNote(
+    note: string | null | undefined,
+  ): string {
+    return note ?? "";
+  }
+
+  function hasHighlightUpdateNotePatch(payloadJson: string): boolean {
+    try {
+      const parsed = OutboxPayloadRecordSchema.safeParse(
+        JSON.parse(payloadJson),
+      );
+      return parsed.success && parsed.data.note !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  function rewriteDependentHighlightPayload(params: {
+    readonly kind: OutboxKind;
+    readonly payloadJson: string;
+    readonly fromDraftId: string | null;
+    readonly serverId: string;
+    readonly revision?:
+      { readonly syncSeq: number; readonly updatedAt: string } | undefined;
+  }): string {
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(params.payloadJson);
+    } catch {
+      return params.payloadJson;
+    }
+    const parsedRecord = OutboxPayloadRecordSchema.safeParse(parsedRaw);
+    if (!parsedRecord.success) {
+      return params.payloadJson;
+    }
+    const next: Record<string, unknown> = { ...parsedRecord.data };
+    const matchesDraft = (value: unknown): boolean =>
+      typeof value === "string" &&
+      (params.fromDraftId === null || value === params.fromDraftId);
+
+    switch (params.kind) {
+      case "highlight.update":
+      case "highlight.standalone.update": {
+        if (matchesDraft(next.id) || typeof next.id !== "string") {
+          next.id = params.serverId;
+        }
+        if (params.revision !== undefined) {
+          next.baseSyncSeq = params.revision.syncSeq;
+          next.baseUpdatedAt = params.revision.updatedAt;
+        }
+        break;
+      }
+      case "highlight.delete": {
+        if (matchesDraft(next.id) || typeof next.id !== "string") {
+          next.id = params.serverId;
+        }
+        break;
+      }
+      case "project.items.add":
+      case "project.items.remove": {
+        if (Array.isArray(next.items)) {
+          next.items = next.items.map((item) => {
+            const parsedItem = OutboxPayloadRecordSchema.safeParse(item);
+            if (
+              parsedItem.success &&
+              parsedItem.data.kind === "highlight" &&
+              matchesDraft(parsedItem.data.highlightId)
+            ) {
+              return { ...parsedItem.data, highlightId: params.serverId };
+            }
+            return item;
+          });
+        }
+        break;
+      }
+      case "learning.enrolment.set": {
+        const parsedSubject = OutboxPayloadRecordSchema.safeParse(next.subject);
+        if (
+          parsedSubject.success &&
+          parsedSubject.data.kind === "highlight" &&
+          matchesDraft(parsedSubject.data.highlightId)
+        ) {
+          next.subject = {
+            ...parsedSubject.data,
+            highlightId: params.serverId,
+          };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return JSON.stringify(next);
+  }
+
+  function resolveAwaitingHighlightDependentsInTx(
+    spaceId: string,
+    highlightId: string,
+  ): void {
+    const awaitingRows = driver
+      .all(
+        `select id, kind, payload_json, pending_highlight_id
+         from sync_outbox
+         where status = 'queued'
+           and awaiting_revision = 1
+           and pending_highlight_id = ?
+           and (space_id = ? or space_id = '')
+         order by created_at asc, rowid asc`,
+        [highlightId, spaceId],
+      )
+      .map((row) => DependentOutboxRowSchema.parse(row));
+    if (awaitingRows.length === 0) return;
+
+    const [hlRow] =
+      spaceId.length > 0
+        ? driver.all(
+            `select document_id, note, sync_seq, sync_xid, updated_at, deleted_at
+             from highlights
+             where id = ? and space_id = ?
+             limit 1`,
+            [highlightId, spaceId],
+          )
+        : driver.all(
+            `select document_id, note, sync_seq, sync_xid, updated_at, deleted_at
+             from highlights
+             where id = ?
+             limit 1`,
+            [highlightId],
+          );
+    if (hlRow === undefined) return;
+    const state = HighlightDeltaStateRowSchema.parse(hlRow);
+
+    for (const dep of awaitingRows) {
+      const expectedBaseNote = readAwaitingHighlightBaseNote(dep.id);
+      clearAwaitingHighlightBaseNote(dep.id);
+      if (state.deleted_at !== null) {
+        if (dep.kind === "highlight.delete") {
+          driver.run(
+            `update sync_outbox
+             set awaiting_revision = 0, pending_highlight_id = null
+             where id = ?`,
+            [dep.id],
+          );
+        } else {
+          driver.run(
+            `update sync_outbox
+             set status = 'failed',
+                 error_reason = ?,
+                 attempt_count = attempt_count + 1,
+                 awaiting_revision = 0,
+                 pending_highlight_id = null,
+                 next_attempt_at = null
+             where id = ?`,
+            [
+              "conflict: Target highlight was deleted before authoritative revision arrived",
+              dep.id,
+            ],
+          );
+        }
+        continue;
+      }
+      if (state.document_id === null) {
+        if (
+          dep.kind === "highlight.update" ||
+          dep.kind === "highlight.delete"
+        ) {
+          driver.run(
+            `update sync_outbox
+             set status = 'failed',
+                 error_reason = ?,
+                 attempt_count = attempt_count + 1,
+                 awaiting_revision = 0,
+                 pending_highlight_id = null,
+                 next_attempt_at = null
+             where id = ?`,
+            [
+              "conflict: Target highlight was converted to standalone before authoritative revision arrived",
+              dep.id,
+            ],
+          );
+          continue;
+        }
+      }
+      if (
+        (dep.kind === "highlight.update" ||
+          dep.kind === "highlight.standalone.update") &&
+        expectedBaseNote !== null &&
+        hasHighlightUpdateNotePatch(dep.payload_json) &&
+        normalizeComparableHighlightNote(state.note) !==
+          normalizeComparableHighlightNote(expectedBaseNote.note)
+      ) {
+        const staleSyncSeq = Math.max(0, state.sync_seq - 1);
+        const stateUpdatedMs = Date.parse(state.updated_at);
+        const staleUpdatedAt = Number.isFinite(stateUpdatedMs)
+          ? new Date(stateUpdatedMs - 1).toISOString()
+          : state.updated_at;
+        const stalePayloadJson = rewriteDependentHighlightPayload({
+          kind: dep.kind,
+          payloadJson: dep.payload_json,
+          fromDraftId: highlightId,
+          serverId: highlightId,
+          revision: {
+            syncSeq: staleSyncSeq,
+            updatedAt: staleUpdatedAt,
+          },
+        });
+        driver.run(
+          `update sync_outbox
+           set payload_json = ?,
+               status = 'failed',
+               error_reason = ?,
+               attempt_count = attempt_count + 1,
+               awaiting_revision = 0,
+               pending_highlight_id = null,
+               next_attempt_at = null
+           where id = ?`,
+          [
+            stalePayloadJson,
+            "conflict: stale_base (Highlight note changed on another device before authoritative revision arrived)",
+            dep.id,
+          ],
+        );
+        continue;
+      }
+      const nextPayloadJson = rewriteDependentHighlightPayload({
+        kind: dep.kind,
+        payloadJson: dep.payload_json,
+        fromDraftId: highlightId,
+        serverId: highlightId,
+        revision: {
+          syncSeq: state.sync_seq,
+          updatedAt: state.updated_at,
+        },
+      });
+      driver.run(
+        `update sync_outbox
+         set payload_json = ?,
+             awaiting_revision = 0,
+             pending_highlight_id = null
+         where id = ?`,
+        [nextPayloadJson, dep.id],
+      );
+    }
+  }
+
+  function resolveCreatedHighlightId(
+    spaceId: string,
+    draftId: string,
+  ): string | null {
+    if (spaceId.length === 0 || draftId.length === 0) {
+      return null;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`created_highlight_alias:${spaceId}:${draftId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    const value = MetaRowSchema.parse(first).value;
+    return value.length > 0 ? value : null;
+  }
+
+  function resolveCreatedHighlightRevision(
+    spaceId: string,
+    draftId: string,
+  ): CreatedHighlightRevision | null {
+    if (spaceId.length === 0 || draftId.length === 0) {
+      return null;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`created_highlight_revision:${spaceId}:${draftId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = CreatedHighlightRevisionSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveAcknowledgedHighlightOpRevision(
+    spaceId: string,
+    opId: string,
+  ): AcknowledgedHighlightOpRevision | null {
+    if (spaceId.length === 0 || opId.length === 0) {
+      return null;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`acknowledged_highlight_op_revision:${spaceId}:${opId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = AcknowledgedHighlightOpRevisionSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isCreatedHighlightDeduplicated(
+    spaceId: string,
+    draftId: string,
+  ): boolean {
+    if (spaceId.length === 0 || draftId.length === 0) {
+      return false;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`created_highlight_dedup:${spaceId}:${draftId}`],
+    );
+    const first = rows[0];
+    return first !== undefined && MetaRowSchema.parse(first).value === "1";
+  }
+
+  function markDeduplicatedDeleteProtected(
+    outboxId: string,
+    serverId: string,
+  ): void {
+    if (outboxId.length === 0) return;
+    writeMeta(
+      `${DEDUPLICATED_DELETE_PROTECTED_META_PREFIX}${outboxId}`,
+      serverId.length > 0 ? serverId : "1",
+    );
+  }
+
+  function clearDeduplicatedDeleteProtected(outboxId: string): void {
+    if (outboxId.length === 0) return;
+    driver.run("delete from sync_meta where key = ?", [
+      `${DEDUPLICATED_DELETE_PROTECTED_META_PREFIX}${outboxId}`,
+    ]);
+  }
+
+  function isDeduplicatedDeleteProtected(outboxId: string): boolean {
+    if (outboxId.length === 0) {
+      return false;
+    }
+    const metaRows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`${DEDUPLICATED_DELETE_PROTECTED_META_PREFIX}${outboxId}`],
+    );
+    if (metaRows.length > 0) {
+      return true;
+    }
+    const outboxRows = driver.all(
+      "select error_reason from sync_outbox where id = ? limit 1",
+      [outboxId],
+    );
+    const first = outboxRows[0];
+    if (first === undefined) return false;
+    const reason = OutboxErrorReasonRowSchema.parse(first).error_reason;
+    return (
+      reason !== null &&
+      reason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
+    );
+  }
+
+  function readQueuedDeletedHighlightIds(): ReadonlySet<string> {
+    const activeSpaceId = getActiveSpaceId();
+    const rows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select payload_json, pending_highlight_id
+             from sync_outbox
+             where kind = 'highlight.delete'
+               and status in ('queued', 'in_flight')
+               and legacy_unowned = 0
+               and (space_id = ? or space_id = '')`,
+            [activeSpaceId],
+          )
+        : driver.all(
+            `select payload_json, pending_highlight_id
+             from sync_outbox
+             where kind = 'highlight.delete'
+               and status in ('queued', 'in_flight')
+               and legacy_unowned = 0`,
+          );
+    const deletedIds = new Set<string>();
+    const rowSchema = z.object({
+      payload_json: z.string(),
+      pending_highlight_id: z.string().nullable().optional(),
+    });
+    for (const row of rows) {
+      const parsed = rowSchema.safeParse(row);
+      if (!parsed.success) continue;
+      if (
+        typeof parsed.data.pending_highlight_id === "string" &&
+        parsed.data.pending_highlight_id.length > 0
+      ) {
+        deletedIds.add(parsed.data.pending_highlight_id);
+      }
+      try {
+        const payload = OutboxPayloadRecordSchema.safeParse(
+          JSON.parse(parsed.data.payload_json),
+        );
+        if (
+          payload.success &&
+          typeof payload.data.id === "string" &&
+          payload.data.id.length > 0
+        ) {
+          deletedIds.add(payload.data.id);
+        }
+      } catch {}
+    }
+    return deletedIds;
+  }
+
+  function readQueuedEnrolmentStatusBySubject(): ReadonlyMap<
+    string,
+    "active" | "paused"
+  > {
+    const activeSpaceId = getActiveSpaceId();
+    const rows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'learning.enrolment.set'
+               and status = 'queued'
+               and legacy_unowned = 0
+               and (space_id = ? or space_id = '')
+             order by created_at asc, rowid asc`,
+            [activeSpaceId],
+          )
+        : driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'learning.enrolment.set'
+               and status = 'queued'
+               and legacy_unowned = 0
+             order by created_at asc, rowid asc`,
+          );
+    const statusBySubject = new Map<string, "active" | "paused">();
+    const enrolmentPayloadSchema = z.object({
+      status: z.enum(["active", "paused"]),
+      subject: z.discriminatedUnion("kind", [
+        z.object({
+          kind: z.literal("highlight"),
+          highlightId: z.string().min(1),
+        }),
+        z.object({ kind: z.literal("note"), noteId: z.string().min(1) }),
+      ]),
+    });
+    for (const row of rows) {
+      const parsedRow = PayloadJsonRowSchema.safeParse(row);
+      if (!parsedRow.success) continue;
+      try {
+        const parsedPayload = enrolmentPayloadSchema.safeParse(
+          JSON.parse(parsedRow.data.payload_json),
+        );
+        if (!parsedPayload.success) continue;
+        const subjectKey =
+          parsedPayload.data.subject.kind === "highlight"
+            ? `highlight:${parsedPayload.data.subject.highlightId}`
+            : `note:${parsedPayload.data.subject.noteId}`;
+        statusBySubject.set(subjectKey, parsedPayload.data.status);
+      } catch {}
+    }
+    return statusBySubject;
   }
 
   function readSuppressedReviewCardIds(): ReadonlySet<string> {
@@ -5989,10 +7239,10 @@ export function createLocalSpaceStore(
         if (!overridesRow) {
           const [persistedRow] = rawDriver.all(
             `select
-               id, document_id, text, note, color, provenance,
+               id, document_id, text, note, color, location_start, provenance,
                attributed_to, attributed_work, attributed_url,
                attributed_locator, converted_from_document_id,
-               anchor_json, sync_seq
+               anchor_json, sync_seq, sync_xid, updated_at
              from highlights
              where id = ? and space_id = ? and deleted_at is null
              limit 1`,
@@ -6412,36 +7662,39 @@ export function createLocalSpaceStore(
     readSnapshot,
     listHighlights(documentId) {
       flushPendingStandaloneHighlights();
+      const queuedDeletedHighlightIds = readQueuedDeletedHighlightIds();
       if (documentId !== undefined || pendingStandaloneHighlights.size === 0) {
         const rows =
           documentId !== undefined
             ? driver.all(
                 `select
-                   id, document_id, text, note, color, provenance,
+                   id, document_id, text, note, color, location_start, provenance,
                    attributed_to, attributed_work, attributed_url,
                    attributed_locator, converted_from_document_id,
-                   anchor_json, sync_seq
+                   anchor_json, sync_seq, sync_xid, updated_at
                  from highlights where deleted_at is null and document_id = ?
                  order by updated_at desc`,
                 [documentId],
               )
             : driver.all(
                 `select
-                   id, document_id, text, note, color, provenance,
+                   id, document_id, text, note, color, location_start, provenance,
                    attributed_to, attributed_work, attributed_url,
                    attributed_locator, converted_from_document_id,
-                   anchor_json, sync_seq
+                   anchor_json, sync_seq, sync_xid, updated_at
                  from highlights where deleted_at is null order by updated_at desc`,
               );
-        return rows.map((row) => LocalHighlightRowSchema.parse(row));
+        return rows
+          .map((row) => LocalHighlightRowSchema.parse(row))
+          .filter((row) => !queuedDeletedHighlightIds.has(row.id));
       }
       const persisted = driver
         .all(
           `select
-             id, document_id, text, note, color, provenance,
+             id, document_id, text, note, color, location_start, provenance,
              attributed_to, attributed_work, attributed_url,
              attributed_locator, converted_from_document_id,
-             anchor_json, sync_seq, updated_at
+             anchor_json, sync_seq, sync_xid, updated_at
            from highlights where deleted_at is null order by updated_at desc`,
         )
         .map((row) => HighlightUpdatedAtRowSchema.parse(row));
@@ -6450,9 +7703,14 @@ export function createLocalSpaceStore(
         z.infer<typeof HighlightUpdatedAtRowSchema>
       >();
       for (const row of persisted) {
-        mergedById.set(row.id, row);
+        if (!queuedDeletedHighlightIds.has(row.id)) {
+          mergedById.set(row.id, row);
+        }
       }
       for (const [id, entry] of pendingStandaloneHighlights) {
+        if (queuedDeletedHighlightIds.has(entry.id)) {
+          continue;
+        }
         const overridesRow = isPendingStandaloneHighlightEligible(entry);
         if (!overridesRow) {
           if (listEligibleProvisionalProjectIdsForEntry(entry).length === 0) {
@@ -6466,6 +7724,7 @@ export function createLocalSpaceStore(
           text: entry.text,
           note: entry.note,
           color: entry.color,
+          location_start: null,
           provenance: entry.provenance,
           attributed_to: entry.attributedTo,
           attributed_work: entry.attributedWork,
@@ -6474,6 +7733,7 @@ export function createLocalSpaceStore(
           converted_from_document_id: entry.convertedFromDocumentId,
           anchor_json: null,
           sync_seq: entry.syncSeq,
+          sync_xid: entry.syncXid,
           updated_at: entry.updatedAt,
         });
       }
@@ -6481,9 +7741,44 @@ export function createLocalSpaceStore(
         clearPendingStandaloneFlushTimer();
       }
       return [...mergedById.values()]
+        .filter((row) => !queuedDeletedHighlightIds.has(row.id))
         .sort((left, right) => right.updated_at.localeCompare(left.updated_at))
         .map((row) => LocalHighlightRowSchema.parse(row));
     },
+    getHighlightById(highlightId, spaceId) {
+      flushPendingStandaloneHighlights();
+      const resolvedSpaceId = spaceId ?? getActiveSpaceId();
+      const rows =
+        resolvedSpaceId !== null
+          ? driver.all(
+              `select
+                 id, document_id, text, note, color, location_start, provenance,
+                 attributed_to, attributed_work, attributed_url,
+                 attributed_locator, converted_from_document_id,
+                 anchor_json, sync_seq, sync_xid, updated_at
+               from highlights
+               where deleted_at is null and id = ? and space_id = ?
+               limit 1`,
+              [highlightId, resolvedSpaceId],
+            )
+          : driver.all(
+              `select
+                 id, document_id, text, note, color, location_start, provenance,
+                 attributed_to, attributed_work, attributed_url,
+                 attributed_locator, converted_from_document_id,
+                 anchor_json, sync_seq, sync_xid, updated_at
+               from highlights
+               where deleted_at is null and id = ?
+               limit 1`,
+              [highlightId],
+            );
+      const first = rows[0];
+      return first === undefined ? null : LocalHighlightRowSchema.parse(first);
+    },
+    resolveCreatedHighlightId,
+    resolveCreatedHighlightRevision,
+    resolveAcknowledgedHighlightOpRevision,
+    isCreatedHighlightDeduplicated,
     getHighlightDocumentPresence(highlightId, documentId, spaceId) {
       const resolvedSpaceId = spaceId ?? getActiveSpaceId();
       const rows =
@@ -6516,7 +7811,96 @@ export function createLocalSpaceStore(
       return readSnapshot(() => {
         const suppressedCardIds = readSuppressedReviewCardIds();
         const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
+        const queuedDeletedHighlightIds = readQueuedDeletedHighlightIds();
+        const queuedEnrolmentStatusBySubject =
+          readQueuedEnrolmentStatusBySubject();
+        const dueRowSchema = LocalRecallCardRowSchema.extend({
+          has_active_enrolment: z.number(),
+        });
         const rows = driver
+          .all(
+            `select
+               rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
+               rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
+               rc.scheduled_days, rc.reps, rc.lapses, rc.state,
+               rc.last_review_at, rc.muted, rc.created_at,
+               coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title,
+               exists (
+                 select 1 from learning_enrolments le
+                 where le.deleted_at is null
+                   and le.status = 'active'
+                   and (
+                     (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
+                     or (rc.note_id is not null and le.note_id = rc.note_id)
+                   )
+               ) as has_active_enrolment
+             from recall_cards rc
+             left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
+             left join documents d on d.id = h.document_id and d.deleted_at is null
+             left join notes n on n.id = rc.note_id and n.deleted_at is null
+             where rc.deleted_at is null
+               and rc.mode in ('cloze', 'qa')
+               and rc.muted = 0
+               and rc.due_at <= ?
+               and not exists (
+                 select 1 from highlights hx
+                 where hx.id = rc.highlight_id and hx.deleted_at is not null
+               )
+               and not exists (
+                 select 1 from notes nx
+                 where nx.id = rc.note_id and nx.deleted_at is not null
+               )
+               and not exists (
+                 select 1 from documents dx
+                 where h.id is not null and dx.id = h.document_id and dx.deleted_at is not null
+               )
+               and not (
+                 d.id is not null
+                 and d.brain_status = 'none'
+                 and d.reading_status <> 'archived'
+               )
+             order by rc.due_at asc, rc.id asc`,
+            [nowIso],
+          )
+          .map((row) => dueRowSchema.parse(row));
+        const eligible: LocalRecallCardRow[] = [];
+        for (const row of rows) {
+          if (suppressedCardIds.has(row.id)) continue;
+          if (
+            row.highlight_id !== null &&
+            queuedDeletedHighlightIds.has(row.highlight_id)
+          ) {
+            continue;
+          }
+          const subjectKey =
+            row.highlight_id !== null
+              ? `highlight:${row.highlight_id}`
+              : row.note_id !== null
+                ? `note:${row.note_id}`
+                : null;
+          const queuedStatus =
+            subjectKey !== null
+              ? queuedEnrolmentStatusBySubject.get(subjectKey)
+              : undefined;
+          const isActivelyEnrolled =
+            queuedStatus !== undefined
+              ? queuedStatus === "active"
+              : row.has_active_enrolment === 1;
+          if (!isActivelyEnrolled) continue;
+          if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
+            continue;
+          }
+          const { has_active_enrolment: _ignored, ...cardRow } = row;
+          eligible.push(cardRow);
+          if (eligible.length >= limit) break;
+        }
+        return eligible;
+      });
+    },
+    listRecallCards() {
+      return readSnapshot(() => {
+        const queuedDeletedHighlightIds = readQueuedDeletedHighlightIds();
+        return driver
           .all(
             `select
                rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
@@ -6529,60 +7913,27 @@ export function createLocalSpaceStore(
              left join documents d on d.id = h.document_id and d.deleted_at is null
              left join notes n on n.id = rc.note_id and n.deleted_at is null
              where rc.deleted_at is null
-               and rc.mode in ('cloze', 'qa')
-               and rc.muted = 0
-               and rc.due_at <= ?
-               and not (
-                 d.id is not null
-                 and d.brain_status = 'none'
-                 and d.reading_status <> 'archived'
+               and not exists (
+                 select 1 from highlights hx
+                 where hx.id = rc.highlight_id and hx.deleted_at is not null
                )
-               and exists (
-                 select 1 from learning_enrolments le
-                 where le.deleted_at is null
-                   and le.status = 'active'
-                   and (
-                     (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
-                     or (rc.note_id is not null and le.note_id = rc.note_id)
-                   )
+               and not exists (
+                 select 1 from notes nx
+                 where nx.id = rc.note_id and nx.deleted_at is not null
+               )
+               and not exists (
+                 select 1 from documents dx
+                 where h.id is not null and dx.id = h.document_id and dx.deleted_at is not null
                )
              order by rc.due_at asc, rc.id asc`,
-            [nowIso],
           )
-          .map((row) => LocalRecallCardRowSchema.parse(row));
-        const eligible = rows.filter((row) => {
-          if (suppressedCardIds.has(row.id)) return false;
-          const subjectKey =
-            row.highlight_id !== null
-              ? `highlight:${row.highlight_id}`
-              : row.note_id !== null
-                ? `note:${row.note_id}`
-                : null;
-          if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
-            return false;
-          }
-          return true;
-        });
-        return eligible.slice(0, limit);
+          .map((row) => LocalRecallCardRowSchema.parse(row))
+          .filter(
+            (row) =>
+              row.highlight_id === null ||
+              !queuedDeletedHighlightIds.has(row.highlight_id),
+          );
       });
-    },
-    listRecallCards() {
-      return driver
-        .all(
-          `select
-             rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
-             rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
-             rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.muted, rc.created_at,
-             coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
-           from recall_cards rc
-           left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
-           left join documents d on d.id = h.document_id and d.deleted_at is null
-           left join notes n on n.id = rc.note_id and n.deleted_at is null
-           where rc.deleted_at is null
-           order by rc.due_at asc, rc.id asc`,
-        )
-        .map((row) => LocalRecallCardRowSchema.parse(row));
     },
     listNotes() {
       return driver
@@ -6898,10 +8249,10 @@ export function createLocalSpaceStore(
       const highlights = driver
         .all(
           `select
-             id, document_id, text, note, color, provenance,
+             id, document_id, text, note, color, location_start, provenance,
              attributed_to, attributed_work, attributed_url,
              attributed_locator, converted_from_document_id,
-             anchor_json, sync_seq
+             anchor_json, sync_seq, sync_xid, updated_at
            from highlights
            where deleted_at is null
              and (
@@ -7092,25 +8443,279 @@ export function createLocalSpaceStore(
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
       const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
-      driver.run(
-        `insert or ignore into sync_outbox (
-           id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-           attempt_count, next_attempt_at, created_at
-         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
-        [
-          op.clientOpId,
-          clientOpId,
-          spaceId,
-          op.kind,
-          JSON.stringify(op),
-          createdAtIso,
-        ],
-      );
+      let dependsOnOpId = options?.dependsOnOpId ?? null;
+      let pendingHighlightId = options?.pendingHighlightId ?? null;
+      let awaitingRevision = options?.awaitingRevision === true ? 1 : 0;
+      let payloadJson = JSON.stringify(op);
+      let status: "queued" | "failed" = "queued";
+      let errorReason: string | null = null;
+      let dedupProtectedServerId: string | null = null;
+      let awaitingBaseNoteOverride:
+        { readonly note: string | null } | undefined;
+
+      driver.transaction(() => {
+        if (dependsOnOpId !== null && spaceId.length > 0) {
+          const parentExists =
+            driver.all(
+              "select 1 as found from sync_outbox where id = ? limit 1",
+              [dependsOnOpId],
+            ).length > 0;
+          if (!parentExists) {
+            const lookupKey = pendingHighlightId ?? dependsOnOpId;
+            const resolvedServerId =
+              resolveCreatedHighlightId(spaceId, lookupKey) ??
+              resolveCreatedHighlightId(spaceId, dependsOnOpId);
+            if (resolvedServerId !== null) {
+              const wasDeduplicated =
+                isCreatedHighlightDeduplicated(spaceId, lookupKey) ||
+                isCreatedHighlightDeduplicated(spaceId, dependsOnOpId);
+              if (
+                wasDeduplicated &&
+                isDeduplicatedProtectedDependentOp(op.kind, payloadJson)
+              ) {
+                payloadJson = rewriteDependentHighlightPayload({
+                  kind: op.kind,
+                  payloadJson,
+                  fromDraftId: pendingHighlightId,
+                  serverId: resolvedServerId,
+                });
+                dependsOnOpId = null;
+                pendingHighlightId = resolvedServerId;
+                awaitingRevision = 0;
+                status = "failed";
+                errorReason = deduplicatedProtectedReasonForOp(op.kind);
+                dedupProtectedServerId = resolvedServerId;
+              } else {
+                const [hlRow] = driver.all(
+                  `select document_id, note, sync_seq, sync_xid, updated_at, deleted_at
+                   from highlights where id = ? and space_id = ? limit 1`,
+                  [resolvedServerId, spaceId],
+                );
+                const state =
+                  hlRow !== undefined
+                    ? HighlightDeltaStateRowSchema.parse(hlRow)
+                    : null;
+                if (
+                  state !== null &&
+                  state.deleted_at === null &&
+                  (state.sync_xid > 0 || state.sync_seq > 0)
+                ) {
+                  const createdRev =
+                    resolveCreatedHighlightRevision(spaceId, lookupKey) ??
+                    resolveCreatedHighlightRevision(spaceId, dependsOnOpId);
+                  const expectedDraftBaseNote =
+                    createdRev !== null &&
+                    createdRev.draftBaseNote !== undefined
+                      ? createdRev.draftBaseNote
+                      : (createdRev?.note ?? null);
+                  if (
+                    (op.kind === "highlight.update" ||
+                      op.kind === "highlight.standalone.update") &&
+                    op.note !== undefined &&
+                    createdRev !== null &&
+                    (!createdRev.hasAuthoritativeRevision || wasDeduplicated) &&
+                    normalizeComparableHighlightNote(state.note) !==
+                      normalizeComparableHighlightNote(expectedDraftBaseNote)
+                  ) {
+                    const staleSyncSeq = Math.max(0, state.sync_seq - 1);
+                    const stateUpdatedMs = Date.parse(state.updated_at);
+                    const staleUpdatedAt = Number.isFinite(stateUpdatedMs)
+                      ? new Date(stateUpdatedMs - 1).toISOString()
+                      : state.updated_at;
+                    payloadJson = rewriteDependentHighlightPayload({
+                      kind: op.kind,
+                      payloadJson,
+                      fromDraftId: pendingHighlightId,
+                      serverId: resolvedServerId,
+                      revision: {
+                        syncSeq: staleSyncSeq,
+                        updatedAt: staleUpdatedAt,
+                      },
+                    });
+                    dependsOnOpId = null;
+                    pendingHighlightId = null;
+                    awaitingRevision = 0;
+                    status = "failed";
+                    errorReason = wasDeduplicated
+                      ? "conflict: stale_base (Highlight deduplicated onto an existing Highlight with a different note)"
+                      : "conflict: stale_base (Highlight note changed on another device before authoritative revision arrived)";
+                  } else {
+                    const targetRev =
+                      createdRev !== null &&
+                      createdRev.hasAuthoritativeRevision &&
+                      createdRev.syncSeq > 0
+                        ? {
+                            syncSeq: createdRev.syncSeq,
+                            updatedAt: createdRev.updatedAt ?? state.updated_at,
+                          }
+                        : {
+                            syncSeq: state.sync_seq,
+                            updatedAt: state.updated_at,
+                          };
+                    payloadJson = rewriteDependentHighlightPayload({
+                      kind: op.kind,
+                      payloadJson,
+                      fromDraftId: pendingHighlightId,
+                      serverId: resolvedServerId,
+                      revision: targetRev,
+                    });
+                    dependsOnOpId = null;
+                    pendingHighlightId = null;
+                    awaitingRevision = 0;
+                  }
+                } else {
+                  const createdRev =
+                    resolveCreatedHighlightRevision(spaceId, lookupKey) ??
+                    resolveCreatedHighlightRevision(spaceId, dependsOnOpId);
+                  if (
+                    wasDeduplicated &&
+                    createdRev !== null &&
+                    createdRev.draftBaseNote !== undefined
+                  ) {
+                    awaitingBaseNoteOverride = {
+                      note: createdRev.draftBaseNote,
+                    };
+                  }
+                  payloadJson = rewriteDependentHighlightPayload({
+                    kind: op.kind,
+                    payloadJson,
+                    fromDraftId: pendingHighlightId,
+                    serverId: resolvedServerId,
+                  });
+                  dependsOnOpId = null;
+                  pendingHighlightId = resolvedServerId;
+                  awaitingRevision = 1;
+                }
+              }
+            }
+          }
+        } else if (spaceId.length > 0) {
+          let directDraftId: string | null = null;
+          if (
+            op.kind === "highlight.delete" &&
+            isCreatedHighlightDeduplicated(spaceId, op.id)
+          ) {
+            directDraftId = op.id;
+          } else if (op.kind === "project.items.remove") {
+            for (const item of op.items) {
+              if (
+                item.kind === "highlight" &&
+                isCreatedHighlightDeduplicated(spaceId, item.highlightId)
+              ) {
+                directDraftId = item.highlightId;
+                break;
+              }
+            }
+          } else if (
+            op.kind === "learning.enrolment.set" &&
+            op.status === "paused" &&
+            op.subject.kind === "highlight" &&
+            isCreatedHighlightDeduplicated(spaceId, op.subject.highlightId)
+          ) {
+            directDraftId = op.subject.highlightId;
+          }
+          if (directDraftId !== null) {
+            const resolvedServerId = resolveCreatedHighlightId(
+              spaceId,
+              directDraftId,
+            );
+            if (
+              resolvedServerId !== null &&
+              resolvedServerId !== directDraftId
+            ) {
+              payloadJson = rewriteDependentHighlightPayload({
+                kind: op.kind,
+                payloadJson,
+                fromDraftId: directDraftId,
+                serverId: resolvedServerId,
+              });
+              pendingHighlightId = resolvedServerId;
+              awaitingRevision = 0;
+              status = "failed";
+              errorReason = deduplicatedProtectedReasonForOp(op.kind);
+              dedupProtectedServerId = resolvedServerId;
+            }
+          }
+        }
+        driver.run(
+          `insert or ignore into sync_outbox (
+             id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+             attempt_count, depends_on_op_id, pending_highlight_id, awaiting_revision, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, null, ?)`,
+          [
+            op.clientOpId,
+            clientOpId,
+            spaceId,
+            op.kind,
+            payloadJson,
+            status,
+            errorReason,
+            dependsOnOpId,
+            pendingHighlightId,
+            awaitingRevision,
+            createdAtIso,
+          ],
+        );
+        if (
+          awaitingRevision === 1 &&
+          (op.kind === "highlight.update" ||
+            op.kind === "highlight.standalone.update") &&
+          op.note !== undefined
+        ) {
+          const targetId = pendingHighlightId ?? op.id;
+          const [provisionalRow] =
+            spaceId.length > 0
+              ? driver.all(
+                  "select note from highlights where id = ? and space_id = ? limit 1",
+                  [targetId, spaceId],
+                )
+              : driver.all("select note from highlights where id = ? limit 1", [
+                  targetId,
+                ]);
+          const provisionalNote =
+            awaitingBaseNoteOverride !== undefined
+              ? awaitingBaseNoteOverride.note
+              : provisionalRow !== undefined
+                ? z
+                    .object({ note: z.string().nullable() })
+                    .parse(provisionalRow).note
+                : null;
+          writeAwaitingHighlightBaseNote(op.clientOpId, provisionalNote);
+        }
+        if (
+          op.kind === "project.items.add" ||
+          op.kind === "project.items.remove"
+        ) {
+          writeProjectItemsOpCursor(op.clientOpId);
+        }
+        if (dedupProtectedServerId !== null) {
+          const inserted = driver.all(
+            "select error_reason from sync_outbox where id = ? limit 1",
+            [op.clientOpId],
+          )[0];
+          const insertedReason =
+            inserted !== undefined
+              ? OutboxErrorReasonRowSchema.parse(inserted).error_reason
+              : null;
+          if (
+            insertedReason !== null &&
+            insertedReason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
+          ) {
+            markDeduplicatedDeleteProtected(
+              op.clientOpId,
+              dedupProtectedServerId,
+            );
+          }
+        }
+      });
     },
     replaceUnattemptedOutboxOp(op, options) {
       const spaceId = options.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options.createdAtIso ?? new Date().toISOString();
       const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
+      const dependsOnOpId = options.dependsOnOpId ?? null;
+      const pendingHighlightId = options.pendingHighlightId ?? null;
+      const awaitingRevision = options.awaitingRevision === true ? 1 : 0;
       driver.transaction(() => {
         for (const oldId of options.supersedeIds) {
           if (isOutboxInFlight(oldId)) continue;
@@ -7122,14 +8727,17 @@ export function createLocalSpaceStore(
         driver.run(
           `insert or ignore into sync_outbox (
              id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-             attempt_count, next_attempt_at, created_at
-           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+             attempt_count, depends_on_op_id, pending_highlight_id, awaiting_revision, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, ?, ?, ?, null, ?)`,
           [
             op.clientOpId,
             clientOpId,
             spaceId,
             op.kind,
             JSON.stringify(op),
+            dependsOnOpId,
+            pendingHighlightId,
+            awaitingRevision,
             createdAtIso,
           ],
         );
@@ -7178,7 +8786,23 @@ export function createLocalSpaceStore(
     markOutboxDispatched(ids) {
       if (ids.length === 0) return;
       driver.transaction(() => {
+        const cursor = getSyncCursor();
         for (const id of ids) {
+          const [row] = driver.all(
+            "select kind, dispatched from sync_outbox where id = ? and status = 'queued' limit 1",
+            [id],
+          );
+          if (row === undefined) continue;
+          const parsed = z
+            .object({ kind: z.string(), dispatched: z.number() })
+            .parse(row);
+          if (
+            parsed.dispatched === 0 &&
+            (parsed.kind === "project.items.add" ||
+              parsed.kind === "project.items.remove")
+          ) {
+            writeProjectItemsOpCursor(id, cursor);
+          }
           driver.run(
             "update sync_outbox set dispatched = 1 where id = ? and status = 'queued'",
             [id],
@@ -7187,6 +8811,7 @@ export function createLocalSpaceStore(
       });
     },
     isOutboxInFlight,
+    isDeduplicatedDeleteProtected,
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();
       const outboxId = input.id ?? eventId;
@@ -7227,12 +8852,25 @@ export function createLocalSpaceStore(
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
       const clientOpId = resolvePersistedClientOpId(id, kind);
+      const dependsOnOpId = options?.dependsOnOpId ?? null;
+      const pendingHighlightId = options?.pendingHighlightId ?? null;
+      const awaitingRevision = options?.awaitingRevision === true ? 1 : 0;
       driver.run(
         `insert or ignore into sync_outbox (
            id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-           attempt_count, next_attempt_at, created_at
-         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
-        [id, clientOpId, spaceId, kind, JSON.stringify(payload), createdAtIso],
+           attempt_count, depends_on_op_id, pending_highlight_id, awaiting_revision, next_attempt_at, created_at
+         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, ?, ?, ?, null, ?)`,
+        [
+          id,
+          clientOpId,
+          spaceId,
+          kind,
+          JSON.stringify(payload),
+          dependsOnOpId,
+          pendingHighlightId,
+          awaitingRevision,
+          createdAtIso,
+        ],
       );
     },
     listOutbox(filter) {
@@ -7255,7 +8893,8 @@ export function createLocalSpaceStore(
       return driver
         .all(
           `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                  attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
+                  attempt_count, dispatched, supersedes_op_id, depends_on_op_id, pending_highlight_id,
+                  awaiting_revision, next_attempt_at, created_at
            from sync_outbox ${whereClause} order by created_at asc, rowid asc`,
           params,
         )
@@ -7264,7 +8903,8 @@ export function createLocalSpaceStore(
     getOutboxItem(id) {
       const rows = driver.all(
         `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
+                attempt_count, dispatched, supersedes_op_id, depends_on_op_id, pending_highlight_id,
+                awaiting_revision, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],
       );
@@ -7323,12 +8963,32 @@ export function createLocalSpaceStore(
       }
       driver.transaction(() => {
         const rows = driver.all(
-          "select status, payload_json from sync_outbox where id = ? limit 1",
+          "select status, kind, payload_json, error_reason from sync_outbox where id = ? limit 1",
           [id],
         );
         const first = rows[0];
         if (first === undefined) return;
         const parsed = OutboxRetryRowSchema.parse(first);
+        if (isDeduplicatedDeleteProtected(id)) {
+          const protectedReason =
+            parsed.error_reason !== null &&
+            parsed.error_reason.startsWith(
+              DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX,
+            )
+              ? parsed.error_reason
+              : deduplicatedProtectedReasonForOp(parsed.kind);
+          driver.run(
+            `update sync_outbox
+             set status = 'failed',
+                 error_reason = ?,
+                 depends_on_op_id = null,
+                 awaiting_revision = 0,
+                 next_attempt_at = null
+             where id = ?`,
+            [protectedReason, id],
+          );
+          return;
+        }
         if (parsed.status === "failed") {
           const nextClientOpId = createClientOpId();
           let nextPayloadJson = parsed.payload_json;
@@ -7353,6 +9013,7 @@ export function createLocalSpaceStore(
              set status = 'queued',
                  client_op_id = ?,
                  payload_json = ?,
+                 attempt_count = 0,
                  dispatched = 0,
                  error_reason = null,
                  next_attempt_at = null
@@ -7377,7 +9038,20 @@ export function createLocalSpaceStore(
           "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
           [id],
         );
+        driver.run(
+          `update sync_outbox
+           set status = 'failed',
+               error_reason = 'parent_create_discarded: Parent highlight creation was discarded',
+               depends_on_op_id = null,
+               awaiting_revision = 0,
+               next_attempt_at = null
+           where depends_on_op_id = ?`,
+          [id],
+        );
         driver.run("delete from sync_outbox where id = ?", [id]);
+        clearDeduplicatedDeleteProtected(id);
+        clearAwaitingHighlightBaseNote(id);
+        clearProjectItemsOpCursor(id);
       });
     },
     deleteOutboxItem(id) {
@@ -7387,6 +9061,9 @@ export function createLocalSpaceStore(
           [id],
         );
         driver.run("delete from sync_outbox where id = ?", [id]);
+        clearDeduplicatedDeleteProtected(id);
+        clearAwaitingHighlightBaseNote(id);
+        clearProjectItemsOpCursor(id);
       });
     },
     acknowledgeReviewOutboxItem(params) {
@@ -7506,43 +9183,1051 @@ export function createLocalSpaceStore(
     acknowledgeEntityOutboxItem,
     acknowledgeCreatedHighlightOutboxItem(params) {
       driver.transaction(() => {
-        driver.run(
-          `insert into highlights (
-             id, space_id, document_id, text, note, color,
-             location_start, provenance, attributed_to, attributed_work,
-             attributed_url, attributed_locator, converted_from_document_id,
-             anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-           ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, ?, ?, ?, null)
-           on conflict(id) do update set
-             document_id = excluded.document_id,
-             text = excluded.text,
-             note = excluded.note,
-             color = excluded.color,
-             location_start = excluded.location_start,
-             anchor_json = excluded.anchor_json,
-             content_hash = excluded.content_hash,
-             sync_seq = excluded.sync_seq,
-             sync_xid = excluded.sync_xid,
-             updated_at = excluded.updated_at,
-             deleted_at = excluded.deleted_at
-           where excluded.sync_xid > highlights.sync_xid
-              or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
-          [
-            params.entityId,
-            params.spaceId,
-            params.documentId,
-            params.text,
-            params.note,
-            params.color,
-            params.locationStart,
-            params.anchorJson,
-            params.contentHash,
-            params.syncSeq,
-            params.syncXid,
-            params.updatedAt,
-          ],
+        const hasAuthoritativeRevision =
+          params.hasAuthoritativeRevision !== false;
+        const isDeduplicated = params.deduplicated === true;
+        const [createMetaRow] = driver.all(
+          "select pending_highlight_id, payload_json from sync_outbox where id = ? limit 1",
+          [params.outboxId],
         );
+        const parsedCreateMeta =
+          createMetaRow !== undefined
+            ? z
+                .object({
+                  pending_highlight_id: z.string().nullable(),
+                  payload_json: z.string(),
+                })
+                .parse(createMetaRow)
+            : null;
+        const createPendingHighlightId =
+          parsedCreateMeta?.pending_highlight_id ?? null;
+        let draftBaseNote: string | null =
+          params.draftBaseNote !== undefined
+            ? params.draftBaseNote
+            : params.note;
+        if (params.draftBaseNote === undefined && parsedCreateMeta !== null) {
+          try {
+            const parsedPayload = OutboxPayloadRecordSchema.safeParse(
+              JSON.parse(parsedCreateMeta.payload_json),
+            );
+            if (parsedPayload.success) {
+              draftBaseNote =
+                typeof parsedPayload.data.note === "string"
+                  ? parsedPayload.data.note
+                  : null;
+            }
+          } catch {
+            draftBaseNote = params.note;
+          }
+        }
+
+        if (hasAuthoritativeRevision) {
+          driver.run(
+            `insert into highlights (
+               id, space_id, document_id, text, note, color,
+               location_start, provenance, attributed_to, attributed_work,
+               attributed_url, attributed_locator, converted_from_document_id,
+               anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null)
+             on conflict(id) do update set
+               document_id = excluded.document_id,
+               text = excluded.text,
+               note = excluded.note,
+               color = excluded.color,
+               location_start = excluded.location_start,
+               provenance = excluded.provenance,
+               attributed_to = excluded.attributed_to,
+               attributed_work = excluded.attributed_work,
+               attributed_url = excluded.attributed_url,
+               attributed_locator = excluded.attributed_locator,
+               converted_from_document_id = excluded.converted_from_document_id,
+               anchor_json = excluded.anchor_json,
+               content_hash = excluded.content_hash,
+               sync_seq = excluded.sync_seq,
+               sync_xid = excluded.sync_xid,
+               updated_at = excluded.updated_at,
+               deleted_at = excluded.deleted_at
+             where excluded.sync_xid > highlights.sync_xid
+                or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
+            [
+              params.entityId,
+              params.spaceId,
+              params.documentId,
+              params.text,
+              params.note,
+              params.color,
+              params.locationStart,
+              params.provenance ?? null,
+              params.attributedTo ?? null,
+              params.attributedWork ?? null,
+              params.attributedUrl ?? null,
+              params.attributedLocator ?? null,
+              params.convertedFromDocumentId ?? null,
+              params.anchorJson,
+              params.contentHash,
+              params.syncSeq,
+              params.syncXid,
+              params.updatedAt,
+            ],
+          );
+        } else {
+          driver.run(
+            `insert into highlights (
+               id, space_id, document_id, text, note, color,
+               location_start, provenance, attributed_to, attributed_work,
+               attributed_url, attributed_locator, converted_from_document_id,
+               anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, null)
+             on conflict(id) do nothing`,
+            [
+              params.entityId,
+              params.spaceId,
+              params.documentId,
+              params.text,
+              params.note,
+              params.color,
+              params.locationStart,
+              params.provenance ?? null,
+              params.attributedTo ?? null,
+              params.attributedWork ?? null,
+              params.attributedUrl ?? null,
+              params.attributedLocator ?? null,
+              params.convertedFromDocumentId ?? null,
+              params.anchorJson,
+              params.contentHash,
+              params.updatedAt,
+            ],
+          );
+        }
         refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
+
+        if (
+          params.canonicalProjectItems !== undefined &&
+          params.canonicalProjectItems.length > 0 &&
+          params.spaceId.length > 0
+        ) {
+          for (const row of params.canonicalProjectItems) {
+            const applied = upsertCanonicalProjectItemInTx(
+              row,
+              params.spaceId,
+              "ack",
+            );
+            if (
+              applied &&
+              row.highlightId !== null &&
+              params.projectAllowAfterTombstone !== false
+            ) {
+              const rowSpaceId =
+                row.spaceId.length > 0 ? row.spaceId : params.spaceId;
+              driver.run(
+                "delete from project_items where id = ? and space_id = ?",
+                [
+                  provisionalHighlightProjectItemId(
+                    row.projectId,
+                    row.highlightId,
+                  ),
+                  rowSpaceId,
+                ],
+              );
+              clearProvisionalProjectItemCausalMeta(
+                rowSpaceId,
+                row.projectId,
+                row.highlightId,
+              );
+            }
+          }
+        } else if (
+          typeof params.projectId === "string" &&
+          params.projectId.length > 0 &&
+          params.spaceId.length > 0
+        ) {
+          const [liveHighlight] = driver.all(
+            "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+            [params.entityId, params.spaceId],
+          );
+          const minSyncXid = !isDeduplicated
+            ? hasAuthoritativeRevision
+              ? params.syncXid
+              : 0
+            : null;
+          const minSyncSeq = !isDeduplicated
+            ? hasAuthoritativeRevision
+              ? params.syncSeq
+              : 0
+            : null;
+          const attachment: ProvisionalProjectAttachment = {
+            projectId: params.projectId,
+            attachedAt: normalizeComparableIso(
+              params.projectAttachedAt ?? params.updatedAt,
+            ),
+            allowAfterTombstone: params.projectAllowAfterTombstone !== false,
+            minSyncXid,
+            minSyncSeq,
+          };
+          if (
+            liveHighlight !== undefined &&
+            isProjectEligibleForProvisionalHighlight(
+              params.spaceId,
+              attachment,
+              params.entityId,
+            )
+          ) {
+            if (attachment.allowAfterTombstone) {
+              driver.run(
+                `insert into project_items (
+                   id, space_id, project_id, document_id, highlight_id, note_id,
+                   sync_seq, sync_xid, updated_at, deleted_at
+                 ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+                 on conflict(id) do update set
+                   updated_at = excluded.updated_at,
+                   deleted_at = null`,
+                [
+                  provisionalHighlightProjectItemId(
+                    params.projectId,
+                    params.entityId,
+                  ),
+                  params.spaceId,
+                  params.projectId,
+                  params.entityId,
+                  attachment.attachedAt,
+                ],
+              );
+            } else {
+              driver.run(
+                `insert into project_items (
+                   id, space_id, project_id, document_id, highlight_id, note_id,
+                   sync_seq, sync_xid, updated_at, deleted_at
+                 ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+                 on conflict(id) do update set
+                   updated_at = excluded.updated_at,
+                   deleted_at = null
+                 where excluded.updated_at > project_items.updated_at`,
+                [
+                  provisionalHighlightProjectItemId(
+                    params.projectId,
+                    params.entityId,
+                  ),
+                  params.spaceId,
+                  params.projectId,
+                  params.entityId,
+                  attachment.attachedAt,
+                ],
+              );
+            }
+            const cursor = getSyncCursor();
+            writeProvisionalProjectItemCausalMeta(
+              params.spaceId,
+              params.projectId,
+              params.entityId,
+              {
+                localSeq: nextLocalProjectMembershipSeq(),
+                minSyncXid,
+                minSyncSeq,
+                observedCursorXid: cursor.xid,
+                observedCursorSeq: cursor.seq,
+              },
+            );
+          }
+        }
+
+        const aliasDraftIds = new Set<string>();
+        if (params.outboxId.length > 0) aliasDraftIds.add(params.outboxId);
+        if (params.clientOpId !== undefined && params.clientOpId.length > 0) {
+          aliasDraftIds.add(params.clientOpId);
+        }
+        if (
+          createPendingHighlightId !== null &&
+          createPendingHighlightId.length > 0
+        ) {
+          aliasDraftIds.add(createPendingHighlightId);
+        }
+
+        const dependentRows = driver
+          .all(
+            `select id, kind, payload_json, pending_highlight_id
+             from sync_outbox
+             where depends_on_op_id = ?
+                or (? is not null and depends_on_op_id = ?)
+             order by created_at asc, rowid asc`,
+            [
+              params.outboxId,
+              params.clientOpId ?? null,
+              params.clientOpId ?? null,
+            ],
+          )
+          .map((row) => DependentOutboxRowSchema.parse(row));
+
+        for (const dep of dependentRows) {
+          if (
+            dep.pending_highlight_id !== null &&
+            dep.pending_highlight_id.length > 0
+          ) {
+            aliasDraftIds.add(dep.pending_highlight_id);
+          }
+          const fromDraftId =
+            dep.pending_highlight_id ??
+            createPendingHighlightId ??
+            params.outboxId;
+          if (
+            isDeduplicated &&
+            isDeduplicatedProtectedDependentOp(dep.kind, dep.payload_json)
+          ) {
+            const nextPayloadJson = rewriteDependentHighlightPayload({
+              kind: dep.kind,
+              payloadJson: dep.payload_json,
+              fromDraftId,
+              serverId: params.entityId,
+            });
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?,
+                   status = 'failed',
+                   error_reason = ?,
+                   depends_on_op_id = null,
+                   pending_highlight_id = ?,
+                   awaiting_revision = 0,
+                   next_attempt_at = null
+               where id = ?`,
+              [
+                nextPayloadJson,
+                deduplicatedProtectedReasonForOp(dep.kind),
+                params.entityId,
+                dep.id,
+              ],
+            );
+            markDeduplicatedDeleteProtected(dep.id, params.entityId);
+            continue;
+          }
+          if (!hasAuthoritativeRevision) {
+            const nextPayloadJson = rewriteDependentHighlightPayload({
+              kind: dep.kind,
+              payloadJson: dep.payload_json,
+              fromDraftId,
+              serverId: params.entityId,
+            });
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?,
+                   depends_on_op_id = null,
+                   pending_highlight_id = ?,
+                   awaiting_revision = 1
+               where id = ?`,
+              [nextPayloadJson, params.entityId, dep.id],
+            );
+            if (
+              (dep.kind === "highlight.update" ||
+                dep.kind === "highlight.standalone.update") &&
+              hasHighlightUpdateNotePatch(nextPayloadJson)
+            ) {
+              writeAwaitingHighlightBaseNote(
+                dep.id,
+                isDeduplicated ? draftBaseNote : params.note,
+              );
+            }
+            continue;
+          }
+          if (
+            isDeduplicated &&
+            (dep.kind === "highlight.update" ||
+              dep.kind === "highlight.standalone.update") &&
+            hasHighlightUpdateNotePatch(dep.payload_json) &&
+            normalizeComparableHighlightNote(params.note) !==
+              normalizeComparableHighlightNote(draftBaseNote)
+          ) {
+            const staleSyncSeq = Math.max(0, params.syncSeq - 1);
+            const serverUpdatedMs = Date.parse(params.updatedAt);
+            const staleUpdatedAt = Number.isFinite(serverUpdatedMs)
+              ? new Date(serverUpdatedMs - 1).toISOString()
+              : params.updatedAt;
+            const stalePayloadJson = rewriteDependentHighlightPayload({
+              kind: dep.kind,
+              payloadJson: dep.payload_json,
+              fromDraftId,
+              serverId: params.entityId,
+              revision: {
+                syncSeq: staleSyncSeq,
+                updatedAt: staleUpdatedAt,
+              },
+            });
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?,
+                   status = 'failed',
+                   error_reason = ?,
+                   attempt_count = attempt_count + 1,
+                   depends_on_op_id = null,
+                   pending_highlight_id = null,
+                   awaiting_revision = 0,
+                   next_attempt_at = null
+               where id = ?`,
+              [
+                stalePayloadJson,
+                "conflict: stale_base (Highlight deduplicated onto an existing Highlight with a different note)",
+                dep.id,
+              ],
+            );
+            continue;
+          }
+          const nextPayloadJson = rewriteDependentHighlightPayload({
+            kind: dep.kind,
+            payloadJson: dep.payload_json,
+            fromDraftId,
+            serverId: params.entityId,
+            revision: {
+              syncSeq: params.syncSeq,
+              updatedAt: params.updatedAt,
+            },
+          });
+          driver.run(
+            `update sync_outbox
+             set payload_json = ?,
+                 depends_on_op_id = null,
+                 pending_highlight_id = null,
+                 awaiting_revision = 0
+             where id = ?`,
+            [nextPayloadJson, dep.id],
+          );
+        }
+
+        if (!hasAuthoritativeRevision) {
+          const [localHighlightRow] =
+            params.spaceId.length > 0
+              ? driver.all(
+                  `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+                   from highlights
+                   where id = ? and space_id = ?
+                   limit 1`,
+                  [params.entityId, params.spaceId],
+                )
+              : driver.all(
+                  `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+                   from highlights
+                   where id = ?
+                   limit 1`,
+                  [params.entityId],
+                );
+          if (localHighlightRow !== undefined) {
+            const localState =
+              HighlightDeltaStateRowSchema.parse(localHighlightRow);
+            if (
+              localState.deleted_at !== null ||
+              localState.sync_xid > 0 ||
+              localState.sync_seq > 0
+            ) {
+              resolveAwaitingHighlightDependentsInTx(
+                params.spaceId,
+                params.entityId,
+              );
+            }
+          }
+        }
+
+        if (params.spaceId.length > 0) {
+          const createdRevisionJson = JSON.stringify({
+            entityId: params.entityId,
+            syncSeq: hasAuthoritativeRevision ? params.syncSeq : 0,
+            updatedAt: hasAuthoritativeRevision ? params.updatedAt : null,
+            note: params.note,
+            ...(isDeduplicated ? { draftBaseNote } : {}),
+            color: params.color,
+            hasAuthoritativeRevision,
+            deduplicated: isDeduplicated,
+          });
+          for (const draftId of aliasDraftIds) {
+            writeMeta(
+              `created_highlight_alias:${params.spaceId}:${draftId}`,
+              params.entityId,
+            );
+            writeMeta(
+              `created_highlight_revision:${params.spaceId}:${draftId}`,
+              createdRevisionJson,
+            );
+            if (isDeduplicated) {
+              writeMeta(
+                `created_highlight_dedup:${params.spaceId}:${draftId}`,
+                "1",
+              );
+            }
+          }
+        }
+
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeDeletedHighlightOutboxItem(params) {
+      driver.transaction(() => {
+        if (params.spaceId.length > 0) {
+          driver.run(
+            `update highlights
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ? and space_id = ?`,
+            [params.deletedAtIso, params.entityId, params.spaceId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and space_id = ? and highlight_id = ?",
+            [
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+              params.spaceId,
+              params.entityId,
+            ],
+          );
+          clearProvisionalProjectItemCausalMetaForHighlight(
+            params.spaceId,
+            params.entityId,
+          );
+        } else {
+          driver.run(
+            `update highlights
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ?`,
+            [params.deletedAtIso, params.entityId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and highlight_id = ?",
+            [`${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`, params.entityId],
+          );
+          clearProvisionalProjectItemCausalMetaForHighlight(
+            "",
+            params.entityId,
+          );
+        }
+        refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
+        clearAcknowledgedEntityRevision(`highlight:${params.entityId}`);
+        clearAcknowledgedEntityRevision(
+          `learning_enrolment:highlight:${params.entityId}`,
+        );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeDeletedProjectOutboxItem(params) {
+      driver.transaction(() => {
+        if (params.spaceId.length > 0) {
+          driver.run(
+            `update projects
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ? and space_id = ?`,
+            [params.deletedAtIso, params.entityId, params.spaceId],
+          );
+          driver.run(
+            `update project_items
+             set deleted_at = coalesce(deleted_at, ?)
+             where project_id = ? and space_id = ?`,
+            [params.deletedAtIso, params.entityId, params.spaceId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and space_id = ? and project_id = ?",
+            [
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+              params.spaceId,
+              params.entityId,
+            ],
+          );
+          clearProvisionalProjectItemCausalMetaForProject(
+            params.spaceId,
+            params.entityId,
+          );
+        } else {
+          driver.run(
+            `update projects
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ?`,
+            [params.deletedAtIso, params.entityId],
+          );
+          driver.run(
+            `update project_items
+             set deleted_at = coalesce(deleted_at, ?)
+             where project_id = ?`,
+            [params.deletedAtIso, params.entityId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and project_id = ?",
+            [`${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`, params.entityId],
+          );
+          clearProvisionalProjectItemCausalMetaForProject("", params.entityId);
+        }
+        clearAcknowledgedEntityRevision(`project:${params.entityId}`);
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeProjectItemsOutboxItem(params) {
+      driver.transaction(() => {
+        const ackIso = normalizeComparableIso(params.acknowledgedAtIso);
+        const isReplayed = params.replayed === true;
+        const [outboxRow] = driver.all(
+          "select created_at from sync_outbox where id = ? limit 1",
+          [params.outboxId],
+        );
+        const opCreatedAtIso =
+          outboxRow !== undefined
+            ? normalizeComparableIso(
+                OutboxCreatedAtRowSchema.parse(outboxRow).created_at,
+              )
+            : null;
+        const enqueuedCursor = readProjectItemsOpCursor(params.outboxId);
+        clearProjectItemsOpCursor(params.outboxId);
+        const effectiveIso =
+          isReplayed && opCreatedAtIso !== null && opCreatedAtIso <= ackIso
+            ? opCreatedAtIso
+            : ackIso;
+        const clearProvisionalOnRemove = (
+          spaceId: string,
+          projectId: string,
+          highlightId: string,
+        ): void => {
+          const provisionalId = provisionalHighlightProjectItemId(
+            projectId,
+            highlightId,
+          );
+          if (isReplayed) {
+            const provisionalMeta = readProvisionalProjectItemCausalMeta(
+              spaceId,
+              projectId,
+              highlightId,
+            );
+            if (
+              provisionalMeta !== null &&
+              enqueuedCursor?.localSeq !== undefined
+            ) {
+              if (provisionalMeta.localSeq <= enqueuedCursor.localSeq) {
+                driver.run(
+                  "delete from project_items where id = ? and space_id = ?",
+                  [provisionalId, spaceId],
+                );
+                clearProvisionalProjectItemCausalMeta(
+                  spaceId,
+                  projectId,
+                  highlightId,
+                );
+              }
+            } else {
+              const [existingProvisional] = driver.all(
+                "select updated_at from project_items where id = ? and space_id = ? limit 1",
+                [provisionalId, spaceId],
+              );
+              if (
+                existingProvisional !== undefined &&
+                normalizeComparableIso(
+                  UpdatedAtRowSchema.parse(existingProvisional).updated_at,
+                ) <= effectiveIso
+              ) {
+                driver.run(
+                  "delete from project_items where id = ? and space_id = ?",
+                  [provisionalId, spaceId],
+                );
+                clearProvisionalProjectItemCausalMeta(
+                  spaceId,
+                  projectId,
+                  highlightId,
+                );
+              }
+            }
+          } else {
+            driver.run(
+              "delete from project_items where id = ? and space_id = ?",
+              [provisionalId, spaceId],
+            );
+            clearProvisionalProjectItemCausalMeta(
+              spaceId,
+              projectId,
+              highlightId,
+            );
+          }
+        };
+        if (
+          params.canonicalProjectItems !== undefined &&
+          params.canonicalProjectItems.length > 0
+        ) {
+          const handledHighlightIds = new Set<string>();
+          for (const row of params.canonicalProjectItems) {
+            const rowSpaceId =
+              row.spaceId.length > 0 ? row.spaceId : params.spaceId;
+            const rowUpdatedIso = normalizeComparableIso(row.updatedAt);
+            const applied = upsertCanonicalProjectItemInTx(
+              row,
+              params.spaceId,
+              "ack",
+            );
+            if (!applied) {
+              continue;
+            }
+            if (row.highlightId !== null) {
+              handledHighlightIds.add(row.highlightId);
+              const provisionalId = provisionalHighlightProjectItemId(
+                row.projectId,
+                row.highlightId,
+              );
+              let shouldDeleteProvisional = !isReplayed;
+              if (isReplayed) {
+                const provisionalMeta = readProvisionalProjectItemCausalMeta(
+                  rowSpaceId,
+                  row.projectId,
+                  row.highlightId,
+                );
+                if (provisionalMeta !== null) {
+                  if (
+                    provisionalMeta.minSyncXid !== null &&
+                    provisionalMeta.minSyncSeq !== null &&
+                    isCanonicalRevisionAtLeast(
+                      { sync_xid: row.syncXid, sync_seq: row.syncSeq },
+                      provisionalMeta.minSyncXid,
+                      provisionalMeta.minSyncSeq,
+                    )
+                  ) {
+                    shouldDeleteProvisional = true;
+                  } else if (
+                    enqueuedCursor?.localSeq !== undefined &&
+                    provisionalMeta.localSeq <= enqueuedCursor.localSeq
+                  ) {
+                    shouldDeleteProvisional = true;
+                  } else if (
+                    row.deletedAt === null &&
+                    isCanonicalRevisionAfter(
+                      { sync_xid: row.syncXid, sync_seq: row.syncSeq },
+                      provisionalMeta.observedCursorXid,
+                      provisionalMeta.observedCursorSeq,
+                    )
+                  ) {
+                    shouldDeleteProvisional = true;
+                  }
+                } else {
+                  const [existingProvisional] = driver.all(
+                    "select updated_at from project_items where id = ? and space_id = ? limit 1",
+                    [provisionalId, rowSpaceId],
+                  );
+                  if (
+                    existingProvisional !== undefined &&
+                    normalizeComparableIso(
+                      UpdatedAtRowSchema.parse(existingProvisional).updated_at,
+                    ) <= rowUpdatedIso
+                  ) {
+                    shouldDeleteProvisional = true;
+                  }
+                }
+              }
+              if (shouldDeleteProvisional) {
+                driver.run(
+                  "delete from project_items where id = ? and space_id = ?",
+                  [provisionalId, rowSpaceId],
+                );
+                clearProvisionalProjectItemCausalMeta(
+                  rowSpaceId,
+                  row.projectId,
+                  row.highlightId,
+                );
+              }
+            }
+          }
+          if (
+            params.mode === "remove" &&
+            params.spaceId.length > 0 &&
+            params.projectId.length > 0
+          ) {
+            for (const item of params.items) {
+              if (
+                item.kind === "highlight" &&
+                !handledHighlightIds.has(item.highlightId)
+              ) {
+                clearProvisionalOnRemove(
+                  params.spaceId,
+                  params.projectId,
+                  item.highlightId,
+                );
+              }
+            }
+          }
+        } else if (params.spaceId.length > 0 && params.projectId.length > 0) {
+          if (
+            isReplayed &&
+            params.canonicalProjectItems === undefined &&
+            enqueuedCursor !== null &&
+            compareSyncCursor(getSyncCursor(), enqueuedCursor) > 0
+          ) {
+            params.onAmbiguousLegacyReplay?.();
+          }
+          if (params.mode === "add") {
+            const [liveProject] = driver.all(
+              "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",
+              [params.projectId, params.spaceId],
+            );
+            if (liveProject !== undefined) {
+              for (const item of params.items) {
+                if (item.kind !== "highlight") {
+                  continue;
+                }
+                const [liveHighlight] = driver.all(
+                  "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+                  [item.highlightId, params.spaceId],
+                );
+                if (liveHighlight === undefined) {
+                  continue;
+                }
+                const canonicalRows = driver
+                  .all(
+                    `select deleted_at, updated_at, sync_xid, sync_seq
+                     from project_items
+                     where space_id = ?
+                       and project_id = ?
+                       and highlight_id = ?
+                       and id not like ?`,
+                    [
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                      `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                    ],
+                  )
+                  .map((row) =>
+                    CanonicalProjectItemRevisionRowSchema.parse(row),
+                  );
+                const hasLiveCanonical = canonicalRows.some(
+                  (row) => row.deleted_at === null,
+                );
+                const hasNewerCanonicalTombstone = canonicalRows.some((row) => {
+                  if (row.deleted_at === null) return false;
+                  if (isReplayed && enqueuedCursor !== null) {
+                    return (
+                      row.sync_seq > enqueuedCursor.seq ||
+                      isCanonicalRevisionAfter(
+                        row,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      )
+                    );
+                  }
+                  return normalizeComparableIso(row.updated_at) > effectiveIso;
+                });
+                if (!hasLiveCanonical && !hasNewerCanonicalTombstone) {
+                  const existingProvisionalMeta =
+                    readProvisionalProjectItemCausalMeta(
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                    );
+                  const hasNewerLocalProvisional =
+                    existingProvisionalMeta !== null &&
+                    enqueuedCursor?.localSeq !== undefined &&
+                    existingProvisionalMeta.localSeq > enqueuedCursor.localSeq;
+                  if (!hasNewerLocalProvisional) {
+                    driver.run(
+                      `insert into project_items (
+                         id, space_id, project_id, document_id, highlight_id, note_id,
+                         sync_seq, sync_xid, updated_at, deleted_at
+                       ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+                       on conflict(id) do update set
+                         updated_at = excluded.updated_at,
+                         deleted_at = null`,
+                      [
+                        provisionalHighlightProjectItemId(
+                          params.projectId,
+                          item.highlightId,
+                        ),
+                        params.spaceId,
+                        params.projectId,
+                        item.highlightId,
+                        effectiveIso,
+                      ],
+                    );
+                    const observedCursor = enqueuedCursor ?? getSyncCursor();
+                    writeProvisionalProjectItemCausalMeta(
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                      {
+                        localSeq:
+                          enqueuedCursor?.localSeq ??
+                          nextLocalProjectMembershipSeq(),
+                        minSyncXid: null,
+                        minSyncSeq: null,
+                        observedCursorXid: observedCursor.xid,
+                        observedCursorSeq: observedCursor.seq,
+                        acknowledged: true,
+                      },
+                    );
+                  }
+                }
+              }
+            }
+          } else {
+            for (const item of params.items) {
+              switch (item.kind) {
+                case "highlight": {
+                  clearProvisionalOnRemove(
+                    params.spaceId,
+                    params.projectId,
+                    item.highlightId,
+                  );
+                  if (isReplayed && enqueuedCursor !== null) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and highlight_id = ?
+                         and deleted_at is null
+                         and (sync_xid < ? or (sync_xid = ? and sync_seq <= ?))`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.highlightId,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      ],
+                    );
+                  } else if (isReplayed) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and highlight_id = ?
+                         and deleted_at is null
+                         and updated_at <= ?`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.highlightId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and highlight_id = ?
+                         and deleted_at is null`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.highlightId,
+                      ],
+                    );
+                  }
+                  break;
+                }
+                case "document": {
+                  if (isReplayed && enqueuedCursor !== null) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and document_id = ?
+                         and deleted_at is null
+                         and (sync_xid < ? or (sync_xid = ? and sync_seq <= ?))`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.documentId,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      ],
+                    );
+                  } else if (isReplayed) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and document_id = ?
+                         and deleted_at is null
+                         and updated_at <= ?`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.documentId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and document_id = ?
+                         and deleted_at is null`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.documentId,
+                      ],
+                    );
+                  }
+                  break;
+                }
+                case "note": {
+                  if (isReplayed && enqueuedCursor !== null) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and note_id = ?
+                         and deleted_at is null
+                         and (sync_xid < ? or (sync_xid = ? and sync_seq <= ?))`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.noteId,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      ],
+                    );
+                  } else if (isReplayed) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and note_id = ?
+                         and deleted_at is null
+                         and updated_at <= ?`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.noteId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and note_id = ?
+                         and deleted_at is null`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.noteId,
+                      ],
+                    );
+                  }
+                  break;
+                }
+                default: {
+                  const exhaustive: never = item;
+                  return exhaustive;
+                }
+              }
+            }
+          }
+        }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },
@@ -7673,7 +10358,7 @@ export function createLocalSpaceStore(
       });
     },
     acknowledgeLearningEnrolmentOutboxItem(params) {
-      driver.transaction(() => {
+      return driver.transaction(() => {
         const existingRows =
           params.highlightId !== null
             ? driver.all(
@@ -7703,6 +10388,9 @@ export function createLocalSpaceStore(
                 })
                 .safeParse(existingFirst)
             : null;
+        const preUpdateLocalSyncSeq = existing?.success
+          ? existing.data.sync_seq
+          : null;
         const hasRevision = params.syncXid > 0 || params.syncSeq > 0;
         const resolvedId =
           params.entityId ?? existing?.data?.id ?? params.outboxId;
@@ -7797,6 +10485,26 @@ export function createLocalSpaceStore(
           );
         }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+        const entityKey =
+          params.highlightId !== null
+            ? `learning_enrolment:highlight:${params.highlightId}`
+            : params.noteId !== null
+              ? `learning_enrolment:note:${params.noteId}`
+              : null;
+        if (entityKey === null) {
+          return null;
+        }
+        return recordAcknowledgedEntityRevisionInTx({
+          entityKey,
+          spaceId: params.spaceId,
+          acknowledgedAtIso: params.acknowledgedAtIso ?? params.updatedAt,
+          baseSyncSeq: params.baseSyncSeq,
+          baseUpdatedAt: params.baseUpdatedAt,
+          nextSyncSeq: hasRevision ? params.syncSeq : undefined,
+          nextUpdatedAt:
+            params.hasServerUpdatedAt !== false ? params.updatedAt : undefined,
+          preUpdateLocalSyncSeq,
+        });
       });
     },
     acknowledgeBulkPauseEnrolmentsOutboxItem(params) {

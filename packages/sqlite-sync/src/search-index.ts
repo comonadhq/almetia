@@ -258,15 +258,20 @@ export function searchLocalLibrary(
           or (f.kind='note' and i.note_id=f.id)))`);
     params.push(JSON.stringify(filters.projectIds));
   }
+  predicates.push(
+    "(f.document_id is null or d.id is not null)",
+    "(f.kind <> 'highlight' or (h.id is not null and not exists (select 1 from sync_outbox o where o.space_id = f.space_id and o.kind = 'highlight.delete' and o.status in ('queued', 'in_flight') and (json_extract(o.payload_json, '$.id') = f.id or o.pending_highlight_id = f.id))))",
+    "(f.kind <> 'note' or n.id is not null)",
+  );
   const matches = new Set(terms.map(normalizeToken));
   return driver
     .all(
       `select f.rowid as searchRow, f.kind, f.id, f.document_id as documentId, coalesce(d.title,n.title,h.attributed_work) as title,
        substr(f.search_text, max(1, instr(lower(f.search_text), lower(?)) - 80), 240) as snippet, -f.rank as score
      from library_search_fts f
-     left join documents d on d.id=f.document_id and d.space_id=f.space_id
-     left join notes n on f.kind='note' and n.id=f.id and n.space_id=f.space_id
-     left join highlights h on f.kind='highlight' and h.id=f.id and h.space_id=f.space_id
+     left join documents d on d.id=f.document_id and d.space_id=f.space_id and d.deleted_at is null
+     left join notes n on f.kind='note' and n.id=f.id and n.space_id=f.space_id and n.deleted_at is null
+     left join highlights h on f.kind='highlight' and h.id=f.id and h.space_id=f.space_id and h.deleted_at is null
      where ${predicates.join(" and ")}
      order by f.rank, f.kind, f.id limit ? offset ?`,
       [terms[0] ?? "", ...params, filters.limit, filters.offset],

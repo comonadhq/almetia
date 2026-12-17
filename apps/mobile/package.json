@@ -32,6 +32,7 @@
     "expo": "catalog:",
     "expo-apple-authentication": "catalog:",
     "expo-background-task": "catalog:",
+    "expo-clipboard": "catalog:",
     "expo-constants": "catalog:",
     "expo-crypto": "catalog:",
     "expo-dev-client": "catalog:",
@@ -41,6 +42,7 @@
     "expo-router": "catalog:",
     "expo-secure-store": "catalog:",
     "expo-share-intent": "catalog:",
+    "expo-sharing": "catalog:",
     "expo-sqlite": "catalog:",
     "expo-status-bar": "catalog:",
     "expo-task-manager": "catalog:",
@@ -54,6 +56,7 @@
     "react-native": "catalog:",
     "react-native-safe-area-context": "catalog:",
     "react-native-screens": "catalog:",
+    "react-native-view-shot": "catalog:",
     "react-native-webview": "catalog:",
     "zod": "catalog:"
   },

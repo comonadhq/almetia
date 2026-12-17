@@ -67,6 +67,8 @@ export const SYNC_PUSH_OP_KINDS = [
   "project.items.add",
   "project.items.remove",
   "highlight.create",
+  "highlight.update",
+  "highlight.delete",
   "highlight.standalone.create",
   "highlight.standalone.update",
   "document.triage",
@@ -135,6 +137,37 @@ export const HighlightCreateSyncOpSchema = z.strictObject({
   locationEnd: z.string().max(128).nullable().optional(),
   chapter: z.string().max(256).nullable().optional(),
   anchor: HighlightAnchorSchema.nullable().optional(),
+});
+
+export const HighlightUpdateSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("highlight.update"),
+    id: z.uuid(),
+    text: z.string().trim().min(1).max(20_000).optional(),
+    note: z.string().max(20_000).nullable().optional(),
+    color: z.string().max(32).nullable().optional(),
+    chapter: z.string().max(256).nullable().optional(),
+    isFavorite: z.boolean().optional(),
+    baseUpdatedAt: BaseUpdatedAtSchema,
+    baseSyncSeq: z.number().int().nonnegative(),
+  })
+  .refine(
+    (op) =>
+      op.text !== undefined ||
+      op.note !== undefined ||
+      op.color !== undefined ||
+      op.chapter !== undefined ||
+      op.isFavorite !== undefined,
+    {
+      message: "Provide at least one Highlight field to update",
+    },
+  );
+
+export const HighlightDeleteSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("highlight.delete"),
+  id: z.uuid(),
 });
 
 export const StandaloneHighlightCreateSyncOpSchema =
@@ -262,6 +295,8 @@ export const SyncPushOpSchema = z.discriminatedUnion("kind", [
   ProjectItemsAddSyncOpSchema,
   ProjectItemsRemoveSyncOpSchema,
   HighlightCreateSyncOpSchema,
+  HighlightUpdateSyncOpSchema,
+  HighlightDeleteSyncOpSchema,
   StandaloneHighlightCreateSyncOpSchema,
   StandaloneHighlightUpdateSyncOpSchema,
   DocumentTriageSyncOpSchema,
@@ -375,6 +410,8 @@ export function requiredScopesForSyncPushOp(
     case "project.items.remove":
       return ["projects:write"];
     case "highlight.create":
+    case "highlight.update":
+    case "highlight.delete":
     case "highlight.standalone.update":
       return ["highlights:write"];
     case "highlight.standalone.create":

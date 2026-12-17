@@ -1161,6 +1161,171 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     );
   });
 
+  test("[criterion:OPS-2] enforces highlights:write for highlight.update and highlight.delete across REST, tRPC, and MCP sync.push doors", async () => {
+    const uniq = crypto.randomUUID();
+    const patHighlightsOnly = `alm_pat_hl_ops_${uniq}`;
+    const patDocsOnly = `alm_pat_docs_ops_${uniq}`;
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values
+        (${space1Id}, ${`hl-ops-${uniq}`}, ${sha256Hex(patHighlightsOnly)}, ARRAY['highlights:write']::text[]),
+        (${space1Id}, ${`docs-ops-${uniq}`}, ${sha256Hex(patDocsOnly)}, ARRAY['documents:write']::text[])
+    `;
+    const [docRow] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, canonical_url)
+      values (${space1Id}, 'web', ${`Door Highlight Ops ${uniq}`}, ${`https://doors-hl-ops.example.test/${uniq}`})
+      returning id
+    `;
+    const docId = docRow?.id ?? "";
+    expect(docId.length).toBeGreaterThan(0);
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const createRest = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `door-hl-create-${uniq}`,
+            kind: "highlight.create",
+            documentId: docId,
+            text: `Door passage ${uniq}`,
+          },
+        ],
+      }),
+    });
+    expect(createRest.status).toBe(200);
+    const createdBody = z
+      .object({
+        results: z.array(
+          z.object({
+            status: z.string(),
+            entityId: z.string().nullable().optional(),
+            serverRecord: z
+              .object({
+                syncSeq: z.number().int().positive(),
+                syncXid: z.number().int().positive(),
+                updatedAt: z.string(),
+              })
+              .optional(),
+          }),
+        ),
+      })
+      .parse(await createRest.json());
+    const hlId = createdBody.results[0]?.entityId ?? "";
+    const syncSeq = createdBody.results[0]?.serverRecord?.syncSeq ?? -1;
+    expect(hlId.length).toBeGreaterThan(0);
+    expect(syncSeq).toBeGreaterThan(0);
+
+    const forbiddenRest = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patDocsOnly}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `door-hl-upd-forbid-${uniq}`,
+            kind: "highlight.update",
+            id: hlId,
+            note: "No scope",
+            baseSyncSeq: syncSeq,
+          },
+        ],
+      }),
+    });
+    expect(forbiddenRest.status).toBe(200);
+    const forbiddenBody = z
+      .object({
+        results: z.array(
+          z.object({ status: z.string(), reason: z.string().optional() }),
+        ),
+      })
+      .parse(await forbiddenRest.json());
+    expect(forbiddenBody.results[0]?.status).toBe("rejected");
+    expect(forbiddenBody.results[0]?.reason).toBe("forbidden_scope");
+
+    const trpcUpdate = await app.request("/trpc/sync.push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        json: {
+          ops: [
+            {
+              clientOpId: `door-trpc-hl-upd-${uniq}`,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Edited via tRPC",
+              color: "green",
+              baseSyncSeq: syncSeq,
+            },
+          ],
+        },
+      }),
+    });
+    expect(trpcUpdate.status).toBe(200);
+    const trpcBody = z
+      .object({
+        result: z.object({
+          data: z.object({
+            json: z.object({
+              results: z.array(z.object({ status: z.string() })),
+            }),
+          }),
+        }),
+      })
+      .parse(await trpcUpdate.json());
+    expect(trpcBody.result.data.json.results[0]?.status).toBe("applied");
+
+    const mcpDelete = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 33,
+        method: "tools/call",
+        params: {
+          name: "sync_push",
+          arguments: {
+            ops: [
+              {
+                clientOpId: `door-mcp-hl-del-${uniq}`,
+                kind: "highlight.delete",
+                id: hlId,
+              },
+            ],
+          },
+        },
+      }),
+    });
+    expect(mcpDelete.status).toBe(200);
+    const mcpBody = z
+      .object({
+        result: z.object({
+          structuredContent: z.object({
+            results: z.array(z.object({ status: z.string() })),
+          }),
+        }),
+      })
+      .parse(await mcpDelete.json());
+    expect(mcpBody.result.structuredContent.results[0]?.status).toBe("applied");
+  });
+
   test("prevents unscoped capture:write-only PATs from escalating into owner direct writes and rejects standalone projectId replay conflicts", async () => {
     const uniq = crypto.randomUUID();
     const patCaptureWriteOnly = `alm_pat_capture_write_only_${uniq}`;

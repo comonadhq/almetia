@@ -33,10 +33,13 @@ import {
 import {
   cleanup,
   fireEvent,
+  installMobileAppTestMocks,
   render,
   resetMobileTestHarness,
   screen,
 } from "./native";
+
+installMobileAppTestMocks();
 
 const { ReaderPreferencesSheet } =
   await import("../components/reader/ReaderPreferencesSheet");

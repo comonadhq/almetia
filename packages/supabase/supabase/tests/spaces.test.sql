@@ -1,6 +1,6 @@
 begin;
 
-select plan(444);
+select plan(447);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1086,6 +1086,27 @@ select throws_ok(
   '23514',
   null,
   'sync_ops rejects non-terminal status forbidden_scope with check_violation'
+);
+
+-- [criterion:OPS-1] [control:reading-s3-sync-ops-sql] sync_ops accepts highlight.update and highlight.delete and rejects unknown kinds.
+select lives_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select alice_space from _probe_ids), 'seed-op-hl-update', 'highlight.update', 'hash-hl-u', 'applied')$$,
+  'sync_ops accepts highlight.update op_kind'
+);
+
+select lives_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select alice_space from _probe_ids), 'seed-op-hl-delete', 'highlight.delete', 'hash-hl-d', 'applied')$$,
+  'sync_ops accepts highlight.delete op_kind'
+);
+
+select throws_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select alice_space from _probe_ids), 'seed-op-hl-bad', 'highlight.unknown', 'hash-hl-bad', 'applied')$$,
+  '23514',
+  null,
+  'sync_ops rejects unsupported op_kind highlight.unknown with check_violation'
 );
 
 reset role;

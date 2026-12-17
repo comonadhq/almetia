@@ -1,12 +1,25 @@
-import { type ComponentRef, useCallback, useEffect, useRef } from "react";
+import {
+  type ComponentRef,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+} from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import type { GeistMobilePalette } from "./geist-theme";
 
 export interface ResolvedMobileHighlightItem {
   readonly id: string;
+  readonly rowKey?: string | undefined;
   readonly text: string;
   readonly note: string | null;
+  readonly color?: string | null | undefined;
+  readonly locator?: string | null | undefined;
+  readonly attributedTo?: string | null | undefined;
+  readonly enrolled?: boolean | undefined;
+  readonly projectIds?: readonly string[] | undefined;
+  readonly isLocalDraft?: boolean | undefined;
   readonly status: "exact" | "reanchored" | "unanchored";
   readonly startOffset: number | null;
 }
@@ -16,12 +29,20 @@ export interface ReaderHighlightsDrawerProps {
   readonly palette: GeistMobilePalette;
   readonly focusedHighlightId?: string | null | undefined;
   readonly onSelectHighlight?: ((startOffset: number) => void) | undefined;
+  readonly renderItemActions?:
+    ((item: ResolvedMobileHighlightItem) => ReactNode) | undefined;
   readonly onClose?: (() => void) | undefined;
 }
 
 export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
-  const { items, palette, focusedHighlightId, onSelectHighlight, onClose } =
-    props;
+  const {
+    items,
+    palette,
+    focusedHighlightId,
+    onSelectHighlight,
+    renderItemActions,
+    onClose,
+  } = props;
   const scrollViewRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const rowOffsetsRef = useRef(new Map<string, number>());
   const lastScrolledFocusedIdRef = useRef<string | null>(null);
@@ -59,11 +80,15 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
       ]}
     >
       <View style={styles.header}>
-        <Text style={[styles.title, { color: palette.text }]}>
+        <Text
+          accessibilityRole="header"
+          style={[styles.title, { color: palette.text }]}
+        >
           Highlights ({String(items.length)})
         </Text>
         {onClose !== undefined ? (
           <Pressable
+            accessibilityRole="button"
             accessibilityLabel="Close Highlights list"
             onPress={onClose}
             style={[styles.closeButton, { borderColor: palette.border }]}
@@ -92,7 +117,7 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
             const isFocused = focusedHighlightId === item.id;
             return (
               <View
-                key={item.id}
+                key={item.rowKey ?? item.id}
                 testID={`reader-highlight-row-${item.id}`}
                 onLayout={(event) => {
                   rowOffsetsRef.current.set(
@@ -109,6 +134,7 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
               >
                 <Pressable
                   disabled={!canJump}
+                  accessibilityRole="button"
                   accessibilityState={{ selected: isFocused }}
                   onPress={() => {
                     if (item.startOffset !== null && onSelectHighlight) {
@@ -141,6 +167,11 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
                           ? "Reanchored"
                           : "Unanchored"}
                     </Text>
+                    {item.enrolled === true ? (
+                      <Text style={[styles.badge, { color: palette.accent }]}>
+                        In Review
+                      </Text>
+                    ) : null}
                   </View>
                   <Text style={[styles.quote, { color: palette.text }]}>
                     {item.text}
@@ -151,6 +182,11 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
                     </View>
                   ) : null}
                 </Pressable>
+                {renderItemActions !== undefined ? (
+                  <View style={styles.itemActionsRow}>
+                    {renderItemActions(item)}
+                  </View>
+                ) : null}
               </View>
             );
           })}
@@ -221,5 +257,10 @@ const styles = StyleSheet.create({
   },
   noteWrap: {
     marginTop: 2,
+  },
+  itemActionsRow: {
+    marginTop: 4,
+    flexDirection: "row",
+    justifyContent: "flex-end",
   },
 });

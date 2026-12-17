@@ -10,11 +10,13 @@ export function MobileQuoteOfTheDayCard({
   clearing,
   errorMessage,
   onClear,
+  onOpenVerified,
 }: {
   readonly quote: TodayQuote;
   readonly clearing: boolean;
   readonly errorMessage: string | null;
   readonly onClear: () => void;
+  readonly onOpenVerified?: (() => void) | undefined;
 }) {
   const { tokens } = useMobileTheme();
   const card = resolveMobileTodayQuoteCard(quote);
@@ -129,13 +131,23 @@ export function MobileQuoteOfTheDayCard({
         ) : (
           <View style={styles.spacer} />
         )}
-        <Link href={card.href} asChild>
-          <Pressable accessibilityRole="link">
+        {onOpenVerified !== undefined ? (
+          <Pressable accessibilityRole="link" onPress={onOpenVerified}>
             <Text style={[styles.sourceLink, { color: tokens.colors.accent }]}>
               {card.linkLabel}
             </Text>
           </Pressable>
-        </Link>
+        ) : (
+          <Link href={card.href} asChild>
+            <Pressable accessibilityRole="link">
+              <Text
+                style={[styles.sourceLink, { color: tokens.colors.accent }]}
+              >
+                {card.linkLabel}
+              </Text>
+            </Pressable>
+          </Link>
+        )}
       </View>
 
       {errorMessage !== null ? (

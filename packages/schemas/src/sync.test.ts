@@ -61,6 +61,20 @@ function makeSampleOps() {
       },
     },
     {
+      clientOpId: "op-6b",
+      kind: "highlight.update",
+      id: UUID_A,
+      note: "Updated margin note",
+      color: "amber",
+      baseSyncSeq: 7,
+      baseUpdatedAt: ISO_TS,
+    },
+    {
+      clientOpId: "op-6c",
+      kind: "highlight.delete",
+      id: UUID_A,
+    },
+    {
       clientOpId: "op-7",
       kind: "highlight.standalone.create",
       text: "Standalone aphorism",
@@ -177,10 +191,39 @@ describe("sync.push and capture_events pull schemas", () => {
     );
   });
 
-  test("parses all 18 discriminated op kinds, rejects missing triage statuses, and rejects unknown keys", () => {
+  test("parses all 20 discriminated op kinds, rejects empty highlight.update patches, rejects missing triage statuses, and rejects unknown keys [criterion:OPS-2]", () => {
     const sample = makeSampleOps();
     const parsed = SyncPushInputSchema.parse({ ops: [...sample] });
     expect(parsed.ops.map((op) => op.kind)).toEqual([...SYNC_PUSH_OP_KINDS]);
+
+    expect(
+      SyncPushOpSchema.safeParse({
+        clientOpId: "empty-hl-update",
+        kind: "highlight.update",
+        id: UUID_A,
+        baseSyncSeq: 3,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SyncPushOpSchema.safeParse({
+        clientOpId: "missing-base-hl-update",
+        kind: "highlight.update",
+        id: UUID_A,
+        note: "Missing baseSyncSeq",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SyncPushOpSchema.safeParse({
+        clientOpId: "valid-hl-update-clear-note",
+        kind: "highlight.update",
+        id: UUID_A,
+        note: null,
+        color: null,
+        baseSyncSeq: 0,
+      }).success,
+    ).toBe(true);
 
     expect(
       SyncPushOpSchema.safeParse({
@@ -245,6 +288,26 @@ describe("sync.push and capture_events pull schemas", () => {
     });
     expect(requiredScopesForSyncPushOp(captureWithoutProject)).toEqual([
       "documents:write",
+    ]);
+
+    const highlightUpdateOp = SyncPushOpSchema.parse({
+      clientOpId: "op-hl-upd",
+      kind: "highlight.update",
+      id: UUID_A,
+      color: "blue",
+      baseSyncSeq: 5,
+    });
+    expect(requiredScopesForSyncPushOp(highlightUpdateOp)).toEqual([
+      "highlights:write",
+    ]);
+
+    const highlightDeleteOp = SyncPushOpSchema.parse({
+      clientOpId: "op-hl-del",
+      kind: "highlight.delete",
+      id: UUID_A,
+    });
+    expect(requiredScopesForSyncPushOp(highlightDeleteOp)).toEqual([
+      "highlights:write",
     ]);
 
     const standaloneWithoutProject = SyncPushOpSchema.parse({

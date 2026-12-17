@@ -191,6 +191,9 @@
     "apps/mobile/plugins/dedupe-entitlements.cjs": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts"
     ],
+    "apps/mobile/plugins/with-almetia-orientation.cjs": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts"
+    ],
     "apps/mobile/ios-extensions/**": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
       "apps/mobile/src/lib/share-classify.test.ts",
@@ -213,7 +216,40 @@
     ],
     "apps/mobile/src/ui/native/**": [
       "tooling/boundaries.test.ts",
-      "apps/mobile/src/theme/theme-preference.test.ts"
+      "apps/mobile/src/theme/theme-preference.test.ts",
+      "apps/mobile/src/test/tablet-back-a11y.test.tsx"
+    ],
+    "apps/mobile/src/components/HighlightActionsMenu.tsx": [
+      "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+      "apps/mobile/src/test/tablet-back-a11y.test.tsx",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/components/HighlightShareCard.tsx": [
+      "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/components/TabletShell.tsx": [
+      "apps/mobile/src/test/tablet-back-a11y.test.tsx",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/lib/tablet-layout.ts": [
+      "apps/mobile/src/test/tablet-back-a11y.test.tsx"
+    ],
+    "apps/mobile/src/lib/back-layer.ts": [
+      "apps/mobile/src/test/tablet-back-a11y.test.tsx"
+    ],
+    "apps/mobile/src/lib/use-reduced-motion.ts": [
+      "apps/mobile/src/test/tablet-back-a11y.test.tsx"
+    ],
+    "apps/mobile/src/lib/highlight-share.ts": [
+      "apps/mobile/src/lib/mobile-highlight-actions.test.ts",
+      "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+      "apps/mobile/src/test/mobile-s3-flows.test.tsx"
+    ],
+    "apps/mobile/src/lib/mobile-highlight-actions.ts": [
+      "apps/mobile/src/lib/mobile-highlight-actions.test.ts",
+      "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+      "apps/mobile/src/test/mobile-s3-flows.test.tsx"
     ],
     "apps/mobile/src/components/reader/ReaderPreferencesSheet.tsx": [
       "tooling/boundaries.test.ts",

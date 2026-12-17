@@ -1,5 +1,19 @@
-import { useState } from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { type ComponentRef, useCallback, useRef, useState } from "react";
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { returnAccessibilityFocus } from "@/lib/back-layer";
+import { useAndroidBackLayers } from "@/lib/use-android-back-layers";
+import {
+  resolveModalAnimationType,
+  useReducedMotion,
+} from "@/lib/use-reduced-motion";
 import type {
   MobileColorScheme,
   MobileThemeTokens,
@@ -165,10 +179,65 @@ export function NativeStepper(props: NativeStepperProps) {
 export function NativeContextMenu(
   props: NativeContextMenuProps & {
     readonly accessibilityLabel?: string;
+    readonly triggerRef?: {
+      current: ComponentRef<typeof Pressable> | null;
+    };
   },
 ) {
   const tokens = useControlTokens(props.colorScheme);
+  const reduceMotion = useReducedMotion();
   const [open, setOpen] = useState(false);
+  const onOpenChange = props.onOpenChange;
+  const triggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+  const externalTriggerRef = props.triggerRef;
+  const setMenuOpen = useCallback(
+    (next: boolean) => {
+      setOpen(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
+  const setTriggerNode = useCallback(
+    (node: ComponentRef<typeof Pressable> | null) => {
+      triggerRef.current = node;
+      if (externalTriggerRef !== undefined) {
+        externalTriggerRef.current = node;
+      }
+    },
+    [externalTriggerRef],
+  );
+
+  const closeMenu = useCallback(() => {
+    setMenuOpen(false);
+    returnAccessibilityFocus({
+      node: triggerRef.current,
+      findNodeHandle: () => findNodeHandle(triggerRef.current),
+      setAccessibilityFocus: (tag) => {
+        AccessibilityInfo.setAccessibilityFocus(tag);
+      },
+    });
+  }, [setMenuOpen]);
+
+  useAndroidBackLayers(
+    () => [
+      {
+        kind: "modal",
+        active: true,
+        id: props.accessibilityLabel ?? props.label,
+        dismiss: () => setMenuOpen(false),
+        returnFocus: () => {
+          returnAccessibilityFocus({
+            node: triggerRef.current,
+            findNodeHandle: () => findNodeHandle(triggerRef.current),
+            setAccessibilityFocus: (tag) => {
+              AccessibilityInfo.setAccessibilityFocus(tag);
+            },
+          });
+        },
+      },
+    ],
+    open,
+  );
 
   if (props.actions.length === 0) {
     return null;
@@ -177,9 +246,11 @@ export function NativeContextMenu(
   return (
     <>
       <Pressable
+        ref={setTriggerNode}
         accessibilityRole="button"
         accessibilityLabel={props.accessibilityLabel ?? props.label}
-        onPress={() => setOpen(true)}
+        accessibilityState={{ expanded: open }}
+        onPress={() => setMenuOpen(true)}
         style={[
           styles.chip,
           {
@@ -196,15 +267,15 @@ export function NativeContextMenu(
       <Modal
         transparent
         visible={open}
-        animationType="fade"
-        onRequestClose={() => setOpen(false)}
+        animationType={resolveModalAnimationType(reduceMotion)}
+        onRequestClose={closeMenu}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close actions menu"
             style={styles.scrimBackdrop}
-            onPress={() => setOpen(false)}
+            onPress={closeMenu}
           />
           <View
             style={[
@@ -222,7 +293,7 @@ export function NativeContextMenu(
                 accessibilityRole="button"
                 accessibilityLabel={action.title}
                 onPress={() => {
-                  setOpen(false);
+                  closeMenu();
                   props.onAction(action.id);
                 }}
                 style={styles.menuItem}
@@ -244,7 +315,7 @@ export function NativeContextMenu(
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Cancel"
-              onPress={() => setOpen(false)}
+              onPress={closeMenu}
               style={[
                 styles.menuItem,
                 {
