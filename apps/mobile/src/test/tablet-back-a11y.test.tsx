@@ -2010,4 +2010,60 @@ console.log("READER_BACK_FOCUS_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("does not consume Android Back or discard a hidden detail-pane Highlight draft after resizing below 1024 px", async () => {
+    await seedHighlightsStore();
+    setTestPlatformOs("android");
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Select Highlight Feedback loops stabilize adaptiv",
+      ),
+    );
+    const detailPane = screen.getByTestId("tablet-detail-pane");
+    const detailActionsBtn = detailPane.querySelector(
+      '[aria-label="Highlight actions for Feedback loops stabilize adaptiv"]',
+    );
+    if (detailActionsBtn === null) {
+      throw new Error("Expected detail pane Actions button");
+    }
+    fireEvent.click(detailActionsBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Unsaved detail note across resize Back" } },
+    );
+
+    act(() => {
+      setTestWindowDimensions({ width: 1023, height: 900 });
+    });
+    expect(screen.queryByTestId("tablet-detail-pane")).toBeNull();
+
+    let handledAt1023 = true;
+    act(() => {
+      handledAt1023 = triggerMockHardwareBackPress();
+    });
+    expect(handledAt1023).toBe(false);
+
+    act(() => {
+      setTestWindowDimensions({ width: 1024, height: 900 });
+    });
+    expect(screen.getByTestId("tablet-detail-pane")).toBeDefined();
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    const restoredInput = screen.getByLabelText(
+      "Highlight note editor raw Markdown",
+    );
+    expect("value" in restoredInput ? restoredInput.value : null).toBe(
+      "Unsaved detail note across resize Back",
+    );
+  });
 });

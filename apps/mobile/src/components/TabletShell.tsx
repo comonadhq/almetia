@@ -375,7 +375,10 @@ export function TabletListDetailPane(props: TabletListDetailPaneProps) {
   useAndroidBackLayers(() => [
     {
       kind: "detail",
-      active: selectedId !== null && onClearSelection !== undefined,
+      active:
+        layout.splitDetail &&
+        selectedId !== null &&
+        onClearSelection !== undefined,
       id: selectedId ?? "detail-pane",
       dismiss: () => {
         onClearSelection?.();
