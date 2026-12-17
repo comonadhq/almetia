@@ -1294,4 +1294,281 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("holds Document and Standalone Highlight edits queued after revisionless create replays across restart until delta pull delivers revisions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r1-f3-"));
+    const dbPath = join(dir, "space.sqlite");
+    const docDraftId = "66666666-6666-4666-8666-666666666693";
+    const docCreateOpId = "77777777-7777-4777-8777-777777777793";
+    const docServerId = "33333333-3333-4333-8333-333333333393";
+    const standaloneCreateOpId = "77777777-7777-4777-8777-777777777794";
+    const standaloneServerId = "33333333-3333-4333-8333-333333333394";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        store1.enqueueSyncOp(
+          {
+            clientOpId: docCreateOpId,
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Doc highlight created via legacy replay",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T11:00:00.000Z",
+            pendingHighlightId: docDraftId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: standaloneCreateOpId,
+            kind: "highlight.standalone.create",
+            text: "Standalone highlight created via legacy replay",
+            provenance: "unverified",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T11:00:01.000Z",
+            pendingHighlightId: standaloneCreateOpId,
+          },
+        );
+
+        const ackRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "tok",
+          nowIso: "2026-12-18T11:01:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = SyncPushInputSchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: true,
+                  entityId:
+                    op.kind === "highlight.create"
+                      ? docServerId
+                      : standaloneServerId,
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(ackRes.flushedCount).toBe(2);
+      } finally {
+        store1.close();
+      }
+
+      // Restart before delta pull arrives
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        syncMobileSessionUser(USER_ID);
+        const env2: HighlightActionEnv = {
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+          nowIso: () => "2026-12-18T11:02:00.000Z",
+        };
+
+        const editDocByDraft = await highlightFlow(env2, {
+          kind: "update",
+          highlightId: docDraftId,
+          patch: { note: "Edited doc via draft ID" },
+        });
+        expect(editDocByDraft.ok).toBe(true);
+
+        const editDocByServer = await highlightFlow(env2, {
+          kind: "update",
+          highlightId: docServerId,
+          patch: { color: "blue" },
+        });
+        expect(editDocByServer.ok).toBe(true);
+
+        const editStandaloneByDraft = await highlightFlow(env2, {
+          kind: "update",
+          highlightId: standaloneCreateOpId,
+          patch: { note: "Edited standalone via draft ID" },
+        });
+        expect(editStandaloneByDraft.ok).toBe(true);
+
+        const editStandaloneByServer = await highlightFlow(env2, {
+          kind: "update",
+          highlightId: standaloneServerId,
+          patch: { color: "green" },
+        });
+        expect(editStandaloneByServer.ok).toBe(true);
+
+        let sentBeforeDelta = 0;
+        const heldFlush = await flushOutbox({
+          store: store2,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "tok",
+          nowIso: "2026-12-18T11:03:00.000Z",
+          fetchFn: async () => {
+            sentBeforeDelta += 1;
+            return new Response(JSON.stringify({ results: [] }), {
+              status: 200,
+            });
+          },
+        });
+        expect(sentBeforeDelta).toBe(0);
+        expect(heldFlush.flushedCount).toBe(0);
+        expect(heldFlush.failedCount).toBe(0);
+        expect(heldFlush.queuedCount).toBe(4);
+
+        // Delta pull delivers authoritative revisions
+        store2.applyDelta({
+          cursorSeq: 41,
+          cursorXid: 141,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: docServerId,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Doc highlight created via legacy replay",
+              note: null,
+              color: "yellow",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-revless-doc",
+              syncSeq: 40,
+              syncXid: 140,
+              updatedAt: "2026-12-18T11:00:30.000Z",
+              deletedAt: null,
+            },
+            {
+              id: standaloneServerId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Standalone highlight created via legacy replay",
+              note: null,
+              color: "yellow",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-revless-standalone",
+              syncSeq: 41,
+              syncXid: 141,
+              updatedAt: "2026-12-18T11:00:31.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+        });
+
+        const serverSeqById = new Map<string, number>([
+          [docServerId, 40],
+          [standaloneServerId, 41],
+        ]);
+        const dispatchedBases: Array<{
+          kind: string;
+          id: string;
+          baseSyncSeq?: number | undefined;
+        }> = [];
+        const releasedFlush = await flushOutbox({
+          store: store2,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "tok",
+          nowIso: "2026-12-18T11:04:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = SyncPushInputSchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => {
+                  if (
+                    op.kind === "highlight.update" ||
+                    op.kind === "highlight.standalone.update"
+                  ) {
+                    dispatchedBases.push({
+                      kind: op.kind,
+                      id: op.id,
+                      baseSyncSeq: op.baseSyncSeq,
+                    });
+                    const current = serverSeqById.get(op.id) ?? 0;
+                    if (op.baseSyncSeq !== current) {
+                      return {
+                        clientOpId: op.clientOpId,
+                        kind: op.kind,
+                        status: "conflict",
+                        reason: "stale_base",
+                        message: `expected ${current}`,
+                      };
+                    }
+                    const next = current + 1;
+                    serverSeqById.set(op.id, next);
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      entityId: op.id,
+                      serverRecord: {
+                        id: op.id,
+                        syncSeq: next,
+                        syncXid: 100 + next,
+                        updatedAt: `2026-12-18T11:04:${String(next).padStart(2, "0")}.000Z`,
+                      },
+                    };
+                  }
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(releasedFlush.flushedCount).toBe(4);
+        expect(releasedFlush.failedCount).toBe(0);
+        expect(dispatchedBases).toEqual([
+          { kind: "highlight.update", id: docServerId, baseSyncSeq: 40 },
+          { kind: "highlight.update", id: docServerId, baseSyncSeq: 41 },
+          {
+            kind: "highlight.standalone.update",
+            id: standaloneServerId,
+            baseSyncSeq: 41,
+          },
+          {
+            kind: "highlight.standalone.update",
+            id: standaloneServerId,
+            baseSyncSeq: 42,
+          },
+        ]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

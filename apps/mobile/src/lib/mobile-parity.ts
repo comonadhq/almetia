@@ -1492,25 +1492,41 @@ export function queueMobileStandaloneHighlightUpdate(
   if (spaceId === null || store === null) {
     return { kind: "unauthorized" };
   }
-  const target = store
-    .listHighlights()
-    .find((hl) => hl.id === params.highlightId);
-  if (target === undefined || target.document_id !== null) {
+  const aliasedId = store.resolveCreatedHighlightId(
+    spaceId,
+    params.highlightId,
+  );
+  const resolvedId = aliasedId ?? params.highlightId;
+  const target = store.getHighlightById(resolvedId, spaceId);
+  if (target === null || target.document_id !== null) {
     return { kind: "not_found" };
   }
+  const awaitingRevision = target.sync_seq === 0 && target.sync_xid === 0;
   const clientOpId = params.clientOpId ?? createClientOpId();
   const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse({
     clientOpId,
     kind: "highlight.standalone.update",
     id: target.id,
     note: params.note,
-    ...(target.sync_seq > 0 ? { baseSyncSeq: target.sync_seq } : {}),
+    ...(awaitingRevision
+      ? { baseSyncSeq: 0 }
+      : target.sync_seq > 0
+        ? {
+            baseSyncSeq: target.sync_seq,
+            ...(target.updated_at.length > 0
+              ? { baseUpdatedAt: target.updated_at }
+              : {}),
+          }
+        : {}),
   });
   if (!parsed.success) {
     return { kind: "invalid", message: "Invalid Highlight note." };
   }
   store.enqueueSyncOp(parsed.data, {
     spaceId,
+    ...(awaitingRevision
+      ? { awaitingRevision: true, pendingHighlightId: target.id }
+      : {}),
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();

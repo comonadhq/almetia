@@ -159,6 +159,7 @@ interface ResolvedHighlightTarget {
   readonly pendingCreateOpId: string | null;
   readonly pendingHighlightId: string | null;
   readonly resolvedViaDeduplicatedDraftAlias: boolean;
+  readonly awaitingServerRevision: boolean;
 }
 
 export type HighlightActionPlan =
@@ -538,6 +539,7 @@ function resolveHighlightTargetInStore(
       pendingCreateOpId: null,
       pendingHighlightId: null,
       resolvedViaDeduplicatedDraftAlias,
+      awaitingServerRevision: synced.sync_seq === 0 && synced.sync_xid === 0,
     };
   }
 
@@ -573,6 +575,7 @@ function resolveHighlightTargetInStore(
       pendingCreateOpId: draft.item.id,
       pendingHighlightId: draftId,
       resolvedViaDeduplicatedDraftAlias: false,
+      awaitingServerRevision: false,
     };
   }
 
@@ -974,13 +977,18 @@ export async function applyHighlightAction(
     case "update_document_highlight": {
       try {
         const dependsOnOpId = plan.target.pendingCreateOpId;
+        const awaitingRevision =
+          dependsOnOpId === null && plan.target.awaitingServerRevision;
+        const pendingHighlightId = awaitingRevision
+          ? plan.target.id
+          : plan.target.pendingHighlightId;
         store.enqueueSyncOp(
           {
             clientOpId: plan.clientOpId,
             kind: "highlight.update",
             id: plan.target.id,
             baseSyncSeq: plan.target.syncSeq,
-            ...(plan.target.updatedAt !== null
+            ...(!awaitingRevision && plan.target.updatedAt !== null
               ? { baseUpdatedAt: plan.target.updatedAt }
               : {}),
             ...(plan.patch.text !== undefined ? { text: plan.patch.text } : {}),
@@ -999,9 +1007,8 @@ export async function applyHighlightAction(
             spaceId: plan.spaceId,
             createdAtIso,
             ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
-            ...(plan.target.pendingHighlightId !== null
-              ? { pendingHighlightId: plan.target.pendingHighlightId }
-              : {}),
+            ...(pendingHighlightId !== null ? { pendingHighlightId } : {}),
+            ...(awaitingRevision ? { awaitingRevision: true } : {}),
           },
         );
         notifyMobileOutboxEnqueued();
@@ -1036,13 +1043,18 @@ export async function applyHighlightAction(
     case "update_standalone_highlight": {
       try {
         const dependsOnOpId = plan.target.pendingCreateOpId;
+        const awaitingRevision =
+          dependsOnOpId === null && plan.target.awaitingServerRevision;
+        const pendingHighlightId = awaitingRevision
+          ? plan.target.id
+          : plan.target.pendingHighlightId;
         store.enqueueSyncOp(
           {
             clientOpId: plan.clientOpId,
             kind: "highlight.standalone.update",
             id: plan.target.id,
             baseSyncSeq: plan.target.syncSeq,
-            ...(plan.target.updatedAt !== null
+            ...(!awaitingRevision && plan.target.updatedAt !== null
               ? { baseUpdatedAt: plan.target.updatedAt }
               : {}),
             ...(plan.patch.text !== undefined ? { text: plan.patch.text } : {}),
@@ -1055,9 +1067,8 @@ export async function applyHighlightAction(
             spaceId: plan.spaceId,
             createdAtIso,
             ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
-            ...(plan.target.pendingHighlightId !== null
-              ? { pendingHighlightId: plan.target.pendingHighlightId }
-              : {}),
+            ...(pendingHighlightId !== null ? { pendingHighlightId } : {}),
+            ...(awaitingRevision ? { awaitingRevision: true } : {}),
           },
         );
         notifyMobileOutboxEnqueued();
