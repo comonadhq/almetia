@@ -3271,4 +3271,134 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       store.close();
     }
   });
+
+  test("does not dispatch a highlight.delete discarded while an earlier edit on the same Highlight is in flight", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId(SPACE_ID);
+
+      const hlId = "77777777-7777-4777-8777-777777777781";
+      const updateOpId = "88888888-8888-4888-8888-888888888881";
+      const deleteOpId = "88888888-8888-4888-8888-888888888882";
+
+      store.applyDelta({
+        cursorSeq: 12,
+        cursorXid: 112,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: hlId,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: "Keep this highlight",
+            note: "Initial note",
+            color: "yellow",
+            locationStart: null,
+            provenance: "document",
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "hash-keep-highlight",
+            syncSeq: 12,
+            syncXid: 112,
+            updatedAt: "2026-12-18T12:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [],
+        notes: [],
+      });
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: updateOpId,
+          kind: "highlight.update",
+          id: hlId,
+          baseSyncSeq: 12,
+          baseUpdatedAt: "2026-12-18T12:00:00.000Z",
+          note: "Edited before delete",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:01:00.000Z",
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: deleteOpId,
+          kind: "highlight.delete",
+          id: hlId,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:01:01.000Z",
+        },
+      );
+
+      const PushRequestBodySchema = z.object({
+        ops: z.array(
+          z.object({
+            clientOpId: z.string(),
+            kind: z.string(),
+          }),
+        ),
+      });
+      const dispatchedKinds: string[] = [];
+      let discardedDuringUpdate = false;
+      const report = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:02:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = PushRequestBodySchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops) {
+            dispatchedKinds.push(op.kind);
+          }
+          if (parsed.ops.some((op) => op.clientOpId === updateOpId)) {
+            const pendingDelete = store.getOutboxItem(deleteOpId);
+            expect(pendingDelete?.dispatched).toBe(0);
+            store.discard(deleteOpId);
+            discardedDuringUpdate = true;
+          }
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+                entityId: hlId,
+                serverRecord: {
+                  syncSeq: 13,
+                  syncXid: 113,
+                  updatedAt: "2026-12-18T12:02:00.000Z",
+                },
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      expect(discardedDuringUpdate).toBe(true);
+      expect(dispatchedKinds).toEqual(["highlight.update"]);
+      expect(report.flushedCount).toBe(1);
+      expect(report.failedCount).toBe(0);
+      expect(store.listOutbox({ spaceId: SPACE_ID })).toEqual([]);
+      expect(store.getHighlightById(hlId)?.id).toBe(hlId);
+    } finally {
+      store.close();
+    }
+  });
 });

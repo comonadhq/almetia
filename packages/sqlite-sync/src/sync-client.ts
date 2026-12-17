@@ -1478,41 +1478,61 @@ export async function flushOutbox(
         consumed += 1;
         continue;
       }
+      const refreshed = options.store.getOutboxItem(candidate.item.id);
+      if (refreshed === null) {
+        consumed += 1;
+        continue;
+      }
       if (
-        (candidate.item.supersedes_op_id !== null &&
-          chunkIdSet.has(candidate.item.supersedes_op_id)) ||
-        (candidate.item.depends_on_op_id !== null &&
-          chunkIdSet.has(candidate.item.depends_on_op_id))
+        (refreshed.supersedes_op_id !== null &&
+          chunkIdSet.has(refreshed.supersedes_op_id)) ||
+        (refreshed.depends_on_op_id !== null &&
+          chunkIdSet.has(refreshed.depends_on_op_id))
       ) {
         break;
+      }
+      if (refreshed.status === "failed") {
+        failedCount += 1;
+        consumed += 1;
+        continue;
+      }
+      if (refreshed.status !== "queued") {
+        consumed += 1;
+        continue;
+      }
+      if (
+        refreshed.depends_on_op_id !== null ||
+        refreshed.awaiting_revision !== 0
+      ) {
+        queuedCount += 1;
+        consumed += 1;
+        continue;
+      }
+      if (
+        refreshed.supersedes_op_id !== null &&
+        options.store.getOutboxItem(refreshed.supersedes_op_id) !== null
+      ) {
+        queuedCount += 1;
+        consumed += 1;
+        continue;
+      }
+      if (
+        refreshed.next_attempt_at !== null &&
+        refreshed.next_attempt_at > nowIso
+      ) {
+        consumed += 1;
+        continue;
       }
       let activeEntry: {
         readonly item: OutboxItem;
         readonly op: TranslatedSyncPushOp;
       };
-      if (candidate.item.depends_on_op_id !== null || candidate.op === null) {
-        const refreshed = options.store.getOutboxItem(candidate.item.id);
-        if (refreshed === null) {
-          consumed += 1;
-          continue;
-        }
-        if (refreshed.status === "failed") {
-          failedCount += 1;
-          consumed += 1;
-          continue;
-        }
-        if (refreshed.status !== "queued") {
-          consumed += 1;
-          continue;
-        }
-        if (
-          refreshed.depends_on_op_id !== null ||
-          refreshed.awaiting_revision !== 0
-        ) {
-          queuedCount += 1;
-          consumed += 1;
-          continue;
-        }
+      if (
+        candidate.op === null ||
+        refreshed.payload_json !== candidate.item.payload_json ||
+        refreshed.client_op_id !== candidate.item.client_op_id ||
+        refreshed.kind !== candidate.item.kind
+      ) {
         const translated = translateOutboxItemToSyncPushOp(refreshed);
         if (!translated.ok) {
           options.store.markFailed(refreshed.id, translated.reason);
@@ -1522,32 +1542,7 @@ export async function flushOutbox(
         }
         activeEntry = { item: refreshed, op: translated.op };
       } else {
-        activeEntry = { item: candidate.item, op: candidate.op };
-        if (candidate.item.supersedes_op_id !== null) {
-          const refreshed = options.store.getOutboxItem(candidate.item.id);
-          if (refreshed === null || refreshed.status !== "queued") {
-            consumed += 1;
-            continue;
-          }
-          if (
-            refreshed.supersedes_op_id !== null &&
-            options.store.getOutboxItem(refreshed.supersedes_op_id) !== null
-          ) {
-            queuedCount += 1;
-            consumed += 1;
-            continue;
-          }
-          if (refreshed.payload_json !== candidate.item.payload_json) {
-            const translated = translateOutboxItemToSyncPushOp(refreshed);
-            if (!translated.ok) {
-              options.store.markFailed(refreshed.id, translated.reason);
-              failedCount += 1;
-              consumed += 1;
-              continue;
-            }
-            activeEntry = { item: refreshed, op: translated.op };
-          }
-        }
+        activeEntry = { item: refreshed, op: candidate.op };
       }
       if (
         activeEntry.op.kind === "highlight.delete" &&
@@ -1575,18 +1570,6 @@ export async function flushOutbox(
       const entityKey = lwwEntityKeyForTranslatedOp(activeEntry.op);
       if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
         queuedCount += 1;
-        consumed += 1;
-        continue;
-      }
-      if (
-        activeEntry.op.kind === "highlight.delete" &&
-        options.store.isDeduplicatedDeleteProtected(activeEntry.item.id)
-      ) {
-        options.store.markFailed(
-          activeEntry.item.id,
-          DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
-        );
-        failedCount += 1;
         consumed += 1;
         continue;
       }
