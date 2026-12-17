@@ -1484,6 +1484,8 @@ export function queueMobileStandaloneHighlightUpdate(
   params: MobileAuthScopeParams & {
     readonly highlightId: string;
     readonly note: string | null;
+    readonly expectedBaseSyncSeq?: number | undefined;
+    readonly expectedBaseUpdatedAt?: string | null | undefined;
     readonly clientOpId?: string | undefined;
     readonly nowIso?: string | undefined;
   },
@@ -1502,17 +1504,29 @@ export function queueMobileStandaloneHighlightUpdate(
     return { kind: "not_found" };
   }
   const awaitingRevision = target.sync_seq === 0 && target.sync_xid === 0;
+  const useExpectedBase =
+    !awaitingRevision &&
+    params.expectedBaseSyncSeq !== undefined &&
+    params.expectedBaseSyncSeq > 0;
+  const baseSyncSeq = useExpectedBase
+    ? params.expectedBaseSyncSeq
+    : target.sync_seq;
+  const baseUpdatedAt = useExpectedBase
+    ? (params.expectedBaseUpdatedAt ?? null)
+    : target.updated_at.length > 0
+      ? target.updated_at
+      : null;
   const clientOpId = params.clientOpId ?? createClientOpId();
   const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse({
     clientOpId,
     kind: "highlight.standalone.update",
     id: target.id,
     note: params.note,
-    ...(!awaitingRevision && target.sync_seq > 0
+    ...(!awaitingRevision && baseSyncSeq > 0
       ? {
-          baseSyncSeq: target.sync_seq,
-          ...(target.updated_at.length > 0
-            ? { baseUpdatedAt: target.updated_at }
+          baseSyncSeq,
+          ...(baseUpdatedAt !== null && baseUpdatedAt.length > 0
+            ? { baseUpdatedAt }
             : {}),
         }
       : {}),

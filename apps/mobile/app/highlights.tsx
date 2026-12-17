@@ -95,6 +95,14 @@ export default function MobileHighlightsScreen() {
   const [composerKey, setComposerKey] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editNoteDraft, setEditNoteDraft] = useState("");
+  const editNoteSessionRef = useRef<{
+    readonly initialNote: string;
+    readonly openedAwaitingRevision: boolean;
+    readonly initialBase: {
+      readonly syncSeq: number;
+      readonly updatedAt?: string | undefined;
+    } | null;
+  } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingUndo, setPendingUndo] = useState<PendingHighlightUndo | null>(
     null,
@@ -430,15 +438,60 @@ export default function MobileHighlightsScreen() {
 
   const handleSaveNoteEdit = useCallback(
     (item: MobileHighlightItem) => {
+      const editNoteSession = editNoteSessionRef.current;
+      const trimmedNote = editNoteDraft.trim();
+      if (
+        editNoteSession !== null &&
+        trimmedNote === editNoteSession.initialNote
+      ) {
+        setEditingId(null);
+        setEditNoteDraft("");
+        editNoteSessionRef.current = null;
+        return;
+      }
+      if (editNoteSession?.openedAwaitingRevision === true) {
+        try {
+          const store = getMobileSpaceStore();
+          const spaceId = store.getActiveSpaceId();
+          const resolvedId =
+            spaceId !== null
+              ? (store.resolveCreatedHighlightId(spaceId, item.id) ?? item.id)
+              : item.id;
+          const current =
+            spaceId !== null
+              ? store.getHighlightById(resolvedId, spaceId)
+              : store.getHighlightById(resolvedId);
+          if (
+            current !== null &&
+            (current.sync_seq > 0 || current.sync_xid > 0) &&
+            (current.note ?? "").trim() !== editNoteSession.initialNote
+          ) {
+            setNotice(
+              "Highlight changed on another device. Reopen Edit to review the latest note.",
+            );
+            return;
+          }
+        } catch {}
+      }
+      const initialBase = editNoteSession?.initialBase ?? null;
       const outcome = queueMobileStandaloneHighlightUpdate({
         sessionUserId: sessionUserIdRef.current,
         getStore: getMobileSpaceStore,
         highlightId: item.id,
-        note: editNoteDraft.trim().length > 0 ? editNoteDraft : null,
+        note: trimmedNote.length > 0 ? editNoteDraft : null,
+        ...(initialBase !== null
+          ? {
+              expectedBaseSyncSeq: initialBase.syncSeq,
+              ...(initialBase.updatedAt !== undefined
+                ? { expectedBaseUpdatedAt: initialBase.updatedAt }
+                : {}),
+            }
+          : {}),
       });
       if (outcome.kind === "ok") {
         setEditingId(null);
         setEditNoteDraft("");
+        editNoteSessionRef.current = null;
         setNotice("Updated Highlight note offline.");
         reload();
       }
@@ -776,7 +829,11 @@ export default function MobileHighlightsScreen() {
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => setEditingId(null)}
+                    onPress={() => {
+                      setEditingId(null);
+                      setEditNoteDraft("");
+                      editNoteSessionRef.current = null;
+                    }}
                     style={[
                       styles.chip,
                       {
@@ -835,6 +892,44 @@ export default function MobileHighlightsScreen() {
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => {
+                      const initialNote = (item.note ?? "").trim();
+                      let openedAwaitingRevision = false;
+                      let initialBase: {
+                        readonly syncSeq: number;
+                        readonly updatedAt?: string | undefined;
+                      } | null = null;
+                      try {
+                        const store = getMobileSpaceStore();
+                        const spaceId = store.getActiveSpaceId();
+                        const resolvedId =
+                          spaceId !== null
+                            ? (store.resolveCreatedHighlightId(
+                                spaceId,
+                                item.id,
+                              ) ?? item.id)
+                            : item.id;
+                        const current =
+                          spaceId !== null
+                            ? store.getHighlightById(resolvedId, spaceId)
+                            : store.getHighlightById(resolvedId);
+                        if (current !== null) {
+                          if (current.sync_seq > 0) {
+                            initialBase = {
+                              syncSeq: current.sync_seq,
+                              ...(current.updated_at.length > 0
+                                ? { updatedAt: current.updated_at }
+                                : {}),
+                            };
+                          } else if (current.sync_xid === 0) {
+                            openedAwaitingRevision = true;
+                          }
+                        }
+                      } catch {}
+                      editNoteSessionRef.current = {
+                        initialNote,
+                        openedAwaitingRevision,
+                        initialBase,
+                      };
                       setEditingId(item.id);
                       setEditNoteDraft(item.note ?? "");
                     }}

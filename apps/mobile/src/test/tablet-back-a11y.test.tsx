@@ -1043,4 +1043,134 @@ console.log("reader-back-stack: ok");
     );
     expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(rowTag);
   });
+
+  test("preserves opened base revision in inline Standalone Highlight note editor across a mid-edit remote pull", async () => {
+    await seedHighlightsStore();
+    const store = currentStore;
+    if (store === null) throw new Error("Expected seeded store");
+    const standaloneId = "77777777-7777-4777-8777-777777777702";
+    store.applyDelta({
+      cursorSeq: 20,
+      cursorXid: 20,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: standaloneId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Standalone passage for inline editor test.",
+          note: "Initial inline note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Notebook",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-standalone-inline",
+          syncSeq: 20,
+          syncXid: 20,
+          updatedAt: "2026-12-18T12:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 412, height: 900 });
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    const editButtons = screen.getAllByText("Edit note");
+    const targetEditBtn = editButtons[editButtons.length - 1];
+    if (targetEditBtn === undefined) {
+      throw new Error("Expected Edit note button");
+    }
+    fireEvent.click(targetEditBtn);
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Edit Highlight note raw Markdown"),
+      { target: { value: "Conflicting local inline note" } },
+    );
+
+    store.applyDelta({
+      cursorSeq: 21,
+      cursorXid: 21,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: standaloneId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Standalone passage for inline editor test.",
+          note: "Remote newer note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Notebook",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-standalone-inline",
+          syncSeq: 21,
+          syncXid: 21,
+          updatedAt: "2026-12-18T12:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    fireEvent.click(screen.getByText("Save Note"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.standalone.update"),
+      ).toBe(true);
+    });
+    const queued = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.standalone.update");
+    expect(JSON.parse(queued?.payload_json ?? "{}")).toMatchObject({
+      id: standaloneId,
+      note: "Conflicting local inline note",
+      baseSyncSeq: 20,
+      baseUpdatedAt: "2026-12-18T12:00:00.000Z",
+    });
+
+    const editButtonsAfter = screen.getAllByText("Edit note");
+    const targetEditBtnAfter = editButtonsAfter[editButtonsAfter.length - 1];
+    if (targetEditBtnAfter === undefined) {
+      throw new Error("Expected Edit note button after save");
+    }
+    fireEvent.click(targetEditBtnAfter);
+    fireEvent.click(screen.getByText("Save Note"));
+    expect(
+      store
+        .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+        .filter((row) => row.kind === "highlight.standalone.update"),
+    ).toHaveLength(1);
+  });
 });
