@@ -915,4 +915,74 @@ console.log("reader-back-stack: ok");
       baseSyncSeq: 50,
     });
   });
+
+  test("retains unsaved detail-pane Highlight edit across 1024 to 1023 to 1024 px resize", async () => {
+    await seedHighlightsStore();
+    const store = currentStore;
+    if (store === null) throw new Error("Expected seeded store");
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Select Highlight Feedback loops stabilize adaptiv",
+      ),
+    );
+    const detailPane = screen.getByTestId("tablet-detail-pane");
+    const detailActionsBtn = detailPane.querySelector(
+      '[aria-label="Highlight actions for Feedback loops stabilize adaptiv"]',
+    );
+    if (detailActionsBtn === null) {
+      throw new Error("Expected detail pane Actions button");
+    }
+    fireEvent.click(detailActionsBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Set Highlight color Green"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Unsaved detail pane note" } },
+    );
+
+    act(() => {
+      setTestWindowDimensions({ width: 1023, height: 900 });
+    });
+    expect(screen.queryByTestId("tablet-detail-pane")).toBeNull();
+
+    act(() => {
+      setTestWindowDimensions({ width: 1024, height: 900 });
+    });
+    expect(screen.getByTestId("tablet-detail-pane")).toBeDefined();
+
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    const restoredInput = screen.getByLabelText(
+      "Highlight note editor raw Markdown",
+    );
+    expect("value" in restoredInput ? restoredInput.value : null).toBe(
+      "Unsaved detail pane note",
+    );
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.update"),
+      ).toBe(true);
+    });
+    const queuedEdit = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.update");
+    expect(JSON.parse(queuedEdit?.payload_json ?? "{}")).toMatchObject({
+      id: HL_A,
+      note: "Unsaved detail pane note",
+      color: "green",
+    });
+  });
 });

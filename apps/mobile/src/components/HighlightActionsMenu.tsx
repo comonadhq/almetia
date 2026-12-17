@@ -69,6 +69,19 @@ export interface PendingHighlightUndo {
   readonly message: string;
 }
 
+export interface HighlightEditDraftSession {
+  readonly open: boolean;
+  readonly note: string;
+  readonly color: string;
+  readonly sessionKey: string;
+  readonly initialNote: string;
+  readonly initialColor: string;
+  readonly initialBase: {
+    readonly syncSeq: number;
+    readonly updatedAt?: string | undefined;
+  } | null;
+}
+
 export interface HighlightActionsMenuProps {
   readonly highlight: HighlightActionSubject;
   readonly sessionUserId: string | null;
@@ -76,6 +89,12 @@ export interface HighlightActionsMenuProps {
   readonly label?: string | undefined;
   readonly shareRuntime?: HighlightShareRuntime | undefined;
   readonly shareGuard?: HighlightShareGuard | undefined;
+  readonly controlledEditDraft?:
+    | {
+        readonly value: HighlightEditDraftSession | null;
+        readonly onChange: (next: HighlightEditDraftSession | null) => void;
+      }
+    | undefined;
   readonly onNotice?: ((message: string) => void) | undefined;
   readonly onDeleted?: ((undo: PendingHighlightUndo) => void) | undefined;
   readonly onOpenContext?:
@@ -176,6 +195,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     label,
     shareRuntime,
     shareGuard,
+    controlledEditDraft,
     onNotice,
     onDeleted,
     onOpenContext,
@@ -189,20 +209,57 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const sharingCardRef = useRef(false);
   const sharingFallbackTextRef = useRef(false);
   const shareCardRequestIdRef = useRef<string | null>(null);
-  const initialEditNoteRef = useRef<string>("");
-  const initialEditColorRef = useRef<string>("amber");
-  const initialEditBaseRef = useRef<{
-    readonly syncSeq: number;
-    readonly updatedAt?: string | undefined;
-  } | null>(null);
-
-  const [editOpen, setEditOpen] = useState(false);
-  const [editSessionKey, setEditSessionKey] = useState(
-    `hl-action-edit:${highlight.id}`,
-  );
   const editSessionSeqRef = useRef(0);
-  const [editNote, setEditNote] = useState(highlight.note ?? "");
-  const [editColor, setEditColor] = useState(highlight.color ?? "amber");
+
+  const [localEditDraft, setLocalEditDraft] =
+    useState<HighlightEditDraftSession | null>(null);
+  const activeEditDraft =
+    controlledEditDraft !== undefined
+      ? controlledEditDraft.value
+      : localEditDraft;
+  const activeEditDraftRef = useRef<HighlightEditDraftSession | null>(
+    activeEditDraft,
+  );
+  useEffect(() => {
+    activeEditDraftRef.current = activeEditDraft;
+  }, [activeEditDraft]);
+  const setActiveEditDraft = useCallback(
+    (
+      next:
+        | HighlightEditDraftSession
+        | null
+        | ((
+            prev: HighlightEditDraftSession | null,
+          ) => HighlightEditDraftSession | null),
+    ) => {
+      const resolved =
+        typeof next === "function" ? next(activeEditDraftRef.current) : next;
+      activeEditDraftRef.current = resolved;
+      if (controlledEditDraft !== undefined) {
+        controlledEditDraft.onChange(resolved);
+        return;
+      }
+      setLocalEditDraft(resolved);
+    },
+    [controlledEditDraft],
+  );
+  const editOpen = activeEditDraft?.open === true;
+  const editNote = activeEditDraft?.note ?? highlight.note ?? "";
+  const editColor = activeEditDraft?.color ?? highlight.color ?? "amber";
+  const editSessionKey =
+    activeEditDraft?.sessionKey ?? `hl-action-edit:${highlight.id}`;
+  const setEditNote = useCallback(
+    (note: string) => {
+      setActiveEditDraft((prev) => (prev !== null ? { ...prev, note } : null));
+    },
+    [setActiveEditDraft],
+  );
+  const setEditColor = useCallback(
+    (color: string) => {
+      setActiveEditDraft((prev) => (prev !== null ? { ...prev, color } : null));
+    },
+    [setActiveEditDraft],
+  );
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [cardShareOpen, setCardShareOpen] = useState(false);
   const [cardShareUnconfirmed, setCardShareUnconfirmed] = useState(false);
@@ -230,9 +287,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   }, [restoreMenuFocus]);
 
   const closeEditModal = useCallback(() => {
-    setEditOpen(false);
+    setActiveEditDraft(null);
     restoreMenuFocus();
-  }, [restoreMenuFocus]);
+  }, [restoreMenuFocus, setActiveEditDraft]);
 
   const closeProjectsModal = useCallback(() => {
     setProjectsOpen(false);
@@ -270,12 +327,19 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           kind: "modal",
           active: editOpen,
           id: "highlight-edit-modal",
-          dismiss: () => setEditOpen(false),
+          dismiss: () => setActiveEditDraft(null),
           returnFocus: restoreMenuFocus,
         },
       ],
     });
-  }, [anyModalOpen, cardShareOpen, editOpen, projectsOpen, restoreMenuFocus]);
+  }, [
+    anyModalOpen,
+    cardShareOpen,
+    editOpen,
+    projectsOpen,
+    restoreMenuFocus,
+    setActiveEditDraft,
+  ]);
 
   const isStandalone =
     highlight.isStandalone === true || highlight.documentId === null;
@@ -323,9 +387,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         case "edit": {
           const initialNote = highlight.note ?? "";
           const initialColor = highlight.color ?? "amber";
-          initialEditNoteRef.current = initialNote.trim();
-          initialEditColorRef.current = initialColor;
-          initialEditBaseRef.current = null;
+          let initialBase: {
+            readonly syncSeq: number;
+            readonly updatedAt?: string | undefined;
+          } | null = null;
           try {
             const store = getMobileSpaceStore();
             const spaceId = store.getActiveSpaceId();
@@ -339,7 +404,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
                 ? store.getHighlightById(resolvedId, spaceId)
                 : store.getHighlightById(resolvedId);
             if (current !== null && current.sync_seq > 0) {
-              initialEditBaseRef.current = {
+              initialBase = {
                 syncSeq: current.sync_seq,
                 ...(current.updated_at.length > 0
                   ? { updatedAt: current.updated_at }
@@ -348,12 +413,15 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             }
           } catch {}
           editSessionSeqRef.current += 1;
-          setEditSessionKey(
-            `hl-action-edit:${highlight.id}:${String(editSessionSeqRef.current)}`,
-          );
-          setEditNote(initialNote);
-          setEditColor(initialColor);
-          setEditOpen(true);
+          setActiveEditDraft({
+            open: true,
+            note: initialNote,
+            color: initialColor,
+            sessionKey: `hl-action-edit:${highlight.id}:${String(editSessionSeqRef.current)}`,
+            initialNote: initialNote.trim(),
+            initialColor,
+            initialBase,
+          });
           return;
         }
         case "copy": {
@@ -456,15 +524,20 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       onDeleted,
       onNotice,
       onOpenContext,
+      setActiveEditDraft,
     ],
   );
 
   const handleSaveEdit = useCallback(async () => {
-    const trimmedNote = editNote.trim();
-    const noteChanged = trimmedNote !== initialEditNoteRef.current;
-    const colorChanged = editColor !== initialEditColorRef.current;
+    const draft = activeEditDraftRef.current;
+    const trimmedNote = (draft?.note ?? editNote).trim();
+    const currentColor = draft?.color ?? editColor;
+    const initialNote = draft?.initialNote ?? (highlight.note ?? "").trim();
+    const initialColor = draft?.initialColor ?? highlight.color ?? "amber";
+    const noteChanged = trimmedNote !== initialNote;
+    const colorChanged = currentColor !== initialColor;
     if (!noteChanged && !colorChanged) {
-      setEditOpen(false);
+      setActiveEditDraft(null);
       restoreMenuFocus();
       return;
     }
@@ -472,9 +545,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       ...(noteChanged
         ? { note: trimmedNote.length > 0 ? trimmedNote : null }
         : {}),
-      ...(colorChanged ? { color: editColor } : {}),
+      ...(colorChanged ? { color: currentColor } : {}),
     };
-    const expectedBase = noteChanged ? initialEditBaseRef.current : null;
+    const expectedBase = noteChanged ? (draft?.initialBase ?? null) : null;
     const res = await highlightFlow(buildEnv(), {
       kind: "update",
       highlightId: highlight.id,
@@ -489,7 +562,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         : {}),
     });
     if (res.ok) {
-      setEditOpen(false);
+      setActiveEditDraft(null);
       restoreMenuFocus();
       onNotice?.("Saved Highlight changes offline.");
       onChanged?.();
@@ -500,10 +573,13 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     buildEnv,
     editColor,
     editNote,
+    highlight.color,
     highlight.id,
+    highlight.note,
     onChanged,
     onNotice,
     restoreMenuFocus,
+    setActiveEditDraft,
   ]);
 
   const handleShareCardConfirm = useCallback(async () => {

@@ -11,6 +11,7 @@ import {
 } from "react-native";
 import {
   HighlightActionsMenu,
+  type HighlightEditDraftSession,
   HighlightUndoBar,
   type PendingHighlightUndo,
 } from "@/components/HighlightActionsMenu";
@@ -87,6 +88,10 @@ export default function MobileHighlightsScreen() {
   const [selectedHighlightId, setSelectedHighlightId] = useState<string | null>(
     targetHighlightId,
   );
+  const [detailEditDraft, setDetailEditDraft] = useState<{
+    readonly highlightId: string;
+    readonly session: HighlightEditDraftSession;
+  } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -143,6 +148,17 @@ export default function MobileHighlightsScreen() {
               stableRowKeyByIdRef.current.get(prev) ?? prev,
             );
             return resolved;
+          }
+          return prev;
+        });
+        setDetailEditDraft((prev) => {
+          if (prev === null) return null;
+          const resolved = store.resolveCreatedHighlightId(
+            nextSpaceId,
+            prev.highlightId,
+          );
+          if (resolved !== null && resolved !== prev.highlightId) {
+            return { ...prev, highlightId: resolved };
           }
           return prev;
         });
@@ -901,9 +917,24 @@ export default function MobileHighlightsScreen() {
             }}
             sessionUserId={sessionUserId}
             showOpenContext={selectedHighlight.documentId !== null}
+            controlledEditDraft={{
+              value:
+                detailEditDraft !== null &&
+                detailEditDraft.highlightId === selectedHighlight.id
+                  ? detailEditDraft.session
+                  : null,
+              onChange: (next) => {
+                setDetailEditDraft(
+                  next !== null
+                    ? { highlightId: selectedHighlight.id, session: next }
+                    : null,
+                );
+              },
+            }}
             onNotice={setNotice}
             onDeleted={(undo) => {
               setSelectedHighlightId(null);
+              setDetailEditDraft(null);
               setPendingUndo(undo);
               setNotice(undo.message);
             }}
@@ -923,7 +954,10 @@ export default function MobileHighlightsScreen() {
         detail={detailNode}
         selectedId={selectedHighlight?.id ?? null}
         emptyDetailMessage="Select a Highlight to inspect its quote, note, and actions."
-        onClearSelection={() => setSelectedHighlightId(null)}
+        onClearSelection={() => {
+          setSelectedHighlightId(null);
+          setDetailEditDraft(null);
+        }}
       />
     </View>
   );
