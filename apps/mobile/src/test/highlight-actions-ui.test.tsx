@@ -1282,4 +1282,72 @@ store.close();
       baseUpdatedAt: "2026-12-18T10:06:00.000Z",
     });
   });
+
+  test("ignores a synchronous double tap on the attributed text fallback button before React re-renders", async () => {
+    await createSeededStore();
+    const releaseTextShares: Array<() => void> = [];
+    let textShareCalls = 0;
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: null,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+        shareRuntime={{
+          captureCard: async () => "file:///tmp/void-fallback-card.png",
+          isFileSharingAvailable: async () => true,
+          shareFile: async () => undefined,
+          deleteTempFile: async () => undefined,
+          shareText: async () => {
+            textShareCalls += 1;
+            await new Promise<void>((resolve) => {
+              releaseTextShares.push(resolve);
+            });
+            return { action: "sharedAction" as const };
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    fireEvent.click(screen.getByLabelText("Share PNG card"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText("Share attributed text fallback"),
+      ).toBeTruthy();
+    });
+
+    const fallbackBtn = screen.getByLabelText("Share attributed text fallback");
+    fallbackBtn.click();
+    fallbackBtn.click();
+
+    await waitFor(() => {
+      expect(releaseTextShares.length).toBeGreaterThan(0);
+    });
+    for (const release of releaseTextShares) {
+      release();
+    }
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+    });
+    expect(textShareCalls).toBe(1);
+  });
 });

@@ -187,6 +187,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const cardRef = useRef<ComponentRef<typeof View> | null>(null);
   const menuAnchorRef = useRef<ComponentRef<typeof Pressable> | null>(null);
   const sharingCardRef = useRef(false);
+  const sharingFallbackTextRef = useRef(false);
   const shareCardRequestIdRef = useRef<string | null>(null);
   const initialEditNoteRef = useRef<string>("");
   const initialEditColorRef = useRef<string>("amber");
@@ -202,6 +203,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const [cardShareOpen, setCardShareOpen] = useState(false);
   const [cardShareUnconfirmed, setCardShareUnconfirmed] = useState(false);
   const [sharingCard, setSharingCard] = useState(false);
+  const [sharingFallbackText, setSharingFallbackText] = useState(false);
   const { height: windowHeight } = useWindowDimensions();
   const modalMaxHeight = Math.max(280, Math.floor(windowHeight * 0.85));
   const cardPreviewMaxHeight = Math.max(160, Math.floor(windowHeight * 0.52));
@@ -579,17 +581,27 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   }, [buildEnv, highlight.id, onNotice, restoreMenuFocus]);
 
   const handleShareAttributedTextFallback = useCallback(async () => {
-    const res = await highlightFlow(buildEnv(), {
-      kind: "share_text",
-      highlightId: highlight.id,
-    });
-    setCardShareOpen(false);
-    setCardShareUnconfirmed(false);
-    shareCardRequestIdRef.current = null;
-    restoreMenuFocus();
-    onNotice?.(
-      res.ok ? "Shared Highlight as attributed text." : res.error.message,
-    );
+    if (sharingFallbackTextRef.current) return;
+    sharingFallbackTextRef.current = true;
+    setSharingFallbackText(true);
+    try {
+      const fallbackRequestId = `${shareCardRequestIdRef.current ?? `card:${highlight.id}`}:text-fallback`;
+      const res = await highlightFlow(buildEnv(), {
+        kind: "share_text",
+        highlightId: highlight.id,
+        requestId: fallbackRequestId,
+      });
+      setCardShareOpen(false);
+      setCardShareUnconfirmed(false);
+      shareCardRequestIdRef.current = null;
+      restoreMenuFocus();
+      onNotice?.(
+        res.ok ? "Shared Highlight as attributed text." : res.error.message,
+      );
+    } finally {
+      sharingFallbackTextRef.current = false;
+      setSharingFallbackText(false);
+    }
   }, [buildEnv, highlight.id, onNotice, restoreMenuFocus]);
 
   const projectsList = useMemo(() => {
@@ -955,6 +967,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Share attributed text fallback"
+                  disabled={sharingFallbackText}
                   onPress={() => void handleShareAttributedTextFallback()}
                   style={[
                     styles.secondaryButton,
@@ -962,6 +975,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
                       borderColor: tokens.colors.accent,
                       backgroundColor: tokens.colors.surface,
                       borderRadius: tokens.radii.small,
+                      opacity: sharingFallbackText ? 0.6 : 1,
                     },
                   ]}
                 >
