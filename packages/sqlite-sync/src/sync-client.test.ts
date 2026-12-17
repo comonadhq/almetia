@@ -1695,4 +1695,761 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
     expect(upgraded?.reading_progress_unit).toBe("utf16");
     store.close();
   });
+
+  test("[criterion:OPS-8] [control:reading-s3-outbox-restart-chain] resolves offline create-edit-assign-enrol chain across restart and blocks dependents on rejected create", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-s3-chain-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const projId = "55555555-5555-4555-8555-555555555555";
+    const draftId = "66666666-6666-4666-8666-666666666661";
+    const serverHlId = "77777777-7777-4777-8777-777777777771";
+    const createOpId = "88888888-8888-4888-8888-888888888801";
+    const update1OpId = "88888888-8888-4888-8888-888888888802";
+    const update2OpId = "88888888-8888-4888-8888-888888888803";
+    const projAddOpId = "88888888-8888-4888-8888-888888888804";
+    const enrolOpId = "88888888-8888-4888-8888-888888888805";
+
+    const driver1 = await openAutoSqlite(dbPath);
+    const store1 = createLocalSpaceStore(driver1);
+    try {
+      store1.initSchema();
+      store1.setActiveSpaceId(SPACE_ID);
+      store1.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Chained highlight",
+          color: "yellow",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: update1OpId,
+          kind: "highlight.update",
+          id: draftId,
+          baseSyncSeq: 0,
+          note: "First edit",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: projAddOpId,
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: draftId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:00:02.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: enrolOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: draftId },
+          status: "active",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:00:03.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: update2OpId,
+          kind: "highlight.update",
+          id: draftId,
+          baseSyncSeq: 0,
+          color: "green",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:00:04.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+    } finally {
+      store1.close();
+    }
+
+    const driver2 = await openAutoSqlite(dbPath);
+    const store2 = createLocalSpaceStore(driver2);
+    try {
+      store2.initSchema();
+      const batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+      let currentSeq = 40;
+      const report = await flushOutbox({
+        store: store2,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T10:05:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          batches.push(parsed);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => {
+                if (op.kind === "highlight.create") {
+                  currentSeq = 41;
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    entityId: serverHlId,
+                    deduplicated: false,
+                    serverRecord: {
+                      id: serverHlId,
+                      documentId: DOC_ID,
+                      text: op.text,
+                      note: null,
+                      color: op.color ?? "yellow",
+                      syncSeq: 41,
+                      syncXid: 90,
+                      updatedAt: "2026-12-18T10:05:01.000Z",
+                    },
+                  };
+                }
+                if (op.kind === "highlight.update") {
+                  if (op.baseSyncSeq !== currentSeq) {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "conflict",
+                      reason: "stale_base",
+                      message: `expected ${currentSeq} got ${op.baseSyncSeq}`,
+                    };
+                  }
+                  currentSeq += 1;
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    entityId: serverHlId,
+                    serverRecord: {
+                      id: serverHlId,
+                      note: op.note ?? "First edit",
+                      color: op.color ?? "yellow",
+                      syncSeq: currentSeq,
+                      syncXid: 90 + currentSeq,
+                      updatedAt: `2026-12-18T10:05:0${String(currentSeq - 40)}.000Z`,
+                    },
+                  };
+                }
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: serverHlId,
+                };
+              }),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      expect(report).toEqual({
+        flushedCount: 5,
+        failedCount: 0,
+        queuedCount: 0,
+        requiresSignIn: false,
+      });
+      expect(batches.map((b) => b.ops.map((o) => o.clientOpId))).toEqual([
+        [createOpId],
+        [update1OpId, projAddOpId, enrolOpId],
+        [update2OpId],
+      ]);
+      const sentUpdate1 = batches[1]?.ops[0];
+      expect(sentUpdate1?.kind).toBe("highlight.update");
+      if (sentUpdate1?.kind === "highlight.update") {
+        expect(sentUpdate1.id).toBe(serverHlId);
+        expect(sentUpdate1.baseSyncSeq).toBe(41);
+        expect(sentUpdate1.baseUpdatedAt).toBe("2026-12-18T10:05:01.000Z");
+      }
+      const sentProj = batches[1]?.ops[1];
+      if (sentProj?.kind === "project.items.add") {
+        expect(sentProj.items).toEqual([
+          { kind: "highlight", highlightId: serverHlId },
+        ]);
+      }
+      const sentEnrol = batches[1]?.ops[2];
+      if (sentEnrol?.kind === "learning.enrolment.set") {
+        expect(sentEnrol.subject).toEqual({
+          kind: "highlight",
+          highlightId: serverHlId,
+        });
+      }
+      const sentUpdate2 = batches[2]?.ops[0];
+      if (sentUpdate2?.kind === "highlight.update") {
+        expect(sentUpdate2.id).toBe(serverHlId);
+        expect(sentUpdate2.baseSyncSeq).toBe(42);
+        expect(sentUpdate2.baseUpdatedAt).toBe("2026-12-18T10:05:02.000Z");
+      }
+      expect(store2.getHighlightById(serverHlId)).toMatchObject({
+        id: serverHlId,
+        color: "green",
+        sync_seq: 43,
+        sync_xid: 90,
+      });
+
+      // Rejected highlight.create must block dependents
+      const badCreateId = "88888888-8888-4888-8888-888888888811";
+      const badChildId = "88888888-8888-4888-8888-888888888812";
+      const badDraftId = "66666666-6666-4666-8666-666666666662";
+      store2.enqueueSyncOp(
+        {
+          clientOpId: badCreateId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Missing doc highlight",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:10:00.000Z",
+          pendingHighlightId: badDraftId,
+        },
+      );
+      store2.enqueueSyncOp(
+        {
+          clientOpId: badChildId,
+          kind: "highlight.update",
+          id: badDraftId,
+          baseSyncSeq: 0,
+          note: "Blocked edit",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T10:10:01.000Z",
+          dependsOnOpId: badCreateId,
+          pendingHighlightId: badDraftId,
+        },
+      );
+      const sentOnReject: string[][] = [];
+      const rejectReport = await flushOutbox({
+        store: store2,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T10:11:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          sentOnReject.push(parsed.ops.map((o) => o.clientOpId));
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "rejected",
+                reason: "not_found",
+                message: "Document not found",
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(sentOnReject).toEqual([[badCreateId]]);
+      expect(rejectReport.failedCount).toBe(1);
+      expect(rejectReport.queuedCount).toBe(1);
+      expect(store2.getOutboxItem(badChildId)?.status).toBe("queued");
+      expect(store2.getOutboxItem(badChildId)?.depends_on_op_id).toBe(
+        badCreateId,
+      );
+    } finally {
+      store2.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:OPS-8] [control:reading-s3-revisionless-replay-hold] holds dependents on legacy revisionless highlight.create replay across restarts until delta pull returns revision or conflict", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-s3-revless-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const draftId = "66666666-6666-4666-8666-666666666671";
+    const serverHlId = "77777777-7777-4777-8777-777777777772";
+    const createOpId = "88888888-8888-4888-8888-888888888821";
+    const updateOpId = "88888888-8888-4888-8888-888888888822";
+
+    const driver1 = await openAutoSqlite(dbPath);
+    const store1 = createLocalSpaceStore(driver1);
+    try {
+      store1.initSchema();
+      store1.setActiveSpaceId(SPACE_ID);
+      store1.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Legacy replay quote",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store1.enqueueSyncOp(
+        {
+          clientOpId: updateOpId,
+          kind: "highlight.update",
+          id: draftId,
+          baseSyncSeq: 0,
+          note: "Wait for delta",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+
+      const sent1: string[][] = [];
+      const r1 = await flushOutbox({
+        store: store1,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T11:01:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          sent1.push(parsed.ops.map((o) => o.clientOpId));
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: true,
+                entityId: serverHlId,
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(sent1).toEqual([[createOpId]]);
+      expect(r1.flushedCount).toBe(1);
+      expect(r1.queuedCount).toBe(1);
+      const held = store1.getOutboxItem(updateOpId);
+      expect(held?.awaiting_revision).toBe(1);
+      expect(held?.depends_on_op_id).toBeNull();
+      expect(held?.pending_highlight_id).toBe(serverHlId);
+    } finally {
+      store1.close();
+    }
+
+    // Reopen after restart: flushOutbox still refuses to send held op before delta pull
+    const driver2 = await openAutoSqlite(dbPath);
+    const store2 = createLocalSpaceStore(driver2);
+    try {
+      store2.initSchema();
+      let callsBeforeDelta = 0;
+      const r2 = await flushOutbox({
+        store: store2,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T11:02:00.000Z",
+        fetchFn: async () => {
+          callsBeforeDelta += 1;
+          return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        },
+      });
+      expect(callsBeforeDelta).toBe(0);
+      expect(r2.queuedCount).toBe(1);
+
+      // Delta pull arrives with authoritative revision -> releases held update with exact baseSyncSeq + baseUpdatedAt
+      store2.applyDelta({
+        cursorSeq: 77,
+        cursorXid: 177,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: serverHlId,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: "Legacy replay quote",
+            note: null,
+            color: "yellow",
+            locationStart: "p1",
+            provenance: null,
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "hash-revless",
+            syncSeq: 77,
+            syncXid: 177,
+            updatedAt: "2026-12-18T11:00:30.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [],
+        notes: [],
+      });
+
+      const released = store2.getOutboxItem(updateOpId);
+      expect(released?.awaiting_revision).toBe(0);
+      expect(released?.pending_highlight_id).toBeNull();
+
+      const sent3: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+      const r3 = await flushOutbox({
+        store: store2,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T11:03:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          sent3.push(parsed);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                entityId: serverHlId,
+                serverRecord: {
+                  id: serverHlId,
+                  note: "Wait for delta",
+                  syncSeq: 78,
+                  syncXid: 178,
+                  updatedAt: "2026-12-18T11:03:01.000Z",
+                },
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(r3.flushedCount).toBe(1);
+      const sentUpdate = sent3[0]?.ops[0];
+      expect(sentUpdate?.kind).toBe("highlight.update");
+      if (sentUpdate?.kind === "highlight.update") {
+        expect(sentUpdate.id).toBe(serverHlId);
+        expect(sentUpdate.baseSyncSeq).toBe(77);
+        expect(sentUpdate.baseUpdatedAt).toBe("2026-12-18T11:00:30.000Z");
+      }
+
+      // Converted highlight arriving in delta fails held highlight.update instead of dispatching
+      const convCreateId = "88888888-8888-4888-8888-888888888831";
+      const convUpdateId = "88888888-8888-4888-8888-888888888832";
+      const convDraftId = "66666666-6666-4666-8666-666666666672";
+      const convServerId = "77777777-7777-4777-8777-777777777773";
+      store2.enqueueSyncOp(
+        {
+          clientOpId: convCreateId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Converted highlight",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:05:00.000Z",
+          pendingHighlightId: convDraftId,
+        },
+      );
+      store2.enqueueSyncOp(
+        {
+          clientOpId: convUpdateId,
+          kind: "highlight.update",
+          id: convDraftId,
+          baseSyncSeq: 0,
+          note: "Should fail on conversion",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T11:05:01.000Z",
+          dependsOnOpId: convCreateId,
+          pendingHighlightId: convDraftId,
+        },
+      );
+      await flushOutbox({
+        store: store2,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T11:06:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: true,
+                entityId: convServerId,
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      store2.applyDelta({
+        cursorSeq: 79,
+        cursorXid: 179,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: convServerId,
+            spaceId: SPACE_ID,
+            documentId: null,
+            text: "Converted highlight",
+            note: null,
+            color: "yellow",
+            locationStart: null,
+            provenance: "converted",
+            attributedTo: null,
+            attributedWork: "Source",
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: DOC_ID,
+            anchor: null,
+            contentHash: "hash-conv",
+            syncSeq: 79,
+            syncXid: 179,
+            updatedAt: "2026-12-18T11:06:30.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [],
+        notes: [],
+      });
+      const failedConv = store2.getOutboxItem(convUpdateId);
+      expect(failedConv?.status).toBe("failed");
+      expect(failedConv?.awaiting_revision).toBe(0);
+    } finally {
+      store2.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:OPS-9] [control:reading-s3-dedup-delete-guard] blocks queued deletes on deduplicated Highlights while sibling dependents succeed and failed dependents retry independently", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId(SPACE_ID);
+      const projId = "55555555-5555-4555-8555-555555555556";
+      const draftId = "66666666-6666-4666-8666-666666666681";
+      const existingServerId = "77777777-7777-4777-8777-777777777781";
+      const createOpId = "88888888-8888-4888-8888-888888888841";
+      const deleteOpId = "88888888-8888-4888-8888-888888888842";
+      const projOpId = "88888888-8888-4888-8888-888888888843";
+      const enrolOpId = "88888888-8888-4888-8888-888888888844";
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Already exists on server",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: projOpId,
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: draftId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: enrolOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: draftId },
+          status: "active",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:02.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: deleteOpId,
+          kind: "highlight.delete",
+          id: draftId,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:03.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+
+      const sentOps: string[] = [];
+      let failProjOnce = true;
+      const r1 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:01:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops)
+            sentOps.push(`${op.kind}:${op.clientOpId}`);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => {
+                if (op.kind === "highlight.create") {
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    deduplicated: true,
+                    entityId: existingServerId,
+                    serverRecord: {
+                      id: existingServerId,
+                      documentId: DOC_ID,
+                      text: op.text,
+                      syncSeq: 55,
+                      syncXid: 155,
+                      updatedAt: "2026-12-18T11:50:00.000Z",
+                    },
+                  };
+                }
+                if (op.kind === "project.items.add" && failProjOnce) {
+                  failProjOnce = false;
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "rejected",
+                    reason: "not_found",
+                    message: "Project missing temporarily",
+                  };
+                }
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  entityId: existingServerId,
+                };
+              }),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      // highlight.delete was NEVER sent!
+      expect(sentOps.some((s) => s.startsWith("highlight.delete:"))).toBe(
+        false,
+      );
+      expect(r1.flushedCount).toBe(2); // create + enrol
+      expect(r1.failedCount).toBe(2); // proj (rejected) + delete (dedup-protected)
+      const blockedDelete = store.getOutboxItem(deleteOpId);
+      expect(blockedDelete?.status).toBe("failed");
+      expect(blockedDelete?.error_reason).toContain(
+        "deduplicated_highlight_protected",
+      );
+      expect(store.getHighlightById(existingServerId)?.id).toBe(
+        existingServerId,
+      );
+
+      // Failed dependent retries independently with rotated clientOpId and attempt_count = 0
+      const failedProjBefore = store.getOutboxItem(projOpId);
+      expect(failedProjBefore?.status).toBe("failed");
+      store.retry(projOpId);
+      const retriedProj = store.getOutboxItem(projOpId);
+      expect(retriedProj?.status).toBe("queued");
+      expect(retriedProj?.attempt_count).toBe(0);
+      expect(retriedProj?.client_op_id).not.toBe(projOpId);
+
+      const sentRetry: string[] = [];
+      const r2 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:02:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops) sentRetry.push(op.kind);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                entityId: projId,
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(sentRetry).toEqual(["project.items.add"]);
+      expect(r2.flushedCount).toBe(1);
+      expect(store.getOutboxItem(projOpId)).toBeNull();
+      expect(store.getOutboxItem(deleteOpId)?.status).toBe("failed");
+    } finally {
+      store.close();
+    }
+  });
 });

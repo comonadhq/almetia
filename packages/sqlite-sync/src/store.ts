@@ -104,6 +104,7 @@ const LocalHighlightRowSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable(),
+  location_start: z.string().nullable(),
   provenance: z.string().nullable(),
   attributed_to: z.string().nullable(),
   attributed_work: z.string().nullable(),
@@ -112,6 +113,8 @@ const LocalHighlightRowSchema = z.object({
   converted_from_document_id: z.string().nullable(),
   anchor_json: z.string().nullable(),
   sync_seq: z.number(),
+  sync_xid: z.number(),
+  updated_at: z.string(),
 });
 export type LocalHighlightRow = z.infer<typeof LocalHighlightRowSchema>;
 
@@ -331,6 +334,9 @@ const OutboxRowSchema = z.object({
   attempt_count: z.number().int().nonnegative(),
   dispatched: z.number().int().nonnegative(),
   supersedes_op_id: z.string().nullable().optional().default(null),
+  depends_on_op_id: z.string().nullable().optional().default(null),
+  pending_highlight_id: z.string().nullable().optional().default(null),
+  awaiting_revision: z.number().int().nonnegative().optional().default(0),
   next_attempt_at: z.string().nullable(),
   created_at: z.string(),
 });
@@ -497,6 +503,7 @@ const HighlightProjectionPatchSchema = z.object({
   text: z.string().optional(),
   note: z.string().nullable().optional(),
   color: z.string().nullable().optional(),
+  locationStart: z.string().nullable().optional(),
   provenance: z.string().nullable().optional(),
   attributedTo: z.string().nullable().optional(),
   attributedWork: z.string().nullable().optional(),
@@ -676,6 +683,9 @@ export interface PageApplied {
 export interface EnqueueOutboxOptions {
   readonly spaceId?: string;
   readonly createdAtIso?: string;
+  readonly dependsOnOpId?: string | undefined;
+  readonly pendingHighlightId?: string | undefined;
+  readonly awaitingRevision?: boolean | undefined;
 }
 
 export interface ListOutboxFilter {
@@ -814,6 +824,7 @@ function provisionalHighlightProjectItemId(
 
 export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly outboxId: string;
+  readonly clientOpId?: string | undefined;
   readonly spaceId: string;
   readonly entityId: string;
   readonly documentId: string;
@@ -826,6 +837,15 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
+  readonly hasAuthoritativeRevision?: boolean | undefined;
+  readonly deduplicated?: boolean | undefined;
+}
+
+export interface AcknowledgeDeletedHighlightOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly deletedAtIso: string;
 }
 
 export interface AcknowledgeCreatedProjectOutboxItemParams {
@@ -1098,6 +1118,14 @@ export interface LocalSpaceStore {
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
+  readonly getHighlightById: (
+    highlightId: string,
+    spaceId?: string,
+  ) => LocalHighlightRow | null;
+  readonly resolveCreatedHighlightId: (
+    spaceId: string,
+    draftId: string,
+  ) => string | null;
   readonly getHighlightDocumentPresence: (
     highlightId: string,
     documentId: string,
@@ -1192,6 +1220,9 @@ export interface LocalSpaceStore {
   ) => AcknowledgedEntityRevision | null;
   readonly acknowledgeCreatedHighlightOutboxItem: (
     params: AcknowledgeCreatedHighlightOutboxItemParams,
+  ) => void;
+  readonly acknowledgeDeletedHighlightOutboxItem: (
+    params: AcknowledgeDeletedHighlightOutboxItemParams,
   ) => void;
   readonly upsertStandaloneHighlight: (
     params: UpsertStandaloneHighlightParams,
@@ -1288,6 +1319,9 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   { name: "attempt_count", ddl: "integer not null default 0" },
   { name: "dispatched", ddl: "integer not null default 0" },
   { name: "supersedes_op_id", ddl: "text" },
+  { name: "depends_on_op_id", ddl: "text" },
+  { name: "pending_highlight_id", ddl: "text" },
+  { name: "awaiting_revision", ddl: "integer not null default 0" },
   { name: "next_attempt_at", ddl: "text" },
 ];
 
@@ -2618,11 +2652,11 @@ export function createLocalSpaceStore(
         rows =
           spaceId.length > 0
             ? driver.all(
-                "select id, sync_seq from documents where id = ? and space_id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from documents where id = ? and space_id = ? and deleted_at is null limit 1",
                 [target.id, spaceId],
               )
             : driver.all(
-                "select id, sync_seq from documents where id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from documents where id = ? and deleted_at is null limit 1",
                 [target.id],
               );
         break;
@@ -2630,11 +2664,11 @@ export function createLocalSpaceStore(
         rows =
           spaceId.length > 0
             ? driver.all(
-                "select id, sync_seq from projects where id = ? and space_id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from projects where id = ? and space_id = ? and deleted_at is null limit 1",
                 [target.id, spaceId],
               )
             : driver.all(
-                "select id, sync_seq from projects where id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from projects where id = ? and deleted_at is null limit 1",
                 [target.id],
               );
         break;
@@ -2642,11 +2676,11 @@ export function createLocalSpaceStore(
         rows =
           spaceId.length > 0
             ? driver.all(
-                "select id, sync_seq from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
                 [target.id, spaceId],
               )
             : driver.all(
-                "select id, sync_seq from highlights where id = ? and deleted_at is null limit 1",
+                "select id, sync_seq, sync_xid from highlights where id = ? and deleted_at is null limit 1",
                 [target.id],
               );
         break;
@@ -2656,22 +2690,22 @@ export function createLocalSpaceStore(
           rows =
             spaceId.length > 0
               ? driver.all(
-                  "select id, sync_seq from notes where id = ? and space_id = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where id = ? and space_id = ? and deleted_at is null limit 1",
                   [lookupId, spaceId],
                 )
               : driver.all(
-                  "select id, sync_seq from notes where id = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where id = ? and deleted_at is null limit 1",
                   [lookupId],
                 );
           if (rows.length === 0) {
             rows =
               spaceId.length > 0
                 ? driver.all(
-                    "select id, sync_seq from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
+                    "select id, sync_seq, sync_xid from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
                     [target.slug, spaceId],
                   )
                 : driver.all(
-                    "select id, sync_seq from notes where slug = ? and deleted_at is null limit 1",
+                    "select id, sync_seq, sync_xid from notes where slug = ? and deleted_at is null limit 1",
                     [target.slug],
                   );
           }
@@ -2679,11 +2713,11 @@ export function createLocalSpaceStore(
           rows =
             spaceId.length > 0
               ? driver.all(
-                  "select id, sync_seq from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
                   [target.slug, spaceId],
                 )
               : driver.all(
-                  "select id, sync_seq from notes where slug = ? and deleted_at is null limit 1",
+                  "select id, sync_seq, sync_xid from notes where slug = ? and deleted_at is null limit 1",
                   [target.slug],
                 );
         }
@@ -2854,6 +2888,10 @@ export function createLocalSpaceStore(
           if (patch.data.color !== undefined) {
             updates.push("color = ?");
             updateParams.push(patch.data.color);
+          }
+          if (patch.data.locationStart !== undefined) {
+            updates.push("location_start = ?");
+            updateParams.push(patch.data.locationStart);
           }
           if (patch.data.provenance !== undefined) {
             updates.push("provenance = ?");
@@ -5235,6 +5273,7 @@ export function createLocalSpaceStore(
             );
           }
         }
+        resolveAwaitingHighlightDependentsInTx(hl.spaceId, hl.id);
       }
 
       for (const card of payload.recallCards) {
@@ -5751,6 +5790,339 @@ export function createLocalSpaceStore(
     return cardIds;
   }
 
+  const DependentOutboxRowSchema = z.object({
+    id: z.string(),
+    kind: z.enum(OUTBOX_KINDS),
+    payload_json: z.string(),
+    pending_highlight_id: z.string().nullable(),
+  });
+
+  const HighlightDeltaStateRowSchema = z.object({
+    document_id: z.string().nullable(),
+    sync_seq: z.number(),
+    sync_xid: z.number(),
+    updated_at: z.string(),
+    deleted_at: z.string().nullable(),
+  });
+
+  function rewriteDependentHighlightPayload(params: {
+    readonly kind: OutboxKind;
+    readonly payloadJson: string;
+    readonly fromDraftId: string | null;
+    readonly serverId: string;
+    readonly revision?:
+      { readonly syncSeq: number; readonly updatedAt: string } | undefined;
+  }): string {
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(params.payloadJson);
+    } catch {
+      return params.payloadJson;
+    }
+    const parsedRecord = OutboxPayloadRecordSchema.safeParse(parsedRaw);
+    if (!parsedRecord.success) {
+      return params.payloadJson;
+    }
+    const next: Record<string, unknown> = { ...parsedRecord.data };
+    const matchesDraft = (value: unknown): boolean =>
+      typeof value === "string" &&
+      (params.fromDraftId === null || value === params.fromDraftId);
+
+    switch (params.kind) {
+      case "highlight.update": {
+        if (matchesDraft(next.id) || typeof next.id !== "string") {
+          next.id = params.serverId;
+        }
+        if (params.revision !== undefined) {
+          next.baseSyncSeq = params.revision.syncSeq;
+          next.baseUpdatedAt = params.revision.updatedAt;
+        }
+        break;
+      }
+      case "highlight.delete": {
+        if (matchesDraft(next.id) || typeof next.id !== "string") {
+          next.id = params.serverId;
+        }
+        break;
+      }
+      case "project.items.add":
+      case "project.items.remove": {
+        if (Array.isArray(next.items)) {
+          next.items = next.items.map((item) => {
+            const parsedItem = OutboxPayloadRecordSchema.safeParse(item);
+            if (
+              parsedItem.success &&
+              parsedItem.data.kind === "highlight" &&
+              matchesDraft(parsedItem.data.highlightId)
+            ) {
+              return { ...parsedItem.data, highlightId: params.serverId };
+            }
+            return item;
+          });
+        }
+        break;
+      }
+      case "learning.enrolment.set": {
+        const parsedSubject = OutboxPayloadRecordSchema.safeParse(next.subject);
+        if (
+          parsedSubject.success &&
+          parsedSubject.data.kind === "highlight" &&
+          matchesDraft(parsedSubject.data.highlightId)
+        ) {
+          next.subject = {
+            ...parsedSubject.data,
+            highlightId: params.serverId,
+          };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return JSON.stringify(next);
+  }
+
+  function resolveAwaitingHighlightDependentsInTx(
+    spaceId: string,
+    highlightId: string,
+  ): void {
+    const awaitingRows = driver
+      .all(
+        `select id, kind, payload_json, pending_highlight_id
+         from sync_outbox
+         where status = 'queued'
+           and awaiting_revision = 1
+           and pending_highlight_id = ?
+           and (space_id = ? or space_id = '')
+         order by created_at asc, rowid asc`,
+        [highlightId, spaceId],
+      )
+      .map((row) => DependentOutboxRowSchema.parse(row));
+    if (awaitingRows.length === 0) return;
+
+    const [hlRow] = driver.all(
+      `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+       from highlights
+       where id = ? and space_id = ?
+       limit 1`,
+      [highlightId, spaceId],
+    );
+    if (hlRow === undefined) return;
+    const state = HighlightDeltaStateRowSchema.parse(hlRow);
+
+    for (const dep of awaitingRows) {
+      if (state.deleted_at !== null) {
+        if (dep.kind === "highlight.delete") {
+          driver.run(
+            `update sync_outbox
+             set awaiting_revision = 0, pending_highlight_id = null
+             where id = ?`,
+            [dep.id],
+          );
+        } else {
+          driver.run(
+            `update sync_outbox
+             set status = 'failed',
+                 error_reason = ?,
+                 attempt_count = attempt_count + 1,
+                 awaiting_revision = 0,
+                 pending_highlight_id = null,
+                 next_attempt_at = null
+             where id = ?`,
+            [
+              "conflict: Target highlight was deleted before authoritative revision arrived",
+              dep.id,
+            ],
+          );
+        }
+        continue;
+      }
+      if (state.document_id === null) {
+        if (
+          dep.kind === "highlight.update" ||
+          dep.kind === "highlight.delete"
+        ) {
+          driver.run(
+            `update sync_outbox
+             set status = 'failed',
+                 error_reason = ?,
+                 attempt_count = attempt_count + 1,
+                 awaiting_revision = 0,
+                 pending_highlight_id = null,
+                 next_attempt_at = null
+             where id = ?`,
+            [
+              "conflict: Target highlight was converted to standalone before authoritative revision arrived",
+              dep.id,
+            ],
+          );
+        } else {
+          driver.run(
+            `update sync_outbox
+             set awaiting_revision = 0, pending_highlight_id = null
+             where id = ?`,
+            [dep.id],
+          );
+        }
+        continue;
+      }
+      const nextPayloadJson = rewriteDependentHighlightPayload({
+        kind: dep.kind,
+        payloadJson: dep.payload_json,
+        fromDraftId: highlightId,
+        serverId: highlightId,
+        revision: {
+          syncSeq: state.sync_seq,
+          updatedAt: state.updated_at,
+        },
+      });
+      driver.run(
+        `update sync_outbox
+         set payload_json = ?,
+             awaiting_revision = 0,
+             pending_highlight_id = null
+         where id = ?`,
+        [nextPayloadJson, dep.id],
+      );
+    }
+  }
+
+  function resolveCreatedHighlightId(
+    spaceId: string,
+    draftId: string,
+  ): string | null {
+    if (spaceId.length === 0 || draftId.length === 0) {
+      return null;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`created_highlight_alias:${spaceId}:${draftId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    const value = MetaRowSchema.parse(first).value;
+    return value.length > 0 ? value : null;
+  }
+
+  function isCreatedHighlightDeduplicated(
+    spaceId: string,
+    draftId: string,
+  ): boolean {
+    if (spaceId.length === 0 || draftId.length === 0) {
+      return false;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`created_highlight_dedup:${spaceId}:${draftId}`],
+    );
+    const first = rows[0];
+    return first !== undefined && MetaRowSchema.parse(first).value === "1";
+  }
+
+  function readQueuedDeletedHighlightIds(): ReadonlySet<string> {
+    const activeSpaceId = getActiveSpaceId();
+    const rows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select payload_json, pending_highlight_id
+             from sync_outbox
+             where kind = 'highlight.delete'
+               and status = 'queued'
+               and legacy_unowned = 0
+               and (space_id = ? or space_id = '')`,
+            [activeSpaceId],
+          )
+        : driver.all(
+            `select payload_json, pending_highlight_id
+             from sync_outbox
+             where kind = 'highlight.delete'
+               and status = 'queued'
+               and legacy_unowned = 0`,
+          );
+    const deletedIds = new Set<string>();
+    const rowSchema = z.object({
+      payload_json: z.string(),
+      pending_highlight_id: z.string().nullable().optional(),
+    });
+    for (const row of rows) {
+      const parsed = rowSchema.safeParse(row);
+      if (!parsed.success) continue;
+      if (
+        typeof parsed.data.pending_highlight_id === "string" &&
+        parsed.data.pending_highlight_id.length > 0
+      ) {
+        deletedIds.add(parsed.data.pending_highlight_id);
+      }
+      try {
+        const payload = OutboxPayloadRecordSchema.safeParse(
+          JSON.parse(parsed.data.payload_json),
+        );
+        if (
+          payload.success &&
+          typeof payload.data.id === "string" &&
+          payload.data.id.length > 0
+        ) {
+          deletedIds.add(payload.data.id);
+        }
+      } catch {}
+    }
+    return deletedIds;
+  }
+
+  function readQueuedEnrolmentStatusBySubject(): ReadonlyMap<
+    string,
+    "active" | "paused"
+  > {
+    const activeSpaceId = getActiveSpaceId();
+    const rows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'learning.enrolment.set'
+               and status = 'queued'
+               and legacy_unowned = 0
+               and (space_id = ? or space_id = '')
+             order by created_at asc, rowid asc`,
+            [activeSpaceId],
+          )
+        : driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'learning.enrolment.set'
+               and status = 'queued'
+               and legacy_unowned = 0
+             order by created_at asc, rowid asc`,
+          );
+    const statusBySubject = new Map<string, "active" | "paused">();
+    const enrolmentPayloadSchema = z.object({
+      status: z.enum(["active", "paused"]),
+      subject: z.discriminatedUnion("kind", [
+        z.object({
+          kind: z.literal("highlight"),
+          highlightId: z.string().min(1),
+        }),
+        z.object({ kind: z.literal("note"), noteId: z.string().min(1) }),
+      ]),
+    });
+    for (const row of rows) {
+      const parsedRow = PayloadJsonRowSchema.safeParse(row);
+      if (!parsedRow.success) continue;
+      try {
+        const parsedPayload = enrolmentPayloadSchema.safeParse(
+          JSON.parse(parsedRow.data.payload_json),
+        );
+        if (!parsedPayload.success) continue;
+        const subjectKey =
+          parsedPayload.data.subject.kind === "highlight"
+            ? `highlight:${parsedPayload.data.subject.highlightId}`
+            : `note:${parsedPayload.data.subject.noteId}`;
+        statusBySubject.set(subjectKey, parsedPayload.data.status);
+      } catch {}
+    }
+    return statusBySubject;
+  }
+
   function readSuppressedReviewCardIds(): ReadonlySet<string> {
     const activeSpaceId = getActiveSpaceId();
     const rows =
@@ -5989,10 +6361,10 @@ export function createLocalSpaceStore(
         if (!overridesRow) {
           const [persistedRow] = rawDriver.all(
             `select
-               id, document_id, text, note, color, provenance,
+               id, document_id, text, note, color, location_start, provenance,
                attributed_to, attributed_work, attributed_url,
                attributed_locator, converted_from_document_id,
-               anchor_json, sync_seq
+               anchor_json, sync_seq, sync_xid, updated_at
              from highlights
              where id = ? and space_id = ? and deleted_at is null
              limit 1`,
@@ -6417,20 +6789,20 @@ export function createLocalSpaceStore(
           documentId !== undefined
             ? driver.all(
                 `select
-                   id, document_id, text, note, color, provenance,
+                   id, document_id, text, note, color, location_start, provenance,
                    attributed_to, attributed_work, attributed_url,
                    attributed_locator, converted_from_document_id,
-                   anchor_json, sync_seq
+                   anchor_json, sync_seq, sync_xid, updated_at
                  from highlights where deleted_at is null and document_id = ?
                  order by updated_at desc`,
                 [documentId],
               )
             : driver.all(
                 `select
-                   id, document_id, text, note, color, provenance,
+                   id, document_id, text, note, color, location_start, provenance,
                    attributed_to, attributed_work, attributed_url,
                    attributed_locator, converted_from_document_id,
-                   anchor_json, sync_seq
+                   anchor_json, sync_seq, sync_xid, updated_at
                  from highlights where deleted_at is null order by updated_at desc`,
               );
         return rows.map((row) => LocalHighlightRowSchema.parse(row));
@@ -6438,10 +6810,10 @@ export function createLocalSpaceStore(
       const persisted = driver
         .all(
           `select
-             id, document_id, text, note, color, provenance,
+             id, document_id, text, note, color, location_start, provenance,
              attributed_to, attributed_work, attributed_url,
              attributed_locator, converted_from_document_id,
-             anchor_json, sync_seq, updated_at
+             anchor_json, sync_seq, sync_xid, updated_at
            from highlights where deleted_at is null order by updated_at desc`,
         )
         .map((row) => HighlightUpdatedAtRowSchema.parse(row));
@@ -6466,6 +6838,7 @@ export function createLocalSpaceStore(
           text: entry.text,
           note: entry.note,
           color: entry.color,
+          location_start: null,
           provenance: entry.provenance,
           attributed_to: entry.attributedTo,
           attributed_work: entry.attributedWork,
@@ -6474,6 +6847,7 @@ export function createLocalSpaceStore(
           converted_from_document_id: entry.convertedFromDocumentId,
           anchor_json: null,
           sync_seq: entry.syncSeq,
+          sync_xid: entry.syncXid,
           updated_at: entry.updatedAt,
         });
       }
@@ -6484,6 +6858,37 @@ export function createLocalSpaceStore(
         .sort((left, right) => right.updated_at.localeCompare(left.updated_at))
         .map((row) => LocalHighlightRowSchema.parse(row));
     },
+    getHighlightById(highlightId, spaceId) {
+      flushPendingStandaloneHighlights();
+      const resolvedSpaceId = spaceId ?? getActiveSpaceId();
+      const rows =
+        resolvedSpaceId !== null
+          ? driver.all(
+              `select
+                 id, document_id, text, note, color, location_start, provenance,
+                 attributed_to, attributed_work, attributed_url,
+                 attributed_locator, converted_from_document_id,
+                 anchor_json, sync_seq, sync_xid, updated_at
+               from highlights
+               where deleted_at is null and id = ? and space_id = ?
+               limit 1`,
+              [highlightId, resolvedSpaceId],
+            )
+          : driver.all(
+              `select
+                 id, document_id, text, note, color, location_start, provenance,
+                 attributed_to, attributed_work, attributed_url,
+                 attributed_locator, converted_from_document_id,
+                 anchor_json, sync_seq, sync_xid, updated_at
+               from highlights
+               where deleted_at is null and id = ?
+               limit 1`,
+              [highlightId],
+            );
+      const first = rows[0];
+      return first === undefined ? null : LocalHighlightRowSchema.parse(first);
+    },
+    resolveCreatedHighlightId,
     getHighlightDocumentPresence(highlightId, documentId, spaceId) {
       const resolvedSpaceId = spaceId ?? getActiveSpaceId();
       const rows =
@@ -6516,7 +6921,96 @@ export function createLocalSpaceStore(
       return readSnapshot(() => {
         const suppressedCardIds = readSuppressedReviewCardIds();
         const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
+        const queuedDeletedHighlightIds = readQueuedDeletedHighlightIds();
+        const queuedEnrolmentStatusBySubject =
+          readQueuedEnrolmentStatusBySubject();
+        const dueRowSchema = LocalRecallCardRowSchema.extend({
+          has_active_enrolment: z.number(),
+        });
         const rows = driver
+          .all(
+            `select
+               rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
+               rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
+               rc.scheduled_days, rc.reps, rc.lapses, rc.state,
+               rc.last_review_at, rc.muted, rc.created_at,
+               coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title,
+               exists (
+                 select 1 from learning_enrolments le
+                 where le.deleted_at is null
+                   and le.status = 'active'
+                   and (
+                     (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
+                     or (rc.note_id is not null and le.note_id = rc.note_id)
+                   )
+               ) as has_active_enrolment
+             from recall_cards rc
+             left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
+             left join documents d on d.id = h.document_id and d.deleted_at is null
+             left join notes n on n.id = rc.note_id and n.deleted_at is null
+             where rc.deleted_at is null
+               and rc.mode in ('cloze', 'qa')
+               and rc.muted = 0
+               and rc.due_at <= ?
+               and not exists (
+                 select 1 from highlights hx
+                 where hx.id = rc.highlight_id and hx.deleted_at is not null
+               )
+               and not exists (
+                 select 1 from notes nx
+                 where nx.id = rc.note_id and nx.deleted_at is not null
+               )
+               and not exists (
+                 select 1 from documents dx
+                 where h.id is not null and dx.id = h.document_id and dx.deleted_at is not null
+               )
+               and not (
+                 d.id is not null
+                 and d.brain_status = 'none'
+                 and d.reading_status <> 'archived'
+               )
+             order by rc.due_at asc, rc.id asc`,
+            [nowIso],
+          )
+          .map((row) => dueRowSchema.parse(row));
+        const eligible: LocalRecallCardRow[] = [];
+        for (const row of rows) {
+          if (suppressedCardIds.has(row.id)) continue;
+          if (
+            row.highlight_id !== null &&
+            queuedDeletedHighlightIds.has(row.highlight_id)
+          ) {
+            continue;
+          }
+          const subjectKey =
+            row.highlight_id !== null
+              ? `highlight:${row.highlight_id}`
+              : row.note_id !== null
+                ? `note:${row.note_id}`
+                : null;
+          const queuedStatus =
+            subjectKey !== null
+              ? queuedEnrolmentStatusBySubject.get(subjectKey)
+              : undefined;
+          const isActivelyEnrolled =
+            queuedStatus !== undefined
+              ? queuedStatus === "active"
+              : row.has_active_enrolment === 1;
+          if (!isActivelyEnrolled) continue;
+          if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
+            continue;
+          }
+          const { has_active_enrolment: _ignored, ...cardRow } = row;
+          eligible.push(cardRow);
+          if (eligible.length >= limit) break;
+        }
+        return eligible;
+      });
+    },
+    listRecallCards() {
+      return readSnapshot(() => {
+        const queuedDeletedHighlightIds = readQueuedDeletedHighlightIds();
+        return driver
           .all(
             `select
                rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
@@ -6529,60 +7023,27 @@ export function createLocalSpaceStore(
              left join documents d on d.id = h.document_id and d.deleted_at is null
              left join notes n on n.id = rc.note_id and n.deleted_at is null
              where rc.deleted_at is null
-               and rc.mode in ('cloze', 'qa')
-               and rc.muted = 0
-               and rc.due_at <= ?
-               and not (
-                 d.id is not null
-                 and d.brain_status = 'none'
-                 and d.reading_status <> 'archived'
+               and not exists (
+                 select 1 from highlights hx
+                 where hx.id = rc.highlight_id and hx.deleted_at is not null
                )
-               and exists (
-                 select 1 from learning_enrolments le
-                 where le.deleted_at is null
-                   and le.status = 'active'
-                   and (
-                     (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
-                     or (rc.note_id is not null and le.note_id = rc.note_id)
-                   )
+               and not exists (
+                 select 1 from notes nx
+                 where nx.id = rc.note_id and nx.deleted_at is not null
+               )
+               and not exists (
+                 select 1 from documents dx
+                 where h.id is not null and dx.id = h.document_id and dx.deleted_at is not null
                )
              order by rc.due_at asc, rc.id asc`,
-            [nowIso],
           )
-          .map((row) => LocalRecallCardRowSchema.parse(row));
-        const eligible = rows.filter((row) => {
-          if (suppressedCardIds.has(row.id)) return false;
-          const subjectKey =
-            row.highlight_id !== null
-              ? `highlight:${row.highlight_id}`
-              : row.note_id !== null
-                ? `note:${row.note_id}`
-                : null;
-          if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
-            return false;
-          }
-          return true;
-        });
-        return eligible.slice(0, limit);
+          .map((row) => LocalRecallCardRowSchema.parse(row))
+          .filter(
+            (row) =>
+              row.highlight_id === null ||
+              !queuedDeletedHighlightIds.has(row.highlight_id),
+          );
       });
-    },
-    listRecallCards() {
-      return driver
-        .all(
-          `select
-             rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
-             rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
-             rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.muted, rc.created_at,
-             coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
-           from recall_cards rc
-           left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
-           left join documents d on d.id = h.document_id and d.deleted_at is null
-           left join notes n on n.id = rc.note_id and n.deleted_at is null
-           where rc.deleted_at is null
-           order by rc.due_at asc, rc.id asc`,
-        )
-        .map((row) => LocalRecallCardRowSchema.parse(row));
     },
     listNotes() {
       return driver
@@ -6898,10 +7359,10 @@ export function createLocalSpaceStore(
       const highlights = driver
         .all(
           `select
-             id, document_id, text, note, color, provenance,
+             id, document_id, text, note, color, location_start, provenance,
              attributed_to, attributed_work, attributed_url,
              attributed_locator, converted_from_document_id,
-             anchor_json, sync_seq
+             anchor_json, sync_seq, sync_xid, updated_at
            from highlights
            where deleted_at is null
              and (
@@ -7092,25 +7553,113 @@ export function createLocalSpaceStore(
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
       const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
-      driver.run(
-        `insert or ignore into sync_outbox (
-           id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-           attempt_count, next_attempt_at, created_at
-         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
-        [
-          op.clientOpId,
-          clientOpId,
-          spaceId,
-          op.kind,
-          JSON.stringify(op),
-          createdAtIso,
-        ],
-      );
+      let dependsOnOpId = options?.dependsOnOpId ?? null;
+      let pendingHighlightId = options?.pendingHighlightId ?? null;
+      let awaitingRevision = options?.awaitingRevision === true ? 1 : 0;
+      let payloadJson = JSON.stringify(op);
+      let status: "queued" | "failed" = "queued";
+      let errorReason: string | null = null;
+
+      driver.transaction(() => {
+        if (dependsOnOpId !== null && spaceId.length > 0) {
+          const parentExists =
+            driver.all(
+              "select 1 as found from sync_outbox where id = ? limit 1",
+              [dependsOnOpId],
+            ).length > 0;
+          if (!parentExists) {
+            const lookupKey = pendingHighlightId ?? dependsOnOpId;
+            const resolvedServerId =
+              resolveCreatedHighlightId(spaceId, lookupKey) ??
+              resolveCreatedHighlightId(spaceId, dependsOnOpId);
+            if (resolvedServerId !== null) {
+              const wasDeduplicated =
+                isCreatedHighlightDeduplicated(spaceId, lookupKey) ||
+                isCreatedHighlightDeduplicated(spaceId, dependsOnOpId);
+              if (wasDeduplicated && op.kind === "highlight.delete") {
+                payloadJson = rewriteDependentHighlightPayload({
+                  kind: op.kind,
+                  payloadJson,
+                  fromDraftId: pendingHighlightId,
+                  serverId: resolvedServerId,
+                });
+                dependsOnOpId = null;
+                pendingHighlightId = resolvedServerId;
+                awaitingRevision = 0;
+                status = "failed";
+                errorReason =
+                  "deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked";
+              } else {
+                const [hlRow] = driver.all(
+                  `select document_id, sync_seq, sync_xid, updated_at, deleted_at
+                   from highlights where id = ? and space_id = ? limit 1`,
+                  [resolvedServerId, spaceId],
+                );
+                const state =
+                  hlRow !== undefined
+                    ? HighlightDeltaStateRowSchema.parse(hlRow)
+                    : null;
+                if (
+                  state !== null &&
+                  state.deleted_at === null &&
+                  (state.sync_xid > 0 || state.sync_seq > 0)
+                ) {
+                  payloadJson = rewriteDependentHighlightPayload({
+                    kind: op.kind,
+                    payloadJson,
+                    fromDraftId: pendingHighlightId,
+                    serverId: resolvedServerId,
+                    revision: {
+                      syncSeq: state.sync_seq,
+                      updatedAt: state.updated_at,
+                    },
+                  });
+                  dependsOnOpId = null;
+                  pendingHighlightId = null;
+                  awaitingRevision = 0;
+                } else {
+                  payloadJson = rewriteDependentHighlightPayload({
+                    kind: op.kind,
+                    payloadJson,
+                    fromDraftId: pendingHighlightId,
+                    serverId: resolvedServerId,
+                  });
+                  dependsOnOpId = null;
+                  pendingHighlightId = resolvedServerId;
+                  awaitingRevision = 1;
+                }
+              }
+            }
+          }
+        }
+        driver.run(
+          `insert or ignore into sync_outbox (
+             id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+             attempt_count, depends_on_op_id, pending_highlight_id, awaiting_revision, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, null, ?)`,
+          [
+            op.clientOpId,
+            clientOpId,
+            spaceId,
+            op.kind,
+            payloadJson,
+            status,
+            errorReason,
+            dependsOnOpId,
+            pendingHighlightId,
+            awaitingRevision,
+            createdAtIso,
+          ],
+        );
+      });
     },
     replaceUnattemptedOutboxOp(op, options) {
       const spaceId = options.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options.createdAtIso ?? new Date().toISOString();
       const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
+      const dependsOnOpId = options.dependsOnOpId ?? null;
+      const pendingHighlightId = options.pendingHighlightId ?? null;
+      const awaitingRevision = options.awaitingRevision === true ? 1 : 0;
       driver.transaction(() => {
         for (const oldId of options.supersedeIds) {
           if (isOutboxInFlight(oldId)) continue;
@@ -7122,14 +7671,17 @@ export function createLocalSpaceStore(
         driver.run(
           `insert or ignore into sync_outbox (
              id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-             attempt_count, next_attempt_at, created_at
-           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+             attempt_count, depends_on_op_id, pending_highlight_id, awaiting_revision, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, ?, ?, ?, null, ?)`,
           [
             op.clientOpId,
             clientOpId,
             spaceId,
             op.kind,
             JSON.stringify(op),
+            dependsOnOpId,
+            pendingHighlightId,
+            awaitingRevision,
             createdAtIso,
           ],
         );
@@ -7227,12 +7779,25 @@ export function createLocalSpaceStore(
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
       const clientOpId = resolvePersistedClientOpId(id, kind);
+      const dependsOnOpId = options?.dependsOnOpId ?? null;
+      const pendingHighlightId = options?.pendingHighlightId ?? null;
+      const awaitingRevision = options?.awaitingRevision === true ? 1 : 0;
       driver.run(
         `insert or ignore into sync_outbox (
            id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-           attempt_count, next_attempt_at, created_at
-         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
-        [id, clientOpId, spaceId, kind, JSON.stringify(payload), createdAtIso],
+           attempt_count, depends_on_op_id, pending_highlight_id, awaiting_revision, next_attempt_at, created_at
+         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, ?, ?, ?, null, ?)`,
+        [
+          id,
+          clientOpId,
+          spaceId,
+          kind,
+          JSON.stringify(payload),
+          dependsOnOpId,
+          pendingHighlightId,
+          awaitingRevision,
+          createdAtIso,
+        ],
       );
     },
     listOutbox(filter) {
@@ -7255,7 +7820,8 @@ export function createLocalSpaceStore(
       return driver
         .all(
           `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                  attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
+                  attempt_count, dispatched, supersedes_op_id, depends_on_op_id, pending_highlight_id,
+                  awaiting_revision, next_attempt_at, created_at
            from sync_outbox ${whereClause} order by created_at asc, rowid asc`,
           params,
         )
@@ -7264,7 +7830,8 @@ export function createLocalSpaceStore(
     getOutboxItem(id) {
       const rows = driver.all(
         `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
+                attempt_count, dispatched, supersedes_op_id, depends_on_op_id, pending_highlight_id,
+                awaiting_revision, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],
       );
@@ -7353,6 +7920,7 @@ export function createLocalSpaceStore(
              set status = 'queued',
                  client_op_id = ?,
                  payload_json = ?,
+                 attempt_count = 0,
                  dispatched = 0,
                  error_reason = null,
                  next_attempt_at = null
@@ -7375,6 +7943,16 @@ export function createLocalSpaceStore(
       driver.transaction(() => {
         driver.run(
           "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+          [id],
+        );
+        driver.run(
+          `update sync_outbox
+           set status = 'failed',
+               error_reason = 'parent_create_discarded: Parent highlight creation was discarded',
+               depends_on_op_id = null,
+               awaiting_revision = 0,
+               next_attempt_at = null
+           where depends_on_op_id = ?`,
           [id],
         );
         driver.run("delete from sync_outbox where id = ?", [id]);
@@ -7506,43 +8084,229 @@ export function createLocalSpaceStore(
     acknowledgeEntityOutboxItem,
     acknowledgeCreatedHighlightOutboxItem(params) {
       driver.transaction(() => {
-        driver.run(
-          `insert into highlights (
-             id, space_id, document_id, text, note, color,
-             location_start, provenance, attributed_to, attributed_work,
-             attributed_url, attributed_locator, converted_from_document_id,
-             anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-           ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, ?, ?, ?, null)
-           on conflict(id) do update set
-             document_id = excluded.document_id,
-             text = excluded.text,
-             note = excluded.note,
-             color = excluded.color,
-             location_start = excluded.location_start,
-             anchor_json = excluded.anchor_json,
-             content_hash = excluded.content_hash,
-             sync_seq = excluded.sync_seq,
-             sync_xid = excluded.sync_xid,
-             updated_at = excluded.updated_at,
-             deleted_at = excluded.deleted_at
-           where excluded.sync_xid > highlights.sync_xid
-              or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
-          [
-            params.entityId,
-            params.spaceId,
-            params.documentId,
-            params.text,
-            params.note,
-            params.color,
-            params.locationStart,
-            params.anchorJson,
-            params.contentHash,
-            params.syncSeq,
-            params.syncXid,
-            params.updatedAt,
-          ],
+        const hasAuthoritativeRevision =
+          params.hasAuthoritativeRevision !== false;
+        const isDeduplicated = params.deduplicated === true;
+        const [createMetaRow] = driver.all(
+          "select pending_highlight_id from sync_outbox where id = ? limit 1",
+          [params.outboxId],
         );
+        const createPendingHighlightId =
+          createMetaRow !== undefined
+            ? z
+                .object({ pending_highlight_id: z.string().nullable() })
+                .parse(createMetaRow).pending_highlight_id
+            : null;
+
+        if (hasAuthoritativeRevision) {
+          driver.run(
+            `insert into highlights (
+               id, space_id, document_id, text, note, color,
+               location_start, provenance, attributed_to, attributed_work,
+               attributed_url, attributed_locator, converted_from_document_id,
+               anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, ?, ?, ?, null)
+             on conflict(id) do update set
+               document_id = excluded.document_id,
+               text = excluded.text,
+               note = excluded.note,
+               color = excluded.color,
+               location_start = excluded.location_start,
+               anchor_json = excluded.anchor_json,
+               content_hash = excluded.content_hash,
+               sync_seq = excluded.sync_seq,
+               sync_xid = excluded.sync_xid,
+               updated_at = excluded.updated_at,
+               deleted_at = excluded.deleted_at
+             where excluded.sync_xid > highlights.sync_xid
+                or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
+            [
+              params.entityId,
+              params.spaceId,
+              params.documentId,
+              params.text,
+              params.note,
+              params.color,
+              params.locationStart,
+              params.anchorJson,
+              params.contentHash,
+              params.syncSeq,
+              params.syncXid,
+              params.updatedAt,
+            ],
+          );
+        } else {
+          driver.run(
+            `insert into highlights (
+               id, space_id, document_id, text, note, color,
+               location_start, provenance, attributed_to, attributed_work,
+               attributed_url, attributed_locator, converted_from_document_id,
+               anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, 0, 0, ?, null)
+             on conflict(id) do nothing`,
+            [
+              params.entityId,
+              params.spaceId,
+              params.documentId,
+              params.text,
+              params.note,
+              params.color,
+              params.locationStart,
+              params.anchorJson,
+              params.contentHash,
+              params.updatedAt,
+            ],
+          );
+        }
         refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
+
+        const aliasDraftIds = new Set<string>();
+        if (params.outboxId.length > 0) aliasDraftIds.add(params.outboxId);
+        if (params.clientOpId !== undefined && params.clientOpId.length > 0) {
+          aliasDraftIds.add(params.clientOpId);
+        }
+        if (
+          createPendingHighlightId !== null &&
+          createPendingHighlightId.length > 0
+        ) {
+          aliasDraftIds.add(createPendingHighlightId);
+        }
+
+        const dependentRows = driver
+          .all(
+            `select id, kind, payload_json, pending_highlight_id
+             from sync_outbox
+             where depends_on_op_id = ?
+                or (? is not null and depends_on_op_id = ?)
+             order by created_at asc, rowid asc`,
+            [
+              params.outboxId,
+              params.clientOpId ?? null,
+              params.clientOpId ?? null,
+            ],
+          )
+          .map((row) => DependentOutboxRowSchema.parse(row));
+
+        for (const dep of dependentRows) {
+          if (
+            dep.pending_highlight_id !== null &&
+            dep.pending_highlight_id.length > 0
+          ) {
+            aliasDraftIds.add(dep.pending_highlight_id);
+          }
+          const fromDraftId =
+            dep.pending_highlight_id ??
+            createPendingHighlightId ??
+            params.outboxId;
+          if (isDeduplicated && dep.kind === "highlight.delete") {
+            const nextPayloadJson = rewriteDependentHighlightPayload({
+              kind: dep.kind,
+              payloadJson: dep.payload_json,
+              fromDraftId,
+              serverId: params.entityId,
+            });
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?,
+                   status = 'failed',
+                   error_reason = 'deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked',
+                   depends_on_op_id = null,
+                   pending_highlight_id = ?,
+                   awaiting_revision = 0,
+                   next_attempt_at = null
+               where id = ?`,
+              [nextPayloadJson, params.entityId, dep.id],
+            );
+            continue;
+          }
+          if (!hasAuthoritativeRevision) {
+            const nextPayloadJson = rewriteDependentHighlightPayload({
+              kind: dep.kind,
+              payloadJson: dep.payload_json,
+              fromDraftId,
+              serverId: params.entityId,
+            });
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?,
+                   depends_on_op_id = null,
+                   pending_highlight_id = ?,
+                   awaiting_revision = 1
+               where id = ?`,
+              [nextPayloadJson, params.entityId, dep.id],
+            );
+            continue;
+          }
+          const nextPayloadJson = rewriteDependentHighlightPayload({
+            kind: dep.kind,
+            payloadJson: dep.payload_json,
+            fromDraftId,
+            serverId: params.entityId,
+            revision: {
+              syncSeq: params.syncSeq,
+              updatedAt: params.updatedAt,
+            },
+          });
+          driver.run(
+            `update sync_outbox
+             set payload_json = ?,
+                 depends_on_op_id = null,
+                 pending_highlight_id = null,
+                 awaiting_revision = 0
+             where id = ?`,
+            [nextPayloadJson, dep.id],
+          );
+        }
+
+        if (params.spaceId.length > 0) {
+          for (const draftId of aliasDraftIds) {
+            writeMeta(
+              `created_highlight_alias:${params.spaceId}:${draftId}`,
+              params.entityId,
+            );
+            if (isDeduplicated) {
+              writeMeta(
+                `created_highlight_dedup:${params.spaceId}:${draftId}`,
+                "1",
+              );
+            }
+          }
+        }
+
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeDeletedHighlightOutboxItem(params) {
+      driver.transaction(() => {
+        if (params.spaceId.length > 0) {
+          driver.run(
+            `update highlights
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ? and space_id = ?`,
+            [params.deletedAtIso, params.entityId, params.spaceId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and space_id = ? and highlight_id = ?",
+            [
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+              params.spaceId,
+              params.entityId,
+            ],
+          );
+        } else {
+          driver.run(
+            `update highlights
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ?`,
+            [params.deletedAtIso, params.entityId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and highlight_id = ?",
+            [`${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`, params.entityId],
+          );
+        }
+        refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
+        clearAcknowledgedEntityRevision(`highlight:${params.entityId}`);
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },

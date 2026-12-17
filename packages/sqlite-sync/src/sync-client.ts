@@ -141,6 +141,7 @@ function lwwEntityTargetForTranslatedOp(
       return typeof op.projectId === "string" && op.projectId.length > 0
         ? { kind: "project", id: op.projectId }
         : null;
+    case "highlight.update":
     case "highlight.standalone.update":
       return typeof op.id === "string" && op.id.length > 0
         ? { kind: "highlight", id: op.id }
@@ -177,6 +178,10 @@ function deleteEntityKeyForTranslatedOp(
       return typeof op.id === "string" && op.id.length > 0
         ? `project:${op.id}`
         : null;
+    case "highlight.delete":
+      return typeof op.id === "string" && op.id.length > 0
+        ? `highlight:${op.id}`
+        : null;
     default:
       return null;
   }
@@ -188,6 +193,7 @@ function lwwEntityKeyForOutboxItem(item: OutboxItem): string | null {
     case "document.update_progress":
     case "project.update":
     case "project.learning_pause.set":
+    case "highlight.update":
     case "highlight.standalone.update":
     case "note.upsert": {
       let parsedRaw: unknown;
@@ -243,7 +249,7 @@ function rebaseQueuedOutboxEntries(
   spaceId: string,
   readyEntries: {
     readonly item: OutboxItem;
-    readonly op: TranslatedSyncPushOp;
+    readonly op: TranslatedSyncPushOp | null;
   }[],
   startIndex: number,
   chains: ReadonlyMap<string, OutboxCausalChain>,
@@ -268,6 +274,8 @@ function rebaseQueuedOutboxEntries(
     if (
       item.attempt_count !== 0 ||
       item.dispatched !== 0 ||
+      item.depends_on_op_id !== null ||
+      item.awaiting_revision !== 0 ||
       store.isOutboxInFlight(item.id)
     ) {
       continue;
@@ -333,7 +341,7 @@ function rebaseQueuedOutboxEntries(
     const readyIndex = readyIndexById.get(item.id);
     if (readyIndex !== undefined) {
       const existingReady = readyEntries[readyIndex];
-      if (existingReady !== undefined) {
+      if (existingReady !== undefined && existingReady.op !== null) {
         readyEntries[readyIndex] = {
           item: {
             ...existingReady.item,
@@ -636,6 +644,7 @@ function finalizeSucceededOutboxItem(params: {
   readonly activeSpaceId: string;
   readonly nowIso: string;
   readonly entityId?: string | undefined;
+  readonly deduplicated?: boolean | undefined;
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
   readonly entityTarget?: AcknowledgedEntityTarget | null | undefined;
   readonly serverRecord?: Record<string, unknown> | undefined;
@@ -656,12 +665,25 @@ function finalizeSucceededOutboxItem(params: {
           ? CreatedHighlightServerRecordSchema.safeParse(params.serverRecord)
           : null;
       const record = parsedRecord?.success ? parsedRecord.data : undefined;
+      const authoritativeRevision =
+        record !== undefined &&
+        record.syncSeq !== undefined &&
+        record.syncXid !== undefined &&
+        typeof record.updatedAt === "string" &&
+        record.updatedAt.length > 0
+          ? {
+              syncSeq: record.syncSeq,
+              syncXid: record.syncXid,
+              updatedAt: record.updatedAt,
+            }
+          : null;
       const resolvedAnchor =
         record !== undefined && record.anchor !== undefined
           ? record.anchor
           : (parsedOp.data.anchor ?? null);
       params.store.acknowledgeCreatedHighlightOutboxItem({
         outboxId: params.item.id,
+        clientOpId: params.item.client_op_id ?? parsedOp.data.clientOpId,
         spaceId,
         entityId: params.entityId,
         documentId: record?.documentId ?? parsedOp.data.documentId,
@@ -683,9 +705,26 @@ function finalizeSucceededOutboxItem(params: {
             ? JSON.stringify(resolvedAnchor)
             : null,
         contentHash: record?.contentHash ?? `ack:${params.entityId}`,
-        syncSeq: record?.syncSeq ?? 0,
-        syncXid: record?.syncXid ?? 0,
-        updatedAt: record?.updatedAt ?? params.nowIso,
+        syncSeq: authoritativeRevision?.syncSeq ?? 0,
+        syncXid: authoritativeRevision?.syncXid ?? 0,
+        updatedAt: authoritativeRevision?.updatedAt ?? params.nowIso,
+        hasAuthoritativeRevision: authoritativeRevision !== null,
+        deduplicated: params.deduplicated === true,
+      });
+      return null;
+    }
+  }
+  if (params.op?.kind === "highlight.delete") {
+    const deletedHighlightId =
+      typeof params.op.id === "string" && params.op.id.length > 0
+        ? params.op.id
+        : params.entityId;
+    if (deletedHighlightId !== undefined && deletedHighlightId.length > 0) {
+      params.store.acknowledgeDeletedHighlightOutboxItem({
+        outboxId: params.item.id,
+        spaceId,
+        entityId: deletedHighlightId,
+        deletedAtIso: params.nowIso,
       });
       return null;
     }
@@ -1165,13 +1204,40 @@ export async function flushOutbox(
 
   const readyEntries: {
     readonly item: OutboxItem;
-    readonly op: TranslatedSyncPushOp;
+    readonly op: TranslatedSyncPushOp | null;
   }[] = [];
+  const readyIdSet = new Set<string>();
   const deferredEntityKeys = new Set<string>();
 
   for (const item of items) {
     if (options.signal?.aborted) {
       return { flushedCount, failedCount, queuedCount, requiresSignIn };
+    }
+    if (item.awaiting_revision !== 0) {
+      queuedCount += 1;
+      continue;
+    }
+    if (item.depends_on_op_id !== null) {
+      const isDue =
+        item.next_attempt_at === null || item.next_attempt_at <= nowIso;
+      if (!isDue || !readyIdSet.has(item.depends_on_op_id)) {
+        queuedCount += 1;
+        continue;
+      }
+      const normalizedItem: OutboxItem =
+        item.client_op_id === null ||
+        needsGeneratedClientOpId(item.client_op_id, item.kind)
+          ? {
+              ...item,
+              client_op_id: options.store.assignOutboxClientOpId(
+                item.id,
+                createClientOpId(),
+              ),
+            }
+          : item;
+      readyEntries.push({ item: normalizedItem, op: null });
+      readyIdSet.add(normalizedItem.id);
+      continue;
     }
     const entityKey = lwwEntityKeyForOutboxItem(item);
     const isDue =
@@ -1204,6 +1270,7 @@ export async function flushOutbox(
       continue;
     }
     readyEntries.push({ item: normalizedItem, op: translated.op });
+    readyIdSet.add(normalizedItem.id);
   }
 
   const causalChains = loadCausalChainsFromStore(options.store, activeSpaceId);
@@ -1217,13 +1284,59 @@ export async function flushOutbox(
     );
   }
 
+  const referencedHighlightIdsForOp = (
+    op: TranslatedSyncPushOp,
+  ): readonly string[] => {
+    switch (op.kind) {
+      case "highlight.update":
+      case "highlight.delete":
+        return typeof op.id === "string" && op.id.length > 0 ? [op.id] : [];
+      case "project.items.add":
+      case "project.items.remove": {
+        if (!Array.isArray(op.items)) return [];
+        const ids: string[] = [];
+        for (const item of op.items) {
+          const parsed = JsonRecordSchema.safeParse(item);
+          if (
+            parsed.success &&
+            parsed.data.kind === "highlight" &&
+            typeof parsed.data.highlightId === "string" &&
+            parsed.data.highlightId.length > 0
+          ) {
+            ids.push(parsed.data.highlightId);
+          }
+        }
+        return ids;
+      }
+      case "learning.enrolment.set": {
+        const subject = JsonRecordSchema.safeParse(op.subject);
+        if (
+          subject.success &&
+          subject.data.kind === "highlight" &&
+          typeof subject.data.highlightId === "string" &&
+          subject.data.highlightId.length > 0
+        ) {
+          return [subject.data.highlightId];
+        }
+        return [];
+      }
+      default:
+        return [];
+    }
+  };
+
   let offset = 0;
   while (offset < readyEntries.length) {
     if (options.signal?.aborted) {
       break;
     }
-    const chunk: typeof readyEntries = [];
+    const chunk: {
+      readonly item: OutboxItem;
+      readonly op: TranslatedSyncPushOp;
+    }[] = [];
     const chunkIdSet = new Set<string>();
+    const chunkHighlightMutationIds = new Set<string>();
+    const chunkHighlightReferencedIds = new Set<string>();
     const chunkEnd = Math.min(
       readyEntries.length,
       offset + SYNC_PUSH_MAX_BATCH_SIZE,
@@ -1236,43 +1349,101 @@ export async function flushOutbox(
         continue;
       }
       if (
-        candidate.item.supersedes_op_id !== null &&
-        chunkIdSet.has(candidate.item.supersedes_op_id)
+        (candidate.item.supersedes_op_id !== null &&
+          chunkIdSet.has(candidate.item.supersedes_op_id)) ||
+        (candidate.item.depends_on_op_id !== null &&
+          chunkIdSet.has(candidate.item.depends_on_op_id))
       ) {
         break;
       }
-      let activeEntry = candidate;
-      if (candidate.item.supersedes_op_id !== null) {
+      let activeEntry: {
+        readonly item: OutboxItem;
+        readonly op: TranslatedSyncPushOp;
+      };
+      if (candidate.item.depends_on_op_id !== null || candidate.op === null) {
         const refreshed = options.store.getOutboxItem(candidate.item.id);
-        if (refreshed === null || refreshed.status !== "queued") {
+        if (refreshed === null) {
+          consumed += 1;
+          continue;
+        }
+        if (refreshed.status === "failed") {
+          failedCount += 1;
+          consumed += 1;
+          continue;
+        }
+        if (refreshed.status !== "queued") {
           consumed += 1;
           continue;
         }
         if (
-          refreshed.supersedes_op_id !== null &&
-          options.store.getOutboxItem(refreshed.supersedes_op_id) !== null
+          refreshed.depends_on_op_id !== null ||
+          refreshed.awaiting_revision !== 0
         ) {
           queuedCount += 1;
           consumed += 1;
           continue;
         }
-        if (refreshed.payload_json !== candidate.item.payload_json) {
-          const translated = translateOutboxItemToSyncPushOp(refreshed);
-          if (!translated.ok) {
-            options.store.markFailed(refreshed.id, translated.reason);
-            failedCount += 1;
+        const translated = translateOutboxItemToSyncPushOp(refreshed);
+        if (!translated.ok) {
+          options.store.markFailed(refreshed.id, translated.reason);
+          failedCount += 1;
+          consumed += 1;
+          continue;
+        }
+        activeEntry = { item: refreshed, op: translated.op };
+      } else {
+        activeEntry = { item: candidate.item, op: candidate.op };
+        if (candidate.item.supersedes_op_id !== null) {
+          const refreshed = options.store.getOutboxItem(candidate.item.id);
+          if (refreshed === null || refreshed.status !== "queued") {
             consumed += 1;
             continue;
           }
-          activeEntry = { item: refreshed, op: translated.op };
-          readyEntries[consumed] = activeEntry;
+          if (
+            refreshed.supersedes_op_id !== null &&
+            options.store.getOutboxItem(refreshed.supersedes_op_id) !== null
+          ) {
+            queuedCount += 1;
+            consumed += 1;
+            continue;
+          }
+          if (refreshed.payload_json !== candidate.item.payload_json) {
+            const translated = translateOutboxItemToSyncPushOp(refreshed);
+            if (!translated.ok) {
+              options.store.markFailed(refreshed.id, translated.reason);
+              failedCount += 1;
+              consumed += 1;
+              continue;
+            }
+            activeEntry = { item: refreshed, op: translated.op };
+          }
         }
+      }
+      if (
+        (activeEntry.op.kind === "highlight.update" ||
+          activeEntry.op.kind === "highlight.delete") &&
+        typeof activeEntry.op.id === "string" &&
+        (chunkHighlightMutationIds.has(activeEntry.op.id) ||
+          (activeEntry.op.kind === "highlight.delete" &&
+            chunkHighlightReferencedIds.has(activeEntry.op.id)))
+      ) {
+        break;
       }
       const entityKey = lwwEntityKeyForTranslatedOp(activeEntry.op);
       if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
         queuedCount += 1;
         consumed += 1;
         continue;
+      }
+      if (
+        (activeEntry.op.kind === "highlight.update" ||
+          activeEntry.op.kind === "highlight.delete") &&
+        typeof activeEntry.op.id === "string"
+      ) {
+        chunkHighlightMutationIds.add(activeEntry.op.id);
+      }
+      for (const hlId of referencedHighlightIdsForOp(activeEntry.op)) {
+        chunkHighlightReferencedIds.add(hlId);
       }
       chunk.push(activeEntry);
       chunkIdSet.add(activeEntry.item.id);
@@ -1397,6 +1568,7 @@ export async function flushOutbox(
                 activeSpaceId,
                 nowIso,
                 entityId: opResult.entityId ?? undefined,
+                deduplicated: opResult.deduplicated,
                 reviewAck,
                 entityTarget,
                 serverRecord: normalizedServerRecord,
