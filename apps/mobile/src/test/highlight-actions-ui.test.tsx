@@ -913,6 +913,60 @@ store.close();
     });
   });
 
+  test("allows retrying Share PNG inside the still-open modal after an unconfirmed void share sheet closes", async () => {
+    await createSeededStore();
+    let captureCount = 0;
+    setMockCaptureRefHandler(async () => {
+      captureCount += 1;
+      return `file:///tmp/retry-ui-card-${String(captureCount)}.png`;
+    });
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: null,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    fireEvent.click(screen.getByLabelText("Share PNG card"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText("Share attributed text fallback"),
+      ).toBeTruthy();
+    });
+    expect(captureCount).toBe(1);
+    expect(getRecordedFileShares()).toHaveLength(1);
+
+    fireEvent.click(screen.getByLabelText("Share PNG card"));
+    await waitFor(() => {
+      expect(getRecordedFileShares()).toHaveLength(2);
+    });
+    expect(captureCount).toBe(2);
+    expect(getRecordedReleasedCaptures()).toEqual([
+      "file:///tmp/retry-ui-card-1.png",
+      "file:///tmp/retry-ui-card-2.png",
+    ]);
+  });
+
   test("returns accessibility focus to the Actions trigger button after Save, Assign, Share, and backdrop dismiss", async () => {
     await createSeededStore();
     render(

@@ -382,6 +382,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const sharingCardRef = useRef(false);
   const sharingFallbackTextRef = useRef(false);
   const shareCardRequestIdRef = useRef<string | null>(null);
+  const shareCardAttemptSeqRef = useRef(0);
+  const nextShareCardRequestId = useCallback(() => {
+    shareCardAttemptSeqRef.current += 1;
+    return `card:${highlight.id}:${String(Date.now())}:${String(shareCardAttemptSeqRef.current)}`;
+  }, [highlight.id]);
   const editSessionSeqRef = useRef(0);
   const onModalActiveChangeRef = useRef(onModalActiveChange);
   const reportedActiveIdRef = useRef<string | null>(null);
@@ -677,7 +682,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           return;
         }
         case "share_card": {
-          shareCardRequestIdRef.current = `card:${highlight.id}:${String(Date.now())}`;
+          shareCardRequestIdRef.current = nextShareCardRequestId();
           setCardShareUnconfirmed(false);
           setCardShareOpen(true);
           return;
@@ -747,6 +752,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       highlight.id,
       highlight.note,
       isEnrolled,
+      nextShareCardRequestId,
       onChanged,
       onDeleted,
       onNotice,
@@ -844,8 +850,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           ? (findNodeHandle(cardRef.current) ?? null)
           : null;
       const requestId =
-        shareCardRequestIdRef.current ??
-        `card:${highlight.id}:${String(Date.now())}`;
+        shareCardRequestIdRef.current ?? nextShareCardRequestId();
       shareCardRequestIdRef.current = requestId;
       const res = await highlightFlow(buildEnv(targetRef), {
         kind: "share_card",
@@ -869,6 +874,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           }
           case "shared_card_unconfirmed": {
             setCardShareUnconfirmed(true);
+            shareCardRequestIdRef.current = nextShareCardRequestId();
             onNotice?.(
               outcome.cleanedUp
                 ? "Share sheet closed. You can also share as attributed text."
@@ -934,7 +940,14 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       sharingCardRef.current = false;
       setSharingCard(false);
     }
-  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus, setCardShareOpen]);
+  }, [
+    buildEnv,
+    highlight.id,
+    nextShareCardRequestId,
+    onNotice,
+    restoreMenuFocus,
+    setCardShareOpen,
+  ]);
 
   const handleShareAttributedTextFallback = useCallback(async () => {
     if (sharingFallbackTextRef.current) return;

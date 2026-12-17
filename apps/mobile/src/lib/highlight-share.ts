@@ -482,7 +482,11 @@ export async function shareHighlightCardPng(
             cleanedUp,
             ...(cleanupError !== null ? { cleanupError } : {}),
           };
-      if (requestId !== undefined && requestId.length > 0) {
+      if (
+        confirmedCardShare &&
+        requestId !== undefined &&
+        requestId.length > 0
+      ) {
         guard.recordCompleted(requestId, outcome);
       }
       return outcome;

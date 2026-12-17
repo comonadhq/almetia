@@ -1842,6 +1842,84 @@ describe("mobile Highlight actions, card share, context verification, and tombst
     expect(deleted).toEqual(["file:///tmp/expo-void-card.png"]);
   });
 
+  test("deduplicates concurrent unconfirmed PNG shares while allowing a fresh retry after shared_card_unconfirmed", async () => {
+    const attribution = {
+      text: "Retryable card quote",
+      sourceTitle: "Slow Reading Craft",
+      author: "Maryanne Wolf",
+    };
+    const guard = createHighlightShareGuard();
+    let captureCalls = 0;
+    let fileShareCalls = 0;
+    const deleted: string[] = [];
+    const releaseShares: Array<() => void> = [];
+    const runtime = {
+      captureCard: async () => {
+        captureCalls += 1;
+        return `file:///tmp/retry-card-${String(captureCalls)}.png`;
+      },
+      isFileSharingAvailable: async () => true,
+      shareFile: async () => {
+        fileShareCalls += 1;
+        if (fileShareCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseShares.push(resolve);
+          });
+        }
+        return undefined;
+      },
+      deleteTempFile: async (uri: string) => {
+        deleted.push(uri);
+      },
+    };
+
+    const p1 = shareHighlightCardPng(attribution, {
+      viewRef: 17,
+      requestId: "req-unconfirmed-retry",
+      guard,
+      runtime,
+    });
+    const p2 = shareHighlightCardPng(attribution, {
+      viewRef: 17,
+      requestId: "req-unconfirmed-retry",
+      guard,
+      runtime,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const release of releaseShares) {
+      release();
+    }
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(captureCalls).toBe(1);
+    expect(fileShareCalls).toBe(1);
+    expect(r1.kind).toBe("shared_card_unconfirmed");
+    expect(r2.kind).toBe("shared_card_unconfirmed");
+    if (r2.kind === "shared_card_unconfirmed") {
+      expect(r2.replayed).toBe(true);
+    }
+
+    const r3 = await shareHighlightCardPng(attribution, {
+      viewRef: 17,
+      requestId: "req-unconfirmed-retry",
+      guard,
+      runtime,
+    });
+    expect(captureCalls).toBe(2);
+    expect(fileShareCalls).toBe(2);
+    expect(r3).toMatchObject({
+      kind: "shared_card_unconfirmed",
+      fileUri: "file:///tmp/retry-card-2.png",
+      cleanedUp: true,
+    });
+    if (r3.kind === "shared_card_unconfirmed") {
+      expect(r3.replayed).toBeUndefined();
+    }
+    expect(deleted).toEqual([
+      "file:///tmp/retry-card-1.png",
+      "file:///tmp/retry-card-2.png",
+    ]);
+  });
+
   test("reports cleanedUp=false and cleanupError when deleteTempFile throws during card share or fallback", async () => {
     const attribution = {
       text: "Temp cleanup failure quote",
