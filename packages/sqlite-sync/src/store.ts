@@ -873,6 +873,20 @@ export interface AcknowledgeDeletedHighlightOutboxItemParams {
   readonly deletedAtIso: string;
 }
 
+export interface AcknowledgeProjectItemsOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly projectId: string;
+  readonly mode: "add" | "remove";
+  readonly items: readonly (
+    | { readonly kind: "highlight"; readonly highlightId: string }
+    | { readonly kind: "document"; readonly documentId: string }
+    | { readonly kind: "note"; readonly noteId: string }
+  )[];
+  readonly acknowledgedAtIso: string;
+  readonly replayed?: boolean | undefined;
+}
+
 export interface AcknowledgeCreatedProjectOutboxItemParams {
   readonly outboxId: string;
   readonly clientOpId?: string | undefined;
@@ -1263,6 +1277,9 @@ export interface LocalSpaceStore {
   ) => boolean;
   readonly acknowledgeCreatedProjectOutboxItem: (
     params: AcknowledgeCreatedProjectOutboxItemParams,
+  ) => void;
+  readonly acknowledgeProjectItemsOutboxItem: (
+    params: AcknowledgeProjectItemsOutboxItemParams,
   ) => void;
   readonly acknowledgeLearningEnrolmentOutboxItem: (
     params: AcknowledgeLearningEnrolmentOutboxItemParams,
@@ -8626,6 +8643,144 @@ export function createLocalSpaceStore(
         clearAcknowledgedEntityRevision(
           `learning_enrolment:highlight:${params.entityId}`,
         );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeProjectItemsOutboxItem(params) {
+      driver.transaction(() => {
+        const ackIso = normalizeComparableIso(params.acknowledgedAtIso);
+        if (
+          params.replayed !== true &&
+          params.spaceId.length > 0 &&
+          params.projectId.length > 0
+        ) {
+          if (params.mode === "add") {
+            const [liveProject] = driver.all(
+              "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",
+              [params.projectId, params.spaceId],
+            );
+            if (liveProject !== undefined) {
+              for (const item of params.items) {
+                if (item.kind !== "highlight") {
+                  continue;
+                }
+                const [liveHighlight] = driver.all(
+                  "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+                  [item.highlightId, params.spaceId],
+                );
+                if (liveHighlight === undefined) {
+                  continue;
+                }
+                const canonicalRows = driver
+                  .all(
+                    `select deleted_at, updated_at
+                     from project_items
+                     where space_id = ?
+                       and project_id = ?
+                       and highlight_id = ?
+                       and id not like ?`,
+                    [
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                      `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                    ],
+                  )
+                  .map((row) => CanonicalProjectItemRowSchema.parse(row));
+                const hasLiveCanonical = canonicalRows.some(
+                  (row) => row.deleted_at === null,
+                );
+                const hasNewerCanonicalTombstone = canonicalRows.some(
+                  (row) =>
+                    row.deleted_at !== null &&
+                    normalizeComparableIso(row.updated_at) > ackIso,
+                );
+                if (!hasLiveCanonical && !hasNewerCanonicalTombstone) {
+                  driver.run(
+                    `insert into project_items (
+                       id, space_id, project_id, document_id, highlight_id, note_id,
+                       sync_seq, sync_xid, updated_at, deleted_at
+                     ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+                     on conflict(id) do update set
+                       updated_at = excluded.updated_at,
+                       deleted_at = null
+                     where excluded.updated_at >= project_items.updated_at`,
+                    [
+                      provisionalHighlightProjectItemId(
+                        params.projectId,
+                        item.highlightId,
+                      ),
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                      ackIso,
+                    ],
+                  );
+                }
+              }
+            }
+          } else {
+            for (const item of params.items) {
+              switch (item.kind) {
+                case "highlight": {
+                  driver.run(
+                    "delete from project_items where id = ? and space_id = ?",
+                    [
+                      provisionalHighlightProjectItemId(
+                        params.projectId,
+                        item.highlightId,
+                      ),
+                      params.spaceId,
+                    ],
+                  );
+                  driver.run(
+                    `update project_items
+                     set deleted_at = coalesce(deleted_at, ?)
+                     where space_id = ?
+                       and project_id = ?
+                       and highlight_id = ?
+                       and deleted_at is null`,
+                    [
+                      ackIso,
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                    ],
+                  );
+                  break;
+                }
+                case "document": {
+                  driver.run(
+                    `update project_items
+                     set deleted_at = coalesce(deleted_at, ?)
+                     where space_id = ?
+                       and project_id = ?
+                       and document_id = ?
+                       and deleted_at is null`,
+                    [ackIso, params.spaceId, params.projectId, item.documentId],
+                  );
+                  break;
+                }
+                case "note": {
+                  driver.run(
+                    `update project_items
+                     set deleted_at = coalesce(deleted_at, ?)
+                     where space_id = ?
+                       and project_id = ?
+                       and note_id = ?
+                       and deleted_at is null`,
+                    [ackIso, params.spaceId, params.projectId, item.noteId],
+                  );
+                  break;
+                }
+                default: {
+                  const exhaustive: never = item;
+                  return exhaustive;
+                }
+              }
+            }
+          }
+        }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },

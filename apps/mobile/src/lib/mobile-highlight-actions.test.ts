@@ -1885,4 +1885,211 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       cleanupError: "EIO: disk busy",
     });
   });
+
+  test("persists Highlight Project add and remove across flush and SQLite restart before delta pull across Reader, Highlights, and Projects", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r2-f3-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projectBId = "44444444-4444-4444-8444-444444444493";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        syncMobileSessionUser(USER_ID);
+        store1.applyDelta({
+          cursorSeq: 10,
+          cursorXid: 110,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_ID,
+              spaceId: SPACE_ID,
+              kind: "article",
+              title: "Membership Persistence",
+              author: "A. Reader",
+              canonicalUrl: "https://example.com/membership",
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0.25,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "66666666-6666-4666-8666-666666666693",
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              markdownContent: "Membership persistence body.",
+              extractedWith: "defuddle",
+              contentHash: "hash-snap-r2-f3",
+              syncSeq: 10,
+              syncXid: 110,
+              capturedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          highlights: [
+            {
+              id: HL_LIVE_ID,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Membership persistence body.",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-hl-r2-f3",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projects: [
+            {
+              id: PROJECT_ID,
+              spaceId: SPACE_ID,
+              name: "Project Alpha",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: projectBId,
+              spaceId: SPACE_ID,
+              name: "Project Beta",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projectItems: [
+            {
+              id: "99999999-9999-4999-8999-999999999901",
+              spaceId: SPACE_ID,
+              projectId: PROJECT_ID,
+              documentId: null,
+              highlightId: HL_LIVE_ID,
+              noteId: null,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+        });
+
+        const env1: HighlightActionEnv = {
+          sessionUserId: USER_ID,
+          getStore: () => store1,
+          nowIso: () => "2026-12-18T11:00:00.000Z",
+        };
+        const removeRes = await highlightFlow(env1, {
+          kind: "assign_project",
+          highlightId: HL_LIVE_ID,
+          projectId: PROJECT_ID,
+          mode: "remove",
+        });
+        expect(removeRes.ok).toBe(true);
+
+        const addRes = await highlightFlow(env1, {
+          kind: "assign_project",
+          highlightId: HL_LIVE_ID,
+          projectId: projectBId,
+          mode: "add",
+        });
+        expect(addRes.ok).toBe(true);
+
+        const flushRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "tok",
+          nowIso: "2026-12-18T11:01:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = SyncPushInputSchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T11:01:00.000Z",
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(flushRes.flushedCount).toBe(2);
+      } finally {
+        store1.close();
+      }
+
+      // Restart SQLite before next delta pull
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        syncMobileSessionUser(USER_ID);
+        const readerView = readVerifiedDocumentReaderView({
+          documentId: DOC_ID,
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+        });
+        expect(
+          readerView.highlights.find((hl) => hl.id === HL_LIVE_ID)?.project_ids,
+        ).toEqual([projectBId]);
+
+        const highlightsView = readVerifiedMobileHighlightsView({
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+          filter: "all",
+          query: "",
+        });
+        expect(
+          highlightsView.items.find((hl) => hl.id === HL_LIVE_ID)?.projectIds,
+        ).toEqual([projectBId]);
+
+        const projAView = readVerifiedMobileProjectDetailView({
+          projectId: PROJECT_ID,
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+        });
+        expect(projAView.highlights.map((hl) => hl.id)).toEqual([]);
+
+        const projBView = readVerifiedMobileProjectDetailView({
+          projectId: projectBId,
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+        });
+        expect(projBView.highlights.map((hl) => hl.id)).toEqual([HL_LIVE_ID]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

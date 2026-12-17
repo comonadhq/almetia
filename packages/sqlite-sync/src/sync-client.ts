@@ -5,6 +5,8 @@ import {
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentStatusSchema,
   ProjectCreateSyncOpSchema,
+  ProjectItemsAddSyncOpSchema,
+  ProjectItemsRemoveSyncOpSchema,
   StandaloneHighlightCreateSyncOpSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
@@ -902,6 +904,36 @@ function finalizeSucceededOutboxItem(params: {
         syncSeq: record?.syncSeq ?? 0,
         syncXid: record?.syncXid ?? 0,
         updatedAt: record?.updatedAt ?? params.nowIso,
+      });
+      return null;
+    }
+  }
+  if (params.op?.kind === "project.items.add") {
+    const parsedOp = ProjectItemsAddSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      params.store.acknowledgeProjectItemsOutboxItem({
+        outboxId: params.item.id,
+        spaceId,
+        projectId: parsedOp.data.projectId,
+        mode: "add",
+        items: parsedOp.data.items,
+        acknowledgedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
+        replayed: params.replayed === true,
+      });
+      return null;
+    }
+  }
+  if (params.op?.kind === "project.items.remove") {
+    const parsedOp = ProjectItemsRemoveSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      params.store.acknowledgeProjectItemsOutboxItem({
+        outboxId: params.item.id,
+        spaceId,
+        projectId: parsedOp.data.projectId,
+        mode: "remove",
+        items: parsedOp.data.items,
+        acknowledgedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
+        replayed: params.replayed === true,
       });
       return null;
     }
