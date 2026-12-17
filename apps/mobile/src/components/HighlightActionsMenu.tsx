@@ -16,6 +16,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
@@ -190,6 +191,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [cardShareOpen, setCardShareOpen] = useState(false);
   const [sharingCard, setSharingCard] = useState(false);
+  const { height: windowHeight } = useWindowDimensions();
+  const modalMaxHeight = Math.max(280, Math.floor(windowHeight * 0.85));
+  const cardPreviewMaxHeight = Math.max(160, Math.floor(windowHeight * 0.52));
 
   const restoreMenuFocus = useCallback(() => {
     returnAccessibilityFocus({
@@ -200,6 +204,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       },
     });
   }, []);
+
+  const closeCardShare = useCallback(() => {
+    setCardShareOpen(false);
+    restoreMenuFocus();
+  }, [restoreMenuFocus]);
 
   const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
 
@@ -694,16 +703,20 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         transparent
         visible={cardShareOpen}
         animationType={modalAnimationType}
-        onRequestClose={() => {
-          setCardShareOpen(false);
-          restoreMenuFocus();
-        }}
+        onRequestClose={closeCardShare}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss share card modal"
+            style={styles.scrimBackdrop}
+            onPress={closeCardShare}
+          />
           <View
             style={[
               styles.modalCard,
               {
+                maxHeight: modalMaxHeight,
                 backgroundColor: tokens.colors.surface,
                 borderColor: tokens.colors.border,
                 borderRadius: tokens.radii.medium,
@@ -716,15 +729,24 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             >
               Share Highlight Card
             </Text>
-            <HighlightShareCard
-              ref={cardRef}
-              text={highlight.text}
-              note={highlight.note}
-              color={highlight.color}
-              sourceTitle={highlight.sourceTitle}
-              author={highlight.author}
-              locator={highlight.locator}
-            />
+            <ScrollView
+              testID="share-card-preview-scroll"
+              style={[
+                styles.cardPreviewScroll,
+                { maxHeight: cardPreviewMaxHeight },
+              ]}
+              contentContainerStyle={styles.cardPreviewContent}
+            >
+              <HighlightShareCard
+                ref={cardRef}
+                text={highlight.text}
+                note={highlight.note}
+                color={highlight.color}
+                sourceTitle={highlight.sourceTitle}
+                author={highlight.author}
+                locator={highlight.locator}
+              />
+            </ScrollView>
             <View style={styles.modalButtons}>
               <Pressable
                 accessibilityRole="button"
@@ -752,7 +774,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Cancel share card"
-                onPress={() => setCardShareOpen(false)}
+                onPress={closeCardShare}
                 style={[
                   styles.secondaryButton,
                   {
@@ -808,10 +830,23 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: 20,
   },
+  scrimBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
   modalCard: {
     borderWidth: 1,
     padding: 16,
     gap: 12,
+  },
+  cardPreviewScroll: {
+    flexGrow: 0,
+  },
+  cardPreviewContent: {
+    flexGrow: 0,
   },
   modalTitle: {
     fontSize: 16,

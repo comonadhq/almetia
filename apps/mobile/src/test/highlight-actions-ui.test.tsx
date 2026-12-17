@@ -18,6 +18,7 @@ import {
   setMockCaptureRefHandler,
   setMockMobileAuthState,
   setMockMobileSpaceStore,
+  setTestWindowDimensions,
   waitFor,
 } from "./native";
 import {
@@ -617,5 +618,65 @@ store.close();
       );
     }
     expect(exitCode).toBe(0);
+  });
+
+  test("Share Highlight Card modal bounds long previews inside a ScrollView, keeps controls pinned outside, and supports backdrop dismissal", async () => {
+    await createSeededStore();
+    setTestWindowDimensions({
+      width: 375,
+      height: 667,
+      scale: 2,
+      fontScale: 1,
+    });
+    const longPassage =
+      "Long reading passage about memory and attention. ".repeat(50);
+    const longNote = "Detailed marginalia note for export testing. ".repeat(20);
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: longPassage,
+          note: longNote,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        `Highlight actions for ${longPassage.slice(0, 32).trim()}`,
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Share card image"));
+
+    const previewScroll = screen.getByTestId("share-card-preview-scroll");
+    expect(previewScroll.getAttribute("data-scrollview")).toBe("true");
+    const previewMaxHeight = Number(
+      previewScroll.getAttribute("data-max-height"),
+    );
+    expect(Number.isFinite(previewMaxHeight)).toBe(true);
+    expect(previewMaxHeight).toBeGreaterThan(0);
+    expect(previewMaxHeight).toBeLessThanOrEqual(Math.floor(667 * 0.55));
+
+    const shareCard = screen.getByTestId("highlight-share-card");
+    const shareButton = screen.getByLabelText("Share PNG card");
+    const cancelButton = screen.getByLabelText("Cancel share card");
+    expect(previewScroll.contains(shareCard)).toBe(true);
+    expect(previewScroll.contains(shareButton)).toBe(false);
+    expect(previewScroll.contains(cancelButton)).toBe(false);
+
+    fireEvent.click(screen.getByLabelText("Dismiss share card modal"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+    });
   });
 });
