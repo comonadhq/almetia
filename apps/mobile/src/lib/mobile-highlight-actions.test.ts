@@ -1837,4 +1837,52 @@ describe("mobile Highlight actions, card share, context verification, and tombst
     });
     expect(deleted).toEqual(["file:///tmp/expo-void-card.png"]);
   });
+
+  test("reports cleanedUp=false and cleanupError when deleteTempFile throws during card share or fallback", async () => {
+    const attribution = {
+      text: "Temp cleanup failure quote",
+      sourceTitle: "Slow Reading Craft",
+    };
+
+    const cardOutcome = await shareHighlightCardPng(attribution, {
+      viewRef: 19,
+      requestId: "req-cleanup-fail-card",
+      guard: createHighlightShareGuard(),
+      runtime: {
+        captureCard: async () => "file:///tmp/leaked-card.png",
+        isFileSharingAvailable: async () => true,
+        shareFile: async () => ({ cancelled: false }),
+        deleteTempFile: async () => {
+          throw new Error("EACCES: unlink failed");
+        },
+      },
+    });
+    expect(cardOutcome).toMatchObject({
+      kind: "shared_card",
+      fileUri: "file:///tmp/leaked-card.png",
+      cleanedUp: false,
+      cleanupError: "EACCES: unlink failed",
+    });
+
+    const fallbackOutcome = await shareHighlightCardPng(attribution, {
+      viewRef: 19,
+      requestId: "req-cleanup-fail-fallback",
+      guard: createHighlightShareGuard(),
+      runtime: {
+        captureCard: async () => "file:///tmp/leaked-fallback.png",
+        isFileSharingAvailable: async () => true,
+        shareFile: async () => ({ cancelled: true }),
+        shareText: async () => ({ action: "sharedAction" as const }),
+        deleteTempFile: async () => {
+          throw new Error("EIO: disk busy");
+        },
+      },
+    });
+    expect(fallbackOutcome).toMatchObject({
+      kind: "shared_text",
+      fallbackFromCard: true,
+      cleanedUp: false,
+      cleanupError: "EIO: disk busy",
+    });
+  });
 });

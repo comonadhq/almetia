@@ -45,12 +45,14 @@ export type HighlightShareOutcome =
       readonly fallbackFromCard: boolean;
       readonly fallbackReason?: string | undefined;
       readonly cleanedUp: boolean;
+      readonly cleanupError?: string | undefined;
       readonly replayed?: boolean | undefined;
     }
   | {
       readonly kind: "shared_card";
       readonly fileUri: string;
       readonly cleanedUp: boolean;
+      readonly cleanupError?: string | undefined;
       readonly replayed?: boolean | undefined;
     }
   | {
@@ -58,6 +60,7 @@ export type HighlightShareOutcome =
       readonly fileUri: string;
       readonly fallbackText: string;
       readonly cleanedUp: boolean;
+      readonly cleanupError?: string | undefined;
       readonly replayed?: boolean | undefined;
     }
   | {
@@ -65,6 +68,7 @@ export type HighlightShareOutcome =
       readonly code: "invalid_input" | "share_failed";
       readonly message: string;
       readonly cleanedUp: boolean;
+      readonly cleanupError?: string | undefined;
     };
 
 export interface HighlightShareGuard {
@@ -212,19 +216,38 @@ async function defaultShareFile(
 }
 
 async function defaultDeleteTempFile(fileUri: string): Promise<void> {
+  let releasedByViewShot = false;
+  let releaseError: unknown = null;
   try {
     const viewShot = await import("react-native-view-shot");
     if (typeof viewShot.releaseCapture === "function") {
       viewShot.releaseCapture(fileUri);
+      releasedByViewShot = true;
     }
-  } catch {}
+  } catch (error) {
+    releaseError = error;
+  }
+  let fileModule: typeof import("expo-file-system") | null = null;
   try {
-    const { File } = await import("expo-file-system");
-    const file = new File(fileUri);
+    fileModule = await import("expo-file-system");
+  } catch {
+    fileModule = null;
+  }
+  if (fileModule !== null && typeof fileModule.File === "function") {
+    const file = new fileModule.File(fileUri);
     if (file.exists) {
       file.delete();
+      if (file.exists) {
+        throw new Error("Temporary Highlight card image remained on disk.");
+      }
     }
-  } catch {}
+    return;
+  }
+  if (!releasedByViewShot) {
+    throw releaseError instanceof Error
+      ? releaseError
+      : new Error("Could not delete temporary Highlight card image.");
+  }
 }
 
 function replayOutcome(outcome: HighlightShareOutcome): HighlightShareOutcome {
@@ -375,6 +398,7 @@ export async function shareHighlightCardPng(
 
     let tempUri: string | null = null;
     let cleanedUp = true;
+    let cleanupError: string | null = null;
     let fallbackReason: string | null = null;
     let confirmedCardShare = false;
 
@@ -416,8 +440,14 @@ export async function shareHighlightCardPng(
       if (tempUri !== null) {
         try {
           await deleteTempFile(tempUri);
-        } catch {}
-        cleanedUp = true;
+          cleanedUp = true;
+        } catch (error) {
+          cleanedUp = false;
+          cleanupError =
+            error instanceof Error
+              ? error.message
+              : "Could not delete temporary Highlight card image.";
+        }
       }
     }
 
@@ -427,12 +457,14 @@ export async function shareHighlightCardPng(
             kind: "shared_card",
             fileUri: tempUri,
             cleanedUp,
+            ...(cleanupError !== null ? { cleanupError } : {}),
           }
         : {
             kind: "shared_card_unconfirmed",
             fileUri: tempUri,
             fallbackText: formatted,
             cleanedUp,
+            ...(cleanupError !== null ? { cleanupError } : {}),
           };
       if (requestId !== undefined && requestId.length > 0) {
         guard.recordCompleted(requestId, outcome);
@@ -448,6 +480,7 @@ export async function shareHighlightCardPng(
         fallbackFromCard: true,
         ...(fallbackReason !== null ? { fallbackReason } : {}),
         cleanedUp,
+        ...(cleanupError !== null ? { cleanupError } : {}),
       };
       if (requestId !== undefined && requestId.length > 0) {
         guard.recordCompleted(requestId, fallbackOutcome);
@@ -462,6 +495,7 @@ export async function shareHighlightCardPng(
             ? error.message
             : "Could not share Highlight card or fallback text.",
         cleanedUp,
+        ...(cleanupError !== null ? { cleanupError } : {}),
       };
     }
   };

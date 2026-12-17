@@ -452,13 +452,19 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setCardShareOpen(false);
             setCardShareUnconfirmed(false);
             shareCardRequestIdRef.current = null;
-            onNotice?.("Shared Highlight card.");
+            onNotice?.(
+              outcome.cleanedUp
+                ? "Shared Highlight card."
+                : "Shared Highlight card, but temporary image cleanup failed.",
+            );
             break;
           }
           case "shared_card_unconfirmed": {
             setCardShareUnconfirmed(true);
             onNotice?.(
-              "Share sheet closed. You can also share as attributed text.",
+              outcome.cleanedUp
+                ? "Share sheet closed. You can also share as attributed text."
+                : "Share sheet closed, and temporary image cleanup failed.",
             );
             break;
           }
@@ -467,9 +473,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setCardShareUnconfirmed(false);
             shareCardRequestIdRef.current = null;
             onNotice?.(
-              outcome.fallbackFromCard
-                ? "Shared Highlight as attributed text."
-                : "Shared Highlight text.",
+              outcome.cleanedUp
+                ? outcome.fallbackFromCard
+                  ? "Shared Highlight as attributed text."
+                  : "Shared Highlight text."
+                : "Shared Highlight text, but temporary image cleanup failed.",
             );
             break;
           }
