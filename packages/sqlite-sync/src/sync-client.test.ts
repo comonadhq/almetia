@@ -4211,6 +4211,196 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
     }
   });
 
+  test("treats remote Markdown indentation changes as stale_base conflicts on awaiting Standalone and Document Highlight updates", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r5-f1-"));
+    const dbPath = join(dir, "space.sqlite");
+    const standaloneCreateOpId = "99999999-9999-4999-8999-999999999401";
+    const standaloneServerId = "99999999-9999-4999-8999-999999999402";
+    const standaloneUpdateOpId = "99999999-9999-4999-8999-999999999403";
+    const docCreateOpId = "99999999-9999-4999-8999-999999999411";
+    const docServerId = "99999999-9999-4999-8999-999999999412";
+    const docUpdateOpId = "99999999-9999-4999-8999-999999999413";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.enqueueSyncOp(
+          {
+            clientOpId: standaloneCreateOpId,
+            kind: "highlight.standalone.create",
+            text: "Standalone markdown indent quote",
+            note: "Original note",
+            color: "amber",
+            provenance: "unverified",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:00.000Z",
+            pendingHighlightId: standaloneCreateOpId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: docCreateOpId,
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Document markdown indent quote",
+            note: "Original note",
+            color: "amber",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:01.000Z",
+            pendingHighlightId: docCreateOpId,
+          },
+        );
+
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:00:10.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: true,
+                  entityId:
+                    op.clientOpId === standaloneCreateOpId
+                      ? standaloneServerId
+                      : docServerId,
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: standaloneUpdateOpId,
+            kind: "highlight.standalone.update",
+            id: standaloneServerId,
+            note: "Local before first pull",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:15.000Z",
+            awaitingRevision: true,
+            pendingHighlightId: standaloneServerId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: docUpdateOpId,
+            kind: "highlight.update",
+            id: docServerId,
+            baseSyncSeq: 0,
+            note: "Local before first pull",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:16.000Z",
+            awaitingRevision: true,
+            pendingHighlightId: docServerId,
+          },
+        );
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store2.applyDelta({
+          cursorSeq: 95,
+          cursorXid: 195,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: standaloneServerId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Standalone markdown indent quote",
+              note: "    Original note",
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-r5-f1-standalone",
+              syncSeq: 94,
+              syncXid: 194,
+              updatedAt: "2026-12-18T12:00:20.000Z",
+              deletedAt: null,
+            },
+            {
+              id: docServerId,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Document markdown indent quote",
+              note: "    Original note",
+              color: "amber",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-r5-f1-doc",
+              syncSeq: 95,
+              syncXid: 195,
+              updatedAt: "2026-12-18T12:00:21.000Z",
+              deletedAt: null,
+            },
+          ],
+          projects: [],
+          projectItems: [],
+          notes: [],
+          recallCards: [],
+        });
+
+        const failedStandalone = store2.getOutboxItem(standaloneUpdateOpId);
+        expect(failedStandalone?.status).toBe("failed");
+        expect(failedStandalone?.error_reason).toContain("stale_base");
+        expect(
+          JSON.parse(failedStandalone?.payload_json ?? "{}"),
+        ).toMatchObject({ id: standaloneServerId, baseSyncSeq: 93 });
+
+        const failedDoc = store2.getOutboxItem(docUpdateOpId);
+        expect(failedDoc?.status).toBe("failed");
+        expect(failedDoc?.error_reason).toContain("stale_base");
+        expect(JSON.parse(failedDoc?.payload_json ?? "{}")).toMatchObject({
+          id: docServerId,
+          baseSyncSeq: 94,
+        });
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("persists replayed project.items.add and project.items.remove across restart before pull without overriding newer canonical deltas", async () => {
     const dir = mkdtempSync(join(tmpdir(), "almetia-r4-f3-"));
     const dbPath = join(dir, "space.sqlite");

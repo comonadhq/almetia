@@ -1521,12 +1521,20 @@ const OutboxHighlightUpdatePayloadSchema = z.object({
 export const HIGHLIGHT_REMOTE_CONFLICT_NOTICE =
   "Highlight changed on another device. Reopen Edit to review the latest note.";
 
+export function normalizeComparableHighlightNote(
+  note: string | null | undefined,
+): string {
+  return note !== null && note !== undefined && note.trim().length > 0
+    ? note
+    : "";
+}
+
 export function captureHighlightEditSessionBase(
   store: LocalSpaceStore,
   highlightId: string,
   initialNoteRaw: string | null | undefined,
 ): HighlightEditSessionBase {
-  const initialNote = (initialNoteRaw ?? "").trim();
+  const initialNote = normalizeComparableHighlightNote(initialNoteRaw);
   const spaceId = store.getActiveSpaceId();
   const resolvedId =
     spaceId !== null
@@ -1645,7 +1653,7 @@ export function resolveHighlightEditSaveBase(
     if (ackOp !== null && ackOp.syncSeq > 0) {
       if (
         ackOp.note !== undefined &&
-        (ackOp.note ?? "").trim() !== session.initialNote
+        normalizeComparableHighlightNote(ackOp.note) !== session.initialNote
       ) {
         return {
           kind: "conflict",
@@ -1706,7 +1714,10 @@ export function resolveHighlightEditSaveBase(
       return { kind: "ok", expectedBase: null };
     }
     if (createdRev.hasAuthoritativeRevision && createdRev.syncSeq > 0) {
-      if ((createdRev.note ?? "").trim() !== session.initialNote) {
+      if (
+        normalizeComparableHighlightNote(createdRev.note) !==
+        session.initialNote
+      ) {
         return {
           kind: "conflict",
           message: HIGHLIGHT_REMOTE_CONFLICT_NOTICE,
@@ -1725,7 +1736,7 @@ export function resolveHighlightEditSaveBase(
     if (
       current !== null &&
       (current.sync_seq > 0 || current.sync_xid > 0) &&
-      (current.note ?? "").trim() !== session.initialNote
+      normalizeComparableHighlightNote(current.note) !== session.initialNote
     ) {
       return {
         kind: "conflict",
@@ -1739,7 +1750,7 @@ export function resolveHighlightEditSaveBase(
     if (
       current !== null &&
       (current.sync_seq > 0 || current.sync_xid > 0) &&
-      (current.note ?? "").trim() !== session.initialNote
+      normalizeComparableHighlightNote(current.note) !== session.initialNote
     ) {
       return {
         kind: "conflict",

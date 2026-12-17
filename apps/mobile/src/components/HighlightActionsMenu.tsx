@@ -40,6 +40,7 @@ import {
   type HighlightUpdatePatch,
   highlightFlow,
   listAssignableProjectsForHighlight,
+  normalizeComparableHighlightNote,
   resolveHighlightEditSaveBase,
 } from "@/lib/mobile-highlight-actions";
 import {
@@ -402,7 +403,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             note: initialNote,
             color: initialColor,
             sessionKey: `hl-action-edit:${highlight.id}:${String(editSessionSeqRef.current)}`,
-            initialNote: initialNote.trim(),
+            initialNote: normalizeComparableHighlightNote(initialNote),
             initialColor,
             sessionBase,
           });
@@ -514,11 +515,14 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const handleSaveEdit = useCallback(async () => {
     const draft = activeEditDraftRef.current;
-    const trimmedNote = (draft?.note ?? editNote).trim();
+    const normalizedNote = normalizeComparableHighlightNote(
+      draft?.note ?? editNote,
+    );
     const currentColor = draft?.color ?? editColor;
-    const initialNote = draft?.initialNote ?? (highlight.note ?? "").trim();
+    const initialNote =
+      draft?.initialNote ?? normalizeComparableHighlightNote(highlight.note);
     const initialColor = draft?.initialColor ?? highlight.color ?? "amber";
-    const noteChanged = trimmedNote !== initialNote;
+    const noteChanged = normalizedNote !== initialNote;
     const colorChanged = currentColor !== initialColor;
     if (!noteChanged && !colorChanged) {
       setActiveEditDraft(null);
@@ -527,7 +531,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     }
     const patch: HighlightUpdatePatch = {
       ...(noteChanged
-        ? { note: trimmedNote.length > 0 ? trimmedNote : null }
+        ? { note: normalizedNote.length > 0 ? normalizedNote : null }
         : {}),
       ...(colorChanged ? { color: currentColor } : {}),
     };

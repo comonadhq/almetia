@@ -6114,6 +6114,12 @@ export function createLocalSpaceStore(
     ]);
   }
 
+  function normalizeComparableHighlightNote(
+    note: string | null | undefined,
+  ): string {
+    return note ?? "";
+  }
+
   function hasHighlightUpdateNotePatch(payloadJson: string): boolean {
     try {
       const parsed = OutboxPayloadRecordSchema.safeParse(
@@ -6296,7 +6302,8 @@ export function createLocalSpaceStore(
           dep.kind === "highlight.standalone.update") &&
         expectedBaseNote !== null &&
         hasHighlightUpdateNotePatch(dep.payload_json) &&
-        (state.note ?? "").trim() !== (expectedBaseNote.note ?? "").trim()
+        normalizeComparableHighlightNote(state.note) !==
+          normalizeComparableHighlightNote(expectedBaseNote.note)
       ) {
         const staleSyncSeq = Math.max(0, state.sync_seq - 1);
         const stateUpdatedMs = Date.parse(state.updated_at);
@@ -8079,7 +8086,8 @@ export function createLocalSpaceStore(
                     op.note !== undefined &&
                     createdRev !== null &&
                     !createdRev.hasAuthoritativeRevision &&
-                    (state.note ?? "").trim() !== (createdRev.note ?? "").trim()
+                    normalizeComparableHighlightNote(state.note) !==
+                      normalizeComparableHighlightNote(createdRev.note)
                   ) {
                     const staleSyncSeq = Math.max(0, state.sync_seq - 1);
                     const stateUpdatedMs = Date.parse(state.updated_at);

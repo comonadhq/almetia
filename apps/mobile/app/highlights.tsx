@@ -35,6 +35,7 @@ import {
   type HighlightContextLinkResolution,
   type HighlightEditRevisionAnchor,
   type HighlightEditSessionBase,
+  normalizeComparableHighlightNote,
   resolveHighlightEditSaveBase,
   verifyHighlightContextLink,
 } from "@/lib/mobile-highlight-actions";
@@ -436,10 +437,10 @@ export default function MobileHighlightsScreen() {
   const handleSaveNoteEdit = useCallback(
     (item: MobileHighlightItem) => {
       const editNoteSession = editNoteSessionRef.current;
-      const trimmedNote = editNoteDraft.trim();
+      const normalizedNote = normalizeComparableHighlightNote(editNoteDraft);
       if (
         editNoteSession !== null &&
-        trimmedNote === editNoteSession.initialNote
+        normalizedNote === editNoteSession.initialNote
       ) {
         setEditingId(null);
         setEditNoteDraft("");
@@ -467,7 +468,7 @@ export default function MobileHighlightsScreen() {
         sessionUserId: sessionUserIdRef.current,
         getStore: getMobileSpaceStore,
         highlightId: item.id,
-        note: trimmedNote.length > 0 ? editNoteDraft : null,
+        note: normalizedNote.length > 0 ? normalizedNote : null,
         ...(expectedBase !== null
           ? {
               expectedBaseSyncSeq: expectedBase.syncSeq,
