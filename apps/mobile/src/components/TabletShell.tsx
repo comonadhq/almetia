@@ -112,6 +112,13 @@ export function TabletShell(props: TabletShellProps) {
   const layout: TabletLayoutMode = resolveTabletLayout(width);
 
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [prevSidebarMode, setPrevSidebarMode] = useState(layout.sidebar);
+  if (prevSidebarMode !== layout.sidebar) {
+    setPrevSidebarMode(layout.sidebar);
+    if (layout.sidebar !== "overlay" && overlayOpen) {
+      setOverlayOpen(false);
+    }
+  }
   const triggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
 
   const isOverlayVisible = layout.sidebar === "overlay" && overlayOpen;

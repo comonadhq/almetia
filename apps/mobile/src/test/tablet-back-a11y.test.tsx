@@ -762,4 +762,33 @@ console.log("reader-back-stack: ok");
     );
     expect(screen.queryByText("Highlight detail")).toBeNull();
   });
+
+  test("keeps TabletShell overlay sidebar closed after resizing from 768 px to 1024 px and back to 768 px", async () => {
+    setTestWindowDimensions({ width: 768, height: 1024 });
+
+    render(
+      <MobileThemeProvider>
+        <TabletShell activeTab="today" activePath="/" onNavigate={() => {}}>
+          <div data-testid="shell-child">Child content</div>
+        </TabletShell>
+      </MobileThemeProvider>,
+    );
+
+    fireEvent.click(screen.getByLabelText("Open navigation sidebar"));
+    await waitFor(() => {
+      expect(screen.getByTestId("tablet-sidebar-overlay")).toBeDefined();
+    });
+
+    act(() => {
+      setTestWindowDimensions({ width: 1024, height: 1024 });
+    });
+    expect(screen.queryByTestId("tablet-sidebar-overlay")).toBeNull();
+    expect(screen.getByTestId("tablet-sidebar-persistent")).toBeDefined();
+
+    act(() => {
+      setTestWindowDimensions({ width: 768, height: 1024 });
+    });
+    expect(screen.queryByTestId("tablet-sidebar-overlay")).toBeNull();
+    expect(screen.queryByTestId("tablet-sidebar-persistent")).toBeNull();
+  });
 });
