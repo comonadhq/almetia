@@ -59,6 +59,8 @@ export default function MobileHighlightsScreen() {
   const mountedRef = useRef(true);
   const reloadRef = useRef<() => void>(() => {});
   const isDefaultUnfilteredViewRef = useRef(true);
+  const prevItemsRef = useRef<readonly MobileHighlightItem[]>([]);
+  const stableRowKeyByIdRef = useRef<Map<string, string>>(new Map());
 
   const [filter, setFilter] = useState<HighlightFilter>("all");
   const [query, setQuery] = useState("");
@@ -98,14 +100,56 @@ export default function MobileHighlightsScreen() {
   }, [sessionUserId]);
 
   const reload = useCallback(() => {
-    setView(
-      readVerifiedMobileHighlightsView({
-        sessionUserId: sessionUserIdRef.current,
-        getStore: getMobileSpaceStore,
-        filter,
-        query,
-      }),
-    );
+    const nextView = readVerifiedMobileHighlightsView({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: getMobileSpaceStore,
+      filter,
+      query,
+    });
+    const nextSpaceId = nextView.spaceId;
+    if (nextSpaceId !== null) {
+      try {
+        const store = getMobileSpaceStore();
+        for (const prevItem of prevItemsRef.current) {
+          const resolved = store.resolveCreatedHighlightId(
+            nextSpaceId,
+            prevItem.id,
+          );
+          if (resolved !== null && resolved !== prevItem.id) {
+            stableRowKeyByIdRef.current.set(
+              resolved,
+              stableRowKeyByIdRef.current.get(prevItem.id) ?? prevItem.id,
+            );
+          }
+        }
+        setSelectedHighlightId((prev) => {
+          if (prev === null) return null;
+          const resolved = store.resolveCreatedHighlightId(nextSpaceId, prev);
+          if (resolved !== null && resolved !== prev) {
+            stableRowKeyByIdRef.current.set(
+              resolved,
+              stableRowKeyByIdRef.current.get(prev) ?? prev,
+            );
+            return resolved;
+          }
+          return prev;
+        });
+        setEditingId((prev) => {
+          if (prev === null) return null;
+          const resolved = store.resolveCreatedHighlightId(nextSpaceId, prev);
+          if (resolved !== null && resolved !== prev) {
+            stableRowKeyByIdRef.current.set(
+              resolved,
+              stableRowKeyByIdRef.current.get(prev) ?? prev,
+            );
+            return resolved;
+          }
+          return prev;
+        });
+      } catch {}
+    }
+    prevItemsRef.current = nextView.items;
+    setView(nextView);
   }, [filter, query]);
 
   useEffect(() => {
@@ -383,7 +427,9 @@ export default function MobileHighlightsScreen() {
     <FlatList
       ref={listRef}
       data={orderedItems}
-      keyExtractor={(item) => item.id}
+      keyExtractor={(item) =>
+        stableRowKeyByIdRef.current.get(item.id) ?? item.id
+      }
       contentContainerStyle={styles.listContent}
       ListHeaderComponent={
         <View style={styles.headerBlock}>
@@ -664,7 +710,7 @@ export default function MobileHighlightsScreen() {
                 <MobileMarkdownEditor
                   value={editNoteDraft}
                   onChange={setEditNoteDraft}
-                  documentKey={`edit-hl:${item.id}`}
+                  documentKey={`edit-hl:${stableRowKeyByIdRef.current.get(item.id) ?? item.id}`}
                   placeholder="Highlight note..."
                   variant="compact"
                   minHeight={96}

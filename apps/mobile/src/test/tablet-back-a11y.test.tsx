@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import path from "node:path";
 import { createInitialDualProgressState } from "@almetia/schemas";
-import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  createLocalSpaceStore,
+  flushOutbox,
+  openAutoSqlite,
+} from "@almetia/sqlite-sync";
 import { useState } from "react";
 import {
   BACK_LAYER_PRIORITY,
@@ -9,7 +13,10 @@ import {
   type BackLayerRegistration,
   dispatchBackLayer,
 } from "../lib/back-layer";
-import { resetMobileSpaceVerificationState } from "../lib/mobile-space-view";
+import {
+  notifyMobileSpaceViewChange,
+  resetMobileSpaceVerificationState,
+} from "../lib/mobile-space-view";
 import { resetMobileSessionUser } from "../lib/sync-lifecycle";
 import {
   createTabletShellState,
@@ -790,5 +797,122 @@ console.log("reader-back-stack: ok");
     });
     expect(screen.queryByTestId("tablet-sidebar-overlay")).toBeNull();
     expect(screen.queryByTestId("tablet-sidebar-persistent")).toBeNull();
+  });
+
+  test("preserves selection and unsaved note when a Standalone Highlight draft syncs to its server ID", async () => {
+    await seedHighlightsStore();
+    const store = currentStore;
+    if (store === null) throw new Error("Expected seeded store");
+    const draftOpId = "88888888-8888-4888-8888-888888888818";
+    const serverStandaloneId = "33333333-3333-4333-8333-333333333388";
+    store.enqueueSyncOp(
+      {
+        clientOpId: draftOpId,
+        kind: "highlight.standalone.create",
+        text: "Offline draft passage waiting for sync.",
+        provenance: "unverified",
+        attributedWork: "Field Notes",
+      },
+      {
+        spaceId: SPACE_ID,
+        createdAtIso: "2026-12-18T12:00:00.000Z",
+        pendingHighlightId: draftOpId,
+      },
+    );
+
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    const draftRowLabel = "Select Highlight Offline draft passage waiting fo";
+    fireEvent.click(screen.getByLabelText(draftRowLabel));
+    expect(
+      screen.getByLabelText(draftRowLabel).getAttribute("aria-selected"),
+    ).toBe("true");
+
+    const actionButtons = screen.getAllByLabelText(
+      "Highlight actions for Offline draft passage waiting fo",
+    );
+    const listActionBtn = actionButtons[0];
+    if (listActionBtn === undefined) throw new Error("Expected action button");
+    fireEvent.click(listActionBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Unsaved draft note" } },
+    );
+
+    const flushRes = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-18T12:01:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: draftOpId,
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: serverStandaloneId,
+                serverRecord: {
+                  id: serverStandaloneId,
+                  documentId: null,
+                  text: "Offline draft passage waiting for sync.",
+                  note: null,
+                  color: "yellow",
+                  provenance: "unverified",
+                  attributedWork: "Field Notes",
+                  syncSeq: 50,
+                  syncXid: 150,
+                  updatedAt: "2026-12-18T12:01:00.000Z",
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(flushRes.flushedCount).toBe(1);
+
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    expect(
+      screen.getByLabelText(draftRowLabel).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(screen.getByText("Highlight detail")).toBeDefined();
+    const rawEditor = screen.getByLabelText(
+      "Highlight note editor raw Markdown",
+    );
+    expect("value" in rawEditor ? rawEditor.value : null).toBe(
+      "Unsaved draft note",
+    );
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.standalone.update"),
+      ).toBe(true);
+    });
+    const queuedUpdate = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.standalone.update");
+    expect(JSON.parse(queuedUpdate?.payload_json ?? "{}")).toMatchObject({
+      id: serverStandaloneId,
+      note: "Unsaved draft note",
+      baseSyncSeq: 50,
+    });
   });
 });

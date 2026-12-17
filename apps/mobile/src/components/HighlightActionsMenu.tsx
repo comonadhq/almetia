@@ -197,6 +197,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   } | null>(null);
 
   const [editOpen, setEditOpen] = useState(false);
+  const [editSessionKey, setEditSessionKey] = useState(
+    `hl-action-edit:${highlight.id}`,
+  );
+  const editSessionSeqRef = useRef(0);
   const [editNote, setEditNote] = useState(highlight.note ?? "");
   const [editColor, setEditColor] = useState(highlight.color ?? "amber");
   const [projectsOpen, setProjectsOpen] = useState(false);
@@ -343,6 +347,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
               };
             }
           } catch {}
+          editSessionSeqRef.current += 1;
+          setEditSessionKey(
+            `hl-action-edit:${highlight.id}:${String(editSessionSeqRef.current)}`,
+          );
           setEditNote(initialNote);
           setEditColor(initialColor);
           setEditOpen(true);
@@ -773,7 +781,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
               <MobileMarkdownEditor
                 value={editNote}
                 onChange={setEditNote}
-                documentKey={`hl-action-edit:${highlight.id}`}
+                documentKey={editSessionKey}
                 placeholder="Add or edit Highlight note..."
                 variant="compact"
                 minHeight={96}
