@@ -6164,7 +6164,7 @@ export function createLocalSpaceStore(
             `select payload_json, pending_highlight_id
              from sync_outbox
              where kind = 'highlight.delete'
-               and status = 'queued'
+               and status in ('queued', 'in_flight')
                and legacy_unowned = 0
                and (space_id = ? or space_id = '')`,
             [activeSpaceId],
@@ -6173,7 +6173,7 @@ export function createLocalSpaceStore(
             `select payload_json, pending_highlight_id
              from sync_outbox
              where kind = 'highlight.delete'
-               and status = 'queued'
+               and status in ('queued', 'in_flight')
                and legacy_unowned = 0`,
           );
     const deletedIds = new Set<string>();
@@ -6921,6 +6921,7 @@ export function createLocalSpaceStore(
     readSnapshot,
     listHighlights(documentId) {
       flushPendingStandaloneHighlights();
+      const queuedDeletedHighlightIds = readQueuedDeletedHighlightIds();
       if (documentId !== undefined || pendingStandaloneHighlights.size === 0) {
         const rows =
           documentId !== undefined
@@ -6942,7 +6943,9 @@ export function createLocalSpaceStore(
                    anchor_json, sync_seq, sync_xid, updated_at
                  from highlights where deleted_at is null order by updated_at desc`,
               );
-        return rows.map((row) => LocalHighlightRowSchema.parse(row));
+        return rows
+          .map((row) => LocalHighlightRowSchema.parse(row))
+          .filter((row) => !queuedDeletedHighlightIds.has(row.id));
       }
       const persisted = driver
         .all(
@@ -6959,9 +6962,14 @@ export function createLocalSpaceStore(
         z.infer<typeof HighlightUpdatedAtRowSchema>
       >();
       for (const row of persisted) {
-        mergedById.set(row.id, row);
+        if (!queuedDeletedHighlightIds.has(row.id)) {
+          mergedById.set(row.id, row);
+        }
       }
       for (const [id, entry] of pendingStandaloneHighlights) {
+        if (queuedDeletedHighlightIds.has(entry.id)) {
+          continue;
+        }
         const overridesRow = isPendingStandaloneHighlightEligible(entry);
         if (!overridesRow) {
           if (listEligibleProvisionalProjectIdsForEntry(entry).length === 0) {
@@ -6992,6 +7000,7 @@ export function createLocalSpaceStore(
         clearPendingStandaloneFlushTimer();
       }
       return [...mergedById.values()]
+        .filter((row) => !queuedDeletedHighlightIds.has(row.id))
         .sort((left, right) => right.updated_at.localeCompare(left.updated_at))
         .map((row) => LocalHighlightRowSchema.parse(row));
     },

@@ -7649,4 +7649,114 @@ console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
       store.close();
     }
   });
+
+  test("hides queued and in-flight highlight.delete Highlights from both listHighlights forms across restart until Undo discard", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r1-f5-"));
+    const dbPath = join(dir, "space.sqlite");
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docId = "22222222-2222-4222-8222-222222222221";
+    const hlKeepId = "33333333-3333-4333-8333-333333333311";
+    const hlDelId = "33333333-3333-4333-8333-333333333312";
+    const delOpId = "77777777-7777-4777-8777-777777777795";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(spaceId);
+        store1.applyDelta({
+          cursorSeq: 15,
+          cursorXid: 115,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: hlKeepId,
+              spaceId,
+              documentId: docId,
+              text: "Visible highlight",
+              note: null,
+              color: "yellow",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-r1-f5-keep",
+              syncSeq: 14,
+              syncXid: 114,
+              updatedAt: "2026-12-18T11:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: hlDelId,
+              spaceId,
+              documentId: docId,
+              text: "Pending delete highlight",
+              note: null,
+              color: "blue",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-r1-f5-del",
+              syncSeq: 15,
+              syncXid: 115,
+              updatedAt: "2026-12-18T11:01:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: delOpId,
+            kind: "highlight.delete",
+            id: hlDelId,
+          },
+          { spaceId, createdAtIso: "2026-12-18T11:02:00.000Z" },
+        );
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(store2.listHighlights().map((row) => row.id)).toEqual([
+          hlKeepId,
+        ]);
+        expect(store2.listHighlights(docId).map((row) => row.id)).toEqual([
+          hlKeepId,
+        ]);
+
+        store2.discard(delOpId);
+
+        expect(
+          store2
+            .listHighlights()
+            .map((row) => row.id)
+            .sort(),
+        ).toEqual([hlKeepId, hlDelId]);
+        expect(
+          store2
+            .listHighlights(docId)
+            .map((row) => row.id)
+            .sort(),
+        ).toEqual([hlKeepId, hlDelId]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

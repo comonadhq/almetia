@@ -25,6 +25,7 @@ import {
   readVerifiedMobileHighlightsView,
   readVerifiedMobileProjectDetailView,
 } from "./mobile-parity";
+import { readVerifiedNoteDetail } from "./mobile-notes";
 import { filterVisibleMobileTodayQuote } from "./mobile-quote";
 import {
   readVerifiedMobileReviewSession,
@@ -1564,6 +1565,128 @@ describe("mobile Highlight actions, card share, context verification, and tombst
             baseSyncSeq: 42,
           },
         ]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("hides queued-deleted Highlights from the Note link picker across restart until Undo restores them", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r1-f5-note-"));
+    const dbPath = join(dir, "space.sqlite");
+    const noteId = "88888888-8888-4888-8888-888888888811";
+    let deleteOpId = "";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        syncMobileSessionUser(USER_ID);
+        store1.applyDelta({
+          cursorSeq: 10,
+          cursorXid: 110,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: HL_LIVE_ID,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Highlight for note link picker",
+              note: null,
+              color: "yellow",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-note-link-r1-f5",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [
+            {
+              id: noteId,
+              spaceId: SPACE_ID,
+              title: "Synthesis Note",
+              slug: "synthesis-note",
+              bodyMarkdown: "Draft body",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+        });
+
+        const delRes = await highlightFlow(
+          {
+            sessionUserId: USER_ID,
+            getStore: () => store1,
+            nowIso: () => "2026-12-18T12:01:00.000Z",
+          },
+          { kind: "delete", highlightId: HL_LIVE_ID },
+        );
+        expect(delRes.ok).toBe(true);
+        if (delRes.ok && delRes.value.event.kind === "deleted") {
+          deleteOpId = delRes.value.event.clientOpId;
+        }
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        syncMobileSessionUser(USER_ID);
+        const detailBeforeUndo = readVerifiedNoteDetail({
+          routeId: noteId,
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+        });
+        expect(
+          detailBeforeUndo.linkCandidates.some(
+            (candidate) =>
+              candidate.entityType === "highlight" &&
+              candidate.entityId === HL_LIVE_ID,
+          ),
+        ).toBe(false);
+
+        const undoRes = await highlightFlow(
+          {
+            sessionUserId: USER_ID,
+            getStore: () => store2,
+            nowIso: () => "2026-12-18T12:02:00.000Z",
+          },
+          {
+            kind: "undo_delete",
+            outboxOpId: deleteOpId,
+            highlightId: HL_LIVE_ID,
+          },
+        );
+        expect(undoRes.ok).toBe(true);
+
+        const detailAfterUndo = readVerifiedNoteDetail({
+          routeId: noteId,
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+        });
+        expect(
+          detailAfterUndo.linkCandidates.some(
+            (candidate) =>
+              candidate.entityType === "highlight" &&
+              candidate.entityId === HL_LIVE_ID,
+          ),
+        ).toBe(true);
       } finally {
         store2.close();
       }
