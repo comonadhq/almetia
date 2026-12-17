@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SyncPushInputSchema } from "@almetia/schemas";
 import { z } from "zod";
 import { openAutoSqlite } from "./driver";
@@ -3399,6 +3402,186 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       expect(store.getHighlightById(hlId)?.id).toBe(hlId);
     } finally {
       store.close();
+    }
+  });
+
+  test("retains standalone Highlight Project membership across restart after acknowledgement before delta pull unless resolvedToInbox is true", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r1-f6-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projectId = "55555555-5555-4555-8555-555555555586";
+    const opKeepProjectId = "88888888-8888-4888-8888-888888888886";
+    const opInboxFallbackId = "88888888-8888-4888-8888-888888888887";
+    const serverHlAttachedId = "77777777-7777-4777-8777-777777777786";
+    const serverHlInboxId = "77777777-7777-4777-8777-777777777787";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.applyDelta({
+          cursorSeq: 20,
+          cursorXid: 120,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [
+            {
+              id: projectId,
+              spaceId: SPACE_ID,
+              name: "Reading Research",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 20,
+              syncXid: 120,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projectItems: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opKeepProjectId,
+            kind: "highlight.standalone.create",
+            text: "Standalone passage attached to project",
+            provenance: "unverified",
+            projectId,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:01:00.000Z",
+            pendingHighlightId: opKeepProjectId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opInboxFallbackId,
+            kind: "highlight.standalone.create",
+            text: "Standalone passage resolved to inbox",
+            provenance: "unverified",
+            projectId,
+            fallbackToInbox: true,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:01:01.000Z",
+            pendingHighlightId: opInboxFallbackId,
+          },
+        );
+
+        const PushBodySchema = z.object({
+          ops: z.array(
+            z.object({
+              clientOpId: z.string(),
+              kind: z.string(),
+            }),
+          ),
+        });
+        const flushRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:02:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => {
+                  if (op.clientOpId === opKeepProjectId) {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      entityId: serverHlAttachedId,
+                      serverRecord: {
+                        id: serverHlAttachedId,
+                        documentId: null,
+                        text: "Standalone passage attached to project",
+                        provenance: "unverified",
+                        syncSeq: 21,
+                        syncXid: 121,
+                        updatedAt: "2026-12-18T12:02:00.000Z",
+                      },
+                    };
+                  }
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    resolvedToInbox: true,
+                    entityId: serverHlInboxId,
+                    serverRecord: {
+                      id: serverHlInboxId,
+                      documentId: null,
+                      text: "Standalone passage resolved to inbox",
+                      provenance: "unverified",
+                      syncSeq: 22,
+                      syncXid: 122,
+                      updatedAt: "2026-12-18T12:02:01.000Z",
+                    },
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(flushRes.flushedCount).toBe(2);
+      } finally {
+        store1.close();
+      }
+
+      // Restart before delta pull arrives
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(
+          store2.listProjectItems(projectId).map((item) => item.highlight_id),
+        ).toEqual([serverHlAttachedId]);
+
+        // Delta pull delivers canonical membership cleanly without duplicates
+        store2.applyDelta({
+          cursorSeq: 23,
+          cursorXid: 123,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [
+            {
+              id: "99999999-9999-4999-8999-999999999986",
+              spaceId: SPACE_ID,
+              projectId,
+              documentId: null,
+              highlightId: serverHlAttachedId,
+              noteId: null,
+              syncSeq: 23,
+              syncXid: 123,
+              updatedAt: "2026-12-18T12:02:00.000Z",
+              deletedAt: null,
+            },
+          ],
+        });
+        expect(
+          store2.listProjectItems(projectId).map((item) => item.highlight_id),
+        ).toEqual([serverHlAttachedId]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

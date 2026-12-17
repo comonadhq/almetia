@@ -861,6 +861,8 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly updatedAt: string;
   readonly hasAuthoritativeRevision?: boolean | undefined;
   readonly deduplicated?: boolean | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly projectAttachedAt?: string | undefined;
 }
 
 export interface AcknowledgeDeletedHighlightOutboxItemParams {
@@ -8386,6 +8388,53 @@ export function createLocalSpaceStore(
           );
         }
         refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
+
+        if (
+          typeof params.projectId === "string" &&
+          params.projectId.length > 0 &&
+          params.spaceId.length > 0
+        ) {
+          const [liveHighlight] = driver.all(
+            "select 1 as found from highlights where id = ? and space_id = ? and deleted_at is null limit 1",
+            [params.entityId, params.spaceId],
+          );
+          const attachment = {
+            projectId: params.projectId,
+            attachedAt: normalizeComparableIso(
+              params.projectAttachedAt ?? params.updatedAt,
+            ),
+            allowAfterTombstone: true,
+          };
+          if (
+            liveHighlight !== undefined &&
+            isProjectEligibleForProvisionalHighlight(
+              params.spaceId,
+              attachment,
+              params.entityId,
+            )
+          ) {
+            driver.run(
+              `insert into project_items (
+                 id, space_id, project_id, document_id, highlight_id, note_id,
+                 sync_seq, sync_xid, updated_at, deleted_at
+               ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
+               on conflict(id) do update set
+                 updated_at = excluded.updated_at,
+                 deleted_at = null
+               where excluded.updated_at > project_items.updated_at`,
+              [
+                provisionalHighlightProjectItemId(
+                  params.projectId,
+                  params.entityId,
+                ),
+                params.spaceId,
+                params.projectId,
+                params.entityId,
+                attachment.attachedAt,
+              ],
+            );
+          }
+        }
 
         const aliasDraftIds = new Set<string>();
         if (params.outboxId.length > 0) aliasDraftIds.add(params.outboxId);

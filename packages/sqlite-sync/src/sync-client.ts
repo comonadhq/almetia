@@ -681,6 +681,7 @@ function finalizeSucceededOutboxItem(params: {
   readonly nowIso: string;
   readonly entityId?: string | undefined;
   readonly deduplicated?: boolean | undefined;
+  readonly resolvedToInbox?: boolean | undefined;
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
   readonly entityTarget?: AcknowledgedEntityTarget | null | undefined;
   readonly serverRecord?: Record<string, unknown> | undefined;
@@ -821,6 +822,14 @@ function finalizeSucceededOutboxItem(params: {
         updatedAt: authoritativeRevision?.updatedAt ?? params.nowIso,
         hasAuthoritativeRevision: authoritativeRevision !== null,
         deduplicated: params.deduplicated === true,
+        ...(parsedOp.data.projectId !== undefined &&
+        params.resolvedToInbox !== true
+          ? {
+              projectId: parsedOp.data.projectId,
+              projectAttachedAt:
+                authoritativeRevision?.updatedAt ?? params.nowIso,
+            }
+          : {}),
       });
       return null;
     }
@@ -1708,6 +1717,7 @@ export async function flushOutbox(
                 nowIso,
                 entityId: opResult.entityId ?? undefined,
                 deduplicated: opResult.deduplicated,
+                resolvedToInbox: opResult.resolvedToInbox,
                 reviewAck,
                 entityTarget,
                 serverRecord: normalizedServerRecord,
