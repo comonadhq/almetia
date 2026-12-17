@@ -998,4 +998,288 @@ store.close();
     expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(triggerTag);
     expect(getRecordedAccessibilityFocusTags().at(-1)).not.toBe(wrapperTag);
   });
+
+  test("omits unchanged note on color-only edits across mid-edit remote pulls and preserves opened baseSyncSeq when note changes", async () => {
+    const store = await createSeededStore();
+    const STANDALONE_ID = "33333333-3333-4333-8333-333333333379";
+    store.applyDelta({
+      cursorSeq: 11,
+      cursorXid: 11,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: HL_ID,
+          spaceId: SPACE_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: "Old local note",
+          color: "amber",
+          locationStart: null,
+          provenance: "document",
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-hl-1",
+          syncSeq: 10,
+          syncXid: 10,
+          updatedAt: "2026-12-18T10:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: STANDALONE_ID,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Standalone craft passage.",
+          note: "Old standalone note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Craft",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-hl-standalone",
+          syncSeq: 11,
+          syncXid: 11,
+          updatedAt: "2026-12-18T10:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+
+    // 1. Document Highlight color-only edit with mid-edit remote note pull
+    const view = render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: "Old local note",
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Set Highlight color Green"));
+
+    // Mid-edit pull updates remote note and advances syncSeq
+    store.applyDelta({
+      cursorSeq: 15,
+      cursorXid: 15,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: HL_ID,
+          spaceId: SPACE_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: "Remote newer note",
+          color: "amber",
+          locationStart: null,
+          provenance: "document",
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-hl-1",
+          syncSeq: 15,
+          syncXid: 15,
+          updatedAt: "2026-12-18T10:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.update"),
+      ).toBe(true);
+    });
+    const docOp = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.update");
+    const docPayload: unknown = JSON.parse(docOp?.payload_json ?? "{}");
+    expect(docPayload).toMatchObject({ id: HL_ID, color: "green" });
+    expect(docPayload).not.toHaveProperty("note");
+
+    // 2. Standalone Highlight color-only edit with mid-edit remote note pull
+    view.rerender(
+      <HighlightActionsMenu
+        highlight={{
+          id: STANDALONE_ID,
+          documentId: null,
+          text: "Standalone craft passage.",
+          note: "Old standalone note",
+          color: "amber",
+          sourceTitle: "Craft",
+          author: null,
+          locator: null,
+          enrolled: false,
+          projectIds: [],
+          isStandalone: true,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText("Highlight actions for Standalone craft passage."),
+    );
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Set Highlight color Blue"));
+
+    store.applyDelta({
+      cursorSeq: 16,
+      cursorXid: 16,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: STANDALONE_ID,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Standalone craft passage.",
+          note: "Remote newer standalone note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Craft",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-hl-standalone",
+          syncSeq: 16,
+          syncXid: 16,
+          updatedAt: "2026-12-18T10:06:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.standalone.update"),
+      ).toBe(true);
+    });
+    const standaloneOp = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.standalone.update");
+    const standalonePayload: unknown = JSON.parse(
+      standaloneOp?.payload_json ?? "{}",
+    );
+    expect(standalonePayload).toMatchObject({
+      id: STANDALONE_ID,
+      color: "blue",
+    });
+    expect(standalonePayload).not.toHaveProperty("note");
+
+    // 3. Note edit with mid-edit remote pull keeps the opened baseSyncSeq (16) so server detects stale_base
+    fireEvent.click(
+      screen.getByLabelText("Highlight actions for Standalone craft passage."),
+    );
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Conflicting local note" } },
+    );
+
+    store.applyDelta({
+      cursorSeq: 17,
+      cursorXid: 17,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: STANDALONE_ID,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Standalone craft passage.",
+          note: "Another remote note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Craft",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-hl-standalone",
+          syncSeq: 17,
+          syncXid: 17,
+          updatedAt: "2026-12-18T10:07:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .filter((row) => row.kind === "highlight.standalone.update"),
+      ).toHaveLength(2);
+    });
+    const noteEditOp = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .filter((row) => row.kind === "highlight.standalone.update")[1];
+    expect(JSON.parse(noteEditOp?.payload_json ?? "{}")).toMatchObject({
+      id: STANDALONE_ID,
+      note: "Conflicting local note",
+      baseSyncSeq: 16,
+      baseUpdatedAt: "2026-12-18T10:06:00.000Z",
+    });
+  });
 });

@@ -34,6 +34,7 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type HighlightActionEnv,
   type HighlightContextLinkResolution,
+  type HighlightUpdatePatch,
   highlightFlow,
   listAssignableProjectsForHighlight,
 } from "@/lib/mobile-highlight-actions";
@@ -187,6 +188,12 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const menuAnchorRef = useRef<ComponentRef<typeof Pressable> | null>(null);
   const sharingCardRef = useRef(false);
   const shareCardRequestIdRef = useRef<string | null>(null);
+  const initialEditNoteRef = useRef<string>("");
+  const initialEditColorRef = useRef<string>("amber");
+  const initialEditBaseRef = useRef<{
+    readonly syncSeq: number;
+    readonly updatedAt?: string | undefined;
+  } | null>(null);
 
   const [editOpen, setEditOpen] = useState(false);
   const [editNote, setEditNote] = useState(highlight.note ?? "");
@@ -308,8 +315,34 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     async (actionId: string) => {
       switch (actionId) {
         case "edit": {
-          setEditNote(highlight.note ?? "");
-          setEditColor(highlight.color ?? "amber");
+          const initialNote = highlight.note ?? "";
+          const initialColor = highlight.color ?? "amber";
+          initialEditNoteRef.current = initialNote.trim();
+          initialEditColorRef.current = initialColor;
+          initialEditBaseRef.current = null;
+          try {
+            const store = getMobileSpaceStore();
+            const spaceId = store.getActiveSpaceId();
+            const resolvedId =
+              spaceId !== null
+                ? (store.resolveCreatedHighlightId(spaceId, highlight.id) ??
+                  highlight.id)
+                : highlight.id;
+            const current =
+              spaceId !== null
+                ? store.getHighlightById(resolvedId, spaceId)
+                : store.getHighlightById(resolvedId);
+            if (current !== null && current.sync_seq > 0) {
+              initialEditBaseRef.current = {
+                syncSeq: current.sync_seq,
+                ...(current.updated_at.length > 0
+                  ? { updatedAt: current.updated_at }
+                  : {}),
+              };
+            }
+          } catch {}
+          setEditNote(initialNote);
+          setEditColor(initialColor);
           setEditOpen(true);
           return;
         }
@@ -410,13 +443,32 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const handleSaveEdit = useCallback(async () => {
     const trimmedNote = editNote.trim();
+    const noteChanged = trimmedNote !== initialEditNoteRef.current;
+    const colorChanged = editColor !== initialEditColorRef.current;
+    if (!noteChanged && !colorChanged) {
+      setEditOpen(false);
+      restoreMenuFocus();
+      return;
+    }
+    const patch: HighlightUpdatePatch = {
+      ...(noteChanged
+        ? { note: trimmedNote.length > 0 ? trimmedNote : null }
+        : {}),
+      ...(colorChanged ? { color: editColor } : {}),
+    };
+    const expectedBase = noteChanged ? initialEditBaseRef.current : null;
     const res = await highlightFlow(buildEnv(), {
       kind: "update",
       highlightId: highlight.id,
-      patch: {
-        note: trimmedNote.length > 0 ? trimmedNote : null,
-        color: editColor,
-      },
+      patch,
+      ...(expectedBase !== null
+        ? {
+            expectedBaseSyncSeq: expectedBase.syncSeq,
+            ...(expectedBase.updatedAt !== undefined
+              ? { expectedBaseUpdatedAt: expectedBase.updatedAt }
+              : {}),
+          }
+        : {}),
     });
     if (res.ok) {
       setEditOpen(false);

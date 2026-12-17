@@ -61,6 +61,8 @@ export type HighlightActionIntent =
       readonly highlightId: string;
       readonly patch: HighlightUpdatePatch;
       readonly clientOpId?: string | undefined;
+      readonly expectedBaseSyncSeq?: number | undefined;
+      readonly expectedBaseUpdatedAt?: string | undefined;
     }
   | {
       readonly kind: "delete";
@@ -169,6 +171,8 @@ export type HighlightActionPlan =
       readonly clientOpId: string;
       readonly target: ResolvedHighlightTarget;
       readonly patch: HighlightUpdatePatch;
+      readonly expectedBaseSyncSeq?: number | undefined;
+      readonly expectedBaseUpdatedAt?: string | undefined;
     }
   | {
       readonly kind: "update_standalone_highlight";
@@ -176,6 +180,8 @@ export type HighlightActionPlan =
       readonly clientOpId: string;
       readonly target: ResolvedHighlightTarget;
       readonly patch: HighlightUpdatePatch;
+      readonly expectedBaseSyncSeq?: number | undefined;
+      readonly expectedBaseUpdatedAt?: string | undefined;
     }
   | {
       readonly kind: "delete_highlight";
@@ -860,6 +866,14 @@ export function resolveHighlightAction(
           };
         }
         const clientOpId = intent.clientOpId ?? createClientOpId();
+        const baseOverride = {
+          ...(intent.expectedBaseSyncSeq !== undefined
+            ? { expectedBaseSyncSeq: intent.expectedBaseSyncSeq }
+            : {}),
+          ...(intent.expectedBaseUpdatedAt !== undefined
+            ? { expectedBaseUpdatedAt: intent.expectedBaseUpdatedAt }
+            : {}),
+        };
         if (target.documentId === null) {
           return {
             ok: true,
@@ -869,6 +883,7 @@ export function resolveHighlightAction(
               clientOpId,
               target,
               patch: intent.patch,
+              ...baseOverride,
             },
           };
         }
@@ -880,6 +895,7 @@ export function resolveHighlightAction(
             clientOpId,
             target,
             patch: intent.patch,
+            ...baseOverride,
           },
         };
       }
@@ -1030,14 +1046,25 @@ export async function applyHighlightAction(
         const pendingHighlightId = awaitingRevision
           ? plan.target.id
           : plan.target.pendingHighlightId;
+        const useExpectedBase =
+          !awaitingRevision &&
+          dependsOnOpId === null &&
+          plan.expectedBaseSyncSeq !== undefined &&
+          plan.expectedBaseSyncSeq > 0;
+        const baseSyncSeq = useExpectedBase
+          ? plan.expectedBaseSyncSeq
+          : plan.target.syncSeq;
+        const baseUpdatedAt = useExpectedBase
+          ? (plan.expectedBaseUpdatedAt ?? null)
+          : plan.target.updatedAt;
         store.enqueueSyncOp(
           {
             clientOpId: plan.clientOpId,
             kind: "highlight.update",
             id: plan.target.id,
-            baseSyncSeq: plan.target.syncSeq,
-            ...(!awaitingRevision && plan.target.updatedAt !== null
-              ? { baseUpdatedAt: plan.target.updatedAt }
+            baseSyncSeq,
+            ...(!awaitingRevision && baseUpdatedAt !== null
+              ? { baseUpdatedAt }
               : {}),
             ...(plan.patch.text !== undefined ? { text: plan.patch.text } : {}),
             ...(plan.patch.note !== undefined ? { note: plan.patch.note } : {}),
@@ -1096,14 +1123,25 @@ export async function applyHighlightAction(
         const pendingHighlightId = awaitingRevision
           ? plan.target.id
           : plan.target.pendingHighlightId;
+        const useExpectedBase =
+          !awaitingRevision &&
+          dependsOnOpId === null &&
+          plan.expectedBaseSyncSeq !== undefined &&
+          plan.expectedBaseSyncSeq > 0;
+        const baseSyncSeq = useExpectedBase
+          ? plan.expectedBaseSyncSeq
+          : plan.target.syncSeq;
+        const baseUpdatedAt = useExpectedBase
+          ? (plan.expectedBaseUpdatedAt ?? null)
+          : plan.target.updatedAt;
         store.enqueueSyncOp(
           {
             clientOpId: plan.clientOpId,
             kind: "highlight.standalone.update",
             id: plan.target.id,
-            baseSyncSeq: plan.target.syncSeq,
-            ...(!awaitingRevision && plan.target.updatedAt !== null
-              ? { baseUpdatedAt: plan.target.updatedAt }
+            baseSyncSeq,
+            ...(!awaitingRevision && baseUpdatedAt !== null
+              ? { baseUpdatedAt }
               : {}),
             ...(plan.patch.text !== undefined ? { text: plan.patch.text } : {}),
             ...(plan.patch.note !== undefined ? { note: plan.patch.note } : {}),
