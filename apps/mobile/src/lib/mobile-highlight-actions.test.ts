@@ -2261,4 +2261,44 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       cleanedUp: true,
     });
   });
+
+  test("preserves temp cleanup failure details when both deleteTempFile and fallback shareText throw", async () => {
+    const { store, env } = await createSeededStore();
+    try {
+      const res = await highlightFlow(
+        {
+          ...env,
+          cardViewRef: 23,
+          shareRuntime: {
+            captureCard: async () => "file:///tmp/double-error.png",
+            isFileSharingAvailable: async () => true,
+            shareFile: async () => ({ cancelled: true }),
+            deleteTempFile: async () => {
+              throw new Error("EACCES: unlink failed");
+            },
+            shareText: async () => {
+              throw new Error("Share sheet unavailable");
+            },
+          },
+        },
+        {
+          kind: "share_card",
+          highlightId: HL_LIVE_ID,
+          requestId: "req-double-error",
+        },
+      );
+
+      expect(res.ok).toBe(false);
+      if (!res.ok && res.error.kind === "share_error") {
+        expect(res.error.cleanedUp).toBe(false);
+        expect(res.error.cleanupError).toBe("EACCES: unlink failed");
+        expect(res.error.message).toContain("Share sheet unavailable");
+        expect(res.error.message).toContain("EACCES: unlink failed");
+      } else {
+        throw new Error("Expected share_error");
+      }
+    } finally {
+      store.close();
+    }
+  });
 });

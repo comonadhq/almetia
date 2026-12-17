@@ -141,7 +141,12 @@ export type HighlightActionResolveError =
 export type HighlightActionApplyError =
   | { readonly kind: "conflict"; readonly message: string }
   | { readonly kind: "storage_error"; readonly message: string }
-  | { readonly kind: "share_error"; readonly message: string }
+  | {
+      readonly kind: "share_error";
+      readonly message: string;
+      readonly cleanedUp?: boolean | undefined;
+      readonly cleanupError?: string | undefined;
+    }
   | { readonly kind: "transport_error"; readonly message: string };
 
 interface ResolvedHighlightTarget {
@@ -1382,7 +1387,14 @@ export async function applyHighlightAction(
       if (outcome.kind === "error") {
         return {
           ok: false,
-          error: { kind: "share_error", message: outcome.message },
+          error: {
+            kind: "share_error",
+            message: outcome.message,
+            cleanedUp: outcome.cleanedUp,
+            ...(outcome.cleanupError !== undefined
+              ? { cleanupError: outcome.cleanupError }
+              : {}),
+          },
         };
       }
       return {
@@ -1404,7 +1416,14 @@ export async function applyHighlightAction(
       if (outcome.kind === "error") {
         return {
           ok: false,
-          error: { kind: "share_error", message: outcome.message },
+          error: {
+            kind: "share_error",
+            message: outcome.message,
+            cleanedUp: outcome.cleanedUp,
+            ...(outcome.cleanupError !== undefined
+              ? { cleanupError: outcome.cleanupError }
+              : {}),
+          },
         };
       }
       return {
@@ -1427,7 +1446,14 @@ export async function applyHighlightAction(
       if (outcome.kind === "error") {
         return {
           ok: false,
-          error: { kind: "share_error", message: outcome.message },
+          error: {
+            kind: "share_error",
+            message: outcome.message,
+            cleanedUp: outcome.cleanedUp,
+            ...(outcome.cleanupError !== undefined
+              ? { cleanupError: outcome.cleanupError }
+              : {}),
+          },
         };
       }
       return {

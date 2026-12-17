@@ -516,13 +516,17 @@ export async function shareHighlightCardPng(
       }
       return fallbackOutcome;
     } catch (error) {
+      const shareMessage =
+        error instanceof Error
+          ? error.message
+          : "Could not share Highlight card or fallback text.";
       return {
         kind: "error",
         code: "share_failed",
         message:
-          error instanceof Error
-            ? error.message
-            : "Could not share Highlight card or fallback text.",
+          cleanupError !== null
+            ? `${shareMessage} (Temporary image cleanup also failed: ${cleanupError})`
+            : shareMessage,
         cleanedUp,
         ...(cleanupError !== null ? { cleanupError } : {}),
       };
