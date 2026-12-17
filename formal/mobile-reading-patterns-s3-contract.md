@@ -5,7 +5,7 @@
 - [criterion:OPS-1] `09_sync_ops.sql` expands first via three-step forward migration before API deploy and client emission while mixed versions and rollback keep replay history and pending work intact.
 - [criterion:OPS-2] `highlight.update` and `highlight.delete` enforce `highlights:write` and RLS and reject converted targets or empty patches.
 - [criterion:OPS-3] Stale `highlight.update` edits return `stale_base` without overwriting newer Highlight revisions.
-- [criterion:OPS-4] Conflicting `clientOpId` replays with mismatched payloads return `target_conflict` cleanly.
+- [criterion:OPS-4] Conflicting `clientOpId` replays with mismatched payloads return `op_id_conflict`, and colliding Highlight edits return `target_conflict` cleanly.
 - [criterion:OPS-5] Identical `highlight.update` and `highlight.delete` replays cross 100-op batch boundaries safely.
 - [criterion:OPS-6] `highlight.update` after a deleted Highlight returns `not_found`.
 - [criterion:OPS-7] Repeat `highlight.delete` requests return `deduplicated: true` without extra cascades.

@@ -1318,7 +1318,7 @@ describe("sync.push capture.create title_embedding", () => {
     expect(failedRow?.titleEmbedding).toBeNull();
   });
 
-  test("[criterion:OPS-2] [criterion:OPS-3] [criterion:OPS-4] [criterion:OPS-5] [criterion:OPS-6] [criterion:OPS-7] [criterion:OPS-8] [control:reading-s3-sync-ops] executes Document Highlight create ack revisions, highlight.update, and highlight.delete with scope, RLS, converted-target, stale_base, target_conflict, 100-op replay, and deduplicated delete guarantees", async () => {
+  test("[criterion:OPS-2] [criterion:OPS-3] [criterion:OPS-4] [criterion:OPS-5] [criterion:OPS-6] [criterion:OPS-7] [criterion:OPS-8] [control:reading-s3-sync-ops] executes Document Highlight create ack revisions, highlight.update, and highlight.delete with scope, RLS, converted-target, stale_base, op_id_conflict, target_conflict, 100-op replay, and deduplicated delete guarantees", async () => {
     const fullPrincipal = principal;
     const transport: JobTransport = createInMemoryJobTransport();
     const otherUserId = randomUUID();
@@ -1680,6 +1680,30 @@ describe("sync.push capture.create title_embedding", () => {
         back: "alpha",
       });
 
+      const updateOpIdConflictRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: batchOp1Id,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Mismatched payload for existing update op ID",
+              baseSyncSeq: upd1Seq,
+            },
+          ],
+        }),
+      );
+      expect(updateOpIdConflictRes.results[0]).toMatchObject({
+        clientOpId: batchOp1Id,
+        kind: "highlight.update",
+        status: "rejected",
+        reason: "op_id_conflict",
+      });
+
+      const del1OpId = `hl-del-1-${randomUUID()}`;
       const del1Res = await pushSpaceOps(
         spaceDb,
         fullPrincipal,
@@ -1687,7 +1711,7 @@ describe("sync.push capture.create title_embedding", () => {
         SyncPushInputSchema.parse({
           ops: [
             {
-              clientOpId: `hl-del-1-${randomUUID()}`,
+              clientOpId: del1OpId,
               kind: "highlight.delete",
               id: hlId,
             },
@@ -1699,6 +1723,27 @@ describe("sync.push capture.create title_embedding", () => {
         throw new Error("expected applied");
       }
       expect(del1Res.results[0].deduplicated).toBeUndefined();
+
+      const deleteOpIdConflictRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: del1OpId,
+              kind: "highlight.delete",
+              id: secondHlId,
+            },
+          ],
+        }),
+      );
+      expect(deleteOpIdConflictRes.results[0]).toMatchObject({
+        clientOpId: del1OpId,
+        kind: "highlight.delete",
+        status: "rejected",
+        reason: "op_id_conflict",
+      });
 
       const [tombstoneBefore] = await spaceDb.db
         .select({
