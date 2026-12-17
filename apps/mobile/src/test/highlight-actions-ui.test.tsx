@@ -750,4 +750,49 @@ store.close();
       expect(screen.queryByLabelText("Close Project picker")).toBeNull();
     });
   });
+
+  test("excludes Projects with a queued project.delete from the HighlightActionsMenu Project picker", async () => {
+    const store = await createSeededStore();
+    store.enqueueSyncOp(
+      {
+        clientOpId: "77777777-7777-4777-8777-777777777798",
+        kind: "project.delete",
+        id: PROJECT_ID,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:16:00.000Z" },
+    );
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: null,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Assign to Project"));
+    expect(screen.queryByLabelText("Add to Project Reading Habits")).toBeNull();
+    expect(
+      screen.queryByLabelText("Remove from Project Reading Habits"),
+    ).toBeNull();
+    expect(
+      screen.getByText("No active Projects in this Space yet."),
+    ).toBeTruthy();
+  });
 });

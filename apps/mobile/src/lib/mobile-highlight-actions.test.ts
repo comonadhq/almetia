@@ -1694,4 +1694,36 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("rejects assigning a Highlight to a Project that has a queued project.delete op", async () => {
+    const { store, env } = await createSeededStore();
+    try {
+      store.enqueueSyncOp(
+        {
+          clientOpId: "77777777-7777-4777-8777-777777777797",
+          kind: "project.delete",
+          id: PROJECT_ID,
+        },
+        { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:15:00.000Z" },
+      );
+
+      const res = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: HL_LIVE_ID,
+        projectId: PROJECT_ID,
+        mode: "add",
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.kind).toBe("not_found");
+      }
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID })
+          .filter((item) => item.kind === "project.items.add"),
+      ).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
 });

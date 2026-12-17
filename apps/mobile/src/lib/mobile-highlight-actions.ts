@@ -305,6 +305,47 @@ const DraftHighlightDeleteOverlaySchema = z.object({
   id: z.string().min(1),
 });
 
+const DraftProjectDeleteOverlaySchema = z.object({
+  id: z.string().min(1),
+});
+
+function readQueuedDeletedProjectIds(
+  store: LocalSpaceStore,
+  spaceId: string,
+): ReadonlySet<string> {
+  const deleted = new Set<string>();
+  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    if (item.kind !== "project.delete") {
+      continue;
+    }
+    try {
+      const parsed = DraftProjectDeleteOverlaySchema.safeParse(
+        JSON.parse(item.payload_json),
+      );
+      if (parsed.success) {
+        deleted.add(parsed.data.id);
+      }
+    } catch {}
+  }
+  return deleted;
+}
+
+export function listAssignableProjectsForHighlight(
+  store: LocalSpaceStore,
+  spaceId: string,
+) {
+  const deletedProjects = new Set(store.listDeletedProjectIds(spaceId));
+  const queuedDeletedProjects = readQueuedDeletedProjectIds(store, spaceId);
+  return store
+    .listProjects()
+    .filter(
+      (project) =>
+        project.status === "active" &&
+        !deletedProjects.has(project.id) &&
+        !queuedDeletedProjects.has(project.id),
+    );
+}
+
 function readQueuedHighlightState(
   store: LocalSpaceStore,
   spaceId: string,
@@ -883,7 +924,14 @@ export function resolveHighlightAction(
           };
         }
         const deletedProjects = new Set(store.listDeletedProjectIds(spaceId));
-        if (deletedProjects.has(intent.projectId)) {
+        const queuedDeletedProjects = readQueuedDeletedProjectIds(
+          store,
+          spaceId,
+        );
+        if (
+          deletedProjects.has(intent.projectId) ||
+          queuedDeletedProjects.has(intent.projectId)
+        ) {
           return {
             ok: false,
             error: {

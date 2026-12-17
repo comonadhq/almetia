@@ -35,6 +35,7 @@ import {
   type HighlightActionEnv,
   type HighlightContextLinkResolution,
   highlightFlow,
+  listAssignableProjectsForHighlight,
 } from "@/lib/mobile-highlight-actions";
 import {
   resolveModalAnimationType,
@@ -447,9 +448,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const projectsList = useMemo(() => {
     if (!projectsOpen) return [];
     try {
-      return getMobileSpaceStore()
-        .listProjects()
-        .filter((project) => project.status === "active");
+      const store = getMobileSpaceStore();
+      const spaceId = store.getActiveSpaceId();
+      if (spaceId === null) return [];
+      return listAssignableProjectsForHighlight(store, spaceId);
     } catch {
       return [];
     }
