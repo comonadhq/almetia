@@ -29,6 +29,11 @@ import {
   Text,
   View,
 } from "react-native";
+import {
+  HighlightActionsMenu,
+  HighlightUndoBar,
+  type PendingHighlightUndo,
+} from "@/components/HighlightActionsMenu";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import {
   DEFAULT_READER_PREFERENCES,
@@ -208,6 +213,8 @@ export default function MobileDocumentReaderScreen() {
     useState<HighlightColorName>("amber");
   const [noteDraft, setNoteDraft] = useState("");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [pendingHighlightUndo, setPendingHighlightUndo] =
+    useState<PendingHighlightUndo | null>(null);
   const [refetching, setRefetching] = useState(false);
   const [refetchError, setRefetchError] = useState<string | null>(null);
   const [dualProgress, setDualProgress] = useState<DualReadingProgressState>(
@@ -783,6 +790,9 @@ export default function MobileDocumentReaderScreen() {
         id: hl.id,
         text: hl.text,
         note: hl.note,
+        color: hl.color,
+        enrolled: hl.enrolled,
+        isLocalDraft: hl.is_local_draft,
         status,
         startOffset,
       });
@@ -1607,6 +1617,21 @@ export default function MobileDocumentReaderScreen() {
         </View>
       ) : null}
 
+      {pendingHighlightUndo !== null ? (
+        <View style={styles.undoWrap}>
+          <HighlightUndoBar
+            entry={pendingHighlightUndo}
+            sessionUserId={sessionUserId}
+            onRestored={(message) => {
+              setStatusNotice(message);
+              reloadView();
+            }}
+            onError={(message) => setStatusNotice(message)}
+            onDismiss={() => setPendingHighlightUndo(null)}
+          />
+        </View>
+      ) : null}
+
       {showPrefs ? (
         <ReaderPreferencesSheet
           preferences={preferences}
@@ -1667,6 +1692,28 @@ export default function MobileDocumentReaderScreen() {
             jumpToOffset(offset);
             setShowHighlights(false);
           }}
+          renderItemActions={(item) => (
+            <HighlightActionsMenu
+              highlight={{
+                id: item.id,
+                documentId: view.document?.id ?? documentId,
+                text: item.text,
+                note: item.note,
+                color: item.color ?? null,
+                sourceTitle: view.document?.title ?? null,
+                author: view.document?.author ?? null,
+                enrolled: item.enrolled,
+                isStandalone: false,
+              }}
+              sessionUserId={sessionUserId}
+              onNotice={setStatusNotice}
+              onDeleted={(undo) => {
+                setPendingHighlightUndo(undo);
+                setStatusNotice(undo.message);
+              }}
+              onChanged={reloadView}
+            />
+          )}
           onClose={() => {
             setShowHighlights(false);
             setFocusedHighlightId(null);
@@ -1824,6 +1871,28 @@ export default function MobileDocumentReaderScreen() {
           <ReaderHighlightsDrawer
             items={resolvedHighlights.items}
             palette={palette}
+            renderItemActions={(item) => (
+              <HighlightActionsMenu
+                highlight={{
+                  id: item.id,
+                  documentId: view.document?.id ?? documentId,
+                  text: item.text,
+                  note: item.note,
+                  color: item.color ?? null,
+                  sourceTitle: view.document?.title ?? null,
+                  author: view.document?.author ?? null,
+                  enrolled: item.enrolled,
+                  isStandalone: false,
+                }}
+                sessionUserId={sessionUserId}
+                onNotice={setStatusNotice}
+                onDeleted={(undo) => {
+                  setPendingHighlightUndo(undo);
+                  setStatusNotice(undo.message);
+                }}
+                onChanged={reloadView}
+              />
+            )}
           />
         </View>
       )}
@@ -2041,5 +2110,9 @@ const styles = StyleSheet.create({
   saveHighlightText: {
     fontSize: 13,
     fontWeight: "600",
+  },
+  undoWrap: {
+    paddingHorizontal: 14,
+    paddingTop: 8,
   },
 });

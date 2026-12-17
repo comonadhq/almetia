@@ -10,6 +10,11 @@ import {
 } from "react-native";
 import { DocumentRow } from "@/components/DocumentRow";
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
+import {
+  HighlightActionsMenu,
+  HighlightUndoBar,
+  type PendingHighlightUndo,
+} from "@/components/HighlightActionsMenu";
 import { MobileQuoteOfTheDayCard } from "@/components/MobileQuoteOfTheDayCard";
 import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
@@ -20,11 +25,16 @@ import {
   retryFailedOutboxEntry,
 } from "@/lib/failed-outbox";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  type HighlightContextLinkResolution,
+  verifyHighlightContextLink,
+} from "@/lib/mobile-highlight-actions";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
   type MobileTodayView,
   readVerifiedMobileTodayView,
 } from "@/lib/mobile-parity";
+import { filterVisibleMobileTodayQuote } from "@/lib/mobile-quote";
 import {
   refreshLibraryView,
   resolveAuthorizedMobileSpaceId,
@@ -49,6 +59,9 @@ export default function MobileTodayScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [highlightNotice, setHighlightNotice] = useState<string | null>(null);
+  const [pendingHighlightUndo, setPendingHighlightUndo] =
+    useState<PendingHighlightUndo | null>(null);
   const todayQuote = useMobileTodayQuote({
     sessionUserId,
     spaceId: today?.authorized ? today.spaceId : null,
@@ -165,6 +178,52 @@ export default function MobileTodayScreen() {
     [router],
   );
 
+  const handleHighlightContext = useCallback(
+    (resolution: HighlightContextLinkResolution) => {
+      switch (resolution.kind) {
+        case "document_highlight":
+          if (resolution.warning === "snapshot_evicted") {
+            setHighlightNotice(
+              "Article body was evicted locally. Opening Document to re-download.",
+            );
+          }
+          router.push({
+            pathname: "/document/[id]",
+            params: {
+              id: resolution.documentId,
+              highlightId: resolution.highlightId,
+            },
+          });
+          return;
+        case "standalone_highlight":
+          router.push({
+            pathname: "/highlights",
+            params: { highlightId: resolution.highlightId },
+          });
+          return;
+        case "unavailable":
+          setHighlightNotice(resolution.message);
+          return;
+        default: {
+          const exhaustive: never = resolution;
+          return exhaustive;
+        }
+      }
+    },
+    [router],
+  );
+
+  const visibleTodayQuote =
+    today?.authorized &&
+    today.spaceId !== null &&
+    todayQuote.activeQuote !== null
+      ? filterVisibleMobileTodayQuote(
+          todayQuote.activeQuote,
+          getMobileSpaceStore(),
+          today.spaceId,
+        )
+      : null;
+
   return (
     <ScrollView
       style={[styles.screen, { backgroundColor: tokens.colors.background }]}
@@ -232,6 +291,26 @@ export default function MobileTodayScreen() {
         </Text>
       ) : null}
 
+      {highlightNotice !== null ? (
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[styles.syncLabel, { color: tokens.colors.accent }]}
+        >
+          {highlightNotice}
+        </Text>
+      ) : null}
+
+      <HighlightUndoBar
+        entry={pendingHighlightUndo}
+        sessionUserId={sessionUserId}
+        onRestored={(message) => {
+          setHighlightNotice(message);
+          reload();
+        }}
+        onError={(message) => setHighlightNotice(message)}
+        onDismiss={() => setPendingHighlightUndo(null)}
+      />
+
       <UndoToast
         entry={rowActions.undoEntry}
         onUndo={rowActions.handleUndo}
@@ -291,16 +370,31 @@ export default function MobileTodayScreen() {
         </View>
       ) : (
         <>
-          {todayQuote.activeQuote !== null ? (
+          {visibleTodayQuote !== null ? (
             <MobileQuoteOfTheDayCard
-              quote={todayQuote.activeQuote}
+              quote={visibleTodayQuote}
               clearing={todayQuote.busy && todayQuote.busyAction === "clear"}
               errorMessage={todayQuote.error}
               onClear={() => {
-                if (todayQuote.activeQuote !== null) {
-                  void todayQuote.clearDisplayed(todayQuote.activeQuote);
-                }
+                void todayQuote.clearDisplayed(visibleTodayQuote);
               }}
+              onOpenVerified={
+                visibleTodayQuote.kind === "highlight"
+                  ? () => {
+                      const resolution = verifyHighlightContextLink(
+                        {
+                          sessionUserId: sessionUserIdRef.current,
+                          getStore: getMobileSpaceStore,
+                        },
+                        {
+                          highlightId: visibleTodayQuote.subject.highlightId,
+                          expectedDocumentId: visibleTodayQuote.documentId,
+                        },
+                      );
+                      handleHighlightContext(resolution);
+                    }
+                  : undefined
+              }
             />
           ) : null}
 
@@ -465,11 +559,54 @@ export default function MobileTodayScreen() {
                 {hl.note !== null && hl.note.trim().length > 0 ? (
                   <MobileMarkdownContent markdown={hl.note} compact />
                 ) : null}
-                <Text
-                  style={[styles.rowMeta, { color: tokens.colors.textMuted }]}
-                >
-                  {hl.sourceTitle}
-                </Text>
+                <View style={styles.highlightFooter}>
+                  <Pressable
+                    accessibilityRole="link"
+                    onPress={() => {
+                      const resolution = verifyHighlightContextLink(
+                        {
+                          sessionUserId: sessionUserIdRef.current,
+                          getStore: getMobileSpaceStore,
+                        },
+                        {
+                          highlightId: hl.id,
+                          expectedDocumentId: hl.documentId,
+                        },
+                      );
+                      handleHighlightContext(resolution);
+                    }}
+                  >
+                    <Text
+                      style={[styles.rowMeta, { color: tokens.colors.accent }]}
+                    >
+                      {hl.sourceTitle}
+                    </Text>
+                  </Pressable>
+                  <HighlightActionsMenu
+                    highlight={{
+                      id: hl.id,
+                      documentId: hl.documentId,
+                      text: hl.text,
+                      note: hl.note,
+                      color: hl.color,
+                      sourceTitle: hl.sourceTitle,
+                      author: hl.attributedTo,
+                      locator: hl.locationStart ?? hl.attributedLocator,
+                      enrolled: hl.enrolled,
+                      projectIds: hl.projectIds,
+                      isStandalone: hl.isStandalone,
+                    }}
+                    sessionUserId={sessionUserId}
+                    showOpenContext
+                    onNotice={setHighlightNotice}
+                    onDeleted={(undo) => {
+                      setPendingHighlightUndo(undo);
+                      setHighlightNotice(undo.message);
+                    }}
+                    onOpenContext={handleHighlightContext}
+                    onChanged={reload}
+                  />
+                </View>
               </View>
             ))
           )}
@@ -577,6 +714,12 @@ const styles = StyleSheet.create({
   rowBody: { gap: 4 },
   rowTitle: { fontSize: 15, fontWeight: "600", lineHeight: 20 },
   rowMeta: { fontSize: 12 },
+  highlightFooter: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 8,
+  },
   quoteText: { fontSize: 14, lineHeight: 20 },
   triageRow: { flexDirection: "row", gap: 8, marginTop: 2 },
   chipButton: { borderWidth: 1, paddingHorizontal: 10, paddingVertical: 5 },

@@ -1,4 +1,4 @@
-import { Link, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList,
@@ -8,10 +8,19 @@ import {
   TextInput,
   View,
 } from "react-native";
+import {
+  HighlightActionsMenu,
+  HighlightUndoBar,
+  type PendingHighlightUndo,
+} from "@/components/HighlightActionsMenu";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  type HighlightContextLinkResolution,
+  verifyHighlightContextLink,
+} from "@/lib/mobile-highlight-actions";
 import {
   hydrateMissingMobileHighlight,
   type MobileHighlightItem,
@@ -31,6 +40,7 @@ import { useMobileTheme } from "@/theme/theme-context";
 type HighlightFilter = "all" | "document" | "standalone";
 
 export default function MobileHighlightsScreen() {
+  const router = useRouter();
   const { highlightId } = useLocalSearchParams<{ highlightId?: string }>();
   const targetHighlightId =
     typeof highlightId === "string" && highlightId.trim().length > 0
@@ -67,6 +77,9 @@ export default function MobileHighlightsScreen() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editNoteDraft, setEditNoteDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingUndo, setPendingUndo] = useState<PendingHighlightUndo | null>(
+    null,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -284,6 +297,57 @@ export default function MobileHighlightsScreen() {
     }
   }, [noteDraft, quoteText, reload, workTitle]);
 
+  const handleContextNavigation = useCallback(
+    (resolution: HighlightContextLinkResolution) => {
+      switch (resolution.kind) {
+        case "document_highlight":
+          if (resolution.warning === "snapshot_evicted") {
+            setNotice(
+              "Article body was evicted locally. Opening Document to re-download.",
+            );
+          }
+          router.push({
+            pathname: "/document/[id]",
+            params: {
+              id: resolution.documentId,
+              highlightId: resolution.highlightId,
+            },
+          });
+          return;
+        case "standalone_highlight":
+          setNotice(
+            "Converted Highlight is available in Standalone Highlights.",
+          );
+          return;
+        case "unavailable":
+          setNotice(resolution.message);
+          return;
+        default: {
+          const exhaustive: never = resolution;
+          return exhaustive;
+        }
+      }
+    },
+    [router],
+  );
+
+  const handleOpenSourceLink = useCallback(
+    (item: MobileHighlightItem) => {
+      const resolution = verifyHighlightContextLink(
+        {
+          sessionUserId: sessionUserIdRef.current,
+          getStore: getMobileSpaceStore,
+        },
+        {
+          highlightId: item.id,
+          expectedDocumentId: item.documentId,
+        },
+      );
+      handleContextNavigation(resolution);
+    },
+    [handleContextNavigation],
+  );
+
   const handleSaveNoteEdit = useCallback(
     (item: MobileHighlightItem) => {
       const outcome = queueMobileStandaloneHighlightUpdate({
@@ -399,10 +463,24 @@ export default function MobileHighlightsScreen() {
             </View>
 
             {notice !== null ? (
-              <Text style={[styles.notice, { color: tokens.colors.accent }]}>
+              <Text
+                accessibilityLiveRegion="polite"
+                style={[styles.notice, { color: tokens.colors.accent }]}
+              >
                 {notice}
               </Text>
             ) : null}
+
+            <HighlightUndoBar
+              entry={pendingUndo}
+              sessionUserId={sessionUserId}
+              onRestored={(message) => {
+                setNotice(message);
+                reload();
+              }}
+              onError={(message) => setNotice(message)}
+              onDismiss={() => setPendingUndo(null)}
+            />
 
             {hydratingTarget ? (
               <Text style={[styles.notice, { color: tokens.colors.textMuted }]}>
@@ -629,19 +707,21 @@ export default function MobileHighlightsScreen() {
               ) : null}
               <View style={styles.footerRow}>
                 {item.documentId !== null ? (
-                  <Link href={`/document/${item.documentId}`} asChild>
-                    <Pressable>
-                      <Text
-                        style={[
-                          styles.sourceLink,
-                          { color: tokens.colors.accent },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {item.sourceTitle}
-                      </Text>
-                    </Pressable>
-                  </Link>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel={`Open Document ${item.sourceTitle}`}
+                    onPress={() => handleOpenSourceLink(item)}
+                  >
+                    <Text
+                      style={[
+                        styles.sourceLink,
+                        { color: tokens.colors.accent },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {item.sourceTitle}
+                    </Text>
+                  </Pressable>
                 ) : (
                   <Text
                     style={[
@@ -653,24 +733,60 @@ export default function MobileHighlightsScreen() {
                     {item.sourceTitle}
                   </Text>
                 )}
-                {item.isStandalone && !item.isLocalDraft && !isEditing ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setEditingId(item.id);
-                      setEditNoteDraft(item.note ?? "");
-                    }}
-                  >
+                <View style={styles.footerActions}>
+                  {item.enrolled === true ? (
                     <Text
                       style={[
-                        styles.sourceLink,
+                        styles.enrolledTag,
                         { color: tokens.colors.accent },
                       ]}
                     >
-                      Edit note
+                      In Review
                     </Text>
-                  </Pressable>
-                ) : null}
+                  ) : null}
+                  {item.isStandalone && !item.isLocalDraft && !isEditing ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setEditingId(item.id);
+                        setEditNoteDraft(item.note ?? "");
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.sourceLink,
+                          { color: tokens.colors.accent },
+                        ]}
+                      >
+                        Edit note
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <HighlightActionsMenu
+                    highlight={{
+                      id: item.id,
+                      documentId: item.documentId,
+                      text: item.text,
+                      note: item.note,
+                      color: item.color,
+                      sourceTitle: item.sourceTitle,
+                      author: item.attributedTo,
+                      locator: item.locationStart ?? item.attributedLocator,
+                      enrolled: item.enrolled,
+                      projectIds: item.projectIds,
+                      isStandalone: item.isStandalone,
+                    }}
+                    sessionUserId={sessionUserId}
+                    showOpenContext={item.documentId !== null}
+                    onNotice={setNotice}
+                    onDeleted={(undo) => {
+                      setPendingUndo(undo);
+                      setNotice(undo.message);
+                    }}
+                    onOpenContext={handleContextNavigation}
+                    onChanged={reload}
+                  />
+                </View>
               </View>
             </View>
           );
@@ -718,6 +834,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
   },
+  footerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  enrolledTag: { fontSize: 11, fontWeight: "700" },
   sourceLink: { fontSize: 12, fontWeight: "600" },
   sourceText: { fontSize: 12 },
 });

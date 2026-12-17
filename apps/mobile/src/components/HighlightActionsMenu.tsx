@@ -1,0 +1,819 @@
+import {
+  type ComponentRef,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  findNodeHandle,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
+import { HIGHLIGHT_SWATCHES } from "@/components/reader/geist-theme";
+import type {
+  HighlightCardCaptureTarget,
+  HighlightShareGuard,
+  HighlightShareRuntime,
+} from "@/lib/highlight-share";
+import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  type HighlightActionEnv,
+  type HighlightContextLinkResolution,
+  highlightFlow,
+} from "@/lib/mobile-highlight-actions";
+import { useMobileTheme } from "@/theme/theme-context";
+import {
+  type ContextMenuAction,
+  NativeContextMenu,
+} from "@/ui/native/controls";
+import { HighlightShareCard } from "./HighlightShareCard";
+
+export interface HighlightActionSubject {
+  readonly id: string;
+  readonly documentId: string | null;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly sourceTitle?: string | null | undefined;
+  readonly author?: string | null | undefined;
+  readonly locator?: string | null | undefined;
+  readonly enrolled?: boolean | undefined;
+  readonly projectIds?: readonly string[] | undefined;
+  readonly isStandalone?: boolean | undefined;
+}
+
+export interface PendingHighlightUndo {
+  readonly outboxOpId: string;
+  readonly highlightId: string;
+  readonly message: string;
+}
+
+export interface HighlightActionsMenuProps {
+  readonly highlight: HighlightActionSubject;
+  readonly sessionUserId: string | null;
+  readonly showOpenContext?: boolean | undefined;
+  readonly label?: string | undefined;
+  readonly shareRuntime?: HighlightShareRuntime | undefined;
+  readonly shareGuard?: HighlightShareGuard | undefined;
+  readonly onNotice?: ((message: string) => void) | undefined;
+  readonly onDeleted?: ((undo: PendingHighlightUndo) => void) | undefined;
+  readonly onOpenContext?:
+    ((resolution: HighlightContextLinkResolution) => void) | undefined;
+  readonly onChanged?: (() => void) | undefined;
+}
+
+export function HighlightUndoBar(props: {
+  readonly entry: PendingHighlightUndo | null;
+  readonly sessionUserId: string | null;
+  readonly onRestored: (message: string) => void;
+  readonly onError: (message: string) => void;
+  readonly onDismiss: () => void;
+}) {
+  const { tokens } = useMobileTheme();
+  const { entry, sessionUserId, onRestored, onError, onDismiss } = props;
+  if (entry === null) return null;
+
+  const handleUndo = async () => {
+    const result = await highlightFlow(
+      { sessionUserId, getStore: getMobileSpaceStore },
+      {
+        kind: "undo_delete",
+        outboxOpId: entry.outboxOpId,
+        highlightId: entry.highlightId,
+      },
+    );
+    if (result.ok) {
+      onRestored("Restored Highlight.");
+    } else {
+      onError(result.error.message);
+    }
+    onDismiss();
+  };
+
+  return (
+    <View
+      testID="highlight-undo-bar"
+      accessibilityLiveRegion="polite"
+      style={[
+        styles.undoBar,
+        {
+          backgroundColor: tokens.colors.surfaceRaised,
+          borderColor: tokens.colors.border,
+          borderRadius: tokens.radii.medium,
+        },
+      ]}
+    >
+      <Text style={[styles.undoText, { color: tokens.colors.text }]}>
+        {entry.message}
+      </Text>
+      <View style={styles.undoActions}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Undo delete Highlight"
+          onPress={() => void handleUndo()}
+          style={[
+            styles.smallButton,
+            {
+              backgroundColor: tokens.colors.accent,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text
+            style={[styles.smallButtonText, { color: tokens.colors.onAccent }]}
+          >
+            Undo
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss undo banner"
+          onPress={onDismiss}
+          style={[
+            styles.smallButton,
+            {
+              borderWidth: 1,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text style={[styles.smallButtonText, { color: tokens.colors.text }]}>
+            Dismiss
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
+  const {
+    highlight,
+    sessionUserId,
+    showOpenContext,
+    label,
+    shareRuntime,
+    shareGuard,
+    onNotice,
+    onDeleted,
+    onOpenContext,
+    onChanged,
+  } = props;
+  const { tokens } = useMobileTheme();
+  const cardRef = useRef<ComponentRef<typeof View> | null>(null);
+
+  const [editOpen, setEditOpen] = useState(false);
+  const [editNote, setEditNote] = useState(highlight.note ?? "");
+  const [editColor, setEditColor] = useState(highlight.color ?? "amber");
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const [cardShareOpen, setCardShareOpen] = useState(false);
+  const [sharingCard, setSharingCard] = useState(false);
+
+  const isStandalone =
+    highlight.isStandalone === true || highlight.documentId === null;
+  const isEnrolled = highlight.enrolled === true;
+
+  const buildEnv = useCallback(
+    (cardViewRef?: HighlightCardCaptureTarget): HighlightActionEnv => ({
+      sessionUserId,
+      getStore: getMobileSpaceStore,
+      ...(shareRuntime !== undefined ? { shareRuntime } : {}),
+      ...(shareGuard !== undefined ? { shareGuard } : {}),
+      ...(cardViewRef !== undefined ? { cardViewRef } : {}),
+    }),
+    [sessionUserId, shareGuard, shareRuntime],
+  );
+
+  const actions = useMemo<readonly ContextMenuAction[]>(() => {
+    const items: ContextMenuAction[] = [
+      { id: "edit", title: "Edit note & color" },
+      { id: "copy", title: "Copy with attribution" },
+      { id: "share_text", title: "Share text" },
+      { id: "share_card", title: "Share card image" },
+      { id: "assign_project", title: "Assign to Project" },
+      {
+        id: "toggle_enrolment",
+        title: isEnrolled ? "Pause Daily Review" : "Enrol in Daily Review",
+      },
+    ];
+    if (showOpenContext === true && onOpenContext !== undefined) {
+      items.push({ id: "open_context", title: "Open in context" });
+    }
+    if (!isStandalone) {
+      items.push({
+        id: "delete",
+        title: "Delete Highlight",
+        destructive: true,
+      });
+    }
+    return items;
+  }, [isEnrolled, isStandalone, onOpenContext, showOpenContext]);
+
+  const handleAction = useCallback(
+    async (actionId: string) => {
+      switch (actionId) {
+        case "edit": {
+          setEditNote(highlight.note ?? "");
+          setEditColor(highlight.color ?? "amber");
+          setEditOpen(true);
+          return;
+        }
+        case "copy": {
+          const res = await highlightFlow(buildEnv(), {
+            kind: "copy_attributed",
+            highlightId: highlight.id,
+          });
+          onNotice?.(
+            res.ok ? "Copied Highlight with attribution." : res.error.message,
+          );
+          return;
+        }
+        case "share_text": {
+          const res = await highlightFlow(buildEnv(), {
+            kind: "share_text",
+            highlightId: highlight.id,
+          });
+          onNotice?.(res.ok ? "Shared Highlight text." : res.error.message);
+          return;
+        }
+        case "share_card": {
+          setCardShareOpen(true);
+          return;
+        }
+        case "assign_project": {
+          setProjectsOpen(true);
+          return;
+        }
+        case "toggle_enrolment": {
+          const nextStatus = isEnrolled ? "paused" : "active";
+          const res = await highlightFlow(buildEnv(), {
+            kind: "set_enrolment",
+            highlightId: highlight.id,
+            status: nextStatus,
+          });
+          if (res.ok) {
+            onNotice?.(
+              nextStatus === "active"
+                ? "Enrolled Highlight in Daily Review."
+                : "Paused Highlight in Daily Review.",
+            );
+            onChanged?.();
+          } else {
+            onNotice?.(res.error.message);
+          }
+          return;
+        }
+        case "open_context": {
+          const res = await highlightFlow(buildEnv(), {
+            kind: "open_context",
+            highlightId: highlight.id,
+            expectedDocumentId: highlight.documentId,
+          });
+          if (res.ok && res.value.event.kind === "context_resolved") {
+            onOpenContext?.(res.value.event.resolution);
+          } else if (!res.ok) {
+            onNotice?.(res.error.message);
+          }
+          return;
+        }
+        case "delete": {
+          const res = await highlightFlow(buildEnv(), {
+            kind: "delete",
+            highlightId: highlight.id,
+          });
+          if (res.ok && res.value.event.kind === "deleted") {
+            onDeleted?.({
+              outboxOpId: res.value.event.clientOpId,
+              highlightId: highlight.id,
+              message: "Highlight deleted.",
+            });
+            onChanged?.();
+          } else if (!res.ok) {
+            onNotice?.(res.error.message);
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    },
+    [
+      buildEnv,
+      highlight.color,
+      highlight.documentId,
+      highlight.id,
+      highlight.note,
+      isEnrolled,
+      onChanged,
+      onDeleted,
+      onNotice,
+      onOpenContext,
+    ],
+  );
+
+  const handleSaveEdit = useCallback(async () => {
+    const trimmedNote = editNote.trim();
+    const res = await highlightFlow(buildEnv(), {
+      kind: "update",
+      highlightId: highlight.id,
+      patch: {
+        note: trimmedNote.length > 0 ? trimmedNote : null,
+        color: editColor,
+      },
+    });
+    if (res.ok) {
+      setEditOpen(false);
+      onNotice?.("Saved Highlight changes offline.");
+      onChanged?.();
+    } else {
+      onNotice?.(res.error.message);
+    }
+  }, [buildEnv, editColor, editNote, highlight.id, onChanged, onNotice]);
+
+  const handleShareCardConfirm = useCallback(async () => {
+    if (sharingCard) return;
+    setSharingCard(true);
+    try {
+      const targetRef: HighlightCardCaptureTarget =
+        cardRef.current !== null
+          ? (findNodeHandle(cardRef.current) ?? null)
+          : null;
+      const res = await highlightFlow(buildEnv(targetRef), {
+        kind: "share_card",
+        highlightId: highlight.id,
+        requestId: `card:${highlight.id}:${String(Date.now())}`,
+      });
+      setCardShareOpen(false);
+      if (res.ok && res.value.event.kind === "shared") {
+        const outcome = res.value.event.outcome;
+        onNotice?.(
+          outcome.kind === "shared_text" && outcome.fallbackFromCard
+            ? "Shared Highlight as attributed text."
+            : "Shared Highlight card.",
+        );
+      } else if (!res.ok) {
+        onNotice?.(res.error.message);
+      }
+    } finally {
+      setSharingCard(false);
+    }
+  }, [buildEnv, highlight.id, onNotice, sharingCard]);
+
+  const projectsList = useMemo(() => {
+    if (!projectsOpen) return [];
+    try {
+      return getMobileSpaceStore()
+        .listProjects()
+        .filter((project) => project.status === "active");
+    } catch {
+      return [];
+    }
+  }, [projectsOpen]);
+
+  const assignedProjectIds = useMemo(
+    () => new Set(highlight.projectIds ?? []),
+    [highlight.projectIds],
+  );
+
+  const handleToggleProject = useCallback(
+    async (projectId: string) => {
+      const mode = assignedProjectIds.has(projectId) ? "remove" : "add";
+      const res = await highlightFlow(buildEnv(), {
+        kind: "assign_project",
+        highlightId: highlight.id,
+        projectId,
+        mode,
+      });
+      setProjectsOpen(false);
+      if (res.ok) {
+        onNotice?.(
+          mode === "add"
+            ? "Added Highlight to Project."
+            : "Removed Highlight from Project.",
+        );
+        onChanged?.();
+      } else {
+        onNotice?.(res.error.message);
+      }
+    },
+    [assignedProjectIds, buildEnv, highlight.id, onChanged, onNotice],
+  );
+
+  return (
+    <>
+      <NativeContextMenu
+        label={label ?? "Actions"}
+        accessibilityLabel={`Highlight actions for ${highlight.text.slice(0, 32).trim()}`}
+        actions={actions}
+        onAction={(actionId) => void handleAction(actionId)}
+      />
+
+      <Modal
+        transparent
+        visible={editOpen}
+        animationType="fade"
+        onRequestClose={() => setEditOpen(false)}
+      >
+        <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text
+              accessibilityRole="header"
+              style={[styles.modalTitle, { color: tokens.colors.text }]}
+            >
+              Edit Highlight
+            </Text>
+            <View style={styles.swatchRow}>
+              {HIGHLIGHT_SWATCHES.map((swatch) => {
+                const selected =
+                  editColor === swatch.color ||
+                  (editColor === "yellow" && swatch.color === "amber");
+                return (
+                  <Pressable
+                    key={swatch.color}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Set Highlight color ${swatch.label}`}
+                    accessibilityState={{ selected }}
+                    onPress={() => setEditColor(swatch.color)}
+                    style={[
+                      styles.swatchChip,
+                      {
+                        borderColor: selected
+                          ? tokens.colors.accent
+                          : tokens.colors.border,
+                        backgroundColor: selected
+                          ? tokens.colors.surfaceRaised
+                          : tokens.colors.background,
+                        borderRadius: tokens.radii.small,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.swatchDot,
+                        { backgroundColor: swatch.fill },
+                      ]}
+                    />
+                    <Text
+                      style={[
+                        styles.swatchLabel,
+                        { color: tokens.colors.text },
+                      ]}
+                    >
+                      {swatch.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <MobileMarkdownEditor
+              value={editNote}
+              onChange={setEditNote}
+              documentKey={`hl-action-edit:${highlight.id}`}
+              placeholder="Add or edit Highlight note..."
+              variant="compact"
+              minHeight={96}
+              accessibilityLabel="Highlight note editor"
+            />
+            <View style={styles.modalButtons}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Save Highlight edit"
+                onPress={() => void handleSaveEdit()}
+                style={[
+                  styles.primaryButton,
+                  {
+                    backgroundColor: tokens.colors.accent,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.primaryLabel,
+                    { color: tokens.colors.onAccent },
+                  ]}
+                >
+                  Save
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel Highlight edit"
+                onPress={() => setEditOpen(false)}
+                style={[
+                  styles.secondaryButton,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
+                <Text
+                  style={[styles.secondaryLabel, { color: tokens.colors.text }]}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        transparent
+        visible={projectsOpen}
+        animationType="fade"
+        onRequestClose={() => setProjectsOpen(false)}
+      >
+        <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text
+              accessibilityRole="header"
+              style={[styles.modalTitle, { color: tokens.colors.text }]}
+            >
+              Assign to Project
+            </Text>
+            {projectsList.length === 0 ? (
+              <Text
+                style={[styles.emptyText, { color: tokens.colors.textMuted }]}
+              >
+                No active Projects in this Space yet.
+              </Text>
+            ) : (
+              <ScrollView style={styles.projectList}>
+                {projectsList.map((project) => {
+                  const assigned = assignedProjectIds.has(project.id);
+                  return (
+                    <Pressable
+                      key={project.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${assigned ? "Remove from" : "Add to"} Project ${project.name}`}
+                      accessibilityState={{ selected: assigned }}
+                      onPress={() => void handleToggleProject(project.id)}
+                      style={[
+                        styles.projectRow,
+                        { borderBottomColor: tokens.colors.separator },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.projectName,
+                          { color: tokens.colors.text },
+                        ]}
+                      >
+                        {project.name}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.projectAction,
+                          { color: tokens.colors.accent },
+                        ]}
+                      >
+                        {assigned ? "Remove" : "Add"}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close Project picker"
+              onPress={() => setProjectsOpen(false)}
+              style={[
+                styles.secondaryButton,
+                {
+                  borderColor: tokens.colors.border,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.secondaryLabel, { color: tokens.colors.text }]}
+              >
+                Close
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        transparent
+        visible={cardShareOpen}
+        animationType="fade"
+        onRequestClose={() => setCardShareOpen(false)}
+      >
+        <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text
+              accessibilityRole="header"
+              style={[styles.modalTitle, { color: tokens.colors.text }]}
+            >
+              Share Highlight Card
+            </Text>
+            <HighlightShareCard
+              ref={cardRef}
+              text={highlight.text}
+              note={highlight.note}
+              color={highlight.color}
+              sourceTitle={highlight.sourceTitle}
+              author={highlight.author}
+              locator={highlight.locator}
+            />
+            <View style={styles.modalButtons}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Share PNG card"
+                disabled={sharingCard}
+                onPress={() => void handleShareCardConfirm()}
+                style={[
+                  styles.primaryButton,
+                  {
+                    backgroundColor: tokens.colors.accent,
+                    borderRadius: tokens.radii.small,
+                    opacity: sharingCard ? 0.6 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.primaryLabel,
+                    { color: tokens.colors.onAccent },
+                  ]}
+                >
+                  {sharingCard ? "Preparing..." : "Share PNG"}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel share card"
+                onPress={() => setCardShareOpen(false)}
+                style={[
+                  styles.secondaryButton,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
+                <Text
+                  style={[styles.secondaryLabel, { color: tokens.colors.text }]}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </>
+  );
+}
+
+const styles = StyleSheet.create({
+  undoBar: {
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  undoText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  undoActions: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  smallButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  smallButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  scrim: {
+    flex: 1,
+    justifyContent: "center",
+    padding: 20,
+  },
+  modalCard: {
+    borderWidth: 1,
+    padding: 16,
+    gap: 12,
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  swatchRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  swatchChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  swatchDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  swatchLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  modalButtons: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  primaryButton: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    alignItems: "center",
+  },
+  primaryLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  secondaryButton: {
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    alignItems: "center",
+  },
+  secondaryLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  emptyText: {
+    fontSize: 13,
+  },
+  projectList: {
+    maxHeight: 220,
+  },
+  projectRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+  },
+  projectName: {
+    fontSize: 14,
+    fontWeight: "500",
+    flex: 1,
+  },
+  projectAction: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+});
