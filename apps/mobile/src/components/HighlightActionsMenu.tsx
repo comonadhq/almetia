@@ -210,6 +210,16 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     restoreMenuFocus();
   }, [restoreMenuFocus]);
 
+  const closeEditModal = useCallback(() => {
+    setEditOpen(false);
+    restoreMenuFocus();
+  }, [restoreMenuFocus]);
+
+  const closeProjectsModal = useCallback(() => {
+    setProjectsOpen(false);
+    restoreMenuFocus();
+  }, [restoreMenuFocus]);
+
   const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
 
   useEffect(() => {
@@ -487,16 +497,20 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         transparent
         visible={editOpen}
         animationType={modalAnimationType}
-        onRequestClose={() => {
-          setEditOpen(false);
-          restoreMenuFocus();
-        }}
+        onRequestClose={closeEditModal}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss edit Highlight modal"
+            style={styles.scrimBackdrop}
+            onPress={closeEditModal}
+          />
           <View
             style={[
               styles.modalCard,
               {
+                maxHeight: modalMaxHeight,
                 backgroundColor: tokens.colors.surface,
                 borderColor: tokens.colors.border,
                 borderRadius: tokens.radii.medium,
@@ -509,58 +523,67 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             >
               Edit Highlight
             </Text>
-            <View style={styles.swatchRow}>
-              {HIGHLIGHT_SWATCHES.map((swatch) => {
-                const selected =
-                  editColor === swatch.color ||
-                  (editColor === "yellow" && swatch.color === "amber");
-                return (
-                  <Pressable
-                    key={swatch.color}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Set Highlight color ${swatch.label}`}
-                    accessibilityState={{ selected }}
-                    onPress={() => setEditColor(swatch.color)}
-                    style={[
-                      styles.swatchChip,
-                      {
-                        borderColor: selected
-                          ? tokens.colors.accent
-                          : tokens.colors.border,
-                        backgroundColor: selected
-                          ? tokens.colors.surfaceRaised
-                          : tokens.colors.background,
-                        borderRadius: tokens.radii.small,
-                      },
-                    ]}
-                  >
-                    <View
+            <ScrollView
+              testID="edit-highlight-body-scroll"
+              style={[
+                styles.cardPreviewScroll,
+                { maxHeight: cardPreviewMaxHeight },
+              ]}
+              contentContainerStyle={styles.editBodyContent}
+            >
+              <View style={styles.swatchRow}>
+                {HIGHLIGHT_SWATCHES.map((swatch) => {
+                  const selected =
+                    editColor === swatch.color ||
+                    (editColor === "yellow" && swatch.color === "amber");
+                  return (
+                    <Pressable
+                      key={swatch.color}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Set Highlight color ${swatch.label}`}
+                      accessibilityState={{ selected }}
+                      onPress={() => setEditColor(swatch.color)}
                       style={[
-                        styles.swatchDot,
-                        { backgroundColor: swatch.fill },
-                      ]}
-                    />
-                    <Text
-                      style={[
-                        styles.swatchLabel,
-                        { color: tokens.colors.text },
+                        styles.swatchChip,
+                        {
+                          borderColor: selected
+                            ? tokens.colors.accent
+                            : tokens.colors.border,
+                          backgroundColor: selected
+                            ? tokens.colors.surfaceRaised
+                            : tokens.colors.background,
+                          borderRadius: tokens.radii.small,
+                        },
                       ]}
                     >
-                      {swatch.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-            <MobileMarkdownEditor
-              value={editNote}
-              onChange={setEditNote}
-              documentKey={`hl-action-edit:${highlight.id}`}
-              placeholder="Add or edit Highlight note..."
-              variant="compact"
-              minHeight={96}
-              accessibilityLabel="Highlight note editor"
-            />
+                      <View
+                        style={[
+                          styles.swatchDot,
+                          { backgroundColor: swatch.fill },
+                        ]}
+                      />
+                      <Text
+                        style={[
+                          styles.swatchLabel,
+                          { color: tokens.colors.text },
+                        ]}
+                      >
+                        {swatch.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <MobileMarkdownEditor
+                value={editNote}
+                onChange={setEditNote}
+                documentKey={`hl-action-edit:${highlight.id}`}
+                placeholder="Add or edit Highlight note..."
+                variant="compact"
+                minHeight={96}
+                accessibilityLabel="Highlight note editor"
+              />
+            </ScrollView>
             <View style={styles.modalButtons}>
               <Pressable
                 accessibilityRole="button"
@@ -586,7 +609,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Cancel Highlight edit"
-                onPress={() => setEditOpen(false)}
+                onPress={closeEditModal}
                 style={[
                   styles.secondaryButton,
                   {
@@ -611,16 +634,20 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         transparent
         visible={projectsOpen}
         animationType={modalAnimationType}
-        onRequestClose={() => {
-          setProjectsOpen(false);
-          restoreMenuFocus();
-        }}
+        onRequestClose={closeProjectsModal}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss Project picker modal"
+            style={styles.scrimBackdrop}
+            onPress={closeProjectsModal}
+          />
           <View
             style={[
               styles.modalCard,
               {
+                maxHeight: modalMaxHeight,
                 backgroundColor: tokens.colors.surface,
                 borderColor: tokens.colors.border,
                 borderRadius: tokens.radii.medium,
@@ -679,7 +706,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Close Project picker"
-              onPress={() => setProjectsOpen(false)}
+              onPress={closeProjectsModal}
               style={[
                 styles.secondaryButton,
                 {
@@ -847,6 +874,10 @@ const styles = StyleSheet.create({
   },
   cardPreviewContent: {
     flexGrow: 0,
+  },
+  editBodyContent: {
+    flexGrow: 0,
+    gap: 12,
   },
   modalTitle: {
     fontSize: 16,

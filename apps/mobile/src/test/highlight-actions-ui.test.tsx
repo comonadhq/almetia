@@ -679,4 +679,75 @@ store.close();
       expect(screen.queryByTestId("highlight-share-card")).toBeNull();
     });
   });
+
+  test("Edit Highlight modal bounds long notes inside a ScrollView, keeps Save and Cancel pinned outside, and supports backdrop dismissal", async () => {
+    await createSeededStore();
+    setTestWindowDimensions({
+      width: 375,
+      height: 667,
+      scale: 2,
+      fontScale: 1,
+    });
+    const longNote = "Detailed marginalia note for edit modal testing. ".repeat(
+      40,
+    );
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: longNote,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+
+    const editScroll = screen.getByTestId("edit-highlight-body-scroll");
+    expect(editScroll.getAttribute("data-scrollview")).toBe("true");
+    const editMaxHeight = Number(editScroll.getAttribute("data-max-height"));
+    expect(Number.isFinite(editMaxHeight)).toBe(true);
+    expect(editMaxHeight).toBeGreaterThan(0);
+    expect(editMaxHeight).toBeLessThanOrEqual(Math.floor(667 * 0.55));
+
+    const swatchBtn = screen.getByLabelText("Set Highlight color Green");
+    const noteEditor = screen.getByLabelText("Highlight note editor");
+    const saveBtn = screen.getByLabelText("Save Highlight edit");
+    const cancelBtn = screen.getByLabelText("Cancel Highlight edit");
+    expect(editScroll.contains(swatchBtn)).toBe(true);
+    expect(editScroll.contains(noteEditor)).toBe(true);
+    expect(editScroll.contains(saveBtn)).toBe(false);
+    expect(editScroll.contains(cancelBtn)).toBe(false);
+
+    fireEvent.click(screen.getByLabelText("Dismiss edit Highlight modal"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("edit-highlight-body-scroll")).toBeNull();
+    });
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Assign to Project"));
+    fireEvent.click(screen.getByLabelText("Dismiss Project picker modal"));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Close Project picker")).toBeNull();
+    });
+  });
 });
