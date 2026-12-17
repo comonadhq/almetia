@@ -1952,5 +1952,49 @@ describe("sync.push capture.create title_embedding", () => {
     if (removeItem2?.status !== "applied") throw new Error("expected applied");
     expect(removeItem2.replayed).toBe(true);
     expect(removeItem2.serverRecord?.["projectItems"]).toEqual(removeRows1);
+
+    const standaloneProjectInput = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: `pi-standalone-proj-${randomUUID()}`,
+          kind: "highlight.standalone.create",
+          text: `Standalone canonical project attachment ${randomUUID()}`,
+          provenance: "unverified",
+          projectId,
+        },
+      ],
+    });
+    const standaloneRes1 = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      standaloneProjectInput,
+    );
+    const standaloneItem1 = standaloneRes1.results[0];
+    expect(standaloneItem1?.status).toBe("applied");
+    if (standaloneItem1?.status !== "applied") {
+      throw new Error("expected applied");
+    }
+    expect(standaloneItem1.replayed).toBe(false);
+    const standaloneRows1 = standaloneItem1.serverRecord?.["projectItems"];
+    expect(Array.isArray(standaloneRows1) && standaloneRows1.length === 1).toBe(
+      true,
+    );
+
+    const standaloneRes2 = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      standaloneProjectInput,
+    );
+    const standaloneItem2 = standaloneRes2.results[0];
+    expect(standaloneItem2?.status).toBe("applied");
+    if (standaloneItem2?.status !== "applied") {
+      throw new Error("expected applied");
+    }
+    expect(standaloneItem2.replayed).toBe(true);
+    expect(standaloneItem2.serverRecord?.["projectItems"]).toEqual(
+      standaloneRows1,
+    );
   });
 });

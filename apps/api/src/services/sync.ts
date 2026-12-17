@@ -1556,6 +1556,9 @@ async function executeOnePushOp(
       });
       switch (outcome.kind) {
         case "ok": {
+          let committedProjectItems:
+            | Awaited<ReturnType<typeof loadCommittedProjectItemRecords>>
+            | undefined;
           if (resolvedProjectId !== null) {
             const attached = await attachHighlightToProject(
               sp,
@@ -1565,6 +1568,19 @@ async function executeOnePushOp(
             );
             if (attached === "project_not_found") {
               resolvedToInbox = true;
+            } else {
+              committedProjectItems = await loadCommittedProjectItemRecords(
+                sp,
+                spaceId,
+                resolvedProjectId,
+                [
+                  {
+                    kind: "highlight",
+                    highlightId: outcome.value.highlight.id,
+                  },
+                ],
+                "add",
+              );
             }
           }
           return {
@@ -1577,7 +1593,13 @@ async function executeOnePushOp(
               entityId: outcome.value.highlight.id,
               deduplicated: outcome.value.deduplicated,
               ...(op.projectId !== undefined ? { resolvedToInbox } : {}),
-              serverRecord: { ...outcome.value.highlight },
+              serverRecord: {
+                ...outcome.value.highlight,
+                ...(committedProjectItems !== undefined &&
+                committedProjectItems.length > 0
+                  ? { projectItems: committedProjectItems }
+                  : {}),
+              },
             },
           };
         }

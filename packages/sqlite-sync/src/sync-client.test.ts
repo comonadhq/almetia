@@ -4986,4 +4986,475 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("reconciles provisional memberships causally across remove acks, replays, and applyDelta when the device clock is ahead of the server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-skewed-provisional-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projectDirectRemove = "55555555-5555-4555-8555-555555555611";
+    const projectReplayedRemove = "55555555-5555-4555-8555-555555555612";
+    const projectRemotePull = "55555555-5555-4555-8555-555555555613";
+    const projectRemoteRevisionless = "55555555-5555-4555-8555-555555555614";
+    const projectCanonicalCreate = "55555555-5555-4555-8555-555555555615";
+    const projectNewerLocalAdd = "55555555-5555-4555-8555-555555555616";
+    const hlDirect = "22222222-2222-4222-8222-222222222611";
+    const hlReplayed = "22222222-2222-4222-8222-222222222612";
+    const hlRemote = "22222222-2222-4222-8222-222222222613";
+    const hlRemoteRevless = "22222222-2222-4222-8222-222222222614";
+    const hlCanonical = "22222222-2222-4222-8222-222222222615";
+    const hlNewerLocal = "22222222-2222-4222-8222-222222222616";
+    const deviceSkewedIso = "2026-12-18T12:20:00.000Z";
+    const serverCreateIso = "2026-12-18T12:00:00.000Z";
+    const serverRemoveIso = "2026-12-18T12:00:30.000Z";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.applyDelta({
+          cursorXid: 100,
+          cursorSeq: 10,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [
+            projectDirectRemove,
+            projectReplayedRemove,
+            projectRemotePull,
+            projectRemoteRevisionless,
+            projectCanonicalCreate,
+            projectNewerLocalAdd,
+          ].map((id, index) => ({
+            id,
+            spaceId: SPACE_ID,
+            name: `Skewed Project ${index}`,
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            syncSeq: index + 1,
+            syncXid: 100,
+            updatedAt: "2026-12-18T11:55:00.000Z",
+            deletedAt: null,
+          })),
+          projectItems: [],
+          captureEvents: [],
+          learningEnrolments: [],
+        });
+
+        const createSpecs = [
+          {
+            opId: "op-skew-create-direct",
+            projectId: projectDirectRemove,
+            highlightId: hlDirect,
+            syncXid: 110,
+            syncSeq: 20,
+            withCanonicalProjectItem: false,
+          },
+          {
+            opId: "op-skew-create-replayed",
+            projectId: projectReplayedRemove,
+            highlightId: hlReplayed,
+            syncXid: 111,
+            syncSeq: 21,
+            withCanonicalProjectItem: false,
+          },
+          {
+            opId: "op-skew-create-remote",
+            projectId: projectRemotePull,
+            highlightId: hlRemote,
+            syncXid: 112,
+            syncSeq: 22,
+            withCanonicalProjectItem: false,
+          },
+          {
+            opId: "op-skew-create-revless",
+            projectId: projectRemoteRevisionless,
+            highlightId: hlRemoteRevless,
+            syncXid: null,
+            syncSeq: null,
+            withCanonicalProjectItem: false,
+          },
+          {
+            opId: "op-skew-create-canonical",
+            projectId: projectCanonicalCreate,
+            highlightId: hlCanonical,
+            syncXid: 114,
+            syncSeq: 24,
+            withCanonicalProjectItem: true,
+          },
+          {
+            opId: "op-skew-create-newer-local",
+            projectId: projectNewerLocalAdd,
+            highlightId: hlNewerLocal,
+            syncXid: 115,
+            syncSeq: 25,
+            withCanonicalProjectItem: false,
+          },
+        ] as const;
+
+        for (const spec of createSpecs) {
+          store1.enqueueSyncOp(
+            {
+              clientOpId: spec.opId,
+              kind: "highlight.standalone.create",
+              text: `Standalone ${spec.opId}`,
+              provenance: "unverified",
+              projectId: spec.projectId,
+            },
+            { spaceId: SPACE_ID, createdAtIso: deviceSkewedIso },
+          );
+        }
+
+        const createFlush = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: deviceSkewedIso,
+          fetchFn: async () =>
+            new Response(
+              JSON.stringify({
+                results: createSpecs.map((spec) => ({
+                  clientOpId: spec.opId,
+                  kind: "highlight.standalone.create",
+                  status: "applied",
+                  replayed: false,
+                  entityId: spec.highlightId,
+                  deduplicated: false,
+                  resolvedToInbox: false,
+                  serverRecord: {
+                    id: spec.highlightId,
+                    text: `Standalone ${spec.opId}`,
+                    note: null,
+                    color: null,
+                    provenance: "unverified",
+                    ...(spec.syncXid !== null && spec.syncSeq !== null
+                      ? {
+                          syncXid: spec.syncXid,
+                          syncSeq: spec.syncSeq,
+                          updatedAt: serverCreateIso,
+                        }
+                      : {}),
+                    ...(spec.withCanonicalProjectItem
+                      ? {
+                          projectItems: [
+                            {
+                              id: "66666666-6666-4666-8666-666666666615",
+                              spaceId: SPACE_ID,
+                              projectId: spec.projectId,
+                              documentId: null,
+                              highlightId: spec.highlightId,
+                              noteId: null,
+                              syncSeq: 25,
+                              syncXid: 114,
+                              updatedAt: serverCreateIso,
+                              deletedAt: null,
+                            },
+                          ],
+                        }
+                      : {}),
+                  },
+                })),
+              }),
+              { status: 200 },
+            ),
+        });
+        expect(createFlush.flushedCount).toBe(createSpecs.length);
+        expect(
+          store1.listProjectItems(projectCanonicalCreate).map((row) => row.id),
+        ).toEqual(["66666666-6666-4666-8666-666666666615"]);
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-skew-remove-direct",
+            kind: "project.items.remove",
+            projectId: projectDirectRemove,
+            items: [{ kind: "highlight", highlightId: hlDirect }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: deviceSkewedIso },
+        );
+        const directRemoveFlush = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: deviceSkewedIso,
+          fetchFn: async () =>
+            new Response(
+              JSON.stringify({
+                serverTime: serverRemoveIso,
+                results: [
+                  {
+                    clientOpId: "op-skew-remove-direct",
+                    kind: "project.items.remove",
+                    status: "applied",
+                    replayed: false,
+                    serverRecord: {
+                      projectId: projectDirectRemove,
+                      removedCount: 1,
+                      projectItems: [
+                        {
+                          id: "66666666-6666-4666-8666-666666666611",
+                          spaceId: SPACE_ID,
+                          projectId: projectDirectRemove,
+                          documentId: null,
+                          highlightId: hlDirect,
+                          noteId: null,
+                          syncSeq: 30,
+                          syncXid: 120,
+                          updatedAt: serverRemoveIso,
+                          deletedAt: serverRemoveIso,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 },
+            ),
+        });
+        expect(directRemoveFlush.flushedCount).toBe(1);
+        expect(store1.listProjectItems(projectDirectRemove)).toEqual([]);
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-skew-remove-replayed",
+            kind: "project.items.remove",
+            projectId: projectReplayedRemove,
+            items: [{ kind: "highlight", highlightId: hlReplayed }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: deviceSkewedIso },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-skew-remove-newer-local",
+            kind: "project.items.remove",
+            projectId: projectNewerLocalAdd,
+            items: [{ kind: "highlight", highlightId: hlNewerLocal }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: deviceSkewedIso },
+        );
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: deviceSkewedIso,
+          fetchFn: async () => {
+            throw new Error("dropped remove push response");
+          },
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-skew-readd-newer-local",
+            kind: "highlight.standalone.create",
+            text: "Standalone op-skew-create-newer-local",
+            provenance: "unverified",
+            projectId: projectNewerLocalAdd,
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:20:00.500Z" },
+        );
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        const readdFlush = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:20:00.500Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            expect(parsed.ops.map((op) => op.clientOpId)).toEqual([
+              "op-skew-readd-newer-local",
+            ]);
+            return new Response(
+              JSON.stringify({
+                serverTime: serverRemoveIso,
+                results: [
+                  {
+                    clientOpId: "op-skew-readd-newer-local",
+                    kind: "highlight.standalone.create",
+                    status: "applied",
+                    replayed: false,
+                    entityId: hlNewerLocal,
+                    deduplicated: true,
+                    resolvedToInbox: false,
+                    serverRecord: {
+                      id: hlNewerLocal,
+                      text: "Standalone op-skew-create-newer-local",
+                      note: null,
+                      color: null,
+                      provenance: "unverified",
+                      syncXid: 115,
+                      syncSeq: 25,
+                      updatedAt: serverCreateIso,
+                    },
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(readdFlush.flushedCount).toBe(1);
+
+        const replayedRemoveFlush = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:20:05.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: serverRemoveIso,
+                results: parsed.ops.map((op) => {
+                  if (op.clientOpId === "op-skew-remove-replayed") {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: true,
+                      serverRecord: {
+                        projectId: projectReplayedRemove,
+                        removedCount: 1,
+                        projectItems: [
+                          {
+                            id: "66666666-6666-4666-8666-666666666612",
+                            spaceId: SPACE_ID,
+                            projectId: projectReplayedRemove,
+                            documentId: null,
+                            highlightId: hlReplayed,
+                            noteId: null,
+                            syncSeq: 31,
+                            syncXid: 121,
+                            updatedAt: serverRemoveIso,
+                            deletedAt: serverRemoveIso,
+                          },
+                        ],
+                      },
+                    };
+                  }
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: true,
+                    serverRecord: {
+                      projectId: projectNewerLocalAdd,
+                      removedCount: 1,
+                      projectItems: [
+                        {
+                          id: "66666666-6666-4666-8666-666666666616",
+                          spaceId: SPACE_ID,
+                          projectId: projectNewerLocalAdd,
+                          documentId: null,
+                          highlightId: hlNewerLocal,
+                          noteId: null,
+                          syncSeq: 32,
+                          syncXid: 122,
+                          updatedAt: serverRemoveIso,
+                          deletedAt: serverRemoveIso,
+                        },
+                      ],
+                    },
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(replayedRemoveFlush.flushedCount).toBe(2);
+        expect(store1.listProjectItems(projectReplayedRemove)).toEqual([]);
+        expect(
+          store1
+            .listProjectItems(projectNewerLocalAdd)
+            .map((row) => row.highlight_id),
+        ).toEqual([hlNewerLocal]);
+
+        store1.applyDelta({
+          cursorXid: 125,
+          cursorSeq: 40,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [
+            {
+              id: "66666666-6666-4666-8666-666666666613",
+              spaceId: SPACE_ID,
+              projectId: projectRemotePull,
+              documentId: null,
+              highlightId: hlRemote,
+              noteId: null,
+              syncSeq: 33,
+              syncXid: 123,
+              updatedAt: serverRemoveIso,
+              deletedAt: serverRemoveIso,
+            },
+            {
+              id: "66666666-6666-4666-8666-666666666614",
+              spaceId: SPACE_ID,
+              projectId: projectRemoteRevisionless,
+              documentId: null,
+              highlightId: hlRemoteRevless,
+              noteId: null,
+              syncSeq: 34,
+              syncXid: 124,
+              updatedAt: serverRemoveIso,
+              deletedAt: serverRemoveIso,
+            },
+            {
+              id: "66666666-6666-4666-8666-666666666615",
+              spaceId: SPACE_ID,
+              projectId: projectCanonicalCreate,
+              documentId: null,
+              highlightId: hlCanonical,
+              noteId: null,
+              syncSeq: 35,
+              syncXid: 125,
+              updatedAt: serverRemoveIso,
+              deletedAt: serverRemoveIso,
+            },
+          ],
+          captureEvents: [],
+          learningEnrolments: [],
+        });
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(store2.listProjectItems(projectDirectRemove)).toEqual([]);
+        expect(store2.listProjectItems(projectReplayedRemove)).toEqual([]);
+        expect(store2.listProjectItems(projectRemotePull)).toEqual([]);
+        expect(store2.listProjectItems(projectRemoteRevisionless)).toEqual([]);
+        expect(store2.listProjectItems(projectCanonicalCreate)).toEqual([]);
+        expect(
+          store2
+            .listProjectItems(projectNewerLocalAdd)
+            .map((row) => row.highlight_id),
+        ).toEqual([hlNewerLocal]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

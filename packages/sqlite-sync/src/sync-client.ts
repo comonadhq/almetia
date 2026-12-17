@@ -676,13 +676,13 @@ const AcknowledgedBulkPauseServerRecordSchema = z.object({
   enrolmentIds: z.array(z.string().min(1)).optional(),
 });
 
-function latestIsoTimestamp(
-  fallbackIso: string,
-  ...candidates: readonly (string | undefined)[]
+function resolveServerOrLocalIso(
+  fallbackLocalIso: string,
+  ...serverCandidates: readonly (string | undefined)[]
 ): string {
-  let bestIso = fallbackIso;
-  let bestMs = Date.parse(fallbackIso);
-  for (const candidate of candidates) {
+  let bestIso: string | null = null;
+  let bestMs = Number.NaN;
+  for (const candidate of serverCandidates) {
     if (candidate === undefined || candidate.length === 0) continue;
     const ms = Date.parse(candidate);
     if (Number.isFinite(ms) && (!Number.isFinite(bestMs) || ms > bestMs)) {
@@ -690,7 +690,7 @@ function latestIsoTimestamp(
       bestIso = candidate;
     }
   }
-  return bestIso;
+  return bestIso ?? fallbackLocalIso;
 }
 
 const AcknowledgedProjectItemRecordSchema = z.object({
@@ -841,6 +841,10 @@ function finalizeSucceededOutboxItem(params: {
               updatedAt: record.updatedAt,
             }
           : null;
+      const canonicalProjectItems =
+        params.resolvedToInbox !== true
+          ? parseCanonicalProjectItemAcks(params.serverRecord, spaceId)
+          : undefined;
       params.store.acknowledgeCreatedHighlightOutboxItem({
         outboxId: params.item.id,
         clientOpId: params.item.client_op_id ?? parsedOp.data.clientOpId,
@@ -888,6 +892,10 @@ function finalizeSucceededOutboxItem(params: {
         updatedAt: authoritativeRevision?.updatedAt ?? params.nowIso,
         hasAuthoritativeRevision: authoritativeRevision !== null,
         deduplicated: params.deduplicated === true,
+        ...(canonicalProjectItems !== undefined &&
+        canonicalProjectItems.length > 0
+          ? { canonicalProjectItems }
+          : {}),
         ...(parsedOp.data.projectId !== undefined &&
         params.resolvedToInbox !== true
           ? {
@@ -895,7 +903,7 @@ function finalizeSucceededOutboxItem(params: {
               projectAttachedAt:
                 params.replayed === true
                   ? "1970-01-01T00:00:00.000Z"
-                  : latestIsoTimestamp(
+                  : resolveServerOrLocalIso(
                       params.nowIso,
                       params.serverTime,
                       params.deduplicated === true
@@ -960,7 +968,7 @@ function finalizeSucceededOutboxItem(params: {
         outboxId: params.item.id,
         spaceId,
         entityId: parsedOp.data.id,
-        deletedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
+        deletedAtIso: resolveServerOrLocalIso(params.nowIso, params.serverTime),
       });
       return null;
     }
@@ -978,7 +986,10 @@ function finalizeSucceededOutboxItem(params: {
         projectId: parsedOp.data.projectId,
         mode: "add",
         items: parsedOp.data.items,
-        acknowledgedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
+        acknowledgedAtIso: resolveServerOrLocalIso(
+          params.nowIso,
+          params.serverTime,
+        ),
         replayed: params.replayed === true,
         ...(canonicalProjectItems !== undefined
           ? { canonicalProjectItems }
@@ -1000,7 +1011,10 @@ function finalizeSucceededOutboxItem(params: {
         projectId: parsedOp.data.projectId,
         mode: "remove",
         items: parsedOp.data.items,
-        acknowledgedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
+        acknowledgedAtIso: resolveServerOrLocalIso(
+          params.nowIso,
+          params.serverTime,
+        ),
         replayed: params.replayed === true,
         ...(canonicalProjectItems !== undefined
           ? { canonicalProjectItems }
