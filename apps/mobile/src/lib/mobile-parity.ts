@@ -803,6 +803,7 @@ export function readVerifiedMobileTodayView(
   params: MobileAuthScopeParams & {
     readonly nowIso?: string | undefined;
     readonly seed?: number | undefined;
+    readonly pinnedHighlightIds?: readonly string[] | undefined;
   },
 ): MobileTodayView {
   const emptyReviewSession = (): VerifiedMobileReviewSession => ({
@@ -870,11 +871,30 @@ export function readVerifiedMobileTodayView(
               doc.reading_status === "later"),
         )
         .slice(0, 5);
-      const recentHighlights = listOverlayHighlights(
-        store,
-        spaceId,
-        docsById,
-      ).slice(0, 5);
+      const allHighlights = listOverlayHighlights(store, spaceId, docsById);
+      const recentHighlights = allHighlights.slice(0, 5);
+      if (
+        params.pinnedHighlightIds !== undefined &&
+        params.pinnedHighlightIds.length > 0
+      ) {
+        const includedIds = new Set(recentHighlights.map((hl) => hl.id));
+        const pinnedTargets = new Set<string>();
+        for (const rawId of params.pinnedHighlightIds) {
+          pinnedTargets.add(rawId);
+          try {
+            const resolved = store.resolveCreatedHighlightId(spaceId, rawId);
+            if (resolved !== null) {
+              pinnedTargets.add(resolved);
+            }
+          } catch {}
+        }
+        for (const hl of allHighlights.slice(5)) {
+          if (pinnedTargets.has(hl.id) && !includedIds.has(hl.id)) {
+            recentHighlights.push(hl);
+            includedIds.add(hl.id);
+          }
+        }
+      }
       const { projects } = listOverlayProjectsWithMemberships(store, spaceId);
       const activeProjects = projects
         .filter((project) => project.status === "active")

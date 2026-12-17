@@ -234,8 +234,14 @@ export function useStableHighlightRowKeys() {
     [],
   );
 
+  const getActiveHighlightIds = useCallback(
+    (): readonly string[] => Array.from(activeIdsRef.current),
+    [],
+  );
+
   return {
     rowKeys,
+    getActiveHighlightIds,
     trackActiveHighlight,
     reconcilePromotions,
     reset,

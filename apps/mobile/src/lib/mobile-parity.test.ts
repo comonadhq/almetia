@@ -1469,4 +1469,148 @@ console.log(JSON.stringify({ onDocumentsFilter, afterFilterToggle, withQueryActi
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("readVerifiedMobileTodayView keeps pinned active Highlights and their deduplicated targets outside the 5 recent slice while excluding deleted rows", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+      resetMobileSpaceVerificationState();
+      const oldServerId = "33333333-3333-4333-8333-333333333950";
+      const draftId = "99999999-9999-4999-8999-999999999950";
+      const highlights = [
+        {
+          id: oldServerId,
+          spaceId: SPACE_ID,
+          documentId: DOC_INBOX_ID,
+          text: "Older Highlight outside top five",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "h-old-pinned",
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T10:00:00.000Z",
+          deletedAt: null,
+        },
+        ...Array.from({ length: 6 }, (_, index) => ({
+          id: `33333333-3333-4333-8333-33333333395${String(index + 1)}`,
+          spaceId: SPACE_ID,
+          documentId: DOC_INBOX_ID,
+          text: `Recent Highlight ${String(index + 1)}`,
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: `h-recent-${String(index + 1)}`,
+          syncSeq: 10 + index,
+          syncXid: 10 + index,
+          updatedAt: `2026-12-1${String(index + 1)}T10:00:00.000Z`,
+          deletedAt: null,
+        })),
+      ];
+      store.applyDelta({
+        cursorSeq: 20,
+        cursorXid: 20,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_INBOX_ID,
+            spaceId: SPACE_ID,
+            kind: "web",
+            title: "Today Doc",
+            author: null,
+            canonicalUrl: "https://example.com/today",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-01T09:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights,
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      store.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: draftId,
+        clientOpId: draftId,
+        spaceId: SPACE_ID,
+        entityId: oldServerId,
+        documentId: DOC_INBOX_ID,
+        text: "Older Highlight outside top five",
+        note: null,
+        color: "amber",
+        locationStart: null,
+        anchorJson: null,
+        contentHash: "h-old-pinned",
+        syncSeq: 1,
+        syncXid: 1,
+        updatedAt: "2026-12-01T10:00:00.000Z",
+        hasAuthoritativeRevision: true,
+        deduplicated: true,
+      });
+
+      const unpinned = readVerifiedMobileTodayView({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      });
+      expect(unpinned.recentHighlights).toHaveLength(5);
+      expect(unpinned.recentHighlights.some((h) => h.id === oldServerId)).toBe(
+        false,
+      );
+
+      const pinnedByDraft = readVerifiedMobileTodayView({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        pinnedHighlightIds: [draftId, "33333333-3333-4333-8333-333333333956"],
+      });
+      expect(pinnedByDraft.recentHighlights).toHaveLength(6);
+      expect(pinnedByDraft.recentHighlights[5]?.id).toBe(oldServerId);
+
+      store.applyDelta({
+        cursorSeq: 21,
+        cursorXid: 21,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: oldServerId,
+            spaceId: SPACE_ID,
+            documentId: DOC_INBOX_ID,
+            text: "Older Highlight outside top five",
+            note: null,
+            color: "amber",
+            locationStart: null,
+            contentHash: "h-old-pinned",
+            syncSeq: 21,
+            syncXid: 21,
+            updatedAt: "2026-12-18T10:00:00.000Z",
+            deletedAt: "2026-12-18T10:00:00.000Z",
+          },
+        ],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      const afterDelete = readVerifiedMobileTodayView({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        pinnedHighlightIds: [oldServerId],
+      });
+      expect(afterDelete.recentHighlights).toHaveLength(5);
+      expect(
+        afterDelete.recentHighlights.some((h) => h.id === oldServerId),
+      ).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
 });

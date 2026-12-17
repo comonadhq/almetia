@@ -56,10 +56,14 @@ export default function MobileTodayScreen() {
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
   const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
+  const mountedRef = useRef(true);
+  const hasPinnedHighlightOverflowRef = useRef(false);
+  const reloadRef = useRef<() => void>(() => {});
 
   const [today, setToday] = useState<MobileTodayView | null>(null);
   const {
     rowKeys: stableHighlightRowKeys,
+    getActiveHighlightIds,
     trackActiveHighlight,
     reconcilePromotions: reconcileHighlightRowKeys,
     reset: resetHighlightRowKeys,
@@ -77,6 +81,13 @@ export default function MobileTodayScreen() {
   });
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
     accessTokenRef.current = session?.access_token ?? null;
   }, [session?.access_token, sessionUserId]);
@@ -85,7 +96,10 @@ export default function MobileTodayScreen() {
     const nextToday = readVerifiedMobileTodayView({
       sessionUserId: sessionUserIdRef.current,
       getStore: getMobileSpaceStore,
+      pinnedHighlightIds: getActiveHighlightIds(),
     });
+    hasPinnedHighlightOverflowRef.current =
+      nextToday.recentHighlights.length > 5;
     const nextSpaceId = nextToday.authorized ? nextToday.spaceId : null;
     const nextHighlightIds = nextToday.recentHighlights.map((hl) => hl.id);
     if (nextSpaceId !== null) {
@@ -99,7 +113,29 @@ export default function MobileTodayScreen() {
       resetHighlightRowKeys();
     }
     setToday(nextToday);
-  }, [reconcileHighlightRowKeys, resetHighlightRowKeys]);
+  }, [getActiveHighlightIds, reconcileHighlightRowKeys, resetHighlightRowKeys]);
+
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
+
+  const handleHighlightModalActiveChange = useCallback(
+    (highlightId: string, active: boolean) => {
+      trackActiveHighlight(highlightId, active);
+      if (!active && hasPinnedHighlightOverflowRef.current) {
+        queueMicrotask(() => {
+          if (
+            mountedRef.current &&
+            hasPinnedHighlightOverflowRef.current &&
+            getActiveHighlightIds().length === 0
+          ) {
+            reloadRef.current();
+          }
+        });
+      }
+    },
+    [getActiveHighlightIds, trackActiveHighlight],
+  );
 
   useEffect(() => subscribeMobileSpaceView(reload), [reload]);
 
@@ -628,7 +664,7 @@ export default function MobileTodayScreen() {
                     }}
                     onOpenContext={handleHighlightContext}
                     onChanged={reload}
-                    onModalActiveChange={trackActiveHighlight}
+                    onModalActiveChange={handleHighlightModalActiveChange}
                   />
                 </View>
               </View>

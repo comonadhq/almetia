@@ -2731,4 +2731,331 @@ console.log("DEDUP_MENU_AND_PROJECT_GUARD_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("keeps open Highlight editor alive on Today when a row falls past the 5 recent Highlights via dedup onto an older Highlight or a newer incoming Highlight", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/",
+  useLocalSearchParams: () => ({}),
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { queueOfflineHighlight } = await import("./src/lib/mobile-sync.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileTodayScreen } = await import("./app/(tabs)/index.tsx");
+
+const USER_ID = "user-r9-today-evict";
+const SPACE_ID = "11111111-1111-4111-8111-111111111910";
+const DOC_ID = "22222222-2222-4222-8222-222222222910";
+const OLD_S_ID = "44444444-4444-4444-8444-444444444910";
+const DRAFT_ID = "99999999-9999-4999-8999-999999999910";
+const OLD_PASSAGE = "Older archived passage outside the five most recent Highlights.";
+
+function recentActionTriggerCount() {
+  return document.querySelectorAll("[aria-label^='Highlight actions for ']").length;
+}
+
+function editorValue() {
+  const el = screen.queryByLabelText("Highlight note editor raw Markdown");
+  return el !== null && "value" in el ? String(el.value) : null;
+}
+
+async function seedStore(includeDraft) {
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("android");
+  setTestWindowDimensions({ width: 390, height: 844 });
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  const highlights = [
+    {
+      id: OLD_S_ID,
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      text: OLD_PASSAGE,
+      note: null,
+      color: "amber",
+      locationStart: null,
+      contentHash: "h-old-s",
+      anchor: null,
+      syncSeq: 3,
+      syncXid: 3,
+      deletedAt: null,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+    },
+  ];
+  for (let i = 1; i <= 6; i += 1) {
+    highlights.push({
+      id: "44444444-4444-4444-8444-44444444491" + String(i),
+      spaceId: SPACE_ID,
+      documentId: DOC_ID,
+      text: "Newer recent passage number " + String(i) + " on Today screen.",
+      note: null,
+      color: "amber",
+      locationStart: null,
+      contentHash: "h-new-" + String(i),
+      anchor: null,
+      syncSeq: 10 + i,
+      syncXid: 10 + i,
+      deletedAt: null,
+      createdAt: "2026-12-1" + String(i) + "T10:00:00.000Z",
+      updatedAt: "2026-12-1" + String(i) + "T10:00:00.000Z",
+    });
+  }
+  store.applyDelta({
+    cursorXid: 20,
+    cursorSeq: 20,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Today Reading",
+        author: "M. Reader",
+        canonicalUrl: "https://example.com/t",
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: 0,
+        readingProgressUnit: "utf16",
+        activeSnapshotId: null,
+        syncSeq: 1,
+        deletedAt: null,
+        createdAt: "2026-12-01T09:00:00.000Z",
+        updatedAt: "2026-12-01T09:00:00.000Z",
+      },
+    ],
+    snapshots: [],
+    highlights,
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+  if (includeDraft) {
+    queueOfflineHighlight(store, {
+      id: DRAFT_ID,
+      documentId: DOC_ID,
+      text: OLD_PASSAGE,
+      spaceId: SPACE_ID,
+    });
+  }
+  render(React.createElement(MobileThemeProvider, null, React.createElement(MobileTodayScreen)));
+  await waitFor(() => {
+    if (recentActionTriggerCount() < 5) throw new Error("waiting for 5 recent Highlights");
+  });
+  return store;
+}
+
+// Steps A: draft D dedups onto older server Highlight S outside the 5 most recent items.
+{
+  const store = await seedStore(true);
+  try {
+    const label = "Highlight actions for " + OLD_PASSAGE.slice(0, 32).trim();
+    fireEvent.click(screen.getByLabelText(label));
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+      target: { value: "today steps-a unsaved" },
+    });
+
+    const flushRes = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-18T12:30:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: OLD_S_ID,
+              deduplicated: true,
+              serverRecord: {
+                id: OLD_S_ID,
+                documentId: DOC_ID,
+                text: OLD_PASSAGE,
+                note: null,
+                color: "amber",
+                anchor: null,
+                syncSeq: 3,
+                syncXid: 3,
+                updatedAt: "2026-12-01T10:00:00.000Z",
+              },
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    if (flushRes.failedCount !== 0) throw new Error("Steps A flush failed");
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    if (editorValue() !== "today steps-a unsaved") {
+      throw new Error("Steps A lost open editor on Today, got " + JSON.stringify(editorValue()));
+    }
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      const updates = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.update");
+      if (updates.length !== 1) throw new Error("waiting Steps A save");
+    });
+    const queued = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).find((r) => r.kind === "highlight.update");
+    const payload = JSON.parse(queued.payload_json);
+    if (payload.id !== OLD_S_ID || payload.note !== "today steps-a unsaved" || payload.baseSyncSeq !== 3) {
+      throw new Error("Steps A wrong payload: " + JSON.stringify(payload));
+    }
+    await waitFor(() => {
+      if (recentActionTriggerCount() !== 5) throw new Error("expected Today to return to 5 recent rows after save");
+    });
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+// Steps B: 5th Today row is bumped to 6th when a newer Highlight arrives via delta pull.
+{
+  const store = await seedStore(false);
+  try {
+    const fifthText = "Newer recent passage number 2 on Today screen.";
+    const fifthLabel = "Highlight actions for " + fifthText.slice(0, 32).trim();
+    fireEvent.click(screen.getByLabelText(fifthLabel));
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+      target: { value: "today steps-b unsaved" },
+    });
+
+    store.applyDelta({
+      cursorXid: 30,
+      cursorSeq: 30,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "44444444-4444-4444-8444-444444444999",
+          spaceId: SPACE_ID,
+          documentId: DOC_ID,
+          text: "Brand new synced passage pushing the fifth row down.",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "h-newest",
+          anchor: null,
+          syncSeq: 30,
+          syncXid: 30,
+          deletedAt: null,
+          createdAt: "2026-12-19T12:00:00.000Z",
+          updatedAt: "2026-12-19T12:00:00.000Z",
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+      reviewEvents: [],
+    });
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    if (editorValue() !== "today steps-b unsaved") {
+      throw new Error("Steps B lost open editor on Today, got " + JSON.stringify(editorValue()));
+    }
+    fireEvent.click(screen.getByLabelText("Cancel Highlight edit"));
+    await waitFor(() => {
+      if (recentActionTriggerCount() !== 5) {
+        throw new Error("expected Today to collapse back to 5 rows after Cancel, got " + recentActionTriggerCount());
+      }
+    });
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+console.log("TODAY_PINNED_ACTIVE_EDITOR_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("TODAY_PINNED_ACTIVE_EDITOR_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });
