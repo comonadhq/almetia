@@ -418,6 +418,7 @@ const ProvisionalProjectItemCausalMetaSchema = z.object({
   minSyncSeq: z.number().int().nonnegative().nullable(),
   observedCursorXid: z.number().int().nonnegative(),
   observedCursorSeq: z.number().int().nonnegative(),
+  acknowledged: z.boolean().optional(),
 });
 const OutboxCreatedAtRowSchema = z.object({
   created_at: z.string(),
@@ -5861,8 +5862,20 @@ export function createLocalSpaceStore(
         ) {
           const minSyncXid = provisionalMeta.minSyncXid;
           const minSyncSeq = provisionalMeta.minSyncSeq;
-          shouldDeleteProvisional = canonicalRows.some((row) =>
-            isCanonicalRevisionAtLeast(row, minSyncXid, minSyncSeq),
+          shouldDeleteProvisional = canonicalRows.some(
+            (row) =>
+              (minSyncSeq > 0 && row.sync_seq >= minSyncSeq) ||
+              isCanonicalRevisionAtLeast(row, minSyncXid, minSyncSeq),
+          );
+        } else if (provisionalMeta?.acknowledged === true) {
+          shouldDeleteProvisional = canonicalRows.some(
+            (row) =>
+              row.sync_seq > provisionalMeta.observedCursorSeq ||
+              isCanonicalRevisionAfter(
+                row,
+                provisionalMeta.observedCursorXid,
+                provisionalMeta.observedCursorSeq,
+              ),
           );
         } else {
           if (
@@ -5870,11 +5883,12 @@ export function createLocalSpaceStore(
             canonicalRows.some(
               (row) =>
                 row.deleted_at === null &&
-                isCanonicalRevisionAfter(
-                  row,
-                  provisionalMeta.observedCursorXid,
-                  provisionalMeta.observedCursorSeq,
-                ),
+                (row.sync_seq > provisionalMeta.observedCursorSeq ||
+                  isCanonicalRevisionAfter(
+                    row,
+                    provisionalMeta.observedCursorXid,
+                    provisionalMeta.observedCursorSeq,
+                  )),
             )
           ) {
             shouldDeleteProvisional = true;
@@ -9903,15 +9917,28 @@ export function createLocalSpaceStore(
                   if (row.deleted_at === null) return false;
                   if (isReplayed && enqueuedCursor !== null) {
                     return (
-                      row.sync_xid > enqueuedCursor.xid ||
-                      (row.sync_xid === enqueuedCursor.xid &&
-                        row.sync_seq > enqueuedCursor.seq)
+                      row.sync_seq > enqueuedCursor.seq ||
+                      isCanonicalRevisionAfter(
+                        row,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      )
                     );
                   }
                   return normalizeComparableIso(row.updated_at) > effectiveIso;
                 });
                 if (!hasLiveCanonical && !hasNewerCanonicalTombstone) {
-                  if (!isReplayed) {
+                  const existingProvisionalMeta =
+                    readProvisionalProjectItemCausalMeta(
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                    );
+                  const hasNewerLocalProvisional =
+                    existingProvisionalMeta !== null &&
+                    enqueuedCursor?.localSeq !== undefined &&
+                    existingProvisionalMeta.localSeq > enqueuedCursor.localSeq;
+                  if (!hasNewerLocalProvisional) {
                     driver.run(
                       `insert into project_items (
                          id, space_id, project_id, document_id, highlight_id, note_id,
@@ -9931,41 +9958,23 @@ export function createLocalSpaceStore(
                         effectiveIso,
                       ],
                     );
-                  } else {
-                    driver.run(
-                      `insert into project_items (
-                         id, space_id, project_id, document_id, highlight_id, note_id,
-                         sync_seq, sync_xid, updated_at, deleted_at
-                       ) values (?, ?, ?, null, ?, null, 0, 0, ?, null)
-                       on conflict(id) do update set
-                         updated_at = excluded.updated_at,
-                         deleted_at = null
-                       where excluded.updated_at >= project_items.updated_at`,
-                      [
-                        provisionalHighlightProjectItemId(
-                          params.projectId,
-                          item.highlightId,
-                        ),
-                        params.spaceId,
-                        params.projectId,
-                        item.highlightId,
-                        effectiveIso,
-                      ],
+                    const observedCursor = enqueuedCursor ?? getSyncCursor();
+                    writeProvisionalProjectItemCausalMeta(
+                      params.spaceId,
+                      params.projectId,
+                      item.highlightId,
+                      {
+                        localSeq:
+                          enqueuedCursor?.localSeq ??
+                          nextLocalProjectMembershipSeq(),
+                        minSyncXid: null,
+                        minSyncSeq: null,
+                        observedCursorXid: observedCursor.xid,
+                        observedCursorSeq: observedCursor.seq,
+                        acknowledged: true,
+                      },
                     );
                   }
-                  const cursor = getSyncCursor();
-                  writeProvisionalProjectItemCausalMeta(
-                    params.spaceId,
-                    params.projectId,
-                    item.highlightId,
-                    {
-                      localSeq: nextLocalProjectMembershipSeq(),
-                      minSyncXid: null,
-                      minSyncSeq: null,
-                      observedCursorXid: cursor.xid,
-                      observedCursorSeq: cursor.seq,
-                    },
-                  );
                 }
               }
             }

@@ -6,7 +6,11 @@ import { SyncPushInputSchema } from "@almetia/schemas";
 import { z } from "zod";
 import { openAutoSqlite } from "./driver";
 import { createLocalSpaceStore, wipe } from "./store";
-import { flushOutbox, translateOutboxItemToSyncPushOp } from "./sync-client";
+import {
+  flushOutbox,
+  pullSpacePages,
+  translateOutboxItemToSyncPushOp,
+} from "./sync-client";
 
 const SPACE_ID = "11111111-1111-4111-8111-111111111111";
 const DOC_ID = "22222222-2222-4222-8222-222222222222";
@@ -6570,6 +6574,181 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       pullOnly.close();
       ackThenPull.close();
       ackThenReaddAck.close();
+    }
+  });
+
+  test("reconciles legacy project.items.add replays without leaving ghost memberships under ahead device clocks", async () => {
+    const projId = "55555555-5555-4555-8555-555555555821";
+    const hlId = "77777777-7777-4777-8777-777777777821";
+    const canonicalRowId = "66666666-6666-4666-8666-666666666821";
+    const serverT0 = Date.parse("2026-12-18T12:00:00.000Z");
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const emptyDelta = {
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    };
+    const PushBodySchema = z.object({
+      ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+    });
+
+    for (const skewMs of [0, 4_000, 30_000, -30_000]) {
+      for (const cursorAdvancedBeforeCommit of [false, true]) {
+        const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+        try {
+          store.initSchema();
+          store.setActiveSpaceId(SPACE_ID);
+          store.applyDelta({
+            ...emptyDelta,
+            cursorXid: 110,
+            cursorSeq: 10,
+            highlights: [
+              {
+                id: hlId,
+                spaceId: SPACE_ID,
+                documentId: null,
+                text: "Skewed legacy replay highlight",
+                note: null,
+                color: "amber",
+                locationStart: null,
+                provenance: "unverified",
+                attributedTo: null,
+                attributedWork: null,
+                attributedUrl: null,
+                attributedLocator: null,
+                convertedFromDocumentId: null,
+                anchor: null,
+                contentHash: "h-skew-legacy",
+                syncSeq: 3,
+                syncXid: 103,
+                updatedAt: iso(serverT0 - 3_600_000),
+                deletedAt: null,
+              },
+            ],
+            projects: [
+              {
+                id: projId,
+                spaceId: SPACE_ID,
+                name: "Skewed Legacy Project",
+                descriptionMarkdown: "",
+                status: "active",
+                learningPaused: false,
+                syncSeq: 2,
+                syncXid: 102,
+                updatedAt: iso(serverT0 - 3_600_000),
+                deletedAt: null,
+              },
+            ],
+          });
+
+          const addSeq = cursorAdvancedBeforeCommit ? 12 : 11;
+          const removeSeq = addSeq + 1;
+          const removeAtMs = serverT0 + 3_000;
+          const retryServerMs = serverT0 + 8_000;
+
+          store.enqueueSyncOp(
+            {
+              clientOpId: "op-skew-legacy-add",
+              kind: "project.items.add",
+              projectId: projId,
+              items: [{ kind: "highlight", highlightId: hlId }],
+            },
+            { spaceId: SPACE_ID, createdAtIso: iso(serverT0 + skewMs) },
+          );
+
+          await flushOutbox({
+            store,
+            spaceId: SPACE_ID,
+            apiBaseUrl: "http://api.local",
+            authToken: "jwt-1",
+            nowIso: iso(serverT0 + skewMs),
+            fetchFn: async () => {
+              if (cursorAdvancedBeforeCommit) {
+                store.applyDelta({
+                  ...emptyDelta,
+                  cursorXid: 111,
+                  cursorSeq: 11,
+                });
+              }
+              throw new Error("response dropped after commit");
+            },
+          });
+
+          const fetchFn = async (url: string, init?: RequestInit) => {
+            if (url.includes("/v1/sync/pull")) {
+              return new Response(
+                JSON.stringify({
+                  ...emptyDelta,
+                  cursorXid: 100 + removeSeq,
+                  cursorSeq: removeSeq,
+                  projectItems: [
+                    {
+                      id: canonicalRowId,
+                      spaceId: SPACE_ID,
+                      projectId: projId,
+                      documentId: null,
+                      highlightId: hlId,
+                      noteId: null,
+                      syncSeq: removeSeq,
+                      syncXid: 100 + removeSeq,
+                      updatedAt: iso(removeAtMs),
+                      deletedAt: iso(removeAtMs),
+                    },
+                  ],
+                }),
+                { status: 200 },
+              );
+            }
+            const body = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: iso(retryServerMs),
+                results: body.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: true,
+                  entityId: projId,
+                  serverRecord: {
+                    projectId: projId,
+                    addedCount: 1,
+                    alreadyPresentCount: 0,
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          };
+
+          const retry = await flushOutbox({
+            store,
+            spaceId: SPACE_ID,
+            apiBaseUrl: "http://api.local",
+            authToken: "jwt-1",
+            nowIso: iso(retryServerMs + skewMs + 3_600_000),
+            fetchFn,
+          });
+          expect(retry.flushedCount).toBe(1);
+          await pullSpacePages({
+            store,
+            apiBaseUrl: "http://api.local",
+            authToken: "jwt-1",
+            fetchFn,
+          });
+          expect(store.listProjectItems(projId)).toEqual([]);
+        } finally {
+          store.close();
+        }
+      }
     }
   });
 });
