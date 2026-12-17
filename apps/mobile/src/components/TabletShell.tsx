@@ -353,6 +353,7 @@ export interface TabletListDetailPaneProps {
   readonly selectedId: string | null;
   readonly emptyDetailMessage?: string | undefined;
   readonly onClearSelection?: (() => void) | undefined;
+  readonly onReturnDetailFocus?: (() => void) | undefined;
 }
 
 export function TabletListDetailPane(props: TabletListDetailPaneProps) {
@@ -362,6 +363,7 @@ export function TabletListDetailPane(props: TabletListDetailPaneProps) {
     selectedId,
     emptyDetailMessage = "Select an item to inspect its details.",
     onClearSelection,
+    onReturnDetailFocus,
   } = props;
   const { width } = useWindowDimensions();
   const { tokens } = useMobileTheme();
@@ -375,6 +377,9 @@ export function TabletListDetailPane(props: TabletListDetailPaneProps) {
       dismiss: () => {
         onClearSelection?.();
       },
+      ...(onReturnDetailFocus !== undefined
+        ? { returnFocus: onReturnDetailFocus }
+        : {}),
     },
   ]);
 

@@ -1,6 +1,15 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AccessibilityInfo,
+  findNodeHandle,
   FlatList,
   Pressable,
   ScrollView,
@@ -19,6 +28,7 @@ import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownConte
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { TabletListDetailPane } from "@/components/TabletShell";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { returnAccessibilityFocus } from "@/lib/back-layer";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type HighlightContextLinkResolution,
@@ -62,6 +72,10 @@ export default function MobileHighlightsScreen() {
   const isDefaultUnfilteredViewRef = useRef(true);
   const prevItemsRef = useRef<readonly MobileHighlightItem[]>([]);
   const stableRowKeyByIdRef = useRef<Map<string, string>>(new Map());
+  const rowButtonRefs = useRef<Map<string, ComponentRef<typeof Pressable>>>(
+    new Map(),
+  );
+  const lastDismissedHighlightIdRef = useRef<string | null>(null);
 
   const [filter, setFilter] = useState<HighlightFilter>("all");
   const [query, setQuery] = useState("");
@@ -709,6 +723,13 @@ export default function MobileHighlightsScreen() {
               </Text>
             ) : null}
             <Pressable
+              ref={(node) => {
+                if (node !== null) {
+                  rowButtonRefs.current.set(item.id, node);
+                } else {
+                  rowButtonRefs.current.delete(item.id);
+                }
+              }}
               accessibilityRole="button"
               accessibilityLabel={`Select Highlight ${item.text.slice(0, 32).trim()}`}
               accessibilityState={{ selected: isSelectedTarget }}
@@ -945,6 +966,24 @@ export default function MobileHighlightsScreen() {
       </ScrollView>
     ) : null;
 
+  const returnFocusToSelectedRow = useCallback(() => {
+    const targetId =
+      selectedHighlight?.id ?? lastDismissedHighlightIdRef.current;
+    if (targetId === null) return;
+    const rowNode = rowButtonRefs.current.get(targetId) ?? null;
+    returnAccessibilityFocus({
+      node: rowNode,
+      findNodeHandle: () => findNodeHandle(rowNode),
+      setAccessibilityFocus: (tag) => {
+        AccessibilityInfo.setAccessibilityFocus(tag);
+      },
+      announce: (msg) => {
+        AccessibilityInfo.announceForAccessibility(msg);
+      },
+      announcement: "Detail closed",
+    });
+  }, [selectedHighlight?.id]);
+
   return (
     <View
       style={[styles.screen, { backgroundColor: tokens.colors.background }]}
@@ -955,9 +994,11 @@ export default function MobileHighlightsScreen() {
         selectedId={selectedHighlight?.id ?? null}
         emptyDetailMessage="Select a Highlight to inspect its quote, note, and actions."
         onClearSelection={() => {
+          lastDismissedHighlightIdRef.current = selectedHighlight?.id ?? null;
           setSelectedHighlightId(null);
           setDetailEditDraft(null);
         }}
+        onReturnDetailFocus={returnFocusToSelectedRow}
       />
     </View>
   );

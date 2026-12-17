@@ -56,6 +56,8 @@ const HL_B = "44444444-4444-4444-8444-444444444442";
 
 installMobileAppTestMocks();
 
+const { findNodeHandle } = await import("react-native");
+
 let currentStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 
 const { MobileThemeProvider } = await import("../theme/theme-context");
@@ -984,5 +986,61 @@ console.log("reader-back-stack: ok");
       note: "Unsaved detail pane note",
       color: "green",
     });
+  });
+
+  test("returns accessibility focus to detail button on first Back and to the selected Highlight row on second Back at 1024 px", async () => {
+    await seedHighlightsStore();
+    setTestPlatformOs("android");
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    const rowBtn = screen.getByLabelText(
+      "Select Highlight Feedback loops stabilize adaptiv",
+    );
+    const rowTag = findNodeHandle(rowBtn);
+    expect(rowTag).not.toBeNull();
+
+    fireEvent.click(rowBtn);
+    const detailPane = screen.getByTestId("tablet-detail-pane");
+    const detailActionsBtn = detailPane.querySelector(
+      '[aria-label="Highlight actions for Feedback loops stabilize adaptiv"]',
+    );
+    if (detailActionsBtn === null) {
+      throw new Error("Expected detail pane Actions button");
+    }
+    const detailTag = findNodeHandle(detailActionsBtn);
+    expect(detailTag).not.toBeNull();
+    expect(detailTag).not.toBe(rowTag);
+
+    fireEvent.click(detailActionsBtn);
+    const countBeforeBack1 = getRecordedAccessibilityFocusTags().length;
+
+    let handled1 = false;
+    act(() => {
+      handled1 = triggerMockHardwareBackPress();
+    });
+    expect(handled1).toBe(true);
+    expect(getRecordedAccessibilityFocusTags().length).toBeGreaterThan(
+      countBeforeBack1,
+    );
+    expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(detailTag);
+
+    const countBeforeBack2 = getRecordedAccessibilityFocusTags().length;
+    let handled2 = false;
+    act(() => {
+      handled2 = triggerMockHardwareBackPress();
+    });
+    expect(handled2).toBe(true);
+    expect(screen.queryByText("Highlight detail")).toBeNull();
+    expect(getRecordedAccessibilityFocusTags().length).toBeGreaterThan(
+      countBeforeBack2,
+    );
+    expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(rowTag);
   });
 });
