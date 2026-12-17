@@ -73,25 +73,30 @@ export function FailedSyncBanner({
               {item.reason}
             </Text>
             <View style={styles.actions}>
-              <Pressable
-                accessibilityRole="button"
-                style={[
-                  styles.retryButton,
-                  {
-                    backgroundColor: tokens.colors.accent,
-                    borderRadius: tokens.radii.small,
-                  },
-                  isDisabled && styles.disabledButton,
-                ]}
-                disabled={isDisabled}
-                onPress={() => onRetry(item.id)}
-              >
-                <Text
-                  style={[styles.retryText, { color: tokens.colors.onAccent }]}
+              {item.retryable ? (
+                <Pressable
+                  accessibilityRole="button"
+                  style={[
+                    styles.retryButton,
+                    {
+                      backgroundColor: tokens.colors.accent,
+                      borderRadius: tokens.radii.small,
+                    },
+                    isDisabled && styles.disabledButton,
+                  ]}
+                  disabled={isDisabled}
+                  onPress={() => onRetry(item.id)}
                 >
-                  {isRetrying ? "Retrying..." : "Retry"}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.retryText,
+                      { color: tokens.colors.onAccent },
+                    ]}
+                  >
+                    {isRetrying ? "Retrying..." : "Retry"}
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 accessibilityRole="button"
                 style={[

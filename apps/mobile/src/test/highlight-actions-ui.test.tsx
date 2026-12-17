@@ -36,6 +36,7 @@ let activeTestStore: LocalSpaceStore | null = null;
 
 const { HighlightActionsMenu, HighlightUndoBar } =
   await import("../components/HighlightActionsMenu");
+const { FailedSyncBanner } = await import("../components/FailedSyncBanner");
 const { ReaderHighlightsDrawer } =
   await import("../components/reader/ReaderHighlightsDrawer");
 const { GEIST_MOBILE_PALETTES } =
@@ -390,5 +391,55 @@ describe("mounted Highlight actions menu, card share, enrolment, and Undo UI", (
     expect(
       store.listDueRecallCards("2026-12-18T12:00:00.000Z", 15).map((c) => c.id),
     ).toEqual([CARD_ID]);
+  });
+
+  test("FailedSyncBanner hides Retry for deduplicated-delete protection failures while keeping Discard", () => {
+    const retried: string[] = [];
+    const discarded: string[] = [];
+    render(
+      <FailedSyncBanner
+        items={[
+          {
+            id: "op-protected-del",
+            kind: "highlight.delete",
+            label: "Highlight delete",
+            detail: HL_ID,
+            reason:
+              "deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked",
+            retryable: false,
+            createdAt: "2026-12-18T12:00:00.000Z",
+          },
+          {
+            id: "op-normal-fail",
+            kind: "highlight.update",
+            label: "Highlight edit",
+            detail: "Retryable note",
+            reason: "stale_base: Outdated revision",
+            retryable: true,
+            createdAt: "2026-12-18T12:01:00.000Z",
+          },
+        ]}
+        busyId={null}
+        onRetry={(id) => retried.push(id)}
+        onDiscard={(id) => discarded.push(id)}
+      />,
+    );
+
+    const retryButtons = screen.getAllByText("Retry");
+    expect(retryButtons).toHaveLength(1);
+    const discardButtons = screen.getAllByText("Discard");
+    expect(discardButtons).toHaveLength(2);
+    const firstRetry = retryButtons[0];
+    const firstDiscard = discardButtons[0];
+    expect(firstRetry).toBeDefined();
+    expect(firstDiscard).toBeDefined();
+    if (firstRetry !== undefined) {
+      fireEvent.click(firstRetry);
+    }
+    expect(retried).toEqual(["op-normal-fail"]);
+    if (firstDiscard !== undefined) {
+      fireEvent.click(firstDiscard);
+    }
+    expect(discarded).toEqual(["op-protected-del"]);
   });
 });

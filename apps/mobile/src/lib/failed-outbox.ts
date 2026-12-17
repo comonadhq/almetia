@@ -1,7 +1,8 @@
-import type {
-  LocalSpaceStore,
-  OutboxItem,
-  OutboxKind,
+import {
+  DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX,
+  type LocalSpaceStore,
+  type OutboxItem,
+  type OutboxKind,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
 
@@ -31,7 +32,15 @@ export interface FailedOutboxEntry {
   readonly label: string;
   readonly detail: string | null;
   readonly reason: string;
+  readonly retryable: boolean;
   readonly createdAt: string;
+}
+
+export function isFailedOutboxEntryRetryable(item: OutboxItem): boolean {
+  return !(
+    item.error_reason !== null &&
+    item.error_reason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
+  );
 }
 
 type ParsedPayloadSummary = z.infer<typeof OutboxPayloadSummarySchema>;
@@ -55,6 +64,7 @@ function truncateExcerpt(text: string | undefined): string | null {
 export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
   const payload = parsePayloadSummary(item.payload_json);
   const reason = item.error_reason ?? "Sync rejected this change.";
+  const retryable = isFailedOutboxEntryRetryable(item);
 
   switch (item.kind) {
     case "save_url":
@@ -65,6 +75,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Saved link",
         detail: payload.title ?? payload.url ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "create_highlight":
@@ -76,6 +87,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Highlight",
         detail: truncateExcerpt(payload.text),
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "highlight.update":
@@ -86,6 +98,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Highlight edit",
         detail: truncateExcerpt(payload.text) ?? payload.id ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "highlight.delete":
@@ -95,6 +108,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Highlight delete",
         detail: payload.id ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "submit_review":
@@ -105,6 +119,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Recall review",
         detail: payload.cardId !== undefined ? `Card ${payload.cardId}` : null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "project.create":
@@ -114,6 +129,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "New Project",
         detail: payload.name ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "project.update":
@@ -123,6 +139,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Project edit",
         detail: payload.name ?? payload.id ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "project.delete":
@@ -132,6 +149,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Delete Project",
         detail: payload.id ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "project.items.add":
@@ -141,6 +159,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Add to Project",
         detail: payload.projectId ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "project.items.remove":
@@ -150,6 +169,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Remove from Project",
         detail: payload.projectId ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "document.triage":
@@ -159,6 +179,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Document triage",
         detail: payload.documentId ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "document.update_progress":
@@ -171,6 +192,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
             ? `${Math.round(payload.readingProgress * 100)}%`
             : (payload.documentId ?? null),
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "document.delete":
@@ -180,6 +202,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Delete Document",
         detail: payload.documentId ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "note.upsert":
@@ -189,6 +212,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Evergreen Note",
         detail: payload.title ?? payload.slug ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "learning.enrolment.set":
@@ -198,6 +222,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Learning enrolment",
         detail: payload.status ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "learning.enrolment.bulk_pause":
@@ -207,6 +232,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Bulk Project learning pause",
         detail: payload.projectId ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "project.learning_pause.set":
@@ -216,6 +242,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Project learning pause",
         detail: payload.projectId ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     case "review.event.record":
@@ -225,6 +252,7 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         label: "Review event",
         detail: payload.event?.cardId ?? payload.event?.mode ?? null,
         reason,
+        retryable,
         createdAt: item.created_at,
       };
     default: {
@@ -253,6 +281,9 @@ export async function retryFailedOutboxEntry(options: {
   readonly spaceId?: string;
   readonly sync?: () => Promise<void>;
 }): Promise<readonly FailedOutboxEntry[]> {
+  if (options.store.isDeduplicatedDeleteProtected(options.id)) {
+    return listFailedOutboxEntries(options.store, options.spaceId);
+  }
   options.store.retry(options.id);
   if (options.sync !== undefined) {
     await options.sync();

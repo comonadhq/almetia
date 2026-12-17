@@ -2448,6 +2448,93 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       expect(r2.flushedCount).toBe(1);
       expect(store.getOutboxItem(projOpId)).toBeNull();
       expect(store.getOutboxItem(deleteOpId)?.status).toBe("failed");
+
+      // Retrying a deduplicated-protected delete must NEVER requeue or transmit it.
+      const deleteClientOpIdBeforeRetry =
+        store.getOutboxItem(deleteOpId)?.client_op_id;
+      expect(store.isDeduplicatedDeleteProtected(deleteOpId)).toBe(true);
+      store.retry(deleteOpId);
+      const afterBlockedRetry = store.getOutboxItem(deleteOpId);
+      expect(afterBlockedRetry?.status).toBe("failed");
+      expect(afterBlockedRetry?.error_reason).toContain(
+        "deduplicated_highlight_protected",
+      );
+      expect(afterBlockedRetry?.client_op_id).toBe(deleteClientOpIdBeforeRetry);
+
+      const sentAfterBlockedRetry: string[] = [];
+      const r3 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:03:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops) sentAfterBlockedRetry.push(op.kind);
+          return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        },
+      });
+      expect(sentAfterBlockedRetry).toEqual([]);
+      expect(r3.flushedCount).toBe(0);
+      expect(store.getHighlightById(existingServerId)?.id).toBe(
+        existingServerId,
+      );
+
+      // Even if a persisted row's status/error_reason is reset directly, durable meta still blocks dispatch.
+      driver.run(
+        "update sync_outbox set status = 'queued', error_reason = null where id = ?",
+        [deleteOpId],
+      );
+      const sentAfterManualReset: string[] = [];
+      const r4 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:04:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops) sentAfterManualReset.push(op.kind);
+          return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        },
+      });
+      expect(sentAfterManualReset).toEqual([]);
+      expect(r4.flushedCount).toBe(0);
+      expect(r4.failedCount).toBe(1);
+      expect(store.getOutboxItem(deleteOpId)?.status).toBe("failed");
+      expect(store.getOutboxItem(deleteOpId)?.error_reason).toContain(
+        "deduplicated_highlight_protected",
+      );
+
+      // A late dependent delete enqueued after deduplicated create ack is also durably protected.
+      const lateDeleteOpId = "88888888-8888-4888-8888-888888888845";
+      store.enqueueSyncOp(
+        {
+          clientOpId: lateDeleteOpId,
+          kind: "highlight.delete",
+          id: draftId,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:04:30.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      expect(store.isDeduplicatedDeleteProtected(lateDeleteOpId)).toBe(true);
+      store.retry(lateDeleteOpId);
+      expect(store.getOutboxItem(lateDeleteOpId)?.status).toBe("failed");
+
+      // Discarding clears both the outbox row and the durable protection metadata.
+      store.discard(deleteOpId);
+      store.discard(lateDeleteOpId);
+      expect(store.getOutboxItem(deleteOpId)).toBeNull();
+      expect(store.isDeduplicatedDeleteProtected(deleteOpId)).toBe(false);
+      expect(store.isDeduplicatedDeleteProtected(lateDeleteOpId)).toBe(false);
     } finally {
       store.close();
     }

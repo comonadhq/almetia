@@ -43,6 +43,11 @@ export * from "./search-index";
 export type { DocumentDownloadState, SyncCursor };
 
 export const DEFAULT_SNAPSHOT_CACHE_CAP_BYTES = 500 * 1024 * 1024;
+export const DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX =
+  "deduplicated_highlight_protected";
+export const DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON =
+  "deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked";
+const DEDUPLICATED_DELETE_PROTECTED_META_PREFIX = "dedup_protected_delete_op:";
 
 const utf8Encoder = new TextEncoder();
 
@@ -357,6 +362,10 @@ const OutboxAttemptRowSchema = z.object({
 const OutboxRetryRowSchema = z.object({
   status: OutboxStatusSchema,
   payload_json: z.string(),
+  error_reason: z.string().nullable(),
+});
+const OutboxErrorReasonRowSchema = z.object({
+  error_reason: z.string().nullable(),
 });
 
 const OutboxPayloadRecordSchema = z.record(z.string(), z.unknown());
@@ -1194,6 +1203,7 @@ export interface LocalSpaceStore {
   readonly clearOutboxInFlight: (ids: readonly string[]) => void;
   readonly markOutboxDispatched: (ids: readonly string[]) => void;
   readonly isOutboxInFlight: (id: string) => boolean;
+  readonly isDeduplicatedDeleteProtected: (outboxId: string) => boolean;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -6019,6 +6029,48 @@ export function createLocalSpaceStore(
     return first !== undefined && MetaRowSchema.parse(first).value === "1";
   }
 
+  function markDeduplicatedDeleteProtected(
+    outboxId: string,
+    serverId: string,
+  ): void {
+    if (outboxId.length === 0) return;
+    writeMeta(
+      `${DEDUPLICATED_DELETE_PROTECTED_META_PREFIX}${outboxId}`,
+      serverId.length > 0 ? serverId : "1",
+    );
+  }
+
+  function clearDeduplicatedDeleteProtected(outboxId: string): void {
+    if (outboxId.length === 0) return;
+    driver.run("delete from sync_meta where key = ?", [
+      `${DEDUPLICATED_DELETE_PROTECTED_META_PREFIX}${outboxId}`,
+    ]);
+  }
+
+  function isDeduplicatedDeleteProtected(outboxId: string): boolean {
+    if (outboxId.length === 0) {
+      return false;
+    }
+    const metaRows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`${DEDUPLICATED_DELETE_PROTECTED_META_PREFIX}${outboxId}`],
+    );
+    if (metaRows.length > 0) {
+      return true;
+    }
+    const outboxRows = driver.all(
+      "select error_reason from sync_outbox where id = ? limit 1",
+      [outboxId],
+    );
+    const first = outboxRows[0];
+    if (first === undefined) return false;
+    const reason = OutboxErrorReasonRowSchema.parse(first).error_reason;
+    return (
+      reason !== null &&
+      reason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
+    );
+  }
+
   function readQueuedDeletedHighlightIds(): ReadonlySet<string> {
     const activeSpaceId = getActiveSpaceId();
     const rows =
@@ -7559,6 +7611,7 @@ export function createLocalSpaceStore(
       let payloadJson = JSON.stringify(op);
       let status: "queued" | "failed" = "queued";
       let errorReason: string | null = null;
+      let dedupProtectedServerId: string | null = null;
 
       driver.transaction(() => {
         if (dependsOnOpId !== null && spaceId.length > 0) {
@@ -7587,8 +7640,8 @@ export function createLocalSpaceStore(
                 pendingHighlightId = resolvedServerId;
                 awaitingRevision = 0;
                 status = "failed";
-                errorReason =
-                  "deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked";
+                errorReason = DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+                dedupProtectedServerId = resolvedServerId;
               } else {
                 const [hlRow] = driver.all(
                   `select document_id, sync_seq, sync_xid, updated_at, deleted_at
@@ -7651,6 +7704,25 @@ export function createLocalSpaceStore(
             createdAtIso,
           ],
         );
+        if (dedupProtectedServerId !== null) {
+          const inserted = driver.all(
+            "select error_reason from sync_outbox where id = ? and kind = 'highlight.delete' limit 1",
+            [op.clientOpId],
+          )[0];
+          const insertedReason =
+            inserted !== undefined
+              ? OutboxErrorReasonRowSchema.parse(inserted).error_reason
+              : null;
+          if (
+            insertedReason !== null &&
+            insertedReason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
+          ) {
+            markDeduplicatedDeleteProtected(
+              op.clientOpId,
+              dedupProtectedServerId,
+            );
+          }
+        }
       });
     },
     replaceUnattemptedOutboxOp(op, options) {
@@ -7739,6 +7811,7 @@ export function createLocalSpaceStore(
       });
     },
     isOutboxInFlight,
+    isDeduplicatedDeleteProtected,
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();
       const outboxId = input.id ?? eventId;
@@ -7890,12 +7963,32 @@ export function createLocalSpaceStore(
       }
       driver.transaction(() => {
         const rows = driver.all(
-          "select status, payload_json from sync_outbox where id = ? limit 1",
+          "select status, payload_json, error_reason from sync_outbox where id = ? limit 1",
           [id],
         );
         const first = rows[0];
         if (first === undefined) return;
         const parsed = OutboxRetryRowSchema.parse(first);
+        if (isDeduplicatedDeleteProtected(id)) {
+          const protectedReason =
+            parsed.error_reason !== null &&
+            parsed.error_reason.startsWith(
+              DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX,
+            )
+              ? parsed.error_reason
+              : DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+          driver.run(
+            `update sync_outbox
+             set status = 'failed',
+                 error_reason = ?,
+                 depends_on_op_id = null,
+                 awaiting_revision = 0,
+                 next_attempt_at = null
+             where id = ?`,
+            [protectedReason, id],
+          );
+          return;
+        }
         if (parsed.status === "failed") {
           const nextClientOpId = createClientOpId();
           let nextPayloadJson = parsed.payload_json;
@@ -7956,6 +8049,7 @@ export function createLocalSpaceStore(
           [id],
         );
         driver.run("delete from sync_outbox where id = ?", [id]);
+        clearDeduplicatedDeleteProtected(id);
       });
     },
     deleteOutboxItem(id) {
@@ -7965,6 +8059,7 @@ export function createLocalSpaceStore(
           [id],
         );
         driver.run("delete from sync_outbox where id = ?", [id]);
+        clearDeduplicatedDeleteProtected(id);
       });
     },
     acknowledgeReviewOutboxItem(params) {
@@ -8209,14 +8304,20 @@ export function createLocalSpaceStore(
               `update sync_outbox
                set payload_json = ?,
                    status = 'failed',
-                   error_reason = 'deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked',
+                   error_reason = ?,
                    depends_on_op_id = null,
                    pending_highlight_id = ?,
                    awaiting_revision = 0,
                    next_attempt_at = null
                where id = ?`,
-              [nextPayloadJson, params.entityId, dep.id],
+              [
+                nextPayloadJson,
+                DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
+                params.entityId,
+                dep.id,
+              ],
             );
+            markDeduplicatedDeleteProtected(dep.id, params.entityId);
             continue;
           }
           if (!hasAuthoritativeRevision) {

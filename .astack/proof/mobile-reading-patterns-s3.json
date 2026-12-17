@@ -100,6 +100,14 @@
       "obligation": "OPS-8"
     },
     {
+      "path": "apps/mobile/src/lib/failed-outbox.test.ts",
+      "obligation": "OPS-9"
+    },
+    {
+      "path": "apps/mobile/src/components/FailedSyncBanner.tsx",
+      "obligation": "OPS-9"
+    },
+    {
       "path": "apps/mobile/src/lib/highlight-share.ts",
       "obligation": "ACT-2"
     },

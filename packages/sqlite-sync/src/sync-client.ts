@@ -18,6 +18,7 @@ import {
   type AcknowledgedRecallCardUpdate,
   compareSyncCursor,
   createClientOpId,
+  DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
   formatAcknowledgedEntityKey,
   type LocalSpaceStore,
   needsGeneratedClientOpId,
@@ -1213,6 +1214,17 @@ export async function flushOutbox(
     if (options.signal?.aborted) {
       return { flushedCount, failedCount, queuedCount, requiresSignIn };
     }
+    if (
+      item.kind === "highlight.delete" &&
+      options.store.isDeduplicatedDeleteProtected(item.id)
+    ) {
+      options.store.markFailed(
+        item.id,
+        DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
+      );
+      failedCount += 1;
+      continue;
+    }
     if (item.awaiting_revision !== 0) {
       queuedCount += 1;
       continue;
@@ -1420,6 +1432,18 @@ export async function flushOutbox(
         }
       }
       if (
+        activeEntry.op.kind === "highlight.delete" &&
+        options.store.isDeduplicatedDeleteProtected(activeEntry.item.id)
+      ) {
+        options.store.markFailed(
+          activeEntry.item.id,
+          DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
+        );
+        failedCount += 1;
+        consumed += 1;
+        continue;
+      }
+      if (
         (activeEntry.op.kind === "highlight.update" ||
           activeEntry.op.kind === "highlight.delete") &&
         typeof activeEntry.op.id === "string" &&
@@ -1432,6 +1456,18 @@ export async function flushOutbox(
       const entityKey = lwwEntityKeyForTranslatedOp(activeEntry.op);
       if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
         queuedCount += 1;
+        consumed += 1;
+        continue;
+      }
+      if (
+        activeEntry.op.kind === "highlight.delete" &&
+        options.store.isDeduplicatedDeleteProtected(activeEntry.item.id)
+      ) {
+        options.store.markFailed(
+          activeEntry.item.id,
+          DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
+        );
+        failedCount += 1;
         consumed += 1;
         continue;
       }
