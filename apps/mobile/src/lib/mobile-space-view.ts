@@ -95,6 +95,8 @@ export interface DocumentReaderHighlightRow {
   readonly note: string | null;
   readonly color: string | null;
   readonly location_start?: string | null | undefined;
+  readonly attributed_to?: string | null | undefined;
+  readonly attributed_locator?: string | null | undefined;
   readonly anchor_json: string | null;
   readonly sync_seq: number;
   readonly updated_at?: string | undefined;
@@ -533,6 +535,8 @@ export function readVerifiedDocumentReaderView(params: {
           note: hl.note,
           color: hl.color,
           location_start: hl.location_start,
+          attributed_to: hl.attributed_to,
+          attributed_locator: hl.attributed_locator,
           anchor_json: hl.anchor_json,
           sync_seq: hl.sync_seq,
           updated_at: hl.updated_at,

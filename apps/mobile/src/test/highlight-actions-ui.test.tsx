@@ -4658,4 +4658,202 @@ console.log("PROJECT_MERGE_THEN_ROUTE_OK");
       stderr: expect.any(String),
     });
   });
+
+  test("passes Highlight locator and fallback attributedTo into HighlightShareCard in both live and offline Reader drawers", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouterCanGoBack,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/document/doc",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id].tsx");
+
+const USER_ID = "user-r10-reader-card-meta";
+const SPACE_ID = "11111111-1111-4111-8111-111111111970";
+const DOC_ID = "22222222-2222-4222-8222-222222222970";
+const SNAP_ID = "33333333-3333-4333-8333-333333333970";
+const HL_ID = "44444444-4444-4444-8444-444444444970";
+const NOW = "2026-12-18T12:00:00.000Z";
+const PASSAGE = "Deliberate focus compounds across uninterrupted reading sessions.";
+const MARKDOWN = "# Focus\\n\\n" + PASSAGE;
+const PLAIN = projectMarkdownToReaderText(MARKDOWN).plainText;
+const ACTION_LABEL = "Highlight actions for " + PASSAGE.slice(0, 32).trim();
+
+for (const withSnapshot of [true, false]) {
+  const mode = withSnapshot ? "live" : "offline";
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("android");
+  setTestWindowDimensions({ width: 390, height: 844 });
+  setMockRouterCanGoBack(true);
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  const start = PLAIN.indexOf(PASSAGE);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Deep Work Notes",
+        author: null,
+        canonicalUrl: "https://example.com/focus",
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: 0,
+        readingProgressUnit: "utf16",
+        activeSnapshotId: withSnapshot ? SNAP_ID : null,
+        syncSeq: 1,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    snapshots: withSnapshot
+      ? [
+          {
+            id: SNAP_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            markdownContent: MARKDOWN,
+            extractedWith: "defuddle",
+            contentHash: "h-snap-focus",
+            capturedAt: NOW,
+            syncSeq: 2,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ]
+      : [],
+    highlights: [
+      {
+        id: HL_ID,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: PASSAGE,
+        note: null,
+        color: "amber",
+        locationStart: "Chapter 4, p. 88",
+        attributedTo: "Cal Newport",
+        contentHash: "h-hl-focus",
+        anchor: withSnapshot
+          ? { snapshotId: SNAP_ID, startOffset: start, endOffset: start + PASSAGE.length, exact: PASSAGE }
+          : null,
+        syncSeq: 3,
+        syncXid: 3,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    projects: [],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+
+  try {
+    activeRouteParams = { id: DOC_ID };
+    render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+    if (withSnapshot) {
+      await waitFor(() => {
+        if (screen.queryByLabelText("Document Highlights") === null) throw new Error("waiting HL button");
+      });
+      fireEvent.click(screen.getByLabelText("Document Highlights"));
+    }
+    await waitFor(() => {
+      if (screen.queryByLabelText(ACTION_LABEL) === null) throw new Error("waiting row action trigger");
+    });
+    fireEvent.click(screen.getByLabelText(ACTION_LABEL));
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    const cardText = screen.getByTestId("highlight-share-card").textContent ?? "";
+    if (!cardText.includes("Chapter 4, p. 88") || !cardText.includes("Cal Newport")) {
+      throw new Error(mode + ": Reader HighlightShareCard missing locator or attributedTo, got " + JSON.stringify(cardText));
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+console.log("READER_SHARE_CARD_META_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("READER_SHARE_CARD_META_OK"),
+      stderr: expect.any(String),
+    });
+  });
 });

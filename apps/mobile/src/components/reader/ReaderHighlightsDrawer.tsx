@@ -15,6 +15,8 @@ export interface ResolvedMobileHighlightItem {
   readonly text: string;
   readonly note: string | null;
   readonly color?: string | null | undefined;
+  readonly locator?: string | null | undefined;
+  readonly attributedTo?: string | null | undefined;
   readonly enrolled?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
   readonly isLocalDraft?: boolean | undefined;
