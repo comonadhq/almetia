@@ -11,6 +11,7 @@ import {
 import {
   ClientEventIdSchema,
   fromSubjectColumns,
+  HighlightDeleteSyncOpSchema,
   type ItemSubject,
   LearningEnrolmentBulkPauseSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
@@ -45,6 +46,7 @@ import {
 } from "./mobile-notes";
 import {
   type MobileSpaceVerificationState,
+  notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
@@ -175,6 +177,7 @@ interface PendingReviewOverlay {
   readonly enrolmentMutations: readonly PendingEnrolmentMutation[];
   readonly projectPauseOverrides: ReadonlyMap<string, boolean>;
   readonly projectItemMutations: readonly PendingProjectItemMutation[];
+  readonly deletedHighlightIds: ReadonlySet<string>;
   readonly pendingReviewEventCount: number;
 }
 
@@ -213,6 +216,7 @@ function readPendingReviewOverlay(
   const enrolmentMutations: PendingEnrolmentMutation[] = [];
   const projectPauseOverrides = new Map<string, boolean>();
   const projectItemMutations: PendingProjectItemMutation[] = [];
+  const deletedHighlightIds = new Set<string>();
   let pendingReviewEventCount = 0;
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -347,6 +351,17 @@ function readPendingReviewOverlay(
         projectId: parsed.data.projectId,
         status: parsed.data.status,
       });
+      continue;
+    }
+
+    if (item.kind === "highlight.delete") {
+      const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
+      if (parsed.success) {
+        deletedHighlightIds.add(parsed.data.id);
+      }
+      if (item.pending_highlight_id !== null) {
+        deletedHighlightIds.add(item.pending_highlight_id);
+      }
     }
   }
 
@@ -360,6 +375,7 @@ function readPendingReviewOverlay(
     enrolmentMutations,
     projectPauseOverrides,
     projectItemMutations,
+    deletedHighlightIds,
     pendingReviewEventCount,
   };
 }
@@ -643,7 +659,9 @@ export function readVerifiedMobileReviewSession(params: {
 
       const docs = store.listDocuments();
       const docsById = new Map(docs.map((doc) => [doc.id, doc]));
-      const highlights = store.listHighlights();
+      const highlights = store
+        .listHighlights()
+        .filter((hl) => !overlay.deletedHighlightIds.has(hl.id));
       const notes = store.listNotes();
       const rawProjects = store.listProjects();
       const projectItems = store.listProjectItems();
@@ -920,6 +938,12 @@ export function readVerifiedMobileReviewSession(params: {
         if (
           targetProjectSubjects !== null &&
           !targetProjectSubjects.has(subjectKey)
+        ) {
+          continue;
+        }
+        if (
+          subject.kind === "highlight" &&
+          overlay.deletedHighlightIds.has(subject.highlightId)
         ) {
           continue;
         }
@@ -1361,6 +1385,9 @@ export function toggleMobileLearningEnrolment(params: {
   readonly subject: LearningSubject;
   readonly status: LearningEnrolmentStatus;
   readonly clientOpId?: string | undefined;
+  readonly createdAtIso?: string | undefined;
+  readonly dependsOnOpId?: string | undefined;
+  readonly pendingHighlightId?: string | undefined;
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): ToggleMobileLearningEnrolmentOutcome {
@@ -1382,17 +1409,43 @@ export function toggleMobileLearningEnrolment(params: {
   if (spaceId === null) {
     return { kind: "unauthorized" };
   }
+  const store = getStoreOnce();
+  const existing = store
+    .listLearningEnrolments()
+    .find((row) =>
+      params.subject.kind === "highlight"
+        ? row.highlight_id === params.subject.highlightId
+        : row.note_id === params.subject.noteId,
+    );
   const clientOpId = params.clientOpId ?? createClientOpId();
-  getStoreOnce().enqueueSyncOp(
+  store.enqueueSyncOp(
     {
       clientOpId,
       kind: "learning.enrolment.set",
       subject: params.subject,
       status: params.status,
+      ...(existing !== undefined
+        ? {
+            baseSyncSeq: existing.sync_seq,
+            baseUpdatedAt: existing.updated_at,
+          }
+        : {}),
     },
-    { spaceId },
+    {
+      spaceId,
+      ...(params.createdAtIso !== undefined
+        ? { createdAtIso: params.createdAtIso }
+        : {}),
+      ...(params.dependsOnOpId !== undefined
+        ? { dependsOnOpId: params.dependsOnOpId }
+        : {}),
+      ...(params.pendingHighlightId !== undefined
+        ? { pendingHighlightId: params.pendingHighlightId }
+        : {}),
+    },
   );
   notifyMobileOutboxEnqueued();
+  notifyMobileSpaceViewChange();
   return { kind: "ok", clientOpId, status: params.status };
 }
 

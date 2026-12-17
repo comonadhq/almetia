@@ -1,6 +1,9 @@
 import {
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
+  HighlightDeleteSyncOpSchema,
+  HighlightUpdateSyncOpSchema,
+  LearningEnrolmentSetSyncOpSchema,
   projectMarkdownToReaderText,
   type ReadingProgressUnit,
   type Result,
@@ -90,8 +93,12 @@ export interface DocumentReaderHighlightRow {
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
+  readonly location_start?: string | null | undefined;
   readonly anchor_json: string | null;
   readonly sync_seq: number;
+  readonly updated_at?: string | undefined;
+  readonly is_local_draft?: boolean | undefined;
+  readonly enrolled?: boolean | undefined;
 }
 
 export interface VerifiedDocumentReaderView {
@@ -491,40 +498,140 @@ export function readVerifiedDocumentReaderView(params: {
             }
           : rawDocument;
       const snapshot = store.getLatestSnapshot(documentId);
-      const syncedHighlights: readonly DocumentReaderHighlightRow[] =
-        store.listHighlights(documentId);
-      const pendingHighlights: DocumentReaderHighlightRow[] = [];
+      const activeEnrolmentHighlightIds = new Set<string>();
+      for (const enrolment of store.listLearningEnrolments("active")) {
+        if (enrolment.highlight_id !== null) {
+          activeEnrolmentHighlightIds.add(enrolment.highlight_id);
+        }
+      }
+      const highlightsById = new Map<string, DocumentReaderHighlightRow>();
+      for (const hl of store.listHighlights(documentId)) {
+        highlightsById.set(hl.id, {
+          id: hl.id,
+          text: hl.text,
+          note: hl.note,
+          color: hl.color,
+          location_start: hl.location_start,
+          anchor_json: hl.anchor_json,
+          sync_seq: hl.sync_seq,
+          updated_at: hl.updated_at,
+          is_local_draft: false,
+          enrolled: activeEnrolmentHighlightIds.has(hl.id),
+        });
+      }
+      const pendingOrder: string[] = [];
+      const deletedHighlightIds = new Set<string>();
       for (const outboxItem of store.listOutbox({
         spaceId,
         status: "queued",
       })) {
-        if (outboxItem.kind !== "highlight.create") continue;
         try {
-          const parsed = HighlightCreateSyncOpSchema.safeParse(
-            JSON.parse(outboxItem.payload_json),
-          );
-          if (!parsed.success || parsed.data.documentId !== documentId) {
-            continue;
+          const raw: unknown = JSON.parse(outboxItem.payload_json);
+          if (outboxItem.kind === "highlight.create") {
+            const parsed = HighlightCreateSyncOpSchema.safeParse(raw);
+            if (!parsed.success || parsed.data.documentId !== documentId) {
+              continue;
+            }
+            const draftId = outboxItem.pending_highlight_id ?? outboxItem.id;
+            pendingOrder.unshift(draftId);
+            highlightsById.set(draftId, {
+              id: draftId,
+              text: parsed.data.text,
+              note: parsed.data.note ?? null,
+              color: parsed.data.color ?? null,
+              location_start: parsed.data.locationStart ?? null,
+              anchor_json:
+                parsed.data.anchor !== undefined && parsed.data.anchor !== null
+                  ? JSON.stringify(parsed.data.anchor)
+                  : null,
+              sync_seq: 0,
+              updated_at: outboxItem.created_at,
+              is_local_draft: true,
+              enrolled: activeEnrolmentHighlightIds.has(draftId),
+            });
+          } else if (outboxItem.kind === "highlight.update") {
+            const parsed = HighlightUpdateSyncOpSchema.safeParse(raw);
+            if (!parsed.success) continue;
+            const targetId = outboxItem.pending_highlight_id ?? parsed.data.id;
+            const existing =
+              highlightsById.get(parsed.data.id) ??
+              highlightsById.get(targetId);
+            if (existing !== undefined) {
+              highlightsById.set(existing.id, {
+                ...existing,
+                ...(parsed.data.text !== undefined
+                  ? { text: parsed.data.text }
+                  : {}),
+                ...(parsed.data.note !== undefined
+                  ? { note: parsed.data.note }
+                  : {}),
+                ...(parsed.data.color !== undefined
+                  ? { color: parsed.data.color }
+                  : {}),
+              });
+            }
+          } else if (outboxItem.kind === "highlight.delete") {
+            const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
+            if (parsed.success) {
+              deletedHighlightIds.add(parsed.data.id);
+            }
+            if (outboxItem.pending_highlight_id !== null) {
+              deletedHighlightIds.add(outboxItem.pending_highlight_id);
+            }
+          } else if (outboxItem.kind === "learning.enrolment.set") {
+            const parsed = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
+            if (parsed.success && parsed.data.subject.kind === "highlight") {
+              const hlId = parsed.data.subject.highlightId;
+              if (parsed.data.status === "active") {
+                activeEnrolmentHighlightIds.add(hlId);
+              } else {
+                activeEnrolmentHighlightIds.delete(hlId);
+              }
+              const existing = highlightsById.get(hlId);
+              if (existing !== undefined) {
+                highlightsById.set(hlId, {
+                  ...existing,
+                  enrolled: parsed.data.status === "active",
+                });
+              }
+            }
           }
-          pendingHighlights.unshift({
-            id: outboxItem.id,
-            text: parsed.data.text,
-            note: parsed.data.note ?? null,
-            color: parsed.data.color ?? null,
-            anchor_json:
-              parsed.data.anchor !== undefined && parsed.data.anchor !== null
-                ? JSON.stringify(parsed.data.anchor)
-                : null,
-            sync_seq: 0,
-          });
         } catch {}
       }
-      const highlights = [...pendingHighlights, ...syncedHighlights];
+      const seenPending = new Set<string>();
+      const highlights: DocumentReaderHighlightRow[] = [];
+      for (const draftId of pendingOrder) {
+        if (seenPending.has(draftId) || deletedHighlightIds.has(draftId)) {
+          continue;
+        }
+        seenPending.add(draftId);
+        const row = highlightsById.get(draftId);
+        if (row !== undefined) {
+          highlights.push({
+            ...row,
+            enrolled: activeEnrolmentHighlightIds.has(row.id),
+          });
+        }
+      }
+      for (const [id, row] of highlightsById) {
+        if (seenPending.has(id) || deletedHighlightIds.has(id)) {
+          continue;
+        }
+        highlights.push({
+          ...row,
+          enrolled: activeEnrolmentHighlightIds.has(row.id),
+        });
+      }
       const media = store.listDocumentMedia(documentId);
       const downloadState =
         document?.download_state ?? store.getDocumentDownloadState(documentId);
       const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
-      const targetHighlightId = params.targetHighlightId ?? null;
+      const rawTargetHighlightId = params.targetHighlightId ?? null;
+      const targetHighlightId =
+        rawTargetHighlightId !== null && rawTargetHighlightId.length > 0
+          ? (store.resolveCreatedHighlightId(spaceId, rawTargetHighlightId) ??
+            rawTargetHighlightId)
+          : null;
       const targetHighlightPresence =
         targetHighlightId !== null && targetHighlightId.length > 0
           ? store.getHighlightDocumentPresence(
@@ -536,9 +643,12 @@ export function readVerifiedDocumentReaderView(params: {
       const targetHighlightDeleted =
         targetHighlightId !== null &&
         targetHighlightId.length > 0 &&
-        !highlights.some((hl) => hl.id === targetHighlightId) &&
-        (targetHighlightPresence === "deleted" ||
-          targetHighlightPresence === "detached");
+        (deletedHighlightIds.has(targetHighlightId) ||
+          (rawTargetHighlightId !== null &&
+            deletedHighlightIds.has(rawTargetHighlightId)) ||
+          (!highlights.some((hl) => hl.id === targetHighlightId) &&
+            (targetHighlightPresence === "deleted" ||
+              targetHighlightPresence === "detached")));
       return {
         authorized: true,
         spaceId,

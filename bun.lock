@@ -172,6 +172,7 @@
         "expo": "catalog:",
         "expo-apple-authentication": "catalog:",
         "expo-background-task": "catalog:",
+        "expo-clipboard": "catalog:",
         "expo-constants": "catalog:",
         "expo-crypto": "catalog:",
         "expo-dev-client": "catalog:",
@@ -181,6 +182,7 @@
         "expo-router": "catalog:",
         "expo-secure-store": "catalog:",
         "expo-share-intent": "catalog:",
+        "expo-sharing": "catalog:",
         "expo-sqlite": "catalog:",
         "expo-status-bar": "catalog:",
         "expo-task-manager": "catalog:",
@@ -194,6 +196,7 @@
         "react-native": "catalog:",
         "react-native-safe-area-context": "catalog:",
         "react-native-screens": "catalog:",
+        "react-native-view-shot": "catalog:",
         "react-native-webview": "catalog:",
         "zod": "catalog:",
       },
@@ -566,6 +569,7 @@
     "expo": "58.0.26",
     "expo-apple-authentication": "58.0.3",
     "expo-background-task": "58.0.13",
+    "expo-clipboard": "58.0.4",
     "expo-constants": "58.0.16",
     "expo-crypto": "58.0.9",
     "expo-dev-client": "58.0.22",
@@ -575,6 +579,7 @@
     "expo-router": "58.0.32",
     "expo-secure-store": "58.0.3",
     "expo-share-intent": "9.0.0",
+    "expo-sharing": "58.0.23",
     "expo-sqlite": "58.0.18",
     "expo-status-bar": "58.0.5",
     "expo-task-manager": "58.0.14",
@@ -611,6 +616,7 @@
     "react-native": "0.88.1",
     "react-native-safe-area-context": "5.11.1",
     "react-native-screens": "4.30.1",
+    "react-native-view-shot": "6.1.1",
     "react-native-webview": "14.0.1",
     "rehype-katex": "7.0.1",
     "remark-gfm": "4.0.1",
@@ -2077,6 +2083,8 @@
 
     "expo-background-task": ["expo-background-task@58.0.13", "", { "dependencies": { "expo-task-manager": "~58.0.14" }, "peerDependencies": { "expo": "*" } }, "sha512-1AbMsRPgD9eHgvWWhNCdPwR7u4J2c1pCZDWjZ0NiNVkbaVof5Jqaqk8I6vWN+Z9taFD+C9ACE61PsK3NIJqSzg=="],
 
+    "expo-clipboard": ["expo-clipboard@58.0.4", "", { "peerDependencies": { "expo": "*", "react": "*", "react-native": "*" } }, "sha512-b2eEJMwdWXLTrmrkg/otsmL2OV6s9D90tytSNBsY87UswrWf6JwxcB2OaWegyUWD9XnvtBVNeVK7lej0zZh+5A=="],
+
     "expo-constants": ["expo-constants@58.0.16", "", { "dependencies": { "@expo/env": "~2.6.0", "@expo/require-utils": "^58.0.6" }, "peerDependencies": { "expo": "*", "react-native": "*" } }, "sha512-sVETnE1ktBMclc2Ve3qNrHhOCCio75a9JdghnJYGbqblmKfrrfE+lO9K4g9kNtmslIBLTK9Dyty6PbubkXs3Yw=="],
 
     "expo-crypto": ["expo-crypto@58.0.9", "", { "peerDependencies": { "expo": "*" } }, "sha512-+3IFQfHZKpGBxdtKQuCGB24HfnL7ZPq1HAVTjlO5LXwu+cqt4dvgRIDrCs07HPMj+a+ZRQnVrKDbXoo1Yq+PxQ=="],
@@ -2124,6 +2132,8 @@
     "expo-server": ["expo-server@58.1.0", "", {}, "sha512-jo7I6uHnP5OQYKx3+7lbpdVVnOEwFj2ryDkQdauUQSwgh2HuMUkiFXWUIVe01ts6DLRoff5U0Tv+uNb3CMq/kw=="],
 
     "expo-share-intent": ["expo-share-intent@9.0.0", "", { "dependencies": { "@expo/config-plugins": "~58.0.9", "expo-constants": "~58.0.12", "expo-linking": "~58.0.13" }, "peerDependencies": { "expo": "^58", "react": "*", "react-native": "*" } }, "sha512-yMU3g1qYJs2ItwmqqMIJcIejZ1UI1OgbX5Bh4PNnAuiIZ0U4ZJQkbqkNYk+q2q8Kl/patjTijmUFFAwZqm31lg=="],
+
+    "expo-sharing": ["expo-sharing@58.0.23", "", { "dependencies": { "@expo/config-plugins": "^58.0.13", "@expo/config-types": "^58.0.3", "@expo/plist": "^0.10.2" }, "peerDependencies": { "expo": "*", "react": "*", "react-native": "*" } }, "sha512-TRu/CM7s4caW0TcVurO49468jtHAraoRVa4et5lHWKd18/5tfFMOA3ZAxsEezBaI8ehcLXhWc9FPBSxtYY6GYQ=="],
 
     "expo-sqlite": ["expo-sqlite@58.0.18", "", { "dependencies": { "await-lock": "^2.2.2" }, "peerDependencies": { "expo": "*", "react": "*", "react-native": "*" } }, "sha512-EbRG/tb4Q+M28sZUY+58TSRrj/bK3RBOoGG8xXeobOJnMuBCMhstoKZlTJpu79ydzqURO5TXdbVhqk9suh39rQ=="],
 
@@ -2908,6 +2918,8 @@
     "react-native-safe-area-context": ["react-native-safe-area-context@5.11.1", "", { "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-yCltXXwhwp42vMqfhAsH5BWgAysbLNgwfn3PDwNpOn/CgwfM+eMWgScZIbHbMzJYNLi5bKJEOIUEG4RwKNiECA=="],
 
     "react-native-screens": ["react-native-screens@4.30.1", "", { "dependencies": { "react-freeze": "^1.0.0", "warn-once": "^0.1.0" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-wLzZSQpvMx3FxIlDnb6raDJjsv2x45tFLGFz8RFUvxHzsKU9dWOkZYv9fy2siWtFf3eWGcRh66hL+o+dHhRJLQ=="],
+
+    "react-native-view-shot": ["react-native-view-shot@6.1.1", "", { "peerDependencies": { "html2canvas-pro": "^2.0.0", "react": ">=18.0.0", "react-native": ">=0.80.0" }, "optionalPeers": ["html2canvas-pro", "react-native"] }, "sha512-eMoNXNgADlcMT5mbquHqueE55bUuJA6vpUj650ZiresuorgdRrhDCfaxI2QGL6TN1UT+76EgQMjDO6Vx/H0ZLA=="],
 
     "react-native-webview": ["react-native-webview@14.0.1", "", { "dependencies": { "escape-string-regexp": "^4.0.0", "invariant": "2.2.4" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-lBUuvFk459Mo+5vUNqwzGvn+I8rDJE6zvOulG2hWWudeEOJfWTsQwOfuYnRu+27djUIXrESFfC+EQE3PGu+FWA=="],
 

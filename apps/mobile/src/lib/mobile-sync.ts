@@ -13,6 +13,7 @@ import {
 import {
   createClientOpId,
   type DocumentDownloadState,
+  type EnqueueOutboxOptions,
   flushOutbox as flushSyncOutbox,
   type LocalSnapshotRow,
   type LocalSpaceStore,
@@ -192,7 +193,7 @@ export interface MobilePullResult {
 export function queueOfflineSyncOp(
   store: LocalSpaceStore,
   op: SyncPushOpInput,
-  options?: { readonly spaceId?: string; readonly createdAtIso?: string },
+  options?: EnqueueOutboxOptions,
 ): void {
   store.enqueueSyncOp(op, options);
   notifyMobileOutboxEnqueued();
@@ -230,7 +231,10 @@ export function queueOfflineHighlight(
       ...(input.chapter !== undefined ? { chapter: input.chapter } : {}),
       ...(input.anchor !== undefined ? { anchor: input.anchor } : {}),
     },
-    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+    {
+      ...(input.spaceId !== undefined ? { spaceId: input.spaceId } : {}),
+      pendingHighlightId: input.id,
+    },
   );
   notifyMobileOutboxEnqueued();
 }

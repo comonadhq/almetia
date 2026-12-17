@@ -4,6 +4,7 @@ import {
   type ClearTodayQuoteResult,
   ClearTodayQuoteResultSchema,
   compareQuoteObservedAt,
+  HighlightDeleteSyncOpSchema,
   isSameLearningSubject,
   isTodayQuoteExpired,
   type LearningSubject,
@@ -12,7 +13,7 @@ import {
   type TodayQuoteResult,
   TodayQuoteResultSchema,
 } from "@almetia/schemas";
-import type { SyncFetch } from "@almetia/sqlite-sync";
+import type { LocalSpaceStore, SyncFetch } from "@almetia/sqlite-sync";
 import {
   getMobileSyncEpoch,
   isMobileSyncInvalidated,
@@ -53,6 +54,53 @@ function joinUniqueAttribution(
     }
   }
   return unique.length > 0 ? unique.join(" · ") : null;
+}
+
+export function isMobileTodayQuoteHighlightDeleted(
+  quote: TodayQuote,
+  store: LocalSpaceStore,
+  spaceId: string,
+): boolean {
+  if (quote.kind !== "highlight") {
+    return false;
+  }
+  const highlightId = quote.subject.highlightId;
+  const presence = store.getHighlightDocumentPresence(
+    highlightId,
+    quote.documentId ?? "__check__",
+    spaceId,
+  );
+  if (presence === "deleted") {
+    return true;
+  }
+  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    if (item.kind !== "highlight.delete") continue;
+    if (item.pending_highlight_id === highlightId) {
+      return true;
+    }
+    try {
+      const parsed = HighlightDeleteSyncOpSchema.safeParse(
+        JSON.parse(item.payload_json),
+      );
+      if (parsed.success && parsed.data.id === highlightId) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+export function filterVisibleMobileTodayQuote(
+  quote: TodayQuote | null,
+  store: LocalSpaceStore,
+  spaceId: string,
+): TodayQuote | null {
+  if (quote === null) {
+    return null;
+  }
+  return isMobileTodayQuoteHighlightDeleted(quote, store, spaceId)
+    ? null
+    : quote;
 }
 
 export function resolveMobileTodayQuoteCard(

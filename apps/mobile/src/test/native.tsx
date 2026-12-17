@@ -34,6 +34,33 @@ let testWindowDimensions: TestWindowDimensions = {
   fontScale: 1,
 };
 let testReduceMotion = false;
+const reduceMotionListeners = new Set<(enabled: boolean) => void>();
+const recordedAnnouncements: string[] = [];
+const recordedAccessibilityFocusTags: number[] = [];
+const backHandlerListeners: (() => boolean)[] = [];
+const recordedClipboardTexts: string[] = [];
+const recordedTextShares: {
+  readonly message: string;
+  readonly title?: string | undefined;
+}[] = [];
+const recordedFileShares: {
+  readonly uri: string;
+  readonly options?: Record<string, unknown> | undefined;
+}[] = [];
+const recordedReleasedCaptures: string[] = [];
+let mockShareTextHandler:
+  | ((input: {
+      readonly message: string;
+      readonly title?: string | undefined;
+    }) => Promise<{ readonly action: "sharedAction" | "dismissedAction" }>)
+  | null = null;
+let mockCaptureRefHandler:
+  | ((viewRef: unknown, options?: Record<string, unknown>) => Promise<string>)
+  | null = null;
+let mockSharingAvailable = true;
+let mockShareFileHandler:
+  ((uri: string, options?: Record<string, unknown>) => Promise<void>) | null =
+  null;
 const recordedAlerts: RecordedAlert[] = [];
 export interface RecordedScrollToCall {
   readonly x?: number | undefined;
@@ -210,6 +237,71 @@ export function setTestWindowDimensions(
 
 export function setTestReduceMotion(enabled: boolean): void {
   testReduceMotion = enabled;
+  for (const listener of reduceMotionListeners) {
+    listener(enabled);
+  }
+}
+
+export function getRecordedAnnouncements(): readonly string[] {
+  return recordedAnnouncements;
+}
+
+export function getRecordedAccessibilityFocusTags(): readonly number[] {
+  return recordedAccessibilityFocusTags;
+}
+
+export function triggerMockHardwareBackPress(): boolean {
+  for (let i = backHandlerListeners.length - 1; i >= 0; i -= 1) {
+    const handler = backHandlerListeners[i];
+    if (handler !== undefined && handler() === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getRecordedClipboardTexts(): readonly string[] {
+  return recordedClipboardTexts;
+}
+
+export function getRecordedTextShares(): readonly {
+  readonly message: string;
+  readonly title?: string | undefined;
+}[] {
+  return recordedTextShares;
+}
+
+export function getRecordedFileShares(): readonly {
+  readonly uri: string;
+  readonly options?: Record<string, unknown> | undefined;
+}[] {
+  return recordedFileShares;
+}
+
+export function getRecordedReleasedCaptures(): readonly string[] {
+  return recordedReleasedCaptures;
+}
+
+export function setMockShareTextHandler(
+  handler: typeof mockShareTextHandler,
+): void {
+  mockShareTextHandler = handler;
+}
+
+export function setMockCaptureRefHandler(
+  handler: typeof mockCaptureRefHandler,
+): void {
+  mockCaptureRefHandler = handler;
+}
+
+export function setMockSharingAvailable(available: boolean): void {
+  mockSharingAvailable = available;
+}
+
+export function setMockShareFileHandler(
+  handler: typeof mockShareFileHandler,
+): void {
+  mockShareFileHandler = handler;
 }
 
 export function getRecordedAlerts(): readonly RecordedAlert[] {
@@ -248,6 +340,18 @@ export function resetMobileTestHarness(): void {
     fontScale: 1,
   };
   testReduceMotion = false;
+  reduceMotionListeners.clear();
+  recordedAnnouncements.length = 0;
+  recordedAccessibilityFocusTags.length = 0;
+  backHandlerListeners.length = 0;
+  recordedClipboardTexts.length = 0;
+  recordedTextShares.length = 0;
+  recordedFileShares.length = 0;
+  recordedReleasedCaptures.length = 0;
+  mockShareTextHandler = null;
+  mockCaptureRefHandler = null;
+  mockSharingAvailable = true;
+  mockShareFileHandler = null;
   recordedAlerts.length = 0;
   recordedScrollCalls.length = 0;
   activeScrollViewLayoutHandler = undefined;
@@ -736,6 +840,7 @@ function MockActivityIndicator(props: NativeCommonProps) {
 
 interface MockModalProps extends NativeCommonProps {
   readonly visible?: boolean;
+  readonly animationType?: "none" | "slide" | "fade";
   readonly onRequestClose?: () => void;
 }
 
@@ -748,6 +853,7 @@ function MockModal(props: MockModalProps) {
     {
       role: "dialog",
       "aria-modal": "true",
+      "data-animation-type": props.animationType ?? "none",
       ...mapAccessibilityProps(props),
     },
     props.children,
@@ -870,8 +976,30 @@ mock.module("react-native", () => ({
   },
   AccessibilityInfo: {
     isReduceMotionEnabled: async () => testReduceMotion,
-    addEventListener: () => ({ remove: () => {} }),
-    announceForAccessibility: () => {},
+    addEventListener: (
+      eventName: string,
+      handler: (enabled: boolean) => void,
+    ) => {
+      if (eventName === "reduceMotionChanged") {
+        reduceMotionListeners.add(handler);
+        return {
+          remove: () => {
+            reduceMotionListeners.delete(handler);
+          },
+        };
+      }
+      return { remove: () => {} };
+    },
+    announceForAccessibility: (message: string) => {
+      recordedAnnouncements.push(message);
+    },
+    setAccessibilityFocus: (reactTag: number) => {
+      recordedAccessibilityFocusTags.push(reactTag);
+    },
+  },
+  findNodeHandle: (node: unknown) => {
+    if (node === null || node === undefined) return null;
+    return 101;
   },
   Alert: {
     alert: (
@@ -883,7 +1011,18 @@ mock.module("react-native", () => ({
     },
   },
   BackHandler: {
-    addEventListener: () => ({ remove: () => {} }),
+    addEventListener: (eventName: string, handler: () => boolean) => {
+      if (eventName === "hardwareBackPress") {
+        backHandlerListeners.push(handler);
+        return {
+          remove: () => {
+            const idx = backHandlerListeners.indexOf(handler);
+            if (idx >= 0) backHandlerListeners.splice(idx, 1);
+          },
+        };
+      }
+      return { remove: () => {} };
+    },
   },
   Keyboard: {
     dismiss: () => {},
@@ -894,7 +1033,16 @@ mock.module("react-native", () => ({
     canOpenURL: async () => true,
   },
   Share: {
-    share: async () => ({ action: "sharedAction" }),
+    share: async (content: {
+      readonly message: string;
+      readonly title?: string | undefined;
+    }) => {
+      recordedTextShares.push(content);
+      if (mockShareTextHandler !== null) {
+        return mockShareTextHandler(content);
+      }
+      return { action: "sharedAction" as const };
+    },
   },
   StatusBar: {
     currentHeight: 24,
@@ -956,6 +1104,53 @@ mock.module("react-native-webview", () => {
   return {
     WebView: MockWebView,
     default: MockWebView,
+  };
+});
+
+mock.module("expo-clipboard", () => ({
+  setStringAsync: async (text: string) => {
+    recordedClipboardTexts.push(text);
+    return true;
+  },
+  getStringAsync: async () =>
+    recordedClipboardTexts[recordedClipboardTexts.length - 1] ?? "",
+}));
+
+mock.module("expo-sharing", () => ({
+  isAvailableAsync: async () => mockSharingAvailable,
+  shareAsync: async (uri: string, options?: Record<string, unknown>) => {
+    recordedFileShares.push({ uri, options });
+    if (mockShareFileHandler !== null) {
+      await mockShareFileHandler(uri, options);
+    }
+  },
+}));
+
+mock.module("react-native-view-shot", () => {
+  const MockViewShot = React.forwardRef<HTMLDivElement, NativeCommonProps>(
+    function MockViewShot(props, ref) {
+      return React.createElement("div", {
+        ...mapAccessibilityProps(props),
+        ref,
+      });
+    },
+  );
+  const captureRef = async (
+    viewRef: unknown,
+    options?: Record<string, unknown>,
+  ) => {
+    if (mockCaptureRefHandler !== null) {
+      return mockCaptureRefHandler(viewRef, options);
+    }
+    return "file:///tmp/almetia-highlight-card.png";
+  };
+  const releaseCapture = (uri: string) => {
+    recordedReleasedCaptures.push(uri);
+  };
+  return {
+    default: Object.assign(MockViewShot, { captureRef, releaseCapture }),
+    captureRef,
+    releaseCapture,
   };
 });
 

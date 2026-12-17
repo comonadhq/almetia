@@ -1,0 +1,1324 @@
+import {
+  HighlightCreateSyncOpSchema,
+  HighlightDeleteSyncOpSchema,
+  HighlightUpdateSyncOpSchema,
+  type LearningEnrolmentStatus,
+  type Result,
+  StandaloneHighlightCreateSyncOpSchema,
+  StandaloneHighlightUpdateSyncOpSchema,
+} from "@almetia/schemas";
+import {
+  createClientOpId,
+  type LocalSpaceStore,
+  type OutboxItem,
+} from "@almetia/sqlite-sync";
+import {
+  copyAttributedHighlight,
+  type HighlightAttributionInput,
+  type HighlightCardCaptureTarget,
+  type HighlightShareGuard,
+  type HighlightShareOutcome,
+  type HighlightShareRuntime,
+  shareAttributedHighlightText,
+  shareHighlightCardPng,
+} from "./highlight-share";
+import {
+  type MobileSpaceVerificationState,
+  notifyMobileSpaceViewChange,
+  resolveAuthorizedMobileSpaceId,
+} from "./mobile-space-view";
+import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
+
+export const HIGHLIGHT_COLORS = [
+  "yellow",
+  "green",
+  "blue",
+  "pink",
+  "purple",
+] as const;
+export type HighlightColorOption = (typeof HIGHLIGHT_COLORS)[number];
+
+export interface HighlightActionEnv {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState | undefined;
+  readonly currentSyncEpoch?: number | undefined;
+  readonly nowIso?: (() => string) | undefined;
+  readonly shareRuntime?: HighlightShareRuntime | undefined;
+  readonly shareGuard?: HighlightShareGuard | undefined;
+  readonly cardViewRef?: HighlightCardCaptureTarget | undefined;
+}
+
+export interface HighlightUpdatePatch {
+  readonly text?: string | undefined;
+  readonly note?: string | null | undefined;
+  readonly color?: string | null | undefined;
+  readonly chapter?: string | null | undefined;
+  readonly isFavorite?: boolean | undefined;
+}
+
+export type HighlightActionIntent =
+  | {
+      readonly kind: "update";
+      readonly highlightId: string;
+      readonly patch: HighlightUpdatePatch;
+      readonly clientOpId?: string | undefined;
+    }
+  | {
+      readonly kind: "delete";
+      readonly highlightId: string;
+      readonly clientOpId?: string | undefined;
+    }
+  | {
+      readonly kind: "undo_delete";
+      readonly outboxOpId: string;
+      readonly highlightId: string;
+    }
+  | {
+      readonly kind: "assign_project";
+      readonly highlightId: string;
+      readonly projectId: string;
+      readonly mode: "add" | "remove";
+      readonly clientOpId?: string | undefined;
+    }
+  | {
+      readonly kind: "set_enrolment";
+      readonly highlightId: string;
+      readonly status: LearningEnrolmentStatus;
+      readonly clientOpId?: string | undefined;
+    }
+  | {
+      readonly kind: "copy_attributed";
+      readonly highlightId: string;
+    }
+  | {
+      readonly kind: "share_text";
+      readonly highlightId: string;
+      readonly requestId?: string | undefined;
+    }
+  | {
+      readonly kind: "share_card";
+      readonly highlightId: string;
+      readonly requestId?: string | undefined;
+    }
+  | {
+      readonly kind: "open_context";
+      readonly highlightId: string;
+      readonly expectedDocumentId?: string | null | undefined;
+    };
+
+export type HighlightContextLinkResolution =
+  | {
+      readonly kind: "document_highlight";
+      readonly documentId: string;
+      readonly highlightId: string;
+      readonly href: `/document/${string}`;
+      readonly warning?: "snapshot_evicted" | undefined;
+    }
+  | {
+      readonly kind: "standalone_highlight";
+      readonly highlightId: string;
+      readonly href: "/highlights";
+      readonly convertedFromDocumentId: string | null;
+    }
+  | {
+      readonly kind: "unavailable";
+      readonly reason:
+        | "deleted"
+        | "document_deleted"
+        | "document_missing"
+        | "not_found"
+        | "unauthorized";
+      readonly message: string;
+    };
+
+export type HighlightActionResolveError =
+  | { readonly kind: "unauthorized"; readonly message: string }
+  | { readonly kind: "invalid_input"; readonly message: string }
+  | { readonly kind: "not_found"; readonly message: string };
+
+export type HighlightActionApplyError =
+  | { readonly kind: "conflict"; readonly message: string }
+  | { readonly kind: "storage_error"; readonly message: string }
+  | { readonly kind: "share_error"; readonly message: string }
+  | { readonly kind: "transport_error"; readonly message: string };
+
+interface ResolvedHighlightTarget {
+  readonly id: string;
+  readonly documentId: string | null;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly locationStart: string | null;
+  readonly sourceTitle: string | null;
+  readonly author: string | null;
+  readonly url: string | null;
+  readonly convertedFromDocumentId: string | null;
+  readonly syncSeq: number;
+  readonly updatedAt: string | null;
+  readonly isLocalDraft: boolean;
+  readonly pendingCreateOpId: string | null;
+  readonly pendingHighlightId: string | null;
+}
+
+export type HighlightActionPlan =
+  | {
+      readonly kind: "update_document_highlight";
+      readonly spaceId: string;
+      readonly clientOpId: string;
+      readonly target: ResolvedHighlightTarget;
+      readonly patch: HighlightUpdatePatch;
+    }
+  | {
+      readonly kind: "update_standalone_highlight";
+      readonly spaceId: string;
+      readonly clientOpId: string;
+      readonly target: ResolvedHighlightTarget;
+      readonly patch: HighlightUpdatePatch;
+    }
+  | {
+      readonly kind: "delete_highlight";
+      readonly spaceId: string;
+      readonly clientOpId: string;
+      readonly target: ResolvedHighlightTarget;
+    }
+  | {
+      readonly kind: "undo_delete_highlight";
+      readonly spaceId: string;
+      readonly outboxOpId: string;
+      readonly highlightId: string;
+    }
+  | {
+      readonly kind: "assign_project";
+      readonly spaceId: string;
+      readonly clientOpId: string;
+      readonly target: ResolvedHighlightTarget;
+      readonly projectId: string;
+      readonly mode: "add" | "remove";
+    }
+  | {
+      readonly kind: "set_enrolment";
+      readonly spaceId: string;
+      readonly clientOpId: string;
+      readonly target: ResolvedHighlightTarget;
+      readonly status: LearningEnrolmentStatus;
+      readonly baseSyncSeq?: number | undefined;
+      readonly baseUpdatedAt?: string | undefined;
+    }
+  | {
+      readonly kind: "copy_attributed";
+      readonly spaceId: string;
+      readonly highlightId: string;
+      readonly attribution: HighlightAttributionInput;
+    }
+  | {
+      readonly kind: "share_text";
+      readonly spaceId: string;
+      readonly highlightId: string;
+      readonly requestId?: string | undefined;
+      readonly attribution: HighlightAttributionInput;
+    }
+  | {
+      readonly kind: "share_card";
+      readonly spaceId: string;
+      readonly highlightId: string;
+      readonly requestId?: string | undefined;
+      readonly attribution: HighlightAttributionInput;
+    }
+  | {
+      readonly kind: "open_context";
+      readonly spaceId: string;
+      readonly highlightId: string;
+      readonly resolution: HighlightContextLinkResolution;
+    };
+
+export type HighlightSessionChanged =
+  | {
+      readonly kind: "updated";
+      readonly highlightId: string;
+      readonly clientOpId: string;
+      readonly dependsOnOpId: string | null;
+    }
+  | {
+      readonly kind: "deleted";
+      readonly highlightId: string;
+      readonly clientOpId: string;
+      readonly undoable: boolean;
+    }
+  | {
+      readonly kind: "delete_undone";
+      readonly highlightId: string;
+      readonly outboxOpId: string;
+    }
+  | {
+      readonly kind: "project_membership_updated";
+      readonly highlightId: string;
+      readonly projectId: string;
+      readonly mode: "add" | "remove";
+      readonly clientOpId: string;
+      readonly dependsOnOpId: string | null;
+    }
+  | {
+      readonly kind: "enrolment_updated";
+      readonly highlightId: string;
+      readonly status: LearningEnrolmentStatus;
+      readonly clientOpId: string;
+      readonly dependsOnOpId: string | null;
+    }
+  | {
+      readonly kind: "shared";
+      readonly highlightId: string;
+      readonly outcome: HighlightShareOutcome;
+    }
+  | {
+      readonly kind: "context_resolved";
+      readonly highlightId: string;
+      readonly resolution: HighlightContextLinkResolution;
+    };
+
+export interface MobileHighlightSession {
+  readonly spaceId: string;
+  readonly highlightId: string;
+  readonly event: HighlightSessionChanged;
+}
+
+function hasAnyPatchField(patch: HighlightUpdatePatch): boolean {
+  return (
+    patch.text !== undefined ||
+    patch.note !== undefined ||
+    patch.color !== undefined ||
+    patch.chapter !== undefined ||
+    patch.isFavorite !== undefined
+  );
+}
+
+function readQueuedHighlightState(
+  store: LocalSpaceStore,
+  spaceId: string,
+): {
+  readonly queuedCreatesById: ReadonlyMap<
+    string,
+    {
+      readonly item: OutboxItem;
+      readonly documentId: string | null;
+      readonly text: string;
+      readonly note: string | null;
+      readonly color: string | null;
+      readonly locationStart: string | null;
+      readonly attributedTo: string | null;
+      readonly attributedWork: string | null;
+      readonly attributedUrl: string | null;
+      readonly attributedLocator: string | null;
+    }
+  >;
+  readonly queuedUpdatesById: ReadonlyMap<
+    string,
+    {
+      readonly text?: string | undefined;
+      readonly note?: string | null | undefined;
+      readonly color?: string | null | undefined;
+      readonly chapter?: string | null | undefined;
+    }
+  >;
+  readonly queuedDeletedIds: ReadonlySet<string>;
+  readonly queuedDeletedDocIds: ReadonlySet<string>;
+} {
+  const queuedCreatesById = new Map<
+    string,
+    {
+      readonly item: OutboxItem;
+      readonly documentId: string | null;
+      readonly text: string;
+      readonly note: string | null;
+      readonly color: string | null;
+      readonly locationStart: string | null;
+      readonly attributedTo: string | null;
+      readonly attributedWork: string | null;
+      readonly attributedUrl: string | null;
+      readonly attributedLocator: string | null;
+    }
+  >();
+  const queuedUpdatesById = new Map<
+    string,
+    {
+      readonly text?: string | undefined;
+      readonly note?: string | null | undefined;
+      readonly color?: string | null | undefined;
+      readonly chapter?: string | null | undefined;
+    }
+  >();
+  const queuedDeletedIds = new Set<string>();
+  const queuedDeletedDocIds = new Set<string>();
+
+  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(item.payload_json);
+    } catch {
+      continue;
+    }
+    if (item.kind === "highlight.create") {
+      const parsed = HighlightCreateSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const draftId = item.pending_highlight_id ?? item.id;
+      const entry = {
+        item,
+        documentId: parsed.data.documentId,
+        text: parsed.data.text,
+        note: parsed.data.note ?? null,
+        color: parsed.data.color ?? "yellow",
+        locationStart: parsed.data.locationStart ?? null,
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+      };
+      queuedCreatesById.set(draftId, entry);
+      if (draftId !== item.id) {
+        queuedCreatesById.set(item.id, entry);
+      }
+      continue;
+    }
+    if (item.kind === "highlight.standalone.create") {
+      const parsed = StandaloneHighlightCreateSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const entry = {
+        item,
+        documentId: null,
+        text: parsed.data.text,
+        note: parsed.data.note ?? null,
+        color: parsed.data.color ?? "yellow",
+        locationStart: null,
+        attributedTo: parsed.data.attributedTo ?? null,
+        attributedWork: parsed.data.attributedWork ?? null,
+        attributedUrl: parsed.data.attributedUrl ?? null,
+        attributedLocator: parsed.data.attributedLocator ?? null,
+      };
+      queuedCreatesById.set(item.id, entry);
+      continue;
+    }
+    if (item.kind === "highlight.update") {
+      const parsed = HighlightUpdateSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const prev = queuedUpdatesById.get(parsed.data.id) ?? {};
+      queuedUpdatesById.set(parsed.data.id, {
+        ...prev,
+        ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
+        ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+        ...(parsed.data.color !== undefined
+          ? { color: parsed.data.color }
+          : {}),
+        ...(parsed.data.chapter !== undefined
+          ? { chapter: parsed.data.chapter }
+          : {}),
+      });
+      continue;
+    }
+    if (item.kind === "highlight.standalone.update") {
+      const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const prev = queuedUpdatesById.get(parsed.data.id) ?? {};
+      queuedUpdatesById.set(parsed.data.id, {
+        ...prev,
+        ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
+        ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+        ...(parsed.data.color !== undefined
+          ? { color: parsed.data.color }
+          : {}),
+      });
+      continue;
+    }
+    if (item.kind === "highlight.delete") {
+      const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
+      if (parsed.success) {
+        queuedDeletedIds.add(parsed.data.id);
+      }
+      if (item.pending_highlight_id !== null) {
+        queuedDeletedIds.add(item.pending_highlight_id);
+      }
+      continue;
+    }
+    if (item.kind === "document.delete") {
+      if (
+        typeof raw === "object" &&
+        raw !== null &&
+        "documentId" in raw &&
+        typeof raw.documentId === "string"
+      ) {
+        queuedDeletedDocIds.add(raw.documentId);
+      }
+    }
+  }
+
+  return {
+    queuedCreatesById,
+    queuedUpdatesById,
+    queuedDeletedIds,
+    queuedDeletedDocIds,
+  };
+}
+
+function resolveHighlightTargetInStore(
+  store: LocalSpaceStore,
+  spaceId: string,
+  rawHighlightId: string,
+): ResolvedHighlightTarget | "deleted" | "not_found" {
+  const trimmedId = rawHighlightId.trim();
+  if (trimmedId.length === 0) return "not_found";
+  const aliasedId = store.resolveCreatedHighlightId(spaceId, trimmedId);
+  const resolvedId = aliasedId ?? trimmedId;
+  const queued = readQueuedHighlightState(store, spaceId);
+  if (
+    queued.queuedDeletedIds.has(trimmedId) ||
+    queued.queuedDeletedIds.has(resolvedId)
+  ) {
+    return "deleted";
+  }
+
+  const synced = store.getHighlightById(resolvedId, spaceId);
+  if (synced !== null) {
+    const patch = queued.queuedUpdatesById.get(synced.id);
+    const doc =
+      synced.document_id !== null
+        ? store.getDocumentById(synced.document_id)
+        : null;
+    return {
+      id: synced.id,
+      documentId: synced.document_id,
+      text: patch?.text ?? synced.text,
+      note: patch?.note !== undefined ? patch.note : synced.note,
+      color: patch?.color !== undefined ? patch.color : synced.color,
+      locationStart:
+        patch?.chapter !== undefined
+          ? patch.chapter
+          : (synced.location_start ?? synced.attributed_locator),
+      sourceTitle: doc?.title ?? synced.attributed_work ?? null,
+      author: doc?.author ?? synced.attributed_to ?? null,
+      url: doc?.canonical_url ?? synced.attributed_url ?? null,
+      convertedFromDocumentId: synced.converted_from_document_id,
+      syncSeq: synced.sync_seq,
+      updatedAt: synced.updated_at.length > 0 ? synced.updated_at : null,
+      isLocalDraft: false,
+      pendingCreateOpId: null,
+      pendingHighlightId: null,
+    };
+  }
+
+  const draft =
+    queued.queuedCreatesById.get(trimmedId) ??
+    queued.queuedCreatesById.get(resolvedId);
+  if (draft !== undefined) {
+    const draftId = draft.item.pending_highlight_id ?? draft.item.id;
+    const patch =
+      queued.queuedUpdatesById.get(draftId) ??
+      queued.queuedUpdatesById.get(draft.item.id);
+    const doc =
+      draft.documentId !== null
+        ? store.getDocumentById(draft.documentId)
+        : null;
+    return {
+      id: draftId,
+      documentId: draft.documentId,
+      text: patch?.text ?? draft.text,
+      note: patch?.note !== undefined ? patch.note : draft.note,
+      color: patch?.color !== undefined ? patch.color : draft.color,
+      locationStart:
+        patch?.chapter !== undefined
+          ? patch.chapter
+          : (draft.locationStart ?? draft.attributedLocator),
+      sourceTitle: doc?.title ?? draft.attributedWork ?? null,
+      author: doc?.author ?? draft.attributedTo ?? null,
+      url: doc?.canonical_url ?? draft.attributedUrl ?? null,
+      convertedFromDocumentId: null,
+      syncSeq: 0,
+      updatedAt: null,
+      isLocalDraft: true,
+      pendingCreateOpId: draft.item.id,
+      pendingHighlightId: draftId,
+    };
+  }
+
+  const presence = store.getHighlightDocumentPresence(
+    resolvedId,
+    "__check__",
+    spaceId,
+  );
+  if (presence === "deleted") {
+    return "deleted";
+  }
+  return "not_found";
+}
+
+function buildAttribution(
+  target: ResolvedHighlightTarget,
+): HighlightAttributionInput {
+  return {
+    text: target.text,
+    note: target.note,
+    sourceTitle: target.sourceTitle,
+    author: target.author,
+    locator: target.locationStart,
+    url: target.url,
+  };
+}
+
+export function verifyHighlightContextLink(
+  env: HighlightActionEnv,
+  params: {
+    readonly highlightId: string;
+    readonly expectedDocumentId?: string | null | undefined;
+  },
+): HighlightContextLinkResolution {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= env.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: env.sessionUserId,
+    getStore: getStoreOnce,
+    ...(env.verification !== undefined
+      ? { verification: env.verification }
+      : {}),
+    ...(env.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: env.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      kind: "unavailable",
+      reason: "unauthorized",
+      message: "Sign in to open this Highlight.",
+    };
+  }
+  const store = getStoreOnce();
+  return store.readSnapshot(() => {
+    const resolved = resolveHighlightTargetInStore(
+      store,
+      spaceId,
+      params.highlightId,
+    );
+    if (resolved === "deleted") {
+      return {
+        kind: "unavailable",
+        reason: "deleted",
+        message: "This Highlight was deleted.",
+      };
+    }
+    if (resolved === "not_found") {
+      return {
+        kind: "unavailable",
+        reason: "not_found",
+        message: "This Highlight is no longer available in this Space.",
+      };
+    }
+    if (resolved.documentId === null) {
+      return {
+        kind: "standalone_highlight",
+        highlightId: resolved.id,
+        href: "/highlights",
+        convertedFromDocumentId: resolved.convertedFromDocumentId,
+      };
+    }
+    const expectedDocId = params.expectedDocumentId ?? null;
+    if (expectedDocId !== null && expectedDocId !== resolved.documentId) {
+      return {
+        kind: "unavailable",
+        reason: "not_found",
+        message: "This Highlight no longer belongs to that Document.",
+      };
+    }
+    const queued = readQueuedHighlightState(store, spaceId);
+    if (queued.queuedDeletedDocIds.has(resolved.documentId)) {
+      return {
+        kind: "unavailable",
+        reason: "document_deleted",
+        message: "The source Document was deleted.",
+      };
+    }
+    const doc = store.getDocumentById(resolved.documentId);
+    if (doc === null) {
+      return {
+        kind: "unavailable",
+        reason: "document_missing",
+        message: "The source Document is no longer available.",
+      };
+    }
+    const downloadState =
+      doc.download_state ?? store.getDocumentDownloadState(doc.id);
+    return {
+      kind: "document_highlight",
+      documentId: doc.id,
+      highlightId: resolved.id,
+      href: `/document/${doc.id}`,
+      ...(downloadState === "evicted" || downloadState === "not_downloaded"
+        ? { warning: "snapshot_evicted" as const }
+        : {}),
+    };
+  });
+}
+
+export function resolveHighlightAction(
+  env: HighlightActionEnv,
+  intent: HighlightActionIntent,
+): Result<HighlightActionPlan, HighlightActionResolveError> {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= env.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: env.sessionUserId,
+    getStore: getStoreOnce,
+    ...(env.verification !== undefined
+      ? { verification: env.verification }
+      : {}),
+    ...(env.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: env.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      ok: false,
+      error: {
+        kind: "unauthorized",
+        message: "Sign in to manage Highlights in this Space.",
+      },
+    };
+  }
+  const store = getStoreOnce();
+
+  if (intent.kind === "open_context") {
+    const resolution = verifyHighlightContextLink(env, {
+      highlightId: intent.highlightId,
+      expectedDocumentId: intent.expectedDocumentId,
+    });
+    return {
+      ok: true,
+      value: {
+        kind: "open_context",
+        spaceId,
+        highlightId: intent.highlightId,
+        resolution,
+      },
+    };
+  }
+
+  if (intent.kind === "undo_delete") {
+    if (intent.outboxOpId.trim().length === 0) {
+      return {
+        ok: false,
+        error: {
+          kind: "invalid_input",
+          message: "Missing delete operation ID to undo.",
+        },
+      };
+    }
+    const existing = store.getOutboxItem(intent.outboxOpId);
+    if (existing === null || existing.kind !== "highlight.delete") {
+      return {
+        ok: false,
+        error: {
+          kind: "not_found",
+          message: "Delete operation is no longer pending.",
+        },
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        kind: "undo_delete_highlight",
+        spaceId,
+        outboxOpId: intent.outboxOpId,
+        highlightId: intent.highlightId,
+      },
+    };
+  }
+
+  return store.readSnapshot(() => {
+    const target = resolveHighlightTargetInStore(
+      store,
+      spaceId,
+      intent.highlightId,
+    );
+    if (target === "deleted" || target === "not_found") {
+      return {
+        ok: false,
+        error: {
+          kind: "not_found",
+          message:
+            target === "deleted"
+              ? "This Highlight was deleted."
+              : "Highlight not found in this Space.",
+        },
+      };
+    }
+
+    switch (intent.kind) {
+      case "update": {
+        if (!hasAnyPatchField(intent.patch)) {
+          return {
+            ok: false,
+            error: {
+              kind: "invalid_input",
+              message: "At least one Highlight field must be changed.",
+            },
+          };
+        }
+        if (
+          intent.patch.text !== undefined &&
+          intent.patch.text.trim().length === 0
+        ) {
+          return {
+            ok: false,
+            error: {
+              kind: "invalid_input",
+              message: "Highlight text cannot be empty.",
+            },
+          };
+        }
+        const clientOpId = intent.clientOpId ?? createClientOpId();
+        if (target.documentId === null) {
+          return {
+            ok: true,
+            value: {
+              kind: "update_standalone_highlight",
+              spaceId,
+              clientOpId,
+              target,
+              patch: intent.patch,
+            },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            kind: "update_document_highlight",
+            spaceId,
+            clientOpId,
+            target,
+            patch: intent.patch,
+          },
+        };
+      }
+      case "delete": {
+        if (target.documentId === null) {
+          return {
+            ok: false,
+            error: {
+              kind: "invalid_input",
+              message: "Standalone Highlights cannot use Document delete.",
+            },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            kind: "delete_highlight",
+            spaceId,
+            clientOpId: intent.clientOpId ?? createClientOpId(),
+            target,
+          },
+        };
+      }
+      case "assign_project": {
+        if (intent.projectId.trim().length === 0) {
+          return {
+            ok: false,
+            error: {
+              kind: "invalid_input",
+              message: "Select a valid Project.",
+            },
+          };
+        }
+        const deletedProjects = new Set(store.listDeletedProjectIds(spaceId));
+        if (deletedProjects.has(intent.projectId)) {
+          return {
+            ok: false,
+            error: {
+              kind: "not_found",
+              message: "That Project was deleted.",
+            },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            kind: "assign_project",
+            spaceId,
+            clientOpId: intent.clientOpId ?? createClientOpId(),
+            target,
+            projectId: intent.projectId,
+            mode: intent.mode,
+          },
+        };
+      }
+      case "set_enrolment": {
+        const existing = store
+          .listLearningEnrolments()
+          .find((row) => row.highlight_id === target.id);
+        return {
+          ok: true,
+          value: {
+            kind: "set_enrolment",
+            spaceId,
+            clientOpId: intent.clientOpId ?? createClientOpId(),
+            target,
+            status: intent.status,
+            ...(existing !== undefined
+              ? {
+                  baseSyncSeq: existing.sync_seq,
+                  baseUpdatedAt: existing.updated_at,
+                }
+              : {}),
+          },
+        };
+      }
+      case "copy_attributed":
+        return {
+          ok: true,
+          value: {
+            kind: "copy_attributed",
+            spaceId,
+            highlightId: target.id,
+            attribution: buildAttribution(target),
+          },
+        };
+      case "share_text":
+        return {
+          ok: true,
+          value: {
+            kind: "share_text",
+            spaceId,
+            highlightId: target.id,
+            requestId: intent.requestId,
+            attribution: buildAttribution(target),
+          },
+        };
+      case "share_card":
+        return {
+          ok: true,
+          value: {
+            kind: "share_card",
+            spaceId,
+            highlightId: target.id,
+            requestId: intent.requestId,
+            attribution: buildAttribution(target),
+          },
+        };
+      default: {
+        const exhaustive: never = intent;
+        return exhaustive;
+      }
+    }
+  });
+}
+
+export async function applyHighlightAction(
+  env: HighlightActionEnv,
+  plan: HighlightActionPlan,
+): Promise<Result<MobileHighlightSession, HighlightActionApplyError>> {
+  const store = env.getStore();
+  const createdAtIso = env.nowIso ? env.nowIso() : new Date().toISOString();
+
+  switch (plan.kind) {
+    case "update_document_highlight": {
+      try {
+        const dependsOnOpId = plan.target.pendingCreateOpId;
+        store.enqueueSyncOp(
+          {
+            clientOpId: plan.clientOpId,
+            kind: "highlight.update",
+            id: plan.target.id,
+            baseSyncSeq: plan.target.syncSeq,
+            ...(plan.target.updatedAt !== null
+              ? { baseUpdatedAt: plan.target.updatedAt }
+              : {}),
+            ...(plan.patch.text !== undefined ? { text: plan.patch.text } : {}),
+            ...(plan.patch.note !== undefined ? { note: plan.patch.note } : {}),
+            ...(plan.patch.color !== undefined
+              ? { color: plan.patch.color }
+              : {}),
+            ...(plan.patch.chapter !== undefined
+              ? { chapter: plan.patch.chapter }
+              : {}),
+            ...(plan.patch.isFavorite !== undefined
+              ? { isFavorite: plan.patch.isFavorite }
+              : {}),
+          },
+          {
+            spaceId: plan.spaceId,
+            createdAtIso,
+            ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
+            ...(plan.target.pendingHighlightId !== null
+              ? { pendingHighlightId: plan.target.pendingHighlightId }
+              : {}),
+          },
+        );
+        notifyMobileOutboxEnqueued();
+        notifyMobileSpaceViewChange();
+        return {
+          ok: true,
+          value: {
+            spaceId: plan.spaceId,
+            highlightId: plan.target.id,
+            event: {
+              kind: "updated",
+              highlightId: plan.target.id,
+              clientOpId: plan.clientOpId,
+              dependsOnOpId,
+            },
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "storage_error",
+            message:
+              error instanceof Error
+                ? error.message
+                : "Could not queue Highlight edit.",
+          },
+        };
+      }
+    }
+
+    case "update_standalone_highlight": {
+      try {
+        store.enqueueSyncOp(
+          {
+            clientOpId: plan.clientOpId,
+            kind: "highlight.standalone.update",
+            id: plan.target.id,
+            baseSyncSeq: plan.target.syncSeq,
+            ...(plan.target.updatedAt !== null
+              ? { baseUpdatedAt: plan.target.updatedAt }
+              : {}),
+            ...(plan.patch.text !== undefined ? { text: plan.patch.text } : {}),
+            ...(plan.patch.note !== undefined ? { note: plan.patch.note } : {}),
+            ...(plan.patch.color !== undefined
+              ? { color: plan.patch.color }
+              : {}),
+          },
+          { spaceId: plan.spaceId, createdAtIso },
+        );
+        notifyMobileOutboxEnqueued();
+        notifyMobileSpaceViewChange();
+        return {
+          ok: true,
+          value: {
+            spaceId: plan.spaceId,
+            highlightId: plan.target.id,
+            event: {
+              kind: "updated",
+              highlightId: plan.target.id,
+              clientOpId: plan.clientOpId,
+              dependsOnOpId: null,
+            },
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "storage_error",
+            message:
+              error instanceof Error
+                ? error.message
+                : "Could not queue Standalone Highlight edit.",
+          },
+        };
+      }
+    }
+
+    case "delete_highlight": {
+      try {
+        const dependsOnOpId = plan.target.pendingCreateOpId;
+        store.enqueueSyncOp(
+          {
+            clientOpId: plan.clientOpId,
+            kind: "highlight.delete",
+            id: plan.target.id,
+          },
+          {
+            spaceId: plan.spaceId,
+            createdAtIso,
+            ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
+            ...(plan.target.pendingHighlightId !== null
+              ? { pendingHighlightId: plan.target.pendingHighlightId }
+              : {}),
+          },
+        );
+        notifyMobileOutboxEnqueued();
+        notifyMobileSpaceViewChange();
+        return {
+          ok: true,
+          value: {
+            spaceId: plan.spaceId,
+            highlightId: plan.target.id,
+            event: {
+              kind: "deleted",
+              highlightId: plan.target.id,
+              clientOpId: plan.clientOpId,
+              undoable: true,
+            },
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "storage_error",
+            message:
+              error instanceof Error
+                ? error.message
+                : "Could not queue Highlight delete.",
+          },
+        };
+      }
+    }
+
+    case "undo_delete_highlight": {
+      const existing = store.getOutboxItem(plan.outboxOpId);
+      if (
+        existing === null ||
+        existing.status !== "queued" ||
+        existing.dispatched !== 0 ||
+        existing.attempt_count !== 0 ||
+        store.isOutboxInFlight(existing.id)
+      ) {
+        return {
+          ok: false,
+          error: {
+            kind: "conflict",
+            message: "Delete has already synced and cannot be undone.",
+          },
+        };
+      }
+      store.discard(plan.outboxOpId);
+      notifyMobileSpaceViewChange();
+      return {
+        ok: true,
+        value: {
+          spaceId: plan.spaceId,
+          highlightId: plan.highlightId,
+          event: {
+            kind: "delete_undone",
+            highlightId: plan.highlightId,
+            outboxOpId: plan.outboxOpId,
+          },
+        },
+      };
+    }
+
+    case "assign_project": {
+      try {
+        const dependsOnOpId = plan.target.pendingCreateOpId;
+        store.enqueueSyncOp(
+          {
+            clientOpId: plan.clientOpId,
+            kind:
+              plan.mode === "add"
+                ? "project.items.add"
+                : "project.items.remove",
+            projectId: plan.projectId,
+            items: [{ kind: "highlight", highlightId: plan.target.id }],
+          },
+          {
+            spaceId: plan.spaceId,
+            createdAtIso,
+            ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
+            ...(plan.target.pendingHighlightId !== null
+              ? { pendingHighlightId: plan.target.pendingHighlightId }
+              : {}),
+          },
+        );
+        notifyMobileOutboxEnqueued();
+        notifyMobileSpaceViewChange();
+        return {
+          ok: true,
+          value: {
+            spaceId: plan.spaceId,
+            highlightId: plan.target.id,
+            event: {
+              kind: "project_membership_updated",
+              highlightId: plan.target.id,
+              projectId: plan.projectId,
+              mode: plan.mode,
+              clientOpId: plan.clientOpId,
+              dependsOnOpId,
+            },
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "storage_error",
+            message:
+              error instanceof Error
+                ? error.message
+                : "Could not update Project membership.",
+          },
+        };
+      }
+    }
+
+    case "set_enrolment": {
+      try {
+        const dependsOnOpId = plan.target.pendingCreateOpId;
+        store.enqueueSyncOp(
+          {
+            clientOpId: plan.clientOpId,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId: plan.target.id },
+            status: plan.status,
+            ...(plan.baseSyncSeq !== undefined
+              ? { baseSyncSeq: plan.baseSyncSeq }
+              : {}),
+            ...(plan.baseUpdatedAt !== undefined
+              ? { baseUpdatedAt: plan.baseUpdatedAt }
+              : {}),
+          },
+          {
+            spaceId: plan.spaceId,
+            createdAtIso,
+            ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
+            ...(plan.target.pendingHighlightId !== null
+              ? { pendingHighlightId: plan.target.pendingHighlightId }
+              : {}),
+          },
+        );
+        notifyMobileOutboxEnqueued();
+        notifyMobileSpaceViewChange();
+        return {
+          ok: true,
+          value: {
+            spaceId: plan.spaceId,
+            highlightId: plan.target.id,
+            event: {
+              kind: "enrolment_updated",
+              highlightId: plan.target.id,
+              status: plan.status,
+              clientOpId: plan.clientOpId,
+              dependsOnOpId,
+            },
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "storage_error",
+            message:
+              error instanceof Error
+                ? error.message
+                : "Could not update Daily Review enrolment.",
+          },
+        };
+      }
+    }
+
+    case "copy_attributed": {
+      const outcome = await copyAttributedHighlight(
+        plan.attribution,
+        env.shareRuntime,
+      );
+      if (outcome.kind === "error") {
+        return {
+          ok: false,
+          error: { kind: "share_error", message: outcome.message },
+        };
+      }
+      return {
+        ok: true,
+        value: {
+          spaceId: plan.spaceId,
+          highlightId: plan.highlightId,
+          event: { kind: "shared", highlightId: plan.highlightId, outcome },
+        },
+      };
+    }
+
+    case "share_text": {
+      const outcome = await shareAttributedHighlightText(plan.attribution, {
+        requestId: plan.requestId,
+        guard: env.shareGuard,
+        runtime: env.shareRuntime,
+      });
+      if (outcome.kind === "error") {
+        return {
+          ok: false,
+          error: { kind: "share_error", message: outcome.message },
+        };
+      }
+      return {
+        ok: true,
+        value: {
+          spaceId: plan.spaceId,
+          highlightId: plan.highlightId,
+          event: { kind: "shared", highlightId: plan.highlightId, outcome },
+        },
+      };
+    }
+
+    case "share_card": {
+      const outcome = await shareHighlightCardPng(plan.attribution, {
+        viewRef: env.cardViewRef ?? null,
+        requestId: plan.requestId,
+        guard: env.shareGuard,
+        runtime: env.shareRuntime,
+      });
+      if (outcome.kind === "error") {
+        return {
+          ok: false,
+          error: { kind: "share_error", message: outcome.message },
+        };
+      }
+      return {
+        ok: true,
+        value: {
+          spaceId: plan.spaceId,
+          highlightId: plan.highlightId,
+          event: { kind: "shared", highlightId: plan.highlightId, outcome },
+        },
+      };
+    }
+
+    case "open_context":
+      return {
+        ok: true,
+        value: {
+          spaceId: plan.spaceId,
+          highlightId: plan.highlightId,
+          event: {
+            kind: "context_resolved",
+            highlightId: plan.highlightId,
+            resolution: plan.resolution,
+          },
+        },
+      };
+
+    default: {
+      const exhaustive: never = plan;
+      return exhaustive;
+    }
+  }
+}
+
+export async function highlightFlow(
+  env: HighlightActionEnv,
+  intent: HighlightActionIntent,
+): Promise<
+  Result<
+    MobileHighlightSession,
+    HighlightActionResolveError | HighlightActionApplyError
+  >
+> {
+  const resolved = resolveHighlightAction(env, intent);
+  if (!resolved.ok) {
+    return resolved;
+  }
+  return applyHighlightAction(env, resolved.value);
+}

@@ -360,6 +360,7 @@ function overlayFor(
       } catch {}
     }
     const deleted = new Set<string>();
+    const deletedHighlights = new Set<string>();
     const triage = new Map<string, { reading?: string; brain?: string }>();
     const anchors = new Map<string, HighlightAnchor>();
     const addedByHighlight = new Map<string, Set<string>>();
@@ -367,8 +368,17 @@ function overlayFor(
     const deletedProjects = new Set<string>(
       store.listDeletedProjectIds(spaceId),
     );
+    for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+      if (
+        item.kind === "highlight.delete" &&
+        item.pending_highlight_id !== null
+      ) {
+        deletedHighlights.add(item.pending_highlight_id);
+      }
+    }
     for (const op of ops) {
       if (op.kind === "document.delete") deleted.add(op.documentId);
+      if (op.kind === "highlight.delete") deletedHighlights.add(op.id);
       if (op.kind === "document.triage") {
         const current = triage.get(op.documentId) ?? {};
         if (op.readingStatus !== undefined) current.reading = op.readingStatus;
@@ -575,6 +585,15 @@ function overlayFor(
 
     function visible(hit: Candidate) {
       if (input.types && input.types.includes(hit.kind) === false) return false;
+      if (hit.kind === "highlight") {
+        if (deletedHighlights.has(hit.id)) return false;
+        const presence = store.getHighlightDocumentPresence(
+          hit.id,
+          "__check__",
+          spaceId,
+        );
+        if (presence === "deleted") return false;
+      }
       const id = documentIdOf(hit);
       if (id !== null && deleted.has(id)) return false;
       if (belongs(hit, id) === false) return false;

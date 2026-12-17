@@ -4,7 +4,10 @@ import {
   DocumentTriageSyncOpSchema,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
+  HighlightDeleteSyncOpSchema,
+  HighlightUpdateSyncOpSchema,
   type ItemSubject,
+  LearningEnrolmentSetSyncOpSchema,
   ProjectCreateSyncOpSchema,
   ProjectDeleteSyncOpSchema,
   ProjectItemsAddSyncOpSchema,
@@ -67,16 +70,22 @@ export interface MobileHighlightItem {
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
+  readonly locationStart?: string | null | undefined;
   readonly provenance: string | null;
   readonly attributedTo: string | null;
   readonly attributedWork: string | null;
   readonly attributedUrl: string | null;
   readonly attributedLocator: string | null;
+  readonly convertedFromDocumentId?: string | null | undefined;
+  readonly anchorJson?: string | null | undefined;
   readonly sourceTitle: string;
   readonly isStandalone: boolean;
   readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
+  readonly enrolled?: boolean | undefined;
+  readonly projectIds?: readonly string[] | undefined;
   readonly syncSeq: number;
+  readonly updatedAt?: string | undefined;
 }
 
 export interface MobileProjectSummary {
@@ -313,6 +322,27 @@ function listOverlayHighlights(
   docsById: ReadonlyMap<string, LocalDocumentRow>,
 ): MobileHighlightItem[] {
   return store.readSnapshot(() => {
+    const activeEnrolledIds = new Set<string>();
+    for (const enrolment of store.listLearningEnrolments("active")) {
+      if (enrolment.highlight_id !== null) {
+        activeEnrolledIds.add(enrolment.highlight_id);
+      }
+    }
+    const projectIdsByHighlight = new Map<string, Set<string>>();
+    const addHighlightProject = (highlightId: string, projectId: string) => {
+      const set = projectIdsByHighlight.get(highlightId) ?? new Set<string>();
+      set.add(projectId);
+      projectIdsByHighlight.set(highlightId, set);
+    };
+    const removeHighlightProject = (highlightId: string, projectId: string) => {
+      projectIdsByHighlight.get(highlightId)?.delete(projectId);
+    };
+    for (const pi of store.listProjectItems()) {
+      if (pi.highlight_id !== null) {
+        addHighlightProject(pi.highlight_id, pi.project_id);
+      }
+    }
+
     const byId = new Map<string, MobileHighlightItem>();
     for (const row of store.listHighlights()) {
       byId.set(row.id, {
@@ -321,43 +351,61 @@ function listOverlayHighlights(
         text: row.text,
         note: row.note,
         color: row.color,
+        locationStart: row.location_start,
         provenance: row.provenance,
         attributedTo: row.attributed_to,
         attributedWork: row.attributed_work,
         attributedUrl: row.attributed_url,
         attributedLocator: row.attributed_locator,
+        convertedFromDocumentId: row.converted_from_document_id,
+        anchorJson: row.anchor_json,
         sourceTitle: resolveHighlightSourceTitle(row, docsById),
         isStandalone: row.document_id === null,
         isLocalDraft: false,
         pendingSync: false,
+        enrolled: activeEnrolledIds.has(row.id),
+        projectIds: [...(projectIdsByHighlight.get(row.id) ?? [])],
         syncSeq: row.sync_seq,
+        updatedAt: row.updated_at,
       });
     }
 
-    const pendingCreated: MobileHighlightItem[] = [];
+    const pendingOrder: string[] = [];
+    const deletedIds = new Set<string>();
     for (const item of store.listOutbox({ spaceId, status: "queued" })) {
       try {
         const raw: unknown = JSON.parse(item.payload_json);
         if (item.kind === "highlight.create") {
           const parsed = HighlightCreateSyncOpSchema.safeParse(raw);
           if (!parsed.success) continue;
+          const draftId = item.pending_highlight_id ?? item.id;
           const doc = docsById.get(parsed.data.documentId);
-          pendingCreated.unshift({
-            id: item.id,
+          pendingOrder.unshift(draftId);
+          byId.set(draftId, {
+            id: draftId,
             documentId: parsed.data.documentId,
             text: parsed.data.text,
             note: parsed.data.note ?? null,
             color: parsed.data.color ?? "amber",
+            locationStart: parsed.data.locationStart ?? null,
             provenance: "document",
             attributedTo: null,
             attributedWork: null,
             attributedUrl: null,
             attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchorJson:
+              parsed.data.anchor !== undefined && parsed.data.anchor !== null
+                ? JSON.stringify(parsed.data.anchor)
+                : null,
             sourceTitle: doc?.title ?? "Document",
             isStandalone: false,
             isLocalDraft: true,
             pendingSync: true,
+            enrolled: activeEnrolledIds.has(draftId),
+            projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
+            updatedAt: item.created_at,
           });
         } else if (item.kind === "highlight.standalone.create") {
           const parsed = StandaloneHighlightCreateSyncOpSchema.safeParse(raw);
@@ -366,23 +414,53 @@ function listOverlayHighlights(
             parsed.data.attributedWork?.trim() ||
             parsed.data.attributedTo?.trim() ||
             "Standalone Highlight";
-          pendingCreated.unshift({
+          if (parsed.data.projectId !== undefined) {
+            addHighlightProject(item.id, parsed.data.projectId);
+          }
+          pendingOrder.unshift(item.id);
+          byId.set(item.id, {
             id: item.id,
             documentId: null,
             text: parsed.data.text,
             note: parsed.data.note ?? null,
             color: parsed.data.color ?? "amber",
+            locationStart: null,
             provenance: parsed.data.provenance ?? "unverified",
             attributedTo: parsed.data.attributedTo ?? null,
             attributedWork: parsed.data.attributedWork ?? null,
             attributedUrl: parsed.data.attributedUrl ?? null,
             attributedLocator: parsed.data.attributedLocator ?? null,
+            convertedFromDocumentId: null,
+            anchorJson: null,
             sourceTitle,
             isStandalone: true,
             isLocalDraft: true,
             pendingSync: true,
+            enrolled: activeEnrolledIds.has(item.id),
+            projectIds: [...(projectIdsByHighlight.get(item.id) ?? [])],
             syncSeq: 0,
+            updatedAt: item.created_at,
           });
+        } else if (item.kind === "highlight.update") {
+          const parsed = HighlightUpdateSyncOpSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          const lookupId = item.pending_highlight_id ?? parsed.data.id;
+          const current = byId.get(parsed.data.id) ?? byId.get(lookupId);
+          if (current !== undefined) {
+            byId.set(current.id, {
+              ...current,
+              ...(parsed.data.text !== undefined
+                ? { text: parsed.data.text }
+                : {}),
+              ...(parsed.data.note !== undefined
+                ? { note: parsed.data.note }
+                : {}),
+              ...(parsed.data.color !== undefined
+                ? { color: parsed.data.color }
+                : {}),
+              pendingSync: true,
+            });
+          }
         } else if (item.kind === "highlight.standalone.update") {
           const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse(raw);
           if (!parsed.success) continue;
@@ -414,11 +492,67 @@ function listOverlayHighlights(
               pendingSync: true,
             });
           }
+        } else if (item.kind === "highlight.delete") {
+          const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
+          if (parsed.success) {
+            deletedIds.add(parsed.data.id);
+          }
+          if (item.pending_highlight_id !== null) {
+            deletedIds.add(item.pending_highlight_id);
+          }
+        } else if (item.kind === "learning.enrolment.set") {
+          const parsed = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
+          if (parsed.success && parsed.data.subject.kind === "highlight") {
+            if (parsed.data.status === "active") {
+              activeEnrolledIds.add(parsed.data.subject.highlightId);
+            } else {
+              activeEnrolledIds.delete(parsed.data.subject.highlightId);
+            }
+          }
+        } else if (item.kind === "project.items.add") {
+          const parsed = ProjectItemsAddSyncOpSchema.safeParse(raw);
+          if (parsed.success) {
+            for (const subject of parsed.data.items) {
+              if (subject.kind === "highlight") {
+                addHighlightProject(subject.highlightId, parsed.data.projectId);
+              }
+            }
+          }
+        } else if (item.kind === "project.items.remove") {
+          const parsed = ProjectItemsRemoveSyncOpSchema.safeParse(raw);
+          if (parsed.success) {
+            for (const subject of parsed.data.items) {
+              if (subject.kind === "highlight") {
+                removeHighlightProject(
+                  subject.highlightId,
+                  parsed.data.projectId,
+                );
+              }
+            }
+          }
         }
       } catch {}
     }
 
-    return [...pendingCreated, ...byId.values()];
+    const result: MobileHighlightItem[] = [];
+    const seen = new Set<string>();
+    const pushWithMeta = (entry: MobileHighlightItem) => {
+      if (deletedIds.has(entry.id) || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      result.push({
+        ...entry,
+        enrolled: activeEnrolledIds.has(entry.id),
+        projectIds: [...(projectIdsByHighlight.get(entry.id) ?? [])],
+      });
+    };
+    for (const draftId of pendingOrder) {
+      const entry = byId.get(draftId);
+      if (entry !== undefined) pushWithMeta(entry);
+    }
+    for (const entry of byId.values()) {
+      pushWithMeta(entry);
+    }
+    return result;
   });
 }
 
@@ -558,6 +692,18 @@ function listOverlayProjectsWithMemberships(
             else if (subject.kind === "highlight")
               entry.highlightIds.delete(subject.highlightId);
             else entry.noteIds.delete(subject.noteId);
+          }
+        } else if (item.kind === "highlight.delete") {
+          const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
+          const targetIds = new Set<string>();
+          if (parsed.success) targetIds.add(parsed.data.id);
+          if (item.pending_highlight_id !== null) {
+            targetIds.add(item.pending_highlight_id);
+          }
+          for (const entry of memberships.values()) {
+            for (const targetId of targetIds) {
+              entry.highlightIds.delete(targetId);
+            }
           }
         }
       } catch {}
