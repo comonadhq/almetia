@@ -1842,9 +1842,11 @@ console.log("PROJECT_AND_TODAY_PROMOTE_OK");
     });
   });
 
-  test("preserves open Highlight editors on either server or draft row when coexisting rows collapse via dedup or replayed ack across Reader, Project, Today, and Highlights", () => {
-    const mobileRoot = new URL("../..", import.meta.url).pathname;
-    const script = `
+  function buildCoexistingEditorsScript(
+    casesCode: string,
+    okMarker: string,
+  ): string {
+    return `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
@@ -2274,11 +2276,12 @@ async function runCase(surface, mode, editOn) {
     act(() => {
       notifyMobileSpaceViewChange();
     });
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => {
+      if (screen.queryAllByLabelText(ACTION_LABEL).length !== 1) {
+        throw new Error(label + ": expected collapsed single row, got " + screen.queryAllByLabelText(ACTION_LABEL).length);
+      }
+    });
 
-    if (screen.queryAllByLabelText(ACTION_LABEL).length !== 1) {
-      throw new Error(label + ": expected collapsed single row, got " + screen.queryAllByLabelText(ACTION_LABEL).length);
-    }
     const actualValue = editorValue();
     if (actualValue !== expectedText) {
       throw new Error(label + ": editor lost unsaved text, got " + JSON.stringify(actualValue));
@@ -2290,14 +2293,23 @@ async function runCase(surface, mode, editOn) {
   }
 }
 
-for (const surface of ["reader_live", "reader_offline", "project", "today", "highlights"]) {
+${casesCode}
+
+console.error = origError;
+console.log(${JSON.stringify(okMarker)});
+`;
+  }
+
+  test("preserves open Highlight editors on either server or draft row when coexisting rows collapse via dedup or replayed ack in Reader drawers", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = buildCoexistingEditorsScript(
+      `
+for (const surface of ["reader_live", "reader_offline"]) {
   await runCase(surface, "dedup", "server");
   await runCase(surface, "dedup", "draft");
 }
 await runCase("reader_live", "lost_ack", "server");
 await runCase("reader_live", "lost_ack", "draft");
-await runCase("project", "lost_ack", "server");
-await runCase("today", "lost_ack", "server");
 
 {
   consoleErrors.length = 0;
@@ -2328,10 +2340,9 @@ await runCase("today", "lost_ack", "server");
     });
     openEditor(screen.getAllByLabelText(ACTION_LABEL)[0], "k12-survives");
     throwResolve = true;
-    act(() => {
+    await act(async () => {
       notifyMobileSpaceViewChange();
     });
-    await new Promise((r) => setTimeout(r, 50));
     if (editorValue() !== "k12-survives") {
       throw new Error("k12: editor did not survive throwing resolver");
     }
@@ -2340,10 +2351,9 @@ await runCase("today", "lost_ack", "server");
     store.close();
   }
 }
-
-console.error = origError;
-console.log("COEXISTING_HIGHLIGHT_EDITORS_OK");
-`;
+`,
+      "COEXISTING_READER_EDITORS_OK",
+    );
     const proc = Bun.spawnSync(["bun", "-e", script], {
       cwd: mobileRoot,
       env: process.env,
@@ -2352,7 +2362,33 @@ console.log("COEXISTING_HIGHLIGHT_EDITORS_OK");
     const stderr = proc.stderr.toString();
     expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
       exitCode: 0,
-      stdout: expect.stringContaining("COEXISTING_HIGHLIGHT_EDITORS_OK"),
+      stdout: expect.stringContaining("COEXISTING_READER_EDITORS_OK"),
+      stderr: expect.any(String),
+    });
+  });
+
+  test("preserves open Highlight editors on either server or draft row when coexisting rows collapse via dedup or replayed ack across Project, Today, and Highlights", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = buildCoexistingEditorsScript(
+      `
+for (const surface of ["project", "today", "highlights"]) {
+  await runCase(surface, "dedup", "server");
+  await runCase(surface, "dedup", "draft");
+}
+await runCase("project", "lost_ack", "server");
+await runCase("today", "lost_ack", "server");
+`,
+      "COEXISTING_LIST_EDITORS_OK",
+    );
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("COEXISTING_LIST_EDITORS_OK"),
       stderr: expect.any(String),
     });
   });
@@ -3913,9 +3949,11 @@ console.log("SHARE_CARD_DOC_AUTHOR_OK");
     });
   });
 
-  test("dismisses stale iOS SwiftUI ContextMenu on deduplicated Highlight collapse across all surfaces while preserving normal promotion and detail edit modals", () => {
-    const mobileRoot = new URL("../..", import.meta.url).pathname;
-    const script = `
+  function buildIosDedupContextMenuScript(
+    casesCode: string,
+    okMarker: string,
+  ): string {
+    return `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
@@ -3924,7 +3962,6 @@ import {
   act,
   cleanup,
   fireEvent,
-  getActiveMockWebView,
   installMobileAppTestMocks,
   render,
   resetMobileTestHarness,
@@ -4285,16 +4322,16 @@ async function runSurface(surface, opts) {
       },
     });
     if (flushRes.failedCount !== 0) throw new Error(surface + ": flush failed");
-    act(() => {
+    await act(async () => {
       notifyMobileSpaceViewChange();
     });
-    await new Promise((r) => setTimeout(r, 50));
 
     if (opts.deduplicated) {
-      if (screen.queryByLabelText("Delete Highlight") !== null) {
-        throw new Error(surface + ": stale iOS ContextMenu stayed open on S after deduplicated collapse");
-      }
-      // Control: explicitly opening S's fresh iOS menu deletes S cleanly.
+      await waitFor(() => {
+        if (screen.queryByLabelText("Delete Highlight") !== null) {
+          throw new Error(surface + ": stale iOS ContextMenu stayed open on S after deduplicated collapse");
+        }
+      });
       const freshTriggers = screen.getAllByLabelText(actionLabel);
       fireEvent.click(freshTriggers[freshTriggers.length - 1]);
       fireEvent.click(screen.getByLabelText("Delete Highlight"));
@@ -4303,7 +4340,6 @@ async function runSurface(surface, opts) {
         if (dels.length !== 1) throw new Error(surface + ": expected explicit S menu delete to queue 1 op");
       });
     } else {
-      // Control: normal non-dedup promotion keeps iOS menu open and deletes promoted S2 with Undo.
       if (screen.queryByLabelText("Delete Highlight") === null) {
         throw new Error(surface + ": normal promotion unexpectedly closed iOS ContextMenu");
       }
@@ -4321,16 +4357,24 @@ async function runSurface(surface, opts) {
   }
 }
 
-for (const surface of ["reader_live", "reader_offline", "highlights_list", "highlights_detail", "today", "project"]) {
+${casesCode}
+
+console.log(${JSON.stringify(okMarker)});
+`;
+  }
+
+  test("dismisses stale iOS SwiftUI ContextMenu on deduplicated Highlight collapse in Reader, Today, and Project screens while preserving normal promotion", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = buildIosDedupContextMenuScript(
+      `
+for (const surface of ["reader_live", "reader_offline", "today", "project"]) {
   await runSurface(surface, { serverOnDevice: false, deduplicated: true });
 }
 await runSurface("project", { serverOnDevice: true, deduplicated: true });
-await runSurface("highlights_detail", { serverOnDevice: true, deduplicated: true });
 await runSurface("reader_live", { serverOnDevice: false, deduplicated: false });
-await runSurface("highlights_detail", { serverOnDevice: false, deduplicated: false });
-
-console.log("IOS_DEDUP_CONTEXT_MENU_OK");
-`;
+`,
+      "IOS_DEDUP_CONTEXT_MENU_READER_TODAY_PROJECT_OK",
+    );
     const proc = Bun.spawnSync(["bun", "-e", script], {
       cwd: mobileRoot,
       env: process.env,
@@ -4339,7 +4383,33 @@ console.log("IOS_DEDUP_CONTEXT_MENU_OK");
     const stderr = proc.stderr.toString();
     expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
       exitCode: 0,
-      stdout: expect.stringContaining("IOS_DEDUP_CONTEXT_MENU_OK"),
+      stdout: expect.stringContaining(
+        "IOS_DEDUP_CONTEXT_MENU_READER_TODAY_PROJECT_OK",
+      ),
+      stderr: expect.any(String),
+    });
+  });
+
+  test("dismisses stale iOS SwiftUI ContextMenu on deduplicated Highlight collapse in Highlights list and tablet detail pane while preserving normal promotion", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = buildIosDedupContextMenuScript(
+      `
+await runSurface("highlights_list", { serverOnDevice: false, deduplicated: true });
+await runSurface("highlights_detail", { serverOnDevice: false, deduplicated: true });
+await runSurface("highlights_detail", { serverOnDevice: true, deduplicated: true });
+await runSurface("highlights_detail", { serverOnDevice: false, deduplicated: false });
+`,
+      "IOS_DEDUP_CONTEXT_MENU_HIGHLIGHTS_OK",
+    );
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("IOS_DEDUP_CONTEXT_MENU_HIGHLIGHTS_OK"),
       stderr: expect.any(String),
     });
   });
