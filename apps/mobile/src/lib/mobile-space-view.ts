@@ -18,6 +18,7 @@ import {
   type LocalSpaceStore,
   type SyncFetch,
 } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import {
   type MobileLocalWipeParams,
   performMobileLocalWipe,
@@ -99,6 +100,7 @@ export interface DocumentReaderHighlightRow {
   readonly updated_at?: string | undefined;
   readonly is_local_draft?: boolean | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly project_ids?: readonly string[] | undefined;
 }
 
 export interface VerifiedDocumentReaderView {
@@ -498,6 +500,25 @@ export function readVerifiedDocumentReaderView(params: {
             }
           : rawDocument;
       const snapshot = store.getLatestSnapshot(documentId);
+      const deletedProjectIds = new Set(store.listDeletedProjectIds(spaceId));
+      const projectIdsByHighlight = new Map<string, Set<string>>();
+      const addHighlightProject = (highlightId: string, projectId: string) => {
+        if (deletedProjectIds.has(projectId)) return;
+        const set = projectIdsByHighlight.get(highlightId) ?? new Set<string>();
+        set.add(projectId);
+        projectIdsByHighlight.set(highlightId, set);
+      };
+      const removeHighlightProject = (
+        highlightId: string,
+        projectId: string,
+      ) => {
+        projectIdsByHighlight.get(highlightId)?.delete(projectId);
+      };
+      for (const projectItem of store.listProjectItems()) {
+        if (projectItem.highlight_id !== null) {
+          addHighlightProject(projectItem.highlight_id, projectItem.project_id);
+        }
+      }
       const activeEnrolmentHighlightIds = new Set<string>();
       for (const enrolment of store.listLearningEnrolments("active")) {
         if (enrolment.highlight_id !== null) {
@@ -517,10 +538,23 @@ export function readVerifiedDocumentReaderView(params: {
           updated_at: hl.updated_at,
           is_local_draft: false,
           enrolled: activeEnrolmentHighlightIds.has(hl.id),
+          project_ids: [...(projectIdsByHighlight.get(hl.id) ?? [])],
         });
       }
       const pendingOrder: string[] = [];
       const deletedHighlightIds = new Set<string>();
+      const readerProjectDeleteOverlaySchema = z.object({
+        id: z.string().min(1),
+      });
+      const readerProjectItemsOverlaySchema = z.object({
+        projectId: z.string().min(1),
+        items: z.array(
+          z.object({
+            kind: z.string(),
+            highlightId: z.string().min(1).optional(),
+          }),
+        ),
+      });
       for (const outboxItem of store.listOutbox({
         spaceId,
         status: "queued",
@@ -595,6 +629,56 @@ export function readVerifiedDocumentReaderView(params: {
                 });
               }
             }
+          } else if (outboxItem.kind === "project.delete") {
+            const parsed = readerProjectDeleteOverlaySchema.safeParse(raw);
+            if (parsed.success) {
+              deletedProjectIds.add(parsed.data.id);
+              for (const projectSet of projectIdsByHighlight.values()) {
+                projectSet.delete(parsed.data.id);
+              }
+            }
+          } else if (outboxItem.kind === "project.items.add") {
+            const parsed = readerProjectItemsOverlaySchema.safeParse(raw);
+            if (parsed.success) {
+              for (const subject of parsed.data.items) {
+                if (
+                  subject.kind === "highlight" &&
+                  subject.highlightId !== undefined
+                ) {
+                  addHighlightProject(
+                    subject.highlightId,
+                    parsed.data.projectId,
+                  );
+                  if (outboxItem.pending_highlight_id !== null) {
+                    addHighlightProject(
+                      outboxItem.pending_highlight_id,
+                      parsed.data.projectId,
+                    );
+                  }
+                }
+              }
+            }
+          } else if (outboxItem.kind === "project.items.remove") {
+            const parsed = readerProjectItemsOverlaySchema.safeParse(raw);
+            if (parsed.success) {
+              for (const subject of parsed.data.items) {
+                if (
+                  subject.kind === "highlight" &&
+                  subject.highlightId !== undefined
+                ) {
+                  removeHighlightProject(
+                    subject.highlightId,
+                    parsed.data.projectId,
+                  );
+                  if (outboxItem.pending_highlight_id !== null) {
+                    removeHighlightProject(
+                      outboxItem.pending_highlight_id,
+                      parsed.data.projectId,
+                    );
+                  }
+                }
+              }
+            }
           }
         } catch {}
       }
@@ -610,6 +694,9 @@ export function readVerifiedDocumentReaderView(params: {
           highlights.push({
             ...row,
             enrolled: activeEnrolmentHighlightIds.has(row.id),
+            project_ids: [...(projectIdsByHighlight.get(row.id) ?? [])].filter(
+              (projectId) => !deletedProjectIds.has(projectId),
+            ),
           });
         }
       }
@@ -620,6 +707,9 @@ export function readVerifiedDocumentReaderView(params: {
         highlights.push({
           ...row,
           enrolled: activeEnrolmentHighlightIds.has(row.id),
+          project_ids: [...(projectIdsByHighlight.get(row.id) ?? [])].filter(
+            (projectId) => !deletedProjectIds.has(projectId),
+          ),
         });
       }
       const media = store.listDocumentMedia(documentId);

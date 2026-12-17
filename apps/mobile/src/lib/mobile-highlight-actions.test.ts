@@ -920,4 +920,75 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       store.close();
     }
   });
+
+  test("exposes persisted and queued Project memberships on Document Reader Highlights", async () => {
+    const { store, env } = await createSeededStore();
+    try {
+      const initialView = readVerifiedDocumentReaderView({
+        documentId: DOC_ID,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      });
+      expect(
+        initialView.highlights.find((hl) => hl.id === HL_LIVE_ID)?.project_ids,
+      ).toEqual([PROJECT_ID]);
+
+      const removeRes = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: HL_LIVE_ID,
+        projectId: PROJECT_ID,
+        mode: "remove",
+      });
+      expect(removeRes.ok).toBe(true);
+      const afterRemove = readVerifiedDocumentReaderView({
+        documentId: DOC_ID,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      });
+      expect(
+        afterRemove.highlights.find((hl) => hl.id === HL_LIVE_ID)?.project_ids,
+      ).toEqual([]);
+
+      const addRes = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: HL_LIVE_ID,
+        projectId: PROJECT_ID,
+        mode: "add",
+      });
+      expect(addRes.ok).toBe(true);
+      const afterAdd = readVerifiedDocumentReaderView({
+        documentId: DOC_ID,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      });
+      expect(
+        afterAdd.highlights.find((hl) => hl.id === HL_LIVE_ID)?.project_ids,
+      ).toEqual([PROJECT_ID]);
+
+      const draftId = "66666666-6666-4666-8666-666666666677";
+      queueOfflineHighlight(store, {
+        id: draftId,
+        documentId: DOC_ID,
+        text: "Draft reader highlight",
+        spaceId: SPACE_ID,
+      });
+      const draftAdd = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: draftId,
+        projectId: PROJECT_ID,
+        mode: "add",
+      });
+      expect(draftAdd.ok).toBe(true);
+      const withDraft = readVerifiedDocumentReaderView({
+        documentId: DOC_ID,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      });
+      expect(
+        withDraft.highlights.find((hl) => hl.id === draftId)?.project_ids,
+      ).toEqual([PROJECT_ID]);
+    } finally {
+      store.close();
+    }
+  });
 });

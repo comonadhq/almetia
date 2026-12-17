@@ -15,6 +15,7 @@ export interface ResolvedMobileHighlightItem {
   readonly note: string | null;
   readonly color?: string | null | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly projectIds?: readonly string[] | undefined;
   readonly isLocalDraft?: boolean | undefined;
   readonly status: "exact" | "reanchored" | "unanchored";
   readonly startOffset: number | null;

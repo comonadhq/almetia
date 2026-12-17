@@ -811,6 +811,7 @@ export default function MobileDocumentReaderScreen() {
         note: hl.note,
         color: hl.color,
         enrolled: hl.enrolled,
+        projectIds: hl.project_ids ?? [],
         isLocalDraft: hl.is_local_draft,
         status,
         startOffset,
@@ -1826,6 +1827,7 @@ export default function MobileDocumentReaderScreen() {
                 sourceTitle: view.document?.title ?? null,
                 author: view.document?.author ?? null,
                 enrolled: item.enrolled,
+                projectIds: item.projectIds,
                 isStandalone: false,
               }}
               sessionUserId={sessionUserId}
@@ -2007,6 +2009,7 @@ export default function MobileDocumentReaderScreen() {
                   sourceTitle: view.document?.title ?? null,
                   author: view.document?.author ?? null,
                   enrolled: item.enrolled,
+                  projectIds: item.projectIds,
                   isStandalone: false,
                 }}
                 sessionUserId={sessionUserId}

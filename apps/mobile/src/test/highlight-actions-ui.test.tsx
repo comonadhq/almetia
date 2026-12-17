@@ -442,4 +442,180 @@ describe("mounted Highlight actions menu, card share, enrolment, and Undo UI", (
     }
     expect(discarded).toEqual(["op-protected-del"]);
   });
+
+  test("Reader HighlightActionsMenu receives persisted and queued project memberships in both live and offline drawers", async () => {
+    const mobileRoot = new URL("../../", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import React from "react";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouteParams,
+  setTestPlatformOs,
+  waitFor,
+} from "./src/test/native";
+
+installMobileAppTestMocks();
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { MobileThemeProvider } = await import("./src/theme/theme-context");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+const USER_ID = "${USER_ID}";
+const SPACE_ID = "${SPACE_ID}";
+const DOC_LIVE = "${DOC_ID}";
+const DOC_OFFLINE = "22222222-2222-4222-8222-222222222229";
+const SNAP_ID = "66666666-6666-4666-8666-666666666661";
+const HL_LIVE = "${HL_ID}";
+const HL_OFFLINE = "33333333-3333-4333-8333-333333333339";
+const PROJ_ID = "${PROJECT_ID}";
+
+setTestPlatformOs("android");
+setMockMobileAuthState({
+  session: { access_token: "token-s3", user: { id: USER_ID, app_metadata: {} } },
+  userEmail: "reader@example.com",
+  configured: true,
+  loading: false,
+});
+
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+const now = "2026-12-18T12:00:00.000Z";
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 5,
+  hasMore: false,
+  documents: [
+    {
+      id: DOC_LIVE, spaceId: SPACE_ID, kind: "article", title: "Live Reader",
+      author: "M. Wolf", canonicalUrl: "https://example.com/live", fetchStatus: "ready",
+      readingStatus: "inbox", brainStatus: "none", readingProgress: 0.2,
+      readingProgressUnit: "utf16", activeSnapshotId: SNAP_ID, syncSeq: 1,
+      deletedAt: null, createdAt: now, updatedAt: now,
+    },
+    {
+      id: DOC_OFFLINE, spaceId: SPACE_ID, kind: "article", title: "Offline Reader",
+      author: "M. Wolf", canonicalUrl: "https://example.com/offline", fetchStatus: "ready",
+      readingStatus: "inbox", brainStatus: "none", readingProgress: 0,
+      readingProgressUnit: "utf16", activeSnapshotId: null, syncSeq: 2,
+      deletedAt: null, createdAt: now, updatedAt: now,
+    },
+  ],
+  snapshots: [
+    {
+      id: SNAP_ID, spaceId: SPACE_ID, documentId: DOC_LIVE,
+      markdownContent: "Attention deepens when passages are revisited.",
+      extractedWith: "defuddle", contentHash: "h-snap", capturedAt: now, syncSeq: 2,
+      deletedAt: null, createdAt: now, updatedAt: now,
+    },
+  ],
+  highlights: [
+    {
+      id: HL_LIVE, spaceId: SPACE_ID, documentId: DOC_LIVE,
+      text: "Attention deepens when passages are revisited.",
+      note: null, color: "amber", locationStart: null, contentHash: "h-hl-1",
+      anchor: null, syncSeq: 3, deletedAt: null, createdAt: now, updatedAt: now,
+    },
+    {
+      id: HL_OFFLINE, spaceId: SPACE_ID, documentId: DOC_OFFLINE,
+      text: "Offline evicted highlight.",
+      note: null, color: "amber", locationStart: null, contentHash: "h-hl-2",
+      anchor: null, syncSeq: 4, deletedAt: null, createdAt: now, updatedAt: now,
+    },
+  ],
+  projects: [
+    {
+      id: PROJ_ID, spaceId: SPACE_ID, name: "Reading Habits", descriptionMarkdown: "",
+      status: "active", learningPaused: false, syncSeq: 5,
+      deletedAt: null, createdAt: now, updatedAt: now,
+    },
+  ],
+  projectItems: [
+    {
+      id: "77777777-7777-4777-8777-777777777771", spaceId: SPACE_ID, projectId: PROJ_ID,
+      documentId: null, highlightId: HL_LIVE, noteId: null,
+      addedAt: now, syncSeq: 5, deletedAt: null, updatedAt: now,
+    },
+    {
+      id: "77777777-7777-4777-8777-777777777772", spaceId: SPACE_ID, projectId: PROJ_ID,
+      documentId: null, highlightId: HL_OFFLINE, noteId: null,
+      addedAt: now, syncSeq: 5, deletedAt: null, updatedAt: now,
+    },
+  ],
+  notes: [], recallCards: [], reviewEvents: [],
+});
+setMockMobileSpaceStore(store);
+
+// 1. Live Reader Highlights drawer: shows Remove, removes, then shows Add, adds, then shows Remove again
+setMockRouteParams({ id: DOC_LIVE });
+render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+fireEvent.click(screen.getByLabelText("Document Highlights"));
+fireEvent.click(screen.getByLabelText("Highlight actions for Attention deepens when passages"));
+fireEvent.click(screen.getByLabelText("Assign to Project"));
+fireEvent.click(screen.getByLabelText("Remove from Project Reading Habits"));
+await waitFor(() => {
+  const kinds = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).map((o) => o.kind);
+  if (!kinds.includes("project.items.remove")) throw new Error("Expected project.items.remove");
+});
+
+fireEvent.click(screen.getByLabelText("Highlight actions for Attention deepens when passages"));
+fireEvent.click(screen.getByLabelText("Assign to Project"));
+fireEvent.click(screen.getByLabelText("Add to Project Reading Habits"));
+await waitFor(() => {
+  const kinds = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).map((o) => o.kind);
+  if (!kinds.includes("project.items.add")) throw new Error("Expected project.items.add");
+});
+
+fireEvent.click(screen.getByLabelText("Highlight actions for Attention deepens when passages"));
+fireEvent.click(screen.getByLabelText("Assign to Project"));
+screen.getByLabelText("Remove from Project Reading Habits");
+cleanup();
+
+// 2. Offline/evicted Reader Highlights drawer: also shows Remove for assigned Project
+setMockRouteParams({ id: DOC_OFFLINE });
+render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+fireEvent.click(screen.getByLabelText("Highlight actions for Offline evicted highlight."));
+fireEvent.click(screen.getByLabelText("Assign to Project"));
+screen.getByLabelText("Remove from Project Reading Habits");
+cleanup();
+store.close();
+`;
+    const proc = Bun.spawn(["bun", "-e", script], {
+      cwd: mobileRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `Reader project membership test failed (${exitCode}):\n${stdout}\n${stderr}`,
+      );
+    }
+    expect(exitCode).toBe(0);
+  });
 });
