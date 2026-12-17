@@ -2869,10 +2869,19 @@ export async function pushSpaceOps(
         const seen = seenInBatch.get(op.clientOpId);
         if (seen !== undefined) {
           if (seen.payloadHash === payloadHash) {
-            const replayedOutcome: SyncPushOpResult = {
-              ...seen.result,
-              replayed: true,
-            };
+            const replayedOutcome = await hydrateReplayedProjectItems(
+              tx,
+              principal.spaceId,
+              op,
+              {
+                ...seen.result,
+                replayed: true,
+              },
+            );
+            seenInBatch.set(op.clientOpId, {
+              payloadHash: seen.payloadHash,
+              result: replayedOutcome,
+            });
             recordReplayedEntityRevision(
               batchEntityRevisions,
               op,
@@ -2905,10 +2914,15 @@ export async function pushSpaceOps(
             op,
             resolved.outcome,
           );
-          seenInBatch.set(op.clientOpId, {
-            payloadHash: resolved.batchCacheEntry.payloadHash,
-            result: hydratedOutcome,
-          });
+          seenInBatch.set(
+            op.clientOpId,
+            resolved.batchCacheEntry.payloadHash === payloadHash
+              ? {
+                  payloadHash: resolved.batchCacheEntry.payloadHash,
+                  result: hydratedOutcome,
+                }
+              : resolved.batchCacheEntry,
+          );
           recordReplayedEntityRevision(
             batchEntityRevisions,
             op,
@@ -2979,10 +2993,15 @@ export async function pushSpaceOps(
                 op,
                 resolved.outcome,
               );
-              seenInBatch.set(op.clientOpId, {
-                payloadHash: resolved.batchCacheEntry.payloadHash,
-                result: hydratedOutcome,
-              });
+              seenInBatch.set(
+                op.clientOpId,
+                resolved.batchCacheEntry.payloadHash === payloadHash
+                  ? {
+                      payloadHash: resolved.batchCacheEntry.payloadHash,
+                      result: hydratedOutcome,
+                    }
+                  : resolved.batchCacheEntry,
+              );
               recordReplayedEntityRevision(
                 batchEntityRevisions,
                 op,

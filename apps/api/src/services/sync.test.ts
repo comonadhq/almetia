@@ -18,11 +18,15 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
-import { SyncPushInputSchema } from "@almetia/schemas";
+import {
+  API_SCOPES,
+  canonicalSyncPushOpMaterial,
+  SyncPushInputSchema,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { API_SCOPES } from "@almetia/schemas";
-import { type SpacePrincipal } from "../auth/jwks";
+import { type SpacePrincipal, sha256Hex } from "../auth/jwks";
 import { pullSpaceDelta, pushSpaceOps, validatePushOpScope } from "./sync";
 
 const DB_URL =
@@ -2232,5 +2236,184 @@ describe("sync.push capture.create title_embedding", () => {
     expect(hydrated).toHaveLength(1);
     expect(hydrated[0]?.id).toBe(liveRow?.id);
     expect(hydrated[0]?.deletedAt).toBeNull();
+  });
+
+  test("preserves stored receipt in seenInBatch when an earlier op in the same batch has a conflicting payload", async () => {
+    const transport: JobTransport = createInMemoryJobTransport();
+
+    const storedOpId = `batch-conflict-stored-${randomUUID()}`;
+    const storedName = `Stored Project ${randomUUID().slice(0, 8)}`;
+    const originalCreate: SyncPushOpInput = {
+      clientOpId: storedOpId,
+      kind: "project.create",
+      name: storedName,
+    };
+    const firstRes = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({ ops: [originalCreate] }),
+    );
+    const firstItem = firstRes.results[0];
+    expect(firstItem?.status).toBe("applied");
+    if (firstItem?.status !== "applied") throw new Error("expected applied");
+    const createdId = firstItem.entityId;
+
+    const storedBatchRes = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          { ...originalCreate, name: `${storedName} mutated` },
+          originalCreate,
+        ],
+      }),
+    );
+    expect(storedBatchRes.results[0]?.status).toBe("rejected");
+    expect(storedBatchRes.results[1]?.status).toBe("applied");
+    expect(storedBatchRes.results[1]?.replayed).toBe(true);
+    expect(
+      storedBatchRes.results[1]?.status === "applied"
+        ? storedBatchRes.results[1].entityId
+        : null,
+    ).toBe(createdId);
+
+    const racedOpId = `batch-conflict-raced-${randomUUID()}`;
+    const racedName = `Raced Project ${randomUUID().slice(0, 8)}`;
+    const racedParsed = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: racedOpId,
+          kind: "project.create",
+          name: `${racedName} mutated`,
+        },
+        { clientOpId: racedOpId, kind: "project.create", name: racedName },
+      ],
+    });
+    const racedOriginal = racedParsed.ops[1];
+    if (racedOriginal === undefined) throw new Error("expected original op");
+    const racedReceipt = {
+      clientOpId: racedOpId,
+      kind: "project.create",
+      status: "applied",
+      replayed: false,
+      entityId: randomUUID(),
+    };
+    const reserved = await spaceDb.client.reserve();
+    let racedPushPromise: ReturnType<typeof pushSpaceOps> | undefined;
+    try {
+      await reserved`begin`;
+      await reserved`
+        insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status, result_json)
+        values (
+          ${spaceId}::uuid,
+          ${racedOpId},
+          'project.create',
+          ${sha256Hex(canonicalSyncPushOpMaterial(racedOriginal))},
+          'applied',
+          ${JSON.stringify(racedReceipt)}::jsonb
+        )
+      `;
+      racedPushPromise = pushSpaceOps(
+        spaceDb,
+        principal,
+        transport,
+        racedParsed,
+      );
+      let waited = false;
+      for (let i = 0; i < 200 && !waited; i += 1) {
+        const [waitRow] = await spaceDb.client`
+          select count(*)::int as n from pg_stat_activity
+          where wait_event_type = 'Lock' and datname = current_database()
+            and query ilike '%sync_ops%'
+        `;
+        waited = z.number().parse(waitRow?.["n"] ?? 0) > 0;
+        if (!waited) await new Promise((done) => setTimeout(done, 25));
+      }
+      expect(waited).toBe(true);
+      await reserved`commit`;
+    } finally {
+      reserved.release();
+    }
+    if (racedPushPromise === undefined) throw new Error("expected push");
+    const racedRes = await racedPushPromise;
+    expect(racedRes.results[0]?.status).toBe("rejected");
+    expect(racedRes.results[1]?.status).toBe("applied");
+    expect(racedRes.results[1]?.replayed).toBe(true);
+    expect(
+      racedRes.results[1]?.status === "applied"
+        ? racedRes.results[1].entityId
+        : null,
+    ).toBe(racedReceipt.entityId);
+
+    const hlRes = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `batch-conflict-hl-${randomUUID()}`,
+            kind: "highlight.standalone.create",
+            text: `Legacy batch conflict highlight ${randomUUID()}`,
+            provenance: "unverified",
+          },
+        ],
+      }),
+    );
+    const hlItem = hlRes.results[0];
+    if (hlItem?.status !== "applied") throw new Error("expected highlight");
+    const hlId = hlItem.entityId ?? "";
+    const legacyOpId = `batch-conflict-pi-${randomUUID()}`;
+    const legacyAdd: SyncPushOpInput = {
+      clientOpId: legacyOpId,
+      kind: "project.items.add",
+      projectId: createdId ?? "",
+      items: [{ kind: "highlight", highlightId: hlId }],
+    };
+    const legacyInitial = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({ ops: [legacyAdd] }),
+    );
+    expect(legacyInitial.results[0]?.status).toBe("applied");
+    await spaceDb.db.execute(sql`
+      update public.sync_ops
+      set result_json = jsonb_set(
+        result_json,
+        '{serverRecord}',
+        (result_json->'serverRecord') - 'projectItems'
+      )
+      where space_id = ${spaceId}::uuid
+        and client_op_id = ${legacyOpId}
+    `);
+    const legacyBatchRes = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: legacyOpId,
+            kind: "project.items.add",
+            projectId: randomUUID(),
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          legacyAdd,
+        ],
+      }),
+    );
+    expect(legacyBatchRes.results[0]?.status).toBe("rejected");
+    expect(legacyBatchRes.results[1]?.status).toBe("applied");
+    expect(legacyBatchRes.results[1]?.replayed).toBe(true);
+    const hydratedLegacy =
+      legacyBatchRes.results[1]?.status === "applied"
+        ? legacyBatchRes.results[1].serverRecord?.["projectItems"]
+        : undefined;
+    expect(Array.isArray(hydratedLegacy) && hydratedLegacy.length === 1).toBe(
+      true,
+    );
   });
 });
