@@ -31,7 +31,11 @@ import { useMobileAuth } from "@/lib/auth/auth-context";
 import { returnAccessibilityFocus } from "@/lib/back-layer";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
+  captureHighlightEditSessionBase,
   type HighlightContextLinkResolution,
+  type HighlightEditRevisionAnchor,
+  type HighlightEditSessionBase,
+  resolveHighlightEditSaveBase,
   verifyHighlightContextLink,
 } from "@/lib/mobile-highlight-actions";
 import {
@@ -95,14 +99,7 @@ export default function MobileHighlightsScreen() {
   const [composerKey, setComposerKey] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editNoteDraft, setEditNoteDraft] = useState("");
-  const editNoteSessionRef = useRef<{
-    readonly initialNote: string;
-    readonly openedAwaitingRevision: boolean;
-    readonly initialBase: {
-      readonly syncSeq: number;
-      readonly updatedAt?: string | undefined;
-    } | null;
-  } | null>(null);
+  const editNoteSessionRef = useRef<HighlightEditSessionBase | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingUndo, setPendingUndo] = useState<PendingHighlightUndo | null>(
     null,
@@ -449,41 +446,33 @@ export default function MobileHighlightsScreen() {
         editNoteSessionRef.current = null;
         return;
       }
-      if (editNoteSession?.openedAwaitingRevision === true) {
+      let expectedBase: HighlightEditRevisionAnchor | null = null;
+      if (editNoteSession !== null) {
         try {
-          const store = getMobileSpaceStore();
-          const spaceId = store.getActiveSpaceId();
-          const resolvedId =
-            spaceId !== null
-              ? (store.resolveCreatedHighlightId(spaceId, item.id) ?? item.id)
-              : item.id;
-          const current =
-            spaceId !== null
-              ? store.getHighlightById(resolvedId, spaceId)
-              : store.getHighlightById(resolvedId);
-          if (
-            current !== null &&
-            (current.sync_seq > 0 || current.sync_xid > 0) &&
-            (current.note ?? "").trim() !== editNoteSession.initialNote
-          ) {
-            setNotice(
-              "Highlight changed on another device. Reopen Edit to review the latest note.",
-            );
+          const baseResolution = resolveHighlightEditSaveBase(
+            getMobileSpaceStore(),
+            item.id,
+            editNoteSession,
+          );
+          if (baseResolution.kind === "conflict") {
+            setNotice(baseResolution.message);
             return;
           }
-        } catch {}
+          expectedBase = baseResolution.expectedBase;
+        } catch {
+          expectedBase = editNoteSession.initialBase;
+        }
       }
-      const initialBase = editNoteSession?.initialBase ?? null;
       const outcome = queueMobileStandaloneHighlightUpdate({
         sessionUserId: sessionUserIdRef.current,
         getStore: getMobileSpaceStore,
         highlightId: item.id,
         note: trimmedNote.length > 0 ? editNoteDraft : null,
-        ...(initialBase !== null
+        ...(expectedBase !== null
           ? {
-              expectedBaseSyncSeq: initialBase.syncSeq,
-              ...(initialBase.updatedAt !== undefined
-                ? { expectedBaseUpdatedAt: initialBase.updatedAt }
+              expectedBaseSyncSeq: expectedBase.syncSeq,
+              ...(expectedBase.updatedAt !== undefined
+                ? { expectedBaseUpdatedAt: expectedBase.updatedAt }
                 : {}),
             }
           : {}),
@@ -892,44 +881,16 @@ export default function MobileHighlightsScreen() {
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => {
-                      const initialNote = (item.note ?? "").trim();
-                      let openedAwaitingRevision = false;
-                      let initialBase: {
-                        readonly syncSeq: number;
-                        readonly updatedAt?: string | undefined;
-                      } | null = null;
                       try {
-                        const store = getMobileSpaceStore();
-                        const spaceId = store.getActiveSpaceId();
-                        const resolvedId =
-                          spaceId !== null
-                            ? (store.resolveCreatedHighlightId(
-                                spaceId,
-                                item.id,
-                              ) ?? item.id)
-                            : item.id;
-                        const current =
-                          spaceId !== null
-                            ? store.getHighlightById(resolvedId, spaceId)
-                            : store.getHighlightById(resolvedId);
-                        if (current !== null) {
-                          if (current.sync_seq > 0) {
-                            initialBase = {
-                              syncSeq: current.sync_seq,
-                              ...(current.updated_at.length > 0
-                                ? { updatedAt: current.updated_at }
-                                : {}),
-                            };
-                          } else if (current.sync_xid === 0) {
-                            openedAwaitingRevision = true;
-                          }
-                        }
-                      } catch {}
-                      editNoteSessionRef.current = {
-                        initialNote,
-                        openedAwaitingRevision,
-                        initialBase,
-                      };
+                        editNoteSessionRef.current =
+                          captureHighlightEditSessionBase(
+                            getMobileSpaceStore(),
+                            item.id,
+                            item.note,
+                          );
+                      } catch {
+                        editNoteSessionRef.current = null;
+                      }
                       setEditingId(item.id);
                       setEditNoteDraft(item.note ?? "");
                     }}

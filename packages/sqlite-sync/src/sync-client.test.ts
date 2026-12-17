@@ -3769,4 +3769,158 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("persists created and acknowledged Highlight op revisions across SQLite restart and clears them on wipe", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-hl-rev-"));
+    const dbPath = join(dir, "space.sqlite");
+    const createOpId = "99999999-9999-4999-8999-999999999101";
+    const updateOpId = "99999999-9999-4999-8999-999999999102";
+    const serverHlId = "99999999-9999-4999-8999-999999999103";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.enqueueSyncOp(
+          {
+            clientOpId: createOpId,
+            kind: "highlight.standalone.create",
+            text: "Persisted draft revision test",
+            note: "Initial note",
+            color: "amber",
+            provenance: "unverified",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:00.000Z",
+            pendingHighlightId: createOpId,
+          },
+        );
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:01:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: serverHlId,
+                  serverRecord: {
+                    id: serverHlId,
+                    documentId: null,
+                    text: "Persisted draft revision test",
+                    note: "Initial note",
+                    color: "amber",
+                    provenance: "unverified",
+                    syncSeq: 30,
+                    syncXid: 130,
+                    updatedAt: "2026-12-18T12:01:00.000Z",
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        store1.enqueueSyncOp(
+          {
+            clientOpId: updateOpId,
+            kind: "highlight.standalone.update",
+            id: serverHlId,
+            note: "Updated note",
+            baseSyncSeq: 30,
+            baseUpdatedAt: "2026-12-18T12:01:00.000Z",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:02:00.000Z",
+          },
+        );
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:02:30.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: serverHlId,
+                  serverRecord: {
+                    id: serverHlId,
+                    documentId: null,
+                    text: "Persisted draft revision test",
+                    note: "Updated note",
+                    color: "amber",
+                    provenance: "unverified",
+                    syncSeq: 31,
+                    syncXid: 131,
+                    updatedAt: "2026-12-18T12:02:30.000Z",
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(
+          store2.resolveCreatedHighlightRevision(SPACE_ID, createOpId),
+        ).toEqual({
+          entityId: serverHlId,
+          syncSeq: 30,
+          updatedAt: "2026-12-18T12:01:00.000Z",
+          note: "Initial note",
+          color: "amber",
+          hasAuthoritativeRevision: true,
+          deduplicated: false,
+        });
+        expect(
+          store2.resolveAcknowledgedHighlightOpRevision(SPACE_ID, updateOpId),
+        ).toEqual({
+          entityId: serverHlId,
+          syncSeq: 31,
+          updatedAt: "2026-12-18T12:02:30.000Z",
+          note: "Updated note",
+        });
+        store2.wipe();
+        expect(
+          store2.resolveCreatedHighlightRevision(SPACE_ID, createOpId),
+        ).toBeNull();
+        expect(
+          store2.resolveAcknowledgedHighlightOpRevision(SPACE_ID, updateOpId),
+        ).toBeNull();
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -7,6 +7,7 @@ import {
   openAutoSqlite,
 } from "@almetia/sqlite-sync";
 import { useState } from "react";
+import { z } from "zod";
 import {
   BACK_LAYER_PRIORITY,
   type BackLayerKind,
@@ -1172,5 +1173,398 @@ console.log("reader-back-stack: ok");
         .listOutbox({ spaceId: SPACE_ID, status: "queued" })
         .filter((row) => row.kind === "highlight.standalone.update"),
     ).toHaveLength(1);
+  });
+
+  test("preserves draft creation base revision when a draft Highlight syncs and receives a remote note edit while Edit modal stays open", async () => {
+    await seedHighlightsStore();
+    const store = currentStore;
+    if (store === null) throw new Error("Expected seeded store");
+    const standaloneDraftOpId = "99999999-9999-4999-8999-999999999911";
+    const standaloneServerId = "99999999-9999-4999-8999-999999999912";
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: standaloneDraftOpId,
+        kind: "highlight.standalone.create",
+        text: "Draft standalone quote for race check.",
+        color: "yellow",
+        provenance: "unverified",
+        attributedWork: "Race Notes",
+      },
+      {
+        spaceId: SPACE_ID,
+        createdAtIso: "2026-12-18T12:00:00.000Z",
+        pendingHighlightId: standaloneDraftOpId,
+      },
+    );
+
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    // 1. Standalone draft edited from list row, synced, then remotely edited before Save
+    const listStandaloneBtn = screen.getAllByLabelText(
+      "Highlight actions for Draft standalone quote for race",
+    )[0];
+    if (listStandaloneBtn === undefined) {
+      throw new Error("Expected standalone draft action button");
+    }
+    fireEvent.click(listStandaloneBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Local draft edit" } },
+    );
+
+    const flushRes = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-18T12:01:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: standaloneDraftOpId,
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: standaloneServerId,
+                serverRecord: {
+                  id: standaloneServerId,
+                  documentId: null,
+                  text: "Draft standalone quote for race check.",
+                  note: null,
+                  color: "yellow",
+                  provenance: "unverified",
+                  attributedWork: "Race Notes",
+                  syncSeq: 50,
+                  syncXid: 150,
+                  updatedAt: "2026-12-18T12:01:00.000Z",
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(flushRes.flushedCount).toBe(1);
+
+    store.applyDelta({
+      cursorSeq: 61,
+      cursorXid: 161,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: standaloneServerId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Draft standalone quote for race check.",
+          note: "Remote newer standalone note",
+          color: "yellow",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Race Notes",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-standalone-race",
+          syncSeq: 51,
+          syncXid: 151,
+          updatedAt: "2026-12-18T12:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.standalone.update"),
+      ).toBe(true);
+    });
+    const standaloneUpdate = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.standalone.update");
+    expect(JSON.parse(standaloneUpdate?.payload_json ?? "{}")).toMatchObject({
+      id: standaloneServerId,
+      note: "Local draft edit",
+      baseSyncSeq: 50,
+      baseUpdatedAt: "2026-12-18T12:01:00.000Z",
+    });
+
+    // 2. Document draft edited in detail pane, resized, synced, then remotely edited before Save
+    const docDraftOp2 = "99999999-9999-4999-8999-999999999941";
+    const docServerId2 = "99999999-9999-4999-8999-999999999942";
+    store.enqueueSyncOp(
+      {
+        clientOpId: docDraftOp2,
+        kind: "highlight.create",
+        documentId: DOC_ID,
+        text: "Second document draft for detail race.",
+        note: "Initial doc draft two",
+        color: "amber",
+        locationStart: "140",
+      },
+      {
+        spaceId: SPACE_ID,
+        createdAtIso: "2026-12-18T12:03:00.000Z",
+        pendingHighlightId: docDraftOp2,
+      },
+    );
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Select Highlight Second document draft for detail",
+      ),
+    );
+    const detailPane = screen.getByTestId("tablet-detail-pane");
+    const detailBtn = detailPane.querySelector(
+      '[aria-label="Highlight actions for Second document draft for detail"]',
+    );
+    if (detailBtn === null) {
+      throw new Error("Expected detail Actions button for document draft");
+    }
+    fireEvent.click(detailBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Local detail draft edit" } },
+    );
+
+    const flushRes2 = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-18T12:03:10.000Z",
+      fetchFn: async (_input, init) => {
+        const body = z
+          .object({
+            ops: z
+              .array(z.object({ clientOpId: z.string(), kind: z.string() }))
+              .optional(),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        const results = (body.ops ?? []).map((op) =>
+          op.clientOpId === docDraftOp2
+            ? {
+                clientOpId: docDraftOp2,
+                kind: "highlight.create",
+                status: "applied",
+                replayed: false,
+                entityId: docServerId2,
+                serverRecord: {
+                  id: docServerId2,
+                  documentId: DOC_ID,
+                  text: "Second document draft for detail race.",
+                  note: "Initial doc draft two",
+                  color: "amber",
+                  locationStart: "140",
+                  syncSeq: 65,
+                  syncXid: 165,
+                  updatedAt: "2026-12-18T12:03:10.000Z",
+                },
+              }
+            : {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "conflict",
+                replayed: false,
+                reason: "stale_base",
+                message: "stale",
+              },
+        );
+        return new Response(JSON.stringify({ results }), { status: 200 });
+      },
+    });
+    expect(flushRes2.flushedCount).toBe(1);
+
+    store.applyDelta({
+      cursorSeq: 66,
+      cursorXid: 166,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: docServerId2,
+          spaceId: SPACE_ID,
+          documentId: DOC_ID,
+          text: "Second document draft for detail race.",
+          note: "Remote newer doc note",
+          color: "amber",
+          locationStart: "140",
+          provenance: null,
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-doc-race-2",
+          syncSeq: 66,
+          syncXid: 166,
+          updatedAt: "2026-12-18T12:03:20.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.update"),
+      ).toBe(true);
+    });
+    const docUpdate = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .find((row) => row.kind === "highlight.update");
+    expect(JSON.parse(docUpdate?.payload_json ?? "{}")).toMatchObject({
+      id: docServerId2,
+      note: "Local detail draft edit",
+      baseSyncSeq: 65,
+      baseUpdatedAt: "2026-12-18T12:03:10.000Z",
+    });
+
+    // 3. Deduplicated draft whose server row already held a different note refuses overwrite
+    const dedupDraftOp2 = "99999999-9999-4999-8999-999999999951";
+    const dedupServerId2 = "99999999-9999-4999-8999-999999999952";
+    store.enqueueSyncOp(
+      {
+        clientOpId: dedupDraftOp2,
+        kind: "highlight.standalone.create",
+        text: "Third deduplicated draft for race check.",
+        color: "yellow",
+        provenance: "unverified",
+        attributedWork: "Dedup Notes Two",
+      },
+      {
+        spaceId: SPACE_ID,
+        createdAtIso: "2026-12-18T12:04:00.000Z",
+        pendingHighlightId: dedupDraftOp2,
+      },
+    );
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    const dedupActionBtn = screen.getAllByLabelText(
+      "Highlight actions for Third deduplicated draft for rac",
+    )[0];
+    if (dedupActionBtn === undefined) {
+      throw new Error("Expected dedup action button");
+    }
+    fireEvent.click(dedupActionBtn);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Should not overwrite pre-existing note" } },
+    );
+
+    const flushRes3 = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-18T12:04:10.000Z",
+      fetchFn: async (_input, init) => {
+        const body = z
+          .object({
+            ops: z
+              .array(z.object({ clientOpId: z.string(), kind: z.string() }))
+              .optional(),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        const results = (body.ops ?? []).map((op) =>
+          op.clientOpId === dedupDraftOp2
+            ? {
+                clientOpId: dedupDraftOp2,
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                deduplicated: true,
+                entityId: dedupServerId2,
+                serverRecord: {
+                  id: dedupServerId2,
+                  documentId: null,
+                  text: "Third deduplicated draft for race check.",
+                  note: "Existing server note that must survive",
+                  color: "yellow",
+                  provenance: "unverified",
+                  attributedWork: "Dedup Notes Two",
+                  syncSeq: 75,
+                  syncXid: 175,
+                  updatedAt: "2026-12-18T12:04:10.000Z",
+                },
+              }
+            : {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "conflict",
+                replayed: false,
+                reason: "stale_base",
+                message: "stale",
+              },
+        );
+        return new Response(JSON.stringify({ results }), { status: 200 });
+      },
+    });
+    expect(flushRes3.flushedCount).toBe(1);
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Highlight changed on another device. Reopen Edit to review the latest note.",
+        ),
+      ).toBeDefined();
+    });
+    expect(
+      store
+        .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+        .some(
+          (row) =>
+            row.kind === "highlight.standalone.update" &&
+            row.payload_json.includes(dedupServerId2),
+        ),
+    ).toBe(false);
   });
 });

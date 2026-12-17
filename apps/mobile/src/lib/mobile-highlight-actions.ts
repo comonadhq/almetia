@@ -1487,6 +1487,241 @@ export async function applyHighlightAction(
   }
 }
 
+export interface HighlightEditRevisionAnchor {
+  readonly syncSeq: number;
+  readonly updatedAt?: string | undefined;
+}
+
+export interface HighlightEditSessionBase {
+  readonly openedHighlightId: string;
+  readonly openedAsDraft: boolean;
+  readonly openedAwaitingRevision: boolean;
+  readonly openedPendingUpdateOpId: string | null;
+  readonly initialNote: string;
+  readonly initialBase: HighlightEditRevisionAnchor | null;
+}
+
+export type HighlightEditSaveBaseResolution =
+  | {
+      readonly kind: "ok";
+      readonly expectedBase: HighlightEditRevisionAnchor | null;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly message: string;
+    };
+
+const OutboxHighlightTargetSchema = z.object({
+  id: z.string().min(1),
+});
+
+export const HIGHLIGHT_REMOTE_CONFLICT_NOTICE =
+  "Highlight changed on another device. Reopen Edit to review the latest note.";
+
+export function captureHighlightEditSessionBase(
+  store: LocalSpaceStore,
+  highlightId: string,
+  initialNoteRaw: string | null | undefined,
+): HighlightEditSessionBase {
+  const initialNote = (initialNoteRaw ?? "").trim();
+  const spaceId = store.getActiveSpaceId();
+  const resolvedId =
+    spaceId !== null
+      ? (store.resolveCreatedHighlightId(spaceId, highlightId) ?? highlightId)
+      : highlightId;
+  const current =
+    spaceId !== null
+      ? store.getHighlightById(resolvedId, spaceId)
+      : store.getHighlightById(resolvedId);
+
+  let openedPendingUpdateOpId: string | null = null;
+  if (spaceId !== null) {
+    for (const row of store.listOutbox({ spaceId, status: "queued" })) {
+      if (
+        row.kind !== "highlight.update" &&
+        row.kind !== "highlight.standalone.update"
+      ) {
+        continue;
+      }
+      let matches =
+        row.pending_highlight_id === highlightId ||
+        row.pending_highlight_id === resolvedId ||
+        row.depends_on_op_id === highlightId;
+      if (!matches) {
+        try {
+          const parsed = OutboxHighlightTargetSchema.safeParse(
+            JSON.parse(row.payload_json),
+          );
+          if (
+            parsed.success &&
+            (parsed.data.id === highlightId || parsed.data.id === resolvedId)
+          ) {
+            matches = true;
+          }
+        } catch {}
+      }
+      if (matches) {
+        openedPendingUpdateOpId = row.id;
+      }
+    }
+  }
+
+  let initialBase: HighlightEditRevisionAnchor | null = null;
+  let openedAsDraft = false;
+  let openedAwaitingRevision = false;
+  if (current === null) {
+    openedAsDraft = true;
+  } else if (current.sync_seq > 0) {
+    initialBase = {
+      syncSeq: current.sync_seq,
+      ...(current.updated_at.length > 0
+        ? { updatedAt: current.updated_at }
+        : {}),
+    };
+  } else if (current.sync_xid === 0) {
+    openedAwaitingRevision = true;
+  }
+
+  return {
+    openedHighlightId: highlightId,
+    openedAsDraft,
+    openedAwaitingRevision,
+    openedPendingUpdateOpId,
+    initialNote,
+    initialBase,
+  };
+}
+
+export function resolveHighlightEditSaveBase(
+  store: LocalSpaceStore,
+  currentHighlightId: string,
+  session: HighlightEditSessionBase,
+): HighlightEditSaveBaseResolution {
+  const spaceId = store.getActiveSpaceId();
+  if (spaceId === null) {
+    return { kind: "ok", expectedBase: session.initialBase };
+  }
+  const resolvedId =
+    store.resolveCreatedHighlightId(spaceId, currentHighlightId) ??
+    store.resolveCreatedHighlightId(spaceId, session.openedHighlightId) ??
+    currentHighlightId;
+  const current = store.getHighlightById(resolvedId, spaceId);
+
+  if (session.openedPendingUpdateOpId !== null) {
+    const ackOp = store.resolveAcknowledgedHighlightOpRevision(
+      spaceId,
+      session.openedPendingUpdateOpId,
+    );
+    if (ackOp !== null && ackOp.syncSeq > 0) {
+      if (
+        ackOp.note !== undefined &&
+        (ackOp.note ?? "").trim() !== session.initialNote
+      ) {
+        return {
+          kind: "conflict",
+          message: HIGHLIGHT_REMOTE_CONFLICT_NOTICE,
+        };
+      }
+      return {
+        kind: "ok",
+        expectedBase: {
+          syncSeq: ackOp.syncSeq,
+          ...(ackOp.updatedAt !== null && ackOp.updatedAt.length > 0
+            ? { updatedAt: ackOp.updatedAt }
+            : {}),
+        },
+      };
+    }
+    const stillQueued = store.getOutboxItem(session.openedPendingUpdateOpId);
+    if (stillQueued !== null && stillQueued.status === "queued") {
+      if (session.initialBase !== null) {
+        return { kind: "ok", expectedBase: session.initialBase };
+      }
+      if (session.openedAsDraft) {
+        const createdRev = store.resolveCreatedHighlightRevision(
+          spaceId,
+          session.openedHighlightId,
+        );
+        if (
+          createdRev !== null &&
+          createdRev.hasAuthoritativeRevision &&
+          createdRev.syncSeq > 0
+        ) {
+          return {
+            kind: "ok",
+            expectedBase: {
+              syncSeq: createdRev.syncSeq,
+              ...(createdRev.updatedAt !== null &&
+              createdRev.updatedAt.length > 0
+                ? { updatedAt: createdRev.updatedAt }
+                : {}),
+            },
+          };
+        }
+      }
+      return { kind: "ok", expectedBase: null };
+    }
+  }
+
+  if (session.initialBase !== null) {
+    return { kind: "ok", expectedBase: session.initialBase };
+  }
+
+  if (session.openedAsDraft) {
+    const createdRev = store.resolveCreatedHighlightRevision(
+      spaceId,
+      session.openedHighlightId,
+    );
+    if (createdRev === null) {
+      return { kind: "ok", expectedBase: null };
+    }
+    if (createdRev.hasAuthoritativeRevision && createdRev.syncSeq > 0) {
+      if ((createdRev.note ?? "").trim() !== session.initialNote) {
+        return {
+          kind: "conflict",
+          message: HIGHLIGHT_REMOTE_CONFLICT_NOTICE,
+        };
+      }
+      return {
+        kind: "ok",
+        expectedBase: {
+          syncSeq: createdRev.syncSeq,
+          ...(createdRev.updatedAt !== null && createdRev.updatedAt.length > 0
+            ? { updatedAt: createdRev.updatedAt }
+            : {}),
+        },
+      };
+    }
+    if (
+      current !== null &&
+      (current.sync_seq > 0 || current.sync_xid > 0) &&
+      (current.note ?? "").trim() !== session.initialNote
+    ) {
+      return {
+        kind: "conflict",
+        message: HIGHLIGHT_REMOTE_CONFLICT_NOTICE,
+      };
+    }
+    return { kind: "ok", expectedBase: null };
+  }
+
+  if (session.openedAwaitingRevision) {
+    if (
+      current !== null &&
+      (current.sync_seq > 0 || current.sync_xid > 0) &&
+      (current.note ?? "").trim() !== session.initialNote
+    ) {
+      return {
+        kind: "conflict",
+        message: HIGHLIGHT_REMOTE_CONFLICT_NOTICE,
+      };
+    }
+    return { kind: "ok", expectedBase: null };
+  }
+
+  return { kind: "ok", expectedBase: null };
+}
+
 export async function highlightFlow(
   env: HighlightActionEnv,
   intent: HighlightActionIntent,

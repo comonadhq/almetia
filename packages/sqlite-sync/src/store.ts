@@ -555,6 +555,40 @@ export type AcknowledgedEntityTarget =
       readonly subjectId: string;
     };
 
+export interface CreatedHighlightRevision {
+  readonly entityId: string;
+  readonly syncSeq: number;
+  readonly updatedAt: string | null;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly hasAuthoritativeRevision: boolean;
+  readonly deduplicated: boolean;
+}
+
+export interface AcknowledgedHighlightOpRevision {
+  readonly entityId: string;
+  readonly syncSeq: number;
+  readonly updatedAt: string | null;
+  readonly note?: string | null | undefined;
+}
+
+const CreatedHighlightRevisionSchema = z.object({
+  entityId: z.string().min(1),
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string().nullable(),
+  note: z.string().nullable(),
+  color: z.string().nullable(),
+  hasAuthoritativeRevision: z.boolean(),
+  deduplicated: z.boolean(),
+});
+
+const AcknowledgedHighlightOpRevisionSchema = z.object({
+  entityId: z.string().min(1),
+  syncSeq: z.number().int().positive(),
+  updatedAt: z.string().nullable(),
+  note: z.string().nullable().optional(),
+});
+
 export interface AcknowledgeEntityOutboxItemParams {
   readonly outboxId: string;
   readonly spaceId: string;
@@ -1176,6 +1210,14 @@ export interface LocalSpaceStore {
     spaceId: string,
     draftId: string,
   ) => string | null;
+  readonly resolveCreatedHighlightRevision: (
+    spaceId: string,
+    draftId: string,
+  ) => CreatedHighlightRevision | null;
+  readonly resolveAcknowledgedHighlightOpRevision: (
+    spaceId: string,
+    opId: string,
+  ) => AcknowledgedHighlightOpRevision | null;
   readonly isCreatedHighlightDeduplicated: (
     spaceId: string,
     draftId: string,
@@ -3206,6 +3248,18 @@ export function createLocalSpaceStore(
     params: AcknowledgeEntityOutboxItemParams,
   ): AcknowledgedEntityRevision | null {
     return driver.transaction(() => {
+      let acknowledgedHighlightClientOpId: string | null = null;
+      if (params.target.kind === "highlight" && params.outboxId.length > 0) {
+        const [opMetaRow] = driver.all(
+          "select client_op_id from sync_outbox where id = ? limit 1",
+          [params.outboxId],
+        );
+        if (opMetaRow !== undefined) {
+          acknowledgedHighlightClientOpId = z
+            .object({ client_op_id: z.string().nullable() })
+            .parse(opMetaRow).client_op_id;
+        }
+      }
       driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       const entityKey = formatAcknowledgedEntityKey(params.target);
       const parsedRevision =
@@ -3214,6 +3268,43 @@ export function createLocalSpaceStore(
           : null;
       const revision =
         parsedRevision?.success === true ? parsedRevision.data : null;
+
+      if (
+        params.target.kind === "highlight" &&
+        params.spaceId.length > 0 &&
+        revision !== null &&
+        revision.syncSeq !== undefined &&
+        revision.syncSeq > 0
+      ) {
+        const serverRecordNote =
+          params.serverRecord !== undefined && "note" in params.serverRecord
+            ? typeof params.serverRecord.note === "string"
+              ? params.serverRecord.note
+              : params.serverRecord.note === null
+                ? null
+                : undefined
+            : undefined;
+        const opRevPayload = JSON.stringify({
+          entityId: params.target.id,
+          syncSeq: revision.syncSeq,
+          updatedAt: revision.updatedAt ?? null,
+          ...(serverRecordNote !== undefined ? { note: serverRecordNote } : {}),
+        });
+        const opKeys = new Set<string>();
+        if (params.outboxId.length > 0) opKeys.add(params.outboxId);
+        if (
+          acknowledgedHighlightClientOpId !== null &&
+          acknowledgedHighlightClientOpId.length > 0
+        ) {
+          opKeys.add(acknowledgedHighlightClientOpId);
+        }
+        for (const opKey of opKeys) {
+          writeMeta(
+            `acknowledged_highlight_op_revision:${params.spaceId}:${opKey}`,
+            opRevPayload,
+          );
+        }
+      }
 
       let preUpdateLocalSyncSeq: number | null = null;
       if (
@@ -6129,6 +6220,52 @@ export function createLocalSpaceStore(
     return value.length > 0 ? value : null;
   }
 
+  function resolveCreatedHighlightRevision(
+    spaceId: string,
+    draftId: string,
+  ): CreatedHighlightRevision | null {
+    if (spaceId.length === 0 || draftId.length === 0) {
+      return null;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`created_highlight_revision:${spaceId}:${draftId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = CreatedHighlightRevisionSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveAcknowledgedHighlightOpRevision(
+    spaceId: string,
+    opId: string,
+  ): AcknowledgedHighlightOpRevision | null {
+    if (spaceId.length === 0 || opId.length === 0) {
+      return null;
+    }
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`acknowledged_highlight_op_revision:${spaceId}:${opId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = AcknowledgedHighlightOpRevisionSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
   function isCreatedHighlightDeduplicated(
     spaceId: string,
     draftId: string,
@@ -7065,6 +7202,8 @@ export function createLocalSpaceStore(
       return first === undefined ? null : LocalHighlightRowSchema.parse(first);
     },
     resolveCreatedHighlightId,
+    resolveCreatedHighlightRevision,
+    resolveAcknowledgedHighlightOpRevision,
     isCreatedHighlightDeduplicated,
     getHighlightDocumentPresence(highlightId, documentId, spaceId) {
       const resolvedSpaceId = spaceId ?? getActiveSpaceId();
@@ -8602,10 +8741,23 @@ export function createLocalSpaceStore(
         }
 
         if (params.spaceId.length > 0) {
+          const createdRevisionJson = JSON.stringify({
+            entityId: params.entityId,
+            syncSeq: hasAuthoritativeRevision ? params.syncSeq : 0,
+            updatedAt: hasAuthoritativeRevision ? params.updatedAt : null,
+            note: params.note,
+            color: params.color,
+            hasAuthoritativeRevision,
+            deduplicated: isDeduplicated,
+          });
           for (const draftId of aliasDraftIds) {
             writeMeta(
               `created_highlight_alias:${params.spaceId}:${draftId}`,
               params.entityId,
+            );
+            writeMeta(
+              `created_highlight_revision:${params.spaceId}:${draftId}`,
+              createdRevisionJson,
             );
             if (isDeduplicated) {
               writeMeta(

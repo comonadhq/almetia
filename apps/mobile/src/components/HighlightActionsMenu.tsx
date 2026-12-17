@@ -32,11 +32,15 @@ import type {
 } from "@/lib/highlight-share";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
+  captureHighlightEditSessionBase,
   type HighlightActionEnv,
   type HighlightContextLinkResolution,
+  type HighlightEditRevisionAnchor,
+  type HighlightEditSessionBase,
   type HighlightUpdatePatch,
   highlightFlow,
   listAssignableProjectsForHighlight,
+  resolveHighlightEditSaveBase,
 } from "@/lib/mobile-highlight-actions";
 import {
   resolveModalAnimationType,
@@ -76,10 +80,7 @@ export interface HighlightEditDraftSession {
   readonly sessionKey: string;
   readonly initialNote: string;
   readonly initialColor: string;
-  readonly initialBase: {
-    readonly syncSeq: number;
-    readonly updatedAt?: string | undefined;
-  } | null;
+  readonly sessionBase: HighlightEditSessionBase | null;
 }
 
 export interface HighlightActionsMenuProps {
@@ -387,30 +388,13 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         case "edit": {
           const initialNote = highlight.note ?? "";
           const initialColor = highlight.color ?? "amber";
-          let initialBase: {
-            readonly syncSeq: number;
-            readonly updatedAt?: string | undefined;
-          } | null = null;
+          let sessionBase: HighlightEditSessionBase | null = null;
           try {
-            const store = getMobileSpaceStore();
-            const spaceId = store.getActiveSpaceId();
-            const resolvedId =
-              spaceId !== null
-                ? (store.resolveCreatedHighlightId(spaceId, highlight.id) ??
-                  highlight.id)
-                : highlight.id;
-            const current =
-              spaceId !== null
-                ? store.getHighlightById(resolvedId, spaceId)
-                : store.getHighlightById(resolvedId);
-            if (current !== null && current.sync_seq > 0) {
-              initialBase = {
-                syncSeq: current.sync_seq,
-                ...(current.updated_at.length > 0
-                  ? { updatedAt: current.updated_at }
-                  : {}),
-              };
-            }
+            sessionBase = captureHighlightEditSessionBase(
+              getMobileSpaceStore(),
+              highlight.id,
+              initialNote,
+            );
           } catch {}
           editSessionSeqRef.current += 1;
           setActiveEditDraft({
@@ -420,7 +404,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             sessionKey: `hl-action-edit:${highlight.id}:${String(editSessionSeqRef.current)}`,
             initialNote: initialNote.trim(),
             initialColor,
-            initialBase,
+            sessionBase,
           });
           return;
         }
@@ -547,7 +531,27 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         : {}),
       ...(colorChanged ? { color: currentColor } : {}),
     };
-    const expectedBase = noteChanged ? (draft?.initialBase ?? null) : null;
+    let expectedBase: HighlightEditRevisionAnchor | null = null;
+    if (
+      noteChanged &&
+      draft?.sessionBase !== null &&
+      draft?.sessionBase !== undefined
+    ) {
+      try {
+        const baseResolution = resolveHighlightEditSaveBase(
+          getMobileSpaceStore(),
+          highlight.id,
+          draft.sessionBase,
+        );
+        if (baseResolution.kind === "conflict") {
+          onNotice?.(baseResolution.message);
+          return;
+        }
+        expectedBase = baseResolution.expectedBase;
+      } catch {
+        expectedBase = draft.sessionBase.initialBase;
+      }
+    }
     const res = await highlightFlow(buildEnv(), {
       kind: "update",
       highlightId: highlight.id,
