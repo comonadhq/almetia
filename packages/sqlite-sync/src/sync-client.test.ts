@@ -6351,4 +6351,225 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves live Project Membership across xid-inverted delta and ack sequences", async () => {
+    const projId = "55555555-5555-4555-8555-555555555811";
+    const projSameRowId = "55555555-5555-4555-8555-555555555812";
+    const hlId = "77777777-7777-4777-8777-777777777811";
+    const oldDeadRowId = "66666666-6666-4666-8666-666666666811";
+    const liveReaddRowId = "66666666-6666-4666-8666-666666666812";
+    const sameRowId = "66666666-6666-4666-8666-666666666813";
+
+    const emptyDelta = {
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    };
+    const seedDelta = {
+      ...emptyDelta,
+      cursorXid: 1843400,
+      cursorSeq: 3483990,
+      highlights: [
+        {
+          id: hlId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Xid inversion highlight",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified" as const,
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-xid-inv",
+          syncSeq: 3483988,
+          syncXid: 1843399,
+          updatedAt: "2026-12-18T12:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [projId, projSameRowId].map((id, idx) => ({
+        id,
+        spaceId: SPACE_ID,
+        name: `Xid Project ${idx}`,
+        descriptionMarkdown: "",
+        status: "active" as const,
+        learningPaused: false,
+        syncSeq: 3483980 + idx,
+        syncXid: 1843398,
+        updatedAt: "2026-12-18T12:00:00.000Z",
+        deletedAt: null,
+      })),
+      projectItems: [
+        {
+          id: oldDeadRowId,
+          spaceId: SPACE_ID,
+          projectId: projId,
+          documentId: null,
+          highlightId: hlId,
+          noteId: null,
+          syncSeq: 3483990,
+          syncXid: 1843400,
+          updatedAt: "2026-12-18T12:00:01.000Z",
+          deletedAt: null,
+        },
+        {
+          id: sameRowId,
+          spaceId: SPACE_ID,
+          projectId: projSameRowId,
+          documentId: null,
+          highlightId: hlId,
+          noteId: null,
+          syncSeq: 3483990,
+          syncXid: 1843410,
+          updatedAt: "2026-12-18T12:00:01.000Z",
+          deletedAt: null,
+        },
+      ],
+    };
+
+    const liveReaddItem = {
+      id: liveReaddRowId,
+      spaceId: SPACE_ID,
+      projectId: projId,
+      documentId: null,
+      highlightId: hlId,
+      noteId: null,
+      syncSeq: 3483993,
+      syncXid: 1843405,
+      updatedAt: "2026-12-18T12:00:03.000Z",
+      deletedAt: null,
+    };
+    const oldDeadItem = {
+      id: oldDeadRowId,
+      spaceId: SPACE_ID,
+      projectId: projId,
+      documentId: null,
+      highlightId: hlId,
+      noteId: null,
+      syncSeq: 3483992,
+      syncXid: 1843410,
+      updatedAt: "2026-12-18T12:00:02.000Z",
+      deletedAt: "2026-12-18T12:00:02.000Z",
+    };
+    const sameRowDeadItem = {
+      id: sameRowId,
+      spaceId: SPACE_ID,
+      projectId: projSameRowId,
+      documentId: null,
+      highlightId: hlId,
+      noteId: null,
+      syncSeq: 3483994,
+      syncXid: 1843405,
+      updatedAt: "2026-12-18T12:00:04.000Z",
+      deletedAt: "2026-12-18T12:00:04.000Z",
+    };
+    const invertedDelta = {
+      ...emptyDelta,
+      cursorXid: 1843410,
+      cursorSeq: 3483994,
+      projectItems: [liveReaddItem, oldDeadItem, sameRowDeadItem],
+    };
+
+    const pullOnly = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    const ackThenPull = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    const ackThenReaddAck = createLocalSpaceStore(
+      await openAutoSqlite(":memory:"),
+    );
+    try {
+      for (const store of [pullOnly, ackThenPull, ackThenReaddAck]) {
+        store.initSchema();
+        store.setActiveSpaceId(SPACE_ID);
+        store.applyDelta(seedDelta);
+      }
+
+      pullOnly.applyDelta(invertedDelta);
+
+      ackThenPull.enqueueSyncOp(
+        {
+          clientOpId: "op-xid-inv-remove-1",
+          kind: "project.items.remove",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: hlId }],
+        },
+        { spaceId: SPACE_ID },
+      );
+      ackThenPull.acknowledgeProjectItemsOutboxItem({
+        outboxId: "op-xid-inv-remove-1",
+        spaceId: SPACE_ID,
+        projectId: projId,
+        mode: "remove",
+        items: [{ kind: "highlight", highlightId: hlId }],
+        acknowledgedAtIso: "2026-12-18T12:00:02.000Z",
+        replayed: false,
+        canonicalProjectItems: [oldDeadItem],
+      });
+      ackThenPull.applyDelta(invertedDelta);
+
+      ackThenReaddAck.enqueueSyncOp(
+        {
+          clientOpId: "op-xid-inv-remove-2",
+          kind: "project.items.remove",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: hlId }],
+        },
+        { spaceId: SPACE_ID },
+      );
+      ackThenReaddAck.acknowledgeProjectItemsOutboxItem({
+        outboxId: "op-xid-inv-remove-2",
+        spaceId: SPACE_ID,
+        projectId: projId,
+        mode: "remove",
+        items: [{ kind: "highlight", highlightId: hlId }],
+        acknowledgedAtIso: "2026-12-18T12:00:02.000Z",
+        replayed: false,
+        canonicalProjectItems: [oldDeadItem],
+      });
+      ackThenReaddAck.enqueueSyncOp(
+        {
+          clientOpId: "op-xid-inv-readd-2",
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: hlId }],
+        },
+        { spaceId: SPACE_ID },
+      );
+      ackThenReaddAck.acknowledgeProjectItemsOutboxItem({
+        outboxId: "op-xid-inv-readd-2",
+        spaceId: SPACE_ID,
+        projectId: projId,
+        mode: "add",
+        items: [{ kind: "highlight", highlightId: hlId }],
+        acknowledgedAtIso: "2026-12-18T12:00:03.000Z",
+        replayed: false,
+        canonicalProjectItems: [liveReaddItem],
+      });
+
+      expect(pullOnly.listProjectItems(projId).map((row) => row.id)).toEqual([
+        liveReaddRowId,
+      ]);
+      expect(pullOnly.listProjectItems(projSameRowId)).toEqual([]);
+      expect(ackThenPull.listProjectItems(projId).map((row) => row.id)).toEqual(
+        [liveReaddRowId],
+      );
+      expect(
+        ackThenReaddAck.listProjectItems(projId).map((row) => row.id),
+      ).toEqual([liveReaddRowId]);
+    } finally {
+      pullOnly.close();
+      ackThenPull.close();
+      ackThenReaddAck.close();
+    }
+  });
 });

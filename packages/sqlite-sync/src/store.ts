@@ -5815,7 +5815,7 @@ export function createLocalSpaceStore(
             },
           );
         }
-        upsertCanonicalProjectItemInTx(item, item.spaceId);
+        upsertCanonicalProjectItemInTx(item, item.spaceId, "delta");
       }
       for (const pair of touchedHighlightProjectPairs.values()) {
         const provisionalId = provisionalHighlightProjectItemId(
@@ -6226,10 +6226,11 @@ export function createLocalSpaceStore(
   function upsertCanonicalProjectItemInTx(
     row: CanonicalProjectItemAck,
     fallbackSpaceId: string,
+    source: "delta" | "ack",
   ): boolean {
     const rowSpaceId = row.spaceId.length > 0 ? row.spaceId : fallbackSpaceId;
     const rowUpdatedIso = normalizeComparableIso(row.updatedAt);
-    if (row.deletedAt === null) {
+    if (source === "ack" && row.deletedAt === null) {
       let hasNewerCanonical = false;
       if (row.highlightId !== null) {
         const newerRows = driver.all(
@@ -6239,16 +6240,16 @@ export function createLocalSpaceStore(
              and project_id = ?
              and highlight_id = ?
              and id not like ?
-             and (sync_xid > ? or (sync_xid = ? and sync_seq > ?))
+             and (sync_seq > ? or (sync_seq = ? and sync_xid > ?))
            limit 1`,
           [
             rowSpaceId,
             row.projectId,
             row.highlightId,
             `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
-            row.syncXid,
-            row.syncXid,
             row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
           ],
         );
         hasNewerCanonical = newerRows.length > 0;
@@ -6259,15 +6260,15 @@ export function createLocalSpaceStore(
            where space_id = ?
              and project_id = ?
              and document_id = ?
-             and (sync_xid > ? or (sync_xid = ? and sync_seq > ?))
+             and (sync_seq > ? or (sync_seq = ? and sync_xid > ?))
            limit 1`,
           [
             rowSpaceId,
             row.projectId,
             row.documentId,
-            row.syncXid,
-            row.syncXid,
             row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
           ],
         );
         hasNewerCanonical = newerRows.length > 0;
@@ -6278,15 +6279,15 @@ export function createLocalSpaceStore(
            where space_id = ?
              and project_id = ?
              and note_id = ?
-             and (sync_xid > ? or (sync_xid = ? and sync_seq > ?))
+             and (sync_seq > ? or (sync_seq = ? and sync_xid > ?))
            limit 1`,
           [
             rowSpaceId,
             row.projectId,
             row.noteId,
-            row.syncXid,
-            row.syncXid,
             row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
           ],
         );
         hasNewerCanonical = newerRows.length > 0;
@@ -6311,8 +6312,8 @@ export function createLocalSpaceStore(
          sync_xid = excluded.sync_xid,
          updated_at = excluded.updated_at,
          deleted_at = excluded.deleted_at
-       where excluded.sync_xid > project_items.sync_xid
-          or (excluded.sync_xid = project_items.sync_xid and excluded.sync_seq >= project_items.sync_seq)`,
+       where excluded.sync_seq > project_items.sync_seq
+          or (excluded.sync_seq = project_items.sync_seq and excluded.sync_xid >= project_items.sync_xid)`,
       [
         row.id,
         rowSpaceId,
@@ -6326,72 +6327,74 @@ export function createLocalSpaceStore(
         rowDeletedIso,
       ],
     );
-    const supersededAtIso = rowDeletedIso ?? rowUpdatedIso;
-    if (row.highlightId !== null) {
-      driver.run(
-        `update project_items
-         set deleted_at = coalesce(deleted_at, ?)
-         where space_id = ?
-           and project_id = ?
-           and highlight_id = ?
-           and id != ?
-           and id not like ?
-           and deleted_at is null
-           and (sync_xid < ? or (sync_xid = ? and sync_seq < ?))`,
-        [
-          supersededAtIso,
-          rowSpaceId,
-          row.projectId,
-          row.highlightId,
-          row.id,
-          `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
-          row.syncXid,
-          row.syncXid,
-          row.syncSeq,
-        ],
-      );
-    } else if (row.documentId !== null) {
-      driver.run(
-        `update project_items
-         set deleted_at = coalesce(deleted_at, ?)
-         where space_id = ?
-           and project_id = ?
-           and document_id = ?
-           and id != ?
-           and deleted_at is null
-           and (sync_xid < ? or (sync_xid = ? and sync_seq < ?))`,
-        [
-          supersededAtIso,
-          rowSpaceId,
-          row.projectId,
-          row.documentId,
-          row.id,
-          row.syncXid,
-          row.syncXid,
-          row.syncSeq,
-        ],
-      );
-    } else if (row.noteId !== null) {
-      driver.run(
-        `update project_items
-         set deleted_at = coalesce(deleted_at, ?)
-         where space_id = ?
-           and project_id = ?
-           and note_id = ?
-           and id != ?
-           and deleted_at is null
-           and (sync_xid < ? or (sync_xid = ? and sync_seq < ?))`,
-        [
-          supersededAtIso,
-          rowSpaceId,
-          row.projectId,
-          row.noteId,
-          row.id,
-          row.syncXid,
-          row.syncXid,
-          row.syncSeq,
-        ],
-      );
+    if (source === "ack" || row.deletedAt === null) {
+      const supersededAtIso = rowDeletedIso ?? rowUpdatedIso;
+      if (row.highlightId !== null) {
+        driver.run(
+          `update project_items
+           set deleted_at = coalesce(deleted_at, ?)
+           where space_id = ?
+             and project_id = ?
+             and highlight_id = ?
+             and id != ?
+             and id not like ?
+             and deleted_at is null
+             and (sync_seq < ? or (sync_seq = ? and sync_xid < ?))`,
+          [
+            supersededAtIso,
+            rowSpaceId,
+            row.projectId,
+            row.highlightId,
+            row.id,
+            `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+      } else if (row.documentId !== null) {
+        driver.run(
+          `update project_items
+           set deleted_at = coalesce(deleted_at, ?)
+           where space_id = ?
+             and project_id = ?
+             and document_id = ?
+             and id != ?
+             and deleted_at is null
+             and (sync_seq < ? or (sync_seq = ? and sync_xid < ?))`,
+          [
+            supersededAtIso,
+            rowSpaceId,
+            row.projectId,
+            row.documentId,
+            row.id,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+      } else if (row.noteId !== null) {
+        driver.run(
+          `update project_items
+           set deleted_at = coalesce(deleted_at, ?)
+           where space_id = ?
+             and project_id = ?
+             and note_id = ?
+             and id != ?
+             and deleted_at is null
+             and (sync_seq < ? or (sync_seq = ? and sync_xid < ?))`,
+          [
+            supersededAtIso,
+            rowSpaceId,
+            row.projectId,
+            row.noteId,
+            row.id,
+            row.syncSeq,
+            row.syncSeq,
+            row.syncXid,
+          ],
+        );
+      }
     }
     return true;
   }
@@ -9224,7 +9227,11 @@ export function createLocalSpaceStore(
           params.spaceId.length > 0
         ) {
           for (const row of params.canonicalProjectItems) {
-            const applied = upsertCanonicalProjectItemInTx(row, params.spaceId);
+            const applied = upsertCanonicalProjectItemInTx(
+              row,
+              params.spaceId,
+              "ack",
+            );
             if (
               applied &&
               row.highlightId !== null &&
@@ -9752,7 +9759,11 @@ export function createLocalSpaceStore(
             const rowSpaceId =
               row.spaceId.length > 0 ? row.spaceId : params.spaceId;
             const rowUpdatedIso = normalizeComparableIso(row.updatedAt);
-            const applied = upsertCanonicalProjectItemInTx(row, params.spaceId);
+            const applied = upsertCanonicalProjectItemInTx(
+              row,
+              params.spaceId,
+              "ack",
+            );
             if (!applied) {
               continue;
             }
