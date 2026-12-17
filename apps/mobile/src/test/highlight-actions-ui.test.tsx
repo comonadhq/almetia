@@ -1350,4 +1350,57 @@ store.close();
     });
     expect(textShareCalls).toBe(1);
   });
+
+  test("does not report shared success when the attributed text fallback share sheet is dismissed", async () => {
+    await createSeededStore();
+    const notices: string[] = [];
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: null,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+        onNotice={(msg) => notices.push(msg)}
+        shareRuntime={{
+          captureCard: async () => "file:///tmp/dismiss-text-card.png",
+          isFileSharingAvailable: async () => true,
+          shareFile: async () => undefined,
+          deleteTempFile: async () => undefined,
+          shareText: async () => ({ action: "dismissedAction" }),
+        }}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    fireEvent.click(screen.getByLabelText("Share PNG card"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText("Share attributed text fallback"),
+      ).toBeTruthy();
+    });
+    fireEvent.click(screen.getByLabelText("Share attributed text fallback"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+    });
+    expect(notices).not.toContain("Shared Highlight as attributed text.");
+    expect(notices.at(-1)).toBe("Share cancelled.");
+  });
 });

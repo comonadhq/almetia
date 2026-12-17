@@ -64,6 +64,14 @@ export type HighlightShareOutcome =
       readonly replayed?: boolean | undefined;
     }
   | {
+      readonly kind: "dismissed";
+      readonly text: string;
+      readonly fallbackFromCard: boolean;
+      readonly fallbackReason?: string | undefined;
+      readonly cleanedUp: boolean;
+      readonly cleanupError?: string | undefined;
+    }
+  | {
       readonly kind: "error";
       readonly code: "invalid_input" | "share_failed";
       readonly message: string;
@@ -322,7 +330,15 @@ export async function shareAttributedHighlightText(
     try {
       const shareText = options?.runtime?.shareText ?? defaultShareText;
       const title = cleanPart(input.sourceTitle) ?? "Almetia Highlight";
-      await shareText({ message: formatted, title });
+      const shareResult = await shareText({ message: formatted, title });
+      if (shareResult.action === "dismissedAction") {
+        return {
+          kind: "dismissed",
+          text: formatted,
+          fallbackFromCard: false,
+          cleanedUp: true,
+        };
+      }
       const outcome: HighlightShareOutcome = {
         kind: "shared_text",
         text: formatted,
@@ -473,7 +489,20 @@ export async function shareHighlightCardPng(
     }
 
     try {
-      await shareText({ message: formatted, title: dialogTitle });
+      const textResult = await shareText({
+        message: formatted,
+        title: dialogTitle,
+      });
+      if (textResult.action === "dismissedAction") {
+        return {
+          kind: "dismissed",
+          text: formatted,
+          fallbackFromCard: true,
+          ...(fallbackReason !== null ? { fallbackReason } : {}),
+          cleanedUp,
+          ...(cleanupError !== null ? { cleanupError } : {}),
+        };
+      }
       const fallbackOutcome: HighlightShareOutcome = {
         kind: "shared_text",
         text: formatted,

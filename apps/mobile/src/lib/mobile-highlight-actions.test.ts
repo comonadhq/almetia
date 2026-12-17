@@ -2223,4 +2223,42 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("returns dismissed outcome when Share.share returns dismissedAction on direct text share or card fallback", async () => {
+    const attribution = {
+      text: "Dismissed share quote",
+      sourceTitle: "Craft",
+    };
+
+    const directRes = await shareAttributedHighlightText(attribution, {
+      requestId: "req-dismiss-direct",
+      guard: createHighlightShareGuard(),
+      runtime: {
+        shareText: async () => ({ action: "dismissedAction" }),
+      },
+    });
+    expect(directRes).toMatchObject({
+      kind: "dismissed",
+      fallbackFromCard: false,
+      cleanedUp: true,
+    });
+
+    const fallbackRes = await shareHighlightCardPng(attribution, {
+      viewRef: 21,
+      requestId: "req-dismiss-fallback",
+      guard: createHighlightShareGuard(),
+      runtime: {
+        captureCard: async () => "file:///tmp/dismiss-fallback.png",
+        isFileSharingAvailable: async () => true,
+        shareFile: async () => ({ cancelled: true }),
+        shareText: async () => ({ action: "dismissedAction" }),
+        deleteTempFile: async () => undefined,
+      },
+    });
+    expect(fallbackRes).toMatchObject({
+      kind: "dismissed",
+      fallbackFromCard: true,
+      cleanedUp: true,
+    });
+  });
 });

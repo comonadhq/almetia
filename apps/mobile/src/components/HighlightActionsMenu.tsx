@@ -363,7 +363,15 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             kind: "share_text",
             highlightId: highlight.id,
           });
-          onNotice?.(res.ok ? "Shared Highlight text." : res.error.message);
+          if (res.ok && res.value.event.kind === "shared") {
+            onNotice?.(
+              res.value.event.outcome.kind === "dismissed"
+                ? "Share cancelled."
+                : "Shared Highlight text.",
+            );
+          } else if (!res.ok) {
+            onNotice?.(res.error.message);
+          }
           return;
         }
         case "share_card": {
@@ -554,6 +562,18 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             onNotice?.("Copied Highlight with attribution.");
             break;
           }
+          case "dismissed": {
+            setCardShareOpen(false);
+            setCardShareUnconfirmed(false);
+            shareCardRequestIdRef.current = null;
+            restoreMenuFocus();
+            onNotice?.(
+              outcome.cleanedUp
+                ? "Share cancelled."
+                : "Share cancelled, and temporary image cleanup failed.",
+            );
+            break;
+          }
           case "error": {
             setCardShareOpen(false);
             setCardShareUnconfirmed(false);
@@ -595,9 +615,15 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       setCardShareUnconfirmed(false);
       shareCardRequestIdRef.current = null;
       restoreMenuFocus();
-      onNotice?.(
-        res.ok ? "Shared Highlight as attributed text." : res.error.message,
-      );
+      if (res.ok && res.value.event.kind === "shared") {
+        onNotice?.(
+          res.value.event.outcome.kind === "dismissed"
+            ? "Share cancelled."
+            : "Shared Highlight as attributed text.",
+        );
+      } else if (!res.ok) {
+        onNotice?.(res.error.message);
+      }
     } finally {
       sharingFallbackTextRef.current = false;
       setSharingFallbackText(false);
