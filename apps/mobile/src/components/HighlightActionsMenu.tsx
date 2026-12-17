@@ -135,11 +135,36 @@ export function useStableHighlightRowKeys() {
     [],
   );
 
-  const reset = useCallback((initialIds: readonly string[] = []) => {
-    prevIdsRef.current = initialIds;
-    rowKeysRef.current = {};
-    setRowKeys((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-  }, []);
+  const reset = useCallback(
+    (
+      initialIds: readonly string[] = [],
+      options?: { readonly clearActiveKeys?: boolean | undefined },
+    ) => {
+      prevIdsRef.current = initialIds;
+      const preserved: Record<string, string> = {};
+      if (options?.clearActiveKeys !== true) {
+        for (const activeId of activeIdsRef.current) {
+          const existingKey = rowKeysRef.current[activeId];
+          if (existingKey !== undefined) {
+            preserved[activeId] = existingKey;
+          }
+        }
+      }
+      rowKeysRef.current = preserved;
+      setRowKeys((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(preserved);
+        if (
+          prevKeys.length === nextKeys.length &&
+          nextKeys.every((key) => prev[key] === preserved[key])
+        ) {
+          return prev;
+        }
+        return preserved;
+      });
+    },
+    [],
+  );
 
   const reconcilePromotions = useCallback(
     (params: {

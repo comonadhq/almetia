@@ -117,7 +117,7 @@ export default function MobileProjectDetailScreen() {
             ),
         });
       } else {
-        resetHighlightRowKeys();
+        resetHighlightRowKeys([], { clearActiveKeys: true });
       }
       setDetail(reloaded.detail);
     },
@@ -140,7 +140,7 @@ export default function MobileProjectDetailScreen() {
     if (sessionChanged || activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       trackedDraftNameRef.current = null;
-      resetHighlightRowKeys();
+      resetHighlightRowKeys([], { clearActiveKeys: sessionChanged });
     }
     reload(projectId);
   }, [
