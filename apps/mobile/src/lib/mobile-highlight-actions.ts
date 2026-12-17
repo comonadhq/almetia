@@ -1,17 +1,15 @@
 import {
   HighlightCreateSyncOpSchema,
-  HighlightDeleteSyncOpSchema,
-  HighlightUpdateSyncOpSchema,
   type LearningEnrolmentStatus,
   type Result,
   StandaloneHighlightCreateSyncOpSchema,
-  StandaloneHighlightUpdateSyncOpSchema,
 } from "@almetia/schemas";
 import {
   createClientOpId,
   type LocalSpaceStore,
   type OutboxItem,
 } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import {
   copyAttributedHighlight,
   type HighlightAttributionInput,
@@ -292,6 +290,18 @@ function hasAnyPatchField(patch: HighlightUpdatePatch): boolean {
   );
 }
 
+const DraftHighlightUpdateOverlaySchema = z.object({
+  id: z.string().min(1),
+  text: z.string().optional(),
+  note: z.string().nullable().optional(),
+  color: z.string().nullable().optional(),
+  chapter: z.string().nullable().optional(),
+});
+
+const DraftHighlightDeleteOverlaySchema = z.object({
+  id: z.string().min(1),
+});
+
 function readQueuedHighlightState(
   store: LocalSpaceStore,
   spaceId: string,
@@ -382,6 +392,7 @@ function readQueuedHighlightState(
     if (item.kind === "highlight.standalone.create") {
       const parsed = StandaloneHighlightCreateSyncOpSchema.safeParse(raw);
       if (!parsed.success) continue;
+      const draftId = item.pending_highlight_id ?? item.id;
       const entry = {
         item,
         documentId: null,
@@ -394,14 +405,21 @@ function readQueuedHighlightState(
         attributedUrl: parsed.data.attributedUrl ?? null,
         attributedLocator: parsed.data.attributedLocator ?? null,
       };
-      queuedCreatesById.set(item.id, entry);
+      queuedCreatesById.set(draftId, entry);
+      if (draftId !== item.id) {
+        queuedCreatesById.set(item.id, entry);
+      }
       continue;
     }
     if (item.kind === "highlight.update") {
-      const parsed = HighlightUpdateSyncOpSchema.safeParse(raw);
+      const parsed = DraftHighlightUpdateOverlaySchema.safeParse(raw);
       if (!parsed.success) continue;
-      const prev = queuedUpdatesById.get(parsed.data.id) ?? {};
-      queuedUpdatesById.set(parsed.data.id, {
+      const targetId = item.pending_highlight_id ?? parsed.data.id;
+      const prev =
+        queuedUpdatesById.get(parsed.data.id) ??
+        queuedUpdatesById.get(targetId) ??
+        {};
+      const next = {
         ...prev,
         ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
         ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
@@ -411,25 +429,37 @@ function readQueuedHighlightState(
         ...(parsed.data.chapter !== undefined
           ? { chapter: parsed.data.chapter }
           : {}),
-      });
+      };
+      queuedUpdatesById.set(parsed.data.id, next);
+      if (targetId !== parsed.data.id) {
+        queuedUpdatesById.set(targetId, next);
+      }
       continue;
     }
     if (item.kind === "highlight.standalone.update") {
-      const parsed = StandaloneHighlightUpdateSyncOpSchema.safeParse(raw);
+      const parsed = DraftHighlightUpdateOverlaySchema.safeParse(raw);
       if (!parsed.success) continue;
-      const prev = queuedUpdatesById.get(parsed.data.id) ?? {};
-      queuedUpdatesById.set(parsed.data.id, {
+      const targetId = item.pending_highlight_id ?? parsed.data.id;
+      const prev =
+        queuedUpdatesById.get(parsed.data.id) ??
+        queuedUpdatesById.get(targetId) ??
+        {};
+      const next = {
         ...prev,
         ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
         ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
         ...(parsed.data.color !== undefined
           ? { color: parsed.data.color }
           : {}),
-      });
+      };
+      queuedUpdatesById.set(parsed.data.id, next);
+      if (targetId !== parsed.data.id) {
+        queuedUpdatesById.set(targetId, next);
+      }
       continue;
     }
     if (item.kind === "highlight.delete") {
-      const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
+      const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
       if (parsed.success) {
         queuedDeletedIds.add(parsed.data.id);
       }
@@ -986,6 +1016,7 @@ export async function applyHighlightAction(
 
     case "update_standalone_highlight": {
       try {
+        const dependsOnOpId = plan.target.pendingCreateOpId;
         store.enqueueSyncOp(
           {
             clientOpId: plan.clientOpId,
@@ -1001,7 +1032,14 @@ export async function applyHighlightAction(
               ? { color: plan.patch.color }
               : {}),
           },
-          { spaceId: plan.spaceId, createdAtIso },
+          {
+            spaceId: plan.spaceId,
+            createdAtIso,
+            ...(dependsOnOpId !== null ? { dependsOnOpId } : {}),
+            ...(plan.target.pendingHighlightId !== null
+              ? { pendingHighlightId: plan.target.pendingHighlightId }
+              : {}),
+          },
         );
         notifyMobileOutboxEnqueued();
         notifyMobileSpaceViewChange();
@@ -1014,7 +1052,7 @@ export async function applyHighlightAction(
               kind: "updated",
               highlightId: plan.target.id,
               clientOpId: plan.clientOpId,
-              dependsOnOpId: null,
+              dependsOnOpId,
             },
           },
         };

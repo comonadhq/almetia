@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { TodayQuote } from "@almetia/schemas";
-import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { SyncPushInputSchema, type TodayQuote } from "@almetia/schemas";
+import {
+  createLocalSpaceStore,
+  flushOutbox,
+  openAutoSqlite,
+} from "@almetia/sqlite-sync";
 import {
   createHighlightShareGuard,
   formatAttributedHighlightText,
@@ -14,6 +18,7 @@ import {
   verifyHighlightContextLink,
 } from "./mobile-highlight-actions";
 import {
+  queueMobileStandaloneHighlight,
   readVerifiedMobileHighlightsView,
   readVerifiedMobileProjectDetailView,
 } from "./mobile-parity";
@@ -765,6 +770,152 @@ describe("mobile Highlight actions, card share, context verification, and tombst
           });
         }
       }
+    } finally {
+      store.close();
+    }
+  });
+
+  test("queues offline standalone Highlight edits, project assignments, and enrolments behind standalone create and resolves them to the server UUID on sync", async () => {
+    const { store, env } = await createSeededStore();
+    try {
+      const draftOpId = "standalone-draft-op-1";
+      const serverStandaloneId = "33333333-3333-4333-8333-333333333399";
+      const queuedCreate = queueMobileStandaloneHighlight({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        text: "Offline standalone thought",
+        attributedWork: "Pocket Notebook",
+        clientOpId: draftOpId,
+        nowIso: "2026-12-18T11:59:00.000Z",
+      });
+      expect(queuedCreate).toEqual({ kind: "ok", clientOpId: draftOpId });
+
+      const editRes = await highlightFlow(env, {
+        kind: "update",
+        highlightId: draftOpId,
+        patch: { note: "Updated standalone note" },
+        clientOpId: "88888888-8888-4888-8888-888888888861",
+      });
+      expect(editRes.ok).toBe(true);
+      if (editRes.ok && editRes.value.event.kind === "updated") {
+        expect(editRes.value.event.dependsOnOpId).toBe(draftOpId);
+      }
+
+      const projRes = await highlightFlow(env, {
+        kind: "assign_project",
+        highlightId: draftOpId,
+        projectId: PROJECT_ID,
+        mode: "add",
+        clientOpId: "88888888-8888-4888-8888-888888888862",
+      });
+      expect(projRes.ok).toBe(true);
+      if (
+        projRes.ok &&
+        projRes.value.event.kind === "project_membership_updated"
+      ) {
+        expect(projRes.value.event.dependsOnOpId).toBe(draftOpId);
+      }
+
+      const enrolRes = await highlightFlow(env, {
+        kind: "set_enrolment",
+        highlightId: draftOpId,
+        status: "active",
+        clientOpId: "88888888-8888-4888-8888-888888888863",
+      });
+      expect(enrolRes.ok).toBe(true);
+      if (enrolRes.ok && enrolRes.value.event.kind === "enrolment_updated") {
+        expect(enrolRes.value.event.dependsOnOpId).toBe(draftOpId);
+      }
+
+      expect(
+        store.getOutboxItem("88888888-8888-4888-8888-888888888861")
+          ?.depends_on_op_id,
+      ).toBe(draftOpId);
+
+      // Before sync, offline Highlights overlay reflects the edited note, project, and enrolment on the draft.
+      const beforeSync = readVerifiedMobileHighlightsView({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        filter: "standalone",
+      });
+      const draftItem = beforeSync.items.find((item) => item.id === draftOpId);
+      expect(draftItem).toMatchObject({
+        id: draftOpId,
+        note: "Updated standalone note",
+        enrolled: true,
+        projectIds: [PROJECT_ID],
+      });
+
+      const sentOps: ReturnType<typeof SyncPushInputSchema.parse>["ops"] = [];
+      const flushReport = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok",
+        nowIso: "2026-12-18T12:21:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          sentOps.push(...parsed.ops);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) =>
+                op.kind === "highlight.standalone.create"
+                  ? {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      entityId: serverStandaloneId,
+                      serverRecord: {
+                        id: serverStandaloneId,
+                        documentId: null,
+                        text: op.text,
+                        note: null,
+                        color: "yellow",
+                        provenance: "unverified",
+                        attributedWork: "Pocket Notebook",
+                        syncSeq: 70,
+                        syncXid: 170,
+                        updatedAt: "2026-12-18T12:21:00.000Z",
+                      },
+                    }
+                  : {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      entityId: serverStandaloneId,
+                    },
+              ),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(flushReport.flushedCount).toBe(4);
+      expect(flushReport.failedCount).toBe(0);
+      expect(sentOps).toMatchObject([
+        { kind: "highlight.standalone.create", clientOpId: draftOpId },
+        {
+          kind: "highlight.standalone.update",
+          id: serverStandaloneId,
+          baseSyncSeq: 70,
+          note: "Updated standalone note",
+        },
+        {
+          kind: "project.items.add",
+          projectId: PROJECT_ID,
+          items: [{ kind: "highlight", highlightId: serverStandaloneId }],
+        },
+        {
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: serverStandaloneId },
+          status: "active",
+        },
+      ]);
+      expect(store.listOutbox({ spaceId: SPACE_ID })).toEqual([]);
     } finally {
       store.close();
     }

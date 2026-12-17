@@ -836,11 +836,17 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly clientOpId?: string | undefined;
   readonly spaceId: string;
   readonly entityId: string;
-  readonly documentId: string;
+  readonly documentId: string | null;
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
   readonly locationStart: string | null;
+  readonly provenance?: string | null | undefined;
+  readonly attributedTo?: string | null | undefined;
+  readonly attributedWork?: string | null | undefined;
+  readonly attributedUrl?: string | null | undefined;
+  readonly attributedLocator?: string | null | undefined;
+  readonly convertedFromDocumentId?: string | null | undefined;
   readonly anchorJson: string | null;
   readonly contentHash: string;
   readonly syncSeq: number;
@@ -5839,7 +5845,8 @@ export function createLocalSpaceStore(
       (params.fromDraftId === null || value === params.fromDraftId);
 
     switch (params.kind) {
-      case "highlight.update": {
+      case "highlight.update":
+      case "highlight.standalone.update": {
         if (matchesDraft(next.id) || typeof next.id !== "string") {
           next.id = params.serverId;
         }
@@ -5966,15 +5973,8 @@ export function createLocalSpaceStore(
               dep.id,
             ],
           );
-        } else {
-          driver.run(
-            `update sync_outbox
-             set awaiting_revision = 0, pending_highlight_id = null
-             where id = ?`,
-            [dep.id],
-          );
+          continue;
         }
-        continue;
       }
       const nextPayloadJson = rewriteDependentHighlightPayload({
         kind: dep.kind,
@@ -8200,13 +8200,19 @@ export function createLocalSpaceStore(
                location_start, provenance, attributed_to, attributed_work,
                attributed_url, attributed_locator, converted_from_document_id,
                anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-             ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, ?, ?, ?, null)
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null)
              on conflict(id) do update set
                document_id = excluded.document_id,
                text = excluded.text,
                note = excluded.note,
                color = excluded.color,
                location_start = excluded.location_start,
+               provenance = excluded.provenance,
+               attributed_to = excluded.attributed_to,
+               attributed_work = excluded.attributed_work,
+               attributed_url = excluded.attributed_url,
+               attributed_locator = excluded.attributed_locator,
+               converted_from_document_id = excluded.converted_from_document_id,
                anchor_json = excluded.anchor_json,
                content_hash = excluded.content_hash,
                sync_seq = excluded.sync_seq,
@@ -8223,6 +8229,12 @@ export function createLocalSpaceStore(
               params.note,
               params.color,
               params.locationStart,
+              params.provenance ?? null,
+              params.attributedTo ?? null,
+              params.attributedWork ?? null,
+              params.attributedUrl ?? null,
+              params.attributedLocator ?? null,
+              params.convertedFromDocumentId ?? null,
               params.anchorJson,
               params.contentHash,
               params.syncSeq,
@@ -8237,7 +8249,7 @@ export function createLocalSpaceStore(
                location_start, provenance, attributed_to, attributed_work,
                attributed_url, attributed_locator, converted_from_document_id,
                anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-             ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, 0, 0, ?, null)
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, null)
              on conflict(id) do nothing`,
             [
               params.entityId,
@@ -8247,6 +8259,12 @@ export function createLocalSpaceStore(
               params.note,
               params.color,
               params.locationStart,
+              params.provenance ?? null,
+              params.attributedTo ?? null,
+              params.attributedWork ?? null,
+              params.attributedUrl ?? null,
+              params.attributedLocator ?? null,
+              params.convertedFromDocumentId ?? null,
               params.anchorJson,
               params.contentHash,
               params.updatedAt,

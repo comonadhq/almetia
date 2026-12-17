@@ -2539,4 +2539,267 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       store.close();
     }
   });
+
+  test("acknowledges highlight.standalone.create, rewrites dependent standalone update, project membership, and enrolment ops to the server UUID, and holds revisionless replays until delta pull", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId(SPACE_ID);
+      const projId = "55555555-5555-4555-8555-555555555561";
+      const createOpId = "op-standalone-draft-1";
+      const updateOpId = "88888888-8888-4888-8888-888888888851";
+      const projOpId = "88888888-8888-4888-8888-888888888852";
+      const enrolOpId = "88888888-8888-4888-8888-888888888853";
+      const serverStandaloneId = "77777777-7777-4777-8777-777777777791";
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.standalone.create",
+          text: "Offline standalone passage",
+          provenance: "unverified",
+          attributedWork: "Notebook One",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:10:00.000Z",
+          pendingHighlightId: createOpId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: updateOpId,
+          kind: "highlight.standalone.update",
+          id: createOpId,
+          baseSyncSeq: 0,
+          note: "Draft note edit",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:10:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: createOpId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: projOpId,
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: createOpId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:10:02.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: createOpId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: enrolOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: createOpId },
+          status: "active",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:10:03.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: createOpId,
+        },
+      );
+
+      const batches: z.infer<typeof SyncPushInputSchema>["ops"][] = [];
+      const report = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:11:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          batches.push(parsed.ops);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => {
+                if (op.kind === "highlight.standalone.create") {
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    entityId: serverStandaloneId,
+                    serverRecord: {
+                      id: serverStandaloneId,
+                      documentId: null,
+                      text: op.text,
+                      note: null,
+                      color: "yellow",
+                      provenance: "unverified",
+                      attributedWork: "Notebook One",
+                      syncSeq: 61,
+                      syncXid: 161,
+                      updatedAt: "2026-12-18T12:11:00.000Z",
+                    },
+                  };
+                }
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: serverStandaloneId,
+                };
+              }),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      expect(report.flushedCount).toBe(4);
+      expect(report.failedCount).toBe(0);
+      expect(batches).toHaveLength(2);
+      expect(batches[0]?.map((op) => op.kind)).toEqual([
+        "highlight.standalone.create",
+      ]);
+      expect(batches[1]).toMatchObject([
+        {
+          kind: "highlight.standalone.update",
+          id: serverStandaloneId,
+          baseSyncSeq: 61,
+          baseUpdatedAt: "2026-12-18T12:11:00.000Z",
+          note: "Draft note edit",
+        },
+        {
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: serverStandaloneId }],
+        },
+        {
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: serverStandaloneId },
+          status: "active",
+        },
+      ]);
+      expect(store.resolveCreatedHighlightId(SPACE_ID, createOpId)).toBe(
+        serverStandaloneId,
+      );
+      expect(
+        store.getHighlightById(serverStandaloneId, SPACE_ID),
+      ).toMatchObject({
+        id: serverStandaloneId,
+        document_id: null,
+        attributed_work: "Notebook One",
+      });
+      expect(store.listOutbox({ spaceId: SPACE_ID })).toEqual([]);
+
+      // Legacy revisionless replay of highlight.standalone.create holds dependent standalone update until delta pull.
+      const revlessCreateId = "op-standalone-revless-1";
+      const revlessUpdateId = "88888888-8888-4888-8888-888888888854";
+      const revlessServerId = "77777777-7777-4777-8777-777777777792";
+      store.enqueueSyncOp(
+        {
+          clientOpId: revlessCreateId,
+          kind: "highlight.standalone.create",
+          text: "Revisionless standalone",
+          provenance: "unverified",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:12:00.000Z",
+          pendingHighlightId: revlessCreateId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: revlessUpdateId,
+          kind: "highlight.standalone.update",
+          id: revlessCreateId,
+          baseSyncSeq: 0,
+          note: "Wait for standalone delta",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:12:01.000Z",
+          dependsOnOpId: revlessCreateId,
+          pendingHighlightId: revlessCreateId,
+        },
+      );
+      const revlessReport = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-1",
+        nowIso: "2026-12-18T12:12:30.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: true,
+                entityId: revlessServerId,
+              })),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(revlessReport.flushedCount).toBe(1);
+      expect(revlessReport.queuedCount).toBe(1);
+      expect(store.getOutboxItem(revlessUpdateId)?.awaiting_revision).toBe(1);
+
+      store.applyDelta({
+        cursorSeq: 90,
+        cursorXid: 190,
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [
+          {
+            id: revlessServerId,
+            spaceId: SPACE_ID,
+            documentId: null,
+            text: "Revisionless standalone",
+            note: null,
+            color: "yellow",
+            locationStart: null,
+            provenance: "unverified",
+            attributedTo: null,
+            attributedWork: null,
+            attributedUrl: null,
+            attributedLocator: null,
+            convertedFromDocumentId: null,
+            anchor: null,
+            contentHash: "hash-revless-standalone",
+            syncSeq: 90,
+            syncXid: 190,
+            updatedAt: "2026-12-18T12:12:45.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [],
+        notes: [],
+      });
+      const released = store.getOutboxItem(revlessUpdateId);
+      expect(released?.status).toBe("queued");
+      expect(released?.awaiting_revision).toBe(0);
+      expect(JSON.parse(released?.payload_json ?? "{}")).toMatchObject({
+        id: revlessServerId,
+        baseSyncSeq: 90,
+        baseUpdatedAt: "2026-12-18T12:12:45.000Z",
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

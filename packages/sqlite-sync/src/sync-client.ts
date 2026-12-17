@@ -5,6 +5,7 @@ import {
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentStatusSchema,
   ProjectCreateSyncOpSchema,
+  StandaloneHighlightCreateSyncOpSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpKind,
@@ -600,11 +601,17 @@ function extractReviewAckFromOpResult(
 }
 
 const CreatedHighlightServerRecordSchema = z.object({
-  documentId: z.string().optional(),
+  documentId: z.string().nullable().optional(),
   text: z.string().optional(),
   note: z.string().nullable().optional(),
   color: z.string().nullable().optional(),
   locationStart: z.string().nullable().optional(),
+  provenance: z.string().nullable().optional(),
+  attributedTo: z.string().nullable().optional(),
+  attributedWork: z.string().nullable().optional(),
+  attributedUrl: z.string().nullable().optional(),
+  attributedLocator: z.string().nullable().optional(),
+  convertedFromDocumentId: z.string().nullable().optional(),
   anchor: z.unknown().optional(),
   contentHash: z.string().optional(),
   syncSeq: z.number().int().nonnegative().optional(),
@@ -705,6 +712,81 @@ function finalizeSucceededOutboxItem(params: {
           resolvedAnchor !== null && resolvedAnchor !== undefined
             ? JSON.stringify(resolvedAnchor)
             : null,
+        contentHash: record?.contentHash ?? `ack:${params.entityId}`,
+        syncSeq: authoritativeRevision?.syncSeq ?? 0,
+        syncXid: authoritativeRevision?.syncXid ?? 0,
+        updatedAt: authoritativeRevision?.updatedAt ?? params.nowIso,
+        hasAuthoritativeRevision: authoritativeRevision !== null,
+        deduplicated: params.deduplicated === true,
+      });
+      return null;
+    }
+  }
+  if (
+    params.op?.kind === "highlight.standalone.create" &&
+    params.entityId !== undefined &&
+    params.entityId.length > 0
+  ) {
+    const parsedOp = StandaloneHighlightCreateSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      const parsedRecord =
+        params.serverRecord !== undefined
+          ? CreatedHighlightServerRecordSchema.safeParse(params.serverRecord)
+          : null;
+      const record = parsedRecord?.success ? parsedRecord.data : undefined;
+      const authoritativeRevision =
+        record !== undefined &&
+        record.syncSeq !== undefined &&
+        record.syncXid !== undefined &&
+        typeof record.updatedAt === "string" &&
+        record.updatedAt.length > 0
+          ? {
+              syncSeq: record.syncSeq,
+              syncXid: record.syncXid,
+              updatedAt: record.updatedAt,
+            }
+          : null;
+      params.store.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: params.item.id,
+        clientOpId: params.item.client_op_id ?? parsedOp.data.clientOpId,
+        spaceId,
+        entityId: params.entityId,
+        documentId: null,
+        text: record?.text ?? parsedOp.data.text,
+        note:
+          record !== undefined && record.note !== undefined
+            ? record.note
+            : (parsedOp.data.note ?? null),
+        color:
+          record !== undefined && record.color !== undefined
+            ? record.color
+            : (parsedOp.data.color ?? null),
+        locationStart: null,
+        provenance:
+          record !== undefined && record.provenance !== undefined
+            ? record.provenance
+            : (parsedOp.data.provenance ?? "unverified"),
+        attributedTo:
+          record !== undefined && record.attributedTo !== undefined
+            ? record.attributedTo
+            : (parsedOp.data.attributedTo ?? null),
+        attributedWork:
+          record !== undefined && record.attributedWork !== undefined
+            ? record.attributedWork
+            : (parsedOp.data.attributedWork ?? null),
+        attributedUrl:
+          record !== undefined && record.attributedUrl !== undefined
+            ? record.attributedUrl
+            : (parsedOp.data.attributedUrl ?? null),
+        attributedLocator:
+          record !== undefined && record.attributedLocator !== undefined
+            ? record.attributedLocator
+            : (parsedOp.data.attributedLocator ?? null),
+        convertedFromDocumentId:
+          record !== undefined && record.convertedFromDocumentId !== undefined
+            ? record.convertedFromDocumentId
+            : null,
+        anchorJson: null,
         contentHash: record?.contentHash ?? `ack:${params.entityId}`,
         syncSeq: authoritativeRevision?.syncSeq ?? 0,
         syncXid: authoritativeRevision?.syncXid ?? 0,
@@ -1301,6 +1383,7 @@ export async function flushOutbox(
   ): readonly string[] => {
     switch (op.kind) {
       case "highlight.update":
+      case "highlight.standalone.update":
       case "highlight.delete":
         return typeof op.id === "string" && op.id.length > 0 ? [op.id] : [];
       case "project.items.add":
@@ -1445,6 +1528,7 @@ export async function flushOutbox(
       }
       if (
         (activeEntry.op.kind === "highlight.update" ||
+          activeEntry.op.kind === "highlight.standalone.update" ||
           activeEntry.op.kind === "highlight.delete") &&
         typeof activeEntry.op.id === "string" &&
         (chunkHighlightMutationIds.has(activeEntry.op.id) ||
@@ -1473,6 +1557,7 @@ export async function flushOutbox(
       }
       if (
         (activeEntry.op.kind === "highlight.update" ||
+          activeEntry.op.kind === "highlight.standalone.update" ||
           activeEntry.op.kind === "highlight.delete") &&
         typeof activeEntry.op.id === "string"
       ) {
