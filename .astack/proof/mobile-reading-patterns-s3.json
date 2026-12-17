@@ -1,0 +1,535 @@
+{
+  "version": 1,
+  "change": "mobile-reading-patterns-s3",
+  "base": "5e8d9f849dea96f547936d67de738960e7f3e833",
+  "scope": [
+    {
+      "path": "docs/plans/mobile-reading-patterns.md",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "ACT-2"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "ACT-2"
+    },
+    {
+      "path": "apps/mobile/package.json",
+      "obligation": "ACT-2"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/09_sync_ops.sql",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261218000000_s3_sync_ops_highlight_ops.sql",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261218000001_s3_sync_ops_highlight_ops_validate.sql",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261218000002_s3_sync_ops_highlight_ops_swap.sql",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "packages/schemas/src/sync.ts",
+      "obligation": "OPS-2"
+    },
+    {
+      "path": "packages/schemas/src/sync.test.ts",
+      "obligation": "OPS-2"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "OPS-2"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "apps/api/src/services/sync.ts",
+      "obligation": "OPS-2"
+    },
+    {
+      "path": "apps/api/src/services/sync.test.ts",
+      "obligation": "OPS-3"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "OPS-2"
+    },
+    {
+      "path": "packages/sqlite-sync/src/schema.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "packages/sqlite-sync/src/sync-client.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "packages/sqlite-sync/src/search-index.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.test.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "packages/sqlite-sync/src/sync-client.test.ts",
+      "obligation": "OPS-9"
+    },
+    {
+      "path": "apps/mobile/src/lib/failed-outbox.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "apps/mobile/src/lib/highlight-share.ts",
+      "obligation": "ACT-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-highlight-actions.test.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-sync.ts",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-space-view.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity.test.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-review.ts",
+      "obligation": "ACT-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-search.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-quote.ts",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/components/HighlightShareCard.tsx",
+      "obligation": "ACT-2"
+    },
+    {
+      "path": "apps/mobile/src/components/HighlightActionsMenu.tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/components/MobileQuoteOfTheDayCard.tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderHighlightsDrawer.tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/index.tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/app/projects/[id].tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/app/highlights.tsx",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/app/document/[id].tsx",
+      "obligation": "NAV-2"
+    },
+    {
+      "path": "apps/mobile/app.json",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/plugins/with-almetia-orientation.cjs",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/tablet-layout.ts",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/back-layer.ts",
+      "obligation": "NAV-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/use-reduced-motion.ts",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/components/TabletShell.tsx",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/src/ui/native/controls.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/app/_layout.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/_layout.tsx",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/app/login.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderPreferencesSheet.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderFindBar.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderDualProgressBar.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderTocDrawer.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/components/markdown/MobileMarkdownEditor.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/test/native.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/test/tablet-back-a11y.test.tsx",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "apps/mobile/src/test/mobile-s3-flows.test.tsx",
+      "obligation": "UX-2"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "NAV-1"
+    },
+    {
+      "path": "formal/MobileReadingPatternsS3.tla",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "formal/MobileReadingPatternsS3.cfg",
+      "obligation": "OPS-8"
+    },
+    {
+      "path": "formal/mobile-reading-patterns-s3-contract.md",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": "formal/mobile-reading-patterns-s3-links.json",
+      "obligation": "OPS-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "OPS-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+      "symbol": "MobileHighlightSession"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Learning Enrolment",
+      "Quote of the Day"
+    ],
+    "invariants": [
+      {
+        "name": "Dependent Highlight ops wait until highlight.create returns authoritative server ID and revisions across restarts, blocking on rejected or legacy revisionless replays until delta pull resolves them",
+        "modelRef": "OutboxDependencySafety"
+      },
+      {
+        "name": "Queued offline Highlight deletes never execute against pre-existing deduplicated Highlights",
+        "modelRef": "DeduplicatedDeleteGuard"
+      },
+      {
+        "name": "Highlight card PNG share cleans temporary files in finally with fallback to attributed text and zero repeated shares on retry",
+        "modelRef": "CardShareTempSafety"
+      },
+      {
+        "name": "Explicit Learning Enrolment leaves FSRS unchanged, and deleted Highlights disappear across Reader, Highlights, Projects, Search, Review, and Quote of the Day",
+        "modelRef": "EnrolmentFsrsAndTombstoneSafety"
+      },
+      {
+        "name": "Tablet breakpoints preserve active selection across 767 to 1025 px while Android Back dismisses layers in strict order with focus return",
+        "modelRef": "TabletSelectionAndBackOrderSafety"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0016-mobile-reading-preserves-offline-identity-search-scope-and-utf16-anchors.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/mobile-reading-patterns-s3-links.json",
+      "criteria": [
+        "OPS-1",
+        "OPS-2",
+        "OPS-3",
+        "OPS-4",
+        "OPS-5",
+        "OPS-6",
+        "OPS-7",
+        "OPS-8",
+        "OPS-9",
+        "ACT-1",
+        "ACT-2",
+        "ACT-3",
+        "NAV-1",
+        "NAV-2",
+        "UX-2"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "result",
+      "error": "HighlightActionResolveError | HighlightActionApplyError"
+    },
+    "objects": [
+      {
+        "name": "HighlightActionIntent",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+          "symbol": "HighlightActionIntent"
+        }
+      },
+      {
+        "name": "HighlightActionPlan",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+          "symbol": "HighlightActionPlan"
+        }
+      },
+      {
+        "name": "MobileHighlightSession",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+          "symbol": "MobileHighlightSession"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "resolveHighlightAction",
+        "from": "HighlightActionIntent",
+        "to": "HighlightActionPlan",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+          "symbol": "resolveHighlightAction"
+        },
+        "effects": ["fs-read"]
+      },
+      {
+        "name": "applyHighlightAction",
+        "from": "HighlightActionPlan",
+        "to": "MobileHighlightSession",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+          "symbol": "applyHighlightAction"
+        },
+        "effects": ["fs-write"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["resolveHighlightAction", "applyHighlightAction"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Structural equality of returned Result values, first errors, and ordered Local effect traces",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:reading-s3-flow-laws"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:reading-s3-flow-laws"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:reading-s3-flow-laws"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:reading-s3-flow-laws"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:reading-s3-flow-laws"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:reading-s3-flow-laws"
+      }
+    ],
+    "typedWitness": "apps/mobile/src/test/mobile-s3-flows.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Forward-migrated sync_ops highlight.update and highlight.delete ops, persisted SQLite outbox dependency resolution across restarts, deduplicated-Highlight delete protection, attributed card PNG share fallback and temp cleanup, Learning Enrolment eligibility without FSRS mutation, adaptive tablet breakpoints, and strict Android BackHandler layering.",
+    "callersKnow": [
+      "highlightFlow composes resolveHighlightAction and applyHighlightAction over Result so Highlights, Reader, Today, and Projects share one verified offline edit, delete, share, Project assignment, context link, and Review enrolment contract.",
+      "LocalSpaceStore resolves persisted outbox dependencies atomically from authoritative highlight.create acks, blocks legacy revisionless replays until delta pull delivers revisions, and guards deduplicated Highlights against queued deletes.",
+      "TabletShell, resolveTabletLayout, dispatchBackLayer, and useReducedMotion enforce consistent breakpoints across 767 to 1025 px, iPhone portrait lock, strict Android Back priority with focus return, and reduced-motion accessibility."
+    ],
+    "deletionTest": "Removing mobile-highlight-actions.ts, highlight-share.ts, HighlightActionsMenu.tsx, HighlightShareCard.tsx, TabletShell.tsx, tablet-layout.ts, back-layer.ts, and with-almetia-orientation.cjs removes offline Document Highlight edits/deletes, card PNG share fallback, verified context links, explicit Review enrolment menus, tablet sidebar/list-detail navigation, and Android Back layering across four screens.",
+    "alternatives": [
+      {
+        "name": "Call online-only PATCH and DELETE /v1/highlights directly from screens",
+        "rejectedBecause": "Breaks offline-first editing and deletion on newly created local Highlights and duplicates conflict handling across four screens."
+      },
+      {
+        "name": "Duplicate separate tablet routes or unlock iPhone landscape rotation",
+        "rejectedBecause": "Splits route state across breakpoints, loses active selection on resize, and breaks iPhone portrait lock."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/store.ts",
+          "symbol": "LocalSpaceStore"
+        },
+        "modelAction": "AckCreateWithRevision"
+      },
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "flushOutbox"
+        },
+        "modelAction": "DispatchDependentDelete"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/highlight-share.ts",
+          "symbol": "shareHighlightCardPng"
+        },
+        "modelAction": "FinishCardShare"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-highlight-actions.ts",
+          "symbol": "applyHighlightAction"
+        },
+        "modelAction": "ToggleEnrolment"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/tablet-layout.ts",
+          "symbol": "reconcileTabletShellState"
+        },
+        "modelAction": "ResizeBreakpoint"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/back-layer.ts",
+          "symbol": "dispatchBackLayer"
+        },
+        "modelAction": "PressAndroidBack"
+      }
+    ],
+    "omitted": [
+      "Exact Postgres RLS policy checks, 100-op cross-batch API replays, Expo Info.plist introspection, mounted React Native component rendering, and live simulator/emulator walks are verified by pgTAP, API integration tests, Expo config introspection tests, jsdom mounted suites, and device walks."
+    ]
+  },
+  "model": {
+    "module": "formal/MobileReadingPatternsS3.tla",
+    "config": "formal/MobileReadingPatternsS3.cfg",
+    "dependencies": [],
+    "bounds": [
+      "One offline Highlight create lifecycle across four ack states (queued, acked_with_rev, acked_revisionless, rejected), boolean deduplicated flag, two dependent ops (update and delete), boolean deletion and enrolment flags, bounded card share temp file counter (0..1), three tablet breakpoints, and six active Android Back layers."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "OutboxDependencySafety",
+      "DeduplicatedDeleteGuard",
+      "CardShareTempSafety",
+      "EnrolmentFsrsAndTombstoneSafety",
+      "TabletSelectionAndBackOrderSafety"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/MobileReadingPatternsS3.tla",
+    "action": "DispatchDependentDelete",
+    "original": "  /\\ ~createDeduplicated",
+    "replacement": "  /\\ createDeduplicated \\in BOOLEAN",
+    "defect": "Allowing a queued offline delete to dispatch against a deduplicated Highlight violates DeduplicatedDeleteGuard and deletes pre-existing user data.",
+    "expect": {
+      "kind": "invariant",
+      "name": "DeduplicatedDeleteGuard"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model verifies outbox dependency ordering, deduplicated delete protection, card share temp cleanup, enrolment FSRS isolation, tombstone hiding, tablet selection stability, and Android Back priority over bounded domains; Postgres constraints, REST/tRPC/MCP door parity, Expo config introspection, and live UI walks are verified by pgTAP, Bun unit/integration tests, and device checks."
+  ]
+}

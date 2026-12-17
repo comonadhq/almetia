@@ -260,7 +260,7 @@ export function searchLocalLibrary(
   }
   predicates.push(
     "(f.document_id is null or d.id is not null)",
-    "(f.kind <> 'highlight' or h.id is not null)",
+    "(f.kind <> 'highlight' or (h.id is not null and not exists (select 1 from sync_outbox o where o.space_id = f.space_id and o.kind = 'highlight.delete' and o.status in ('queued', 'in_flight') and (json_extract(o.payload_json, '$.id') = f.id or o.pending_highlight_id = f.id))))",
     "(f.kind <> 'note' or n.id is not null)",
   );
   const matches = new Set(terms.map(normalizeToken));

@@ -231,7 +231,7 @@ describe("S3 Tablet breakpoints, Android BackHandler stack, Reduce Motion, and A
     expect(resolveActiveMobileTabFromPathname("/review")).toBe("review");
   });
 
-  test("[criterion:NAV-1] preserves selected Highlight across live width transitions (767, 768, 769, 1023, 1024, 1025 px) and toggles Tabs bottom bar", async () => {
+  test("[criterion:NAV-1] [control:reading-s3-tablet-ui] preserves selected Highlight across live width transitions (767, 768, 769, 1023, 1024, 1025 px) and toggles Tabs bottom bar", async () => {
     await seedHighlightsStore();
     setMockRouteParams({});
     setTestWindowDimensions({ width: 767, height: 900 });
@@ -355,7 +355,7 @@ describe("S3 Tablet breakpoints, Android BackHandler stack, Reduce Motion, and A
     expect(focusReturnedOrder).toEqual([...expectedHandled]);
   });
 
-  test("[criterion:NAV-2] handles Android Back on mounted TabletShell overlay sidebar and isolated Reader layers (modal, selection, panel, router, system) with focus return", async () => {
+  test("[criterion:NAV-2] [control:reading-s3-back-ui] handles Android Back on mounted TabletShell overlay sidebar and isolated Reader layers (modal, selection, panel, router, system) with focus return", async () => {
     setTestPlatformOs("android");
     setTestWindowDimensions({ width: 820, height: 1024 });
 
@@ -603,7 +603,7 @@ console.log("reader-back-stack: ok");
     expect(stdout).toContain("reader-back-stack: ok");
   });
 
-  test("[criterion:UX-2] gates modal animation on Reduce Motion, exposes accessibility roles, and avoids clipping heights at 2x text scale", async () => {
+  test("[criterion:UX-2] [control:reading-s3-a11y-motion] gates modal animation on Reduce Motion, exposes accessibility roles, and avoids clipping heights at 2x text scale", async () => {
     setTestWindowDimensions({ width: 390, height: 844, fontScale: 2 });
     setTestReduceMotion(false);
 

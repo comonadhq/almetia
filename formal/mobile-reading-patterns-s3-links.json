@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "specs": ["formal/mobile-reading-patterns-s3-contract.md"],
+  "tests": [
+    "packages/supabase/supabase/tests/spaces.test.sql",
+    "apps/api/src/services/sync.test.ts",
+    "packages/sqlite-sync/src/store.test.ts",
+    "packages/sqlite-sync/src/sync-client.test.ts",
+    "apps/mobile/src/lib/mobile-highlight-actions.test.ts",
+    "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+    "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+    "apps/mobile/src/test/tablet-back-a11y.test.tsx",
+    "apps/mobile/src/test/mobile-s3-flows.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "OPS-1",
+      "controls": ["reading-s3-sync-ops-sql", "reading-s3-ux1-journey"]
+    },
+    {
+      "criterion": "OPS-2",
+      "controls": ["reading-s3-sync-ops", "reading-s3-flow-laws"]
+    },
+    {
+      "criterion": "OPS-3",
+      "controls": ["reading-s3-sync-ops"]
+    },
+    {
+      "criterion": "OPS-4",
+      "controls": ["reading-s3-sync-ops"]
+    },
+    {
+      "criterion": "OPS-5",
+      "controls": ["reading-s3-sync-ops"]
+    },
+    {
+      "criterion": "OPS-6",
+      "controls": ["reading-s3-sync-ops"]
+    },
+    {
+      "criterion": "OPS-7",
+      "controls": ["reading-s3-sync-ops"]
+    },
+    {
+      "criterion": "OPS-8",
+      "controls": [
+        "reading-s3-sync-ops",
+        "reading-s3-outbox-deps-store",
+        "reading-s3-outbox-restart-chain",
+        "reading-s3-revisionless-replay-hold",
+        "reading-s3-kleisli-draft-actions",
+        "reading-s3-ux1-journey",
+        "reading-s3-flow-laws"
+      ]
+    },
+    {
+      "criterion": "OPS-9",
+      "controls": ["reading-s3-dedup-delete-guard", "reading-s3-ux1-journey"]
+    },
+    {
+      "criterion": "ACT-1",
+      "controls": [
+        "reading-s3-tombstone-enrolment-store",
+        "reading-s3-context-links",
+        "reading-s3-highlight-actions-ui",
+        "reading-s3-ux1-journey",
+        "reading-s3-flow-laws"
+      ]
+    },
+    {
+      "criterion": "ACT-2",
+      "controls": [
+        "reading-s3-card-share-fallback",
+        "reading-s3-highlight-actions-ui",
+        "reading-s3-ux1-journey",
+        "reading-s3-flow-laws"
+      ]
+    },
+    {
+      "criterion": "ACT-3",
+      "controls": [
+        "reading-s3-tombstone-enrolment-store",
+        "reading-s3-enrolment-tombstones",
+        "reading-s3-highlight-actions-ui",
+        "reading-s3-ux1-journey",
+        "reading-s3-flow-laws"
+      ]
+    },
+    {
+      "criterion": "NAV-1",
+      "controls": ["reading-s3-orientation-introspect", "reading-s3-tablet-ui"]
+    },
+    {
+      "criterion": "NAV-2",
+      "controls": ["reading-s3-back-ui"]
+    },
+    {
+      "criterion": "UX-2",
+      "controls": ["reading-s3-a11y-motion", "reading-s3-ux1-journey"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "pgtap-space-isolation",
+      "kind": "regression",
+      "reason": "Preserves existing Space RLS pgTAP regression suite in spaces.test.sql."
+    },
+    {
+      "control": "captures-rls-42501",
+      "kind": "regression",
+      "reason": "Preserves existing capture_events RLS pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "sync-ops-rls-42501",
+      "kind": "regression",
+      "reason": "Preserves existing sync_ops immutability pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "learning-rls-sync",
+      "kind": "regression",
+      "reason": "Preserves existing learning tables RLS pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "b16-repeat-imports-uploads",
+      "kind": "regression",
+      "reason": "Preserves existing B16 import uploads pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "b17-space-delete-cascade",
+      "kind": "regression",
+      "reason": "Preserves existing Space cascade delete pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "b19-grant-sql",
+      "kind": "regression",
+      "reason": "Preserves existing agent grants pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "b06-media-rls",
+      "kind": "regression",
+      "reason": "Preserves existing document_media RLS pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "pgtap-daily-quotes",
+      "kind": "regression",
+      "reason": "Preserves existing daily quotes pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "pgtap-library-search",
+      "kind": "regression",
+      "reason": "Preserves existing library search pgTAP regression checks in spaces.test.sql."
+    },
+    {
+      "control": "b29-sync-passage-project",
+      "kind": "regression",
+      "reason": "Preserves existing B29 standalone passage Project sync regression test in sync.test.ts."
+    },
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite delta idempotency regression test in store.test.ts."
+    },
+    {
+      "control": "wipe-empty",
+      "kind": "regression",
+      "reason": "Preserves existing full wipe zero-row regression test in store.test.ts."
+    },
+    {
+      "control": "local-graded",
+      "kind": "regression",
+      "reason": "Preserves existing offline recall grading regression test in store.test.ts."
+    },
+    {
+      "control": "b08-sqlite-media-lru",
+      "kind": "regression",
+      "reason": "Preserves existing Document Media LRU regression test in store.test.ts."
+    },
+    {
+      "control": "b13-sqlite-search",
+      "kind": "regression",
+      "reason": "Preserves existing B13 Space document metadata search regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s1-pins",
+      "kind": "regression",
+      "reason": "Preserves S1 Keep-offline pins regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s1-media",
+      "kind": "regression",
+      "reason": "Preserves S1 dual-root media migration regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s1-wipe",
+      "kind": "regression",
+      "reason": "Preserves S1 atomic wipe rollback regression test in store.test.ts."
+    },
+    {
+      "control": "reading-s2-prefs-sqlite",
+      "kind": "regression",
+      "reason": "Preserves S2 SQLite Reader preferences regression test in store.test.ts."
+    },
+    {
+      "control": "b12-no-host-launch",
+      "kind": "regression",
+      "reason": "Preserves existing iOS Share Extension no-host-launch regression test in with-almetia-share-extension.test.ts."
+    },
+    {
+      "control": "b14-xcode-plugin",
+      "kind": "regression",
+      "reason": "Preserves existing ShareExtension Xcode target DevelopmentTeam regression test in with-almetia-share-extension.test.ts."
+    }
+  ]
+}
