@@ -184,7 +184,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const reduceMotion = useReducedMotion();
   const modalAnimationType = resolveModalAnimationType(reduceMotion);
   const cardRef = useRef<ComponentRef<typeof View> | null>(null);
-  const menuAnchorRef = useRef<ComponentRef<typeof View> | null>(null);
+  const menuAnchorRef = useRef<ComponentRef<typeof Pressable> | null>(null);
   const sharingCardRef = useRef(false);
   const shareCardRequestIdRef = useRef<string | null>(null);
 
@@ -420,12 +420,21 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     });
     if (res.ok) {
       setEditOpen(false);
+      restoreMenuFocus();
       onNotice?.("Saved Highlight changes offline.");
       onChanged?.();
     } else {
       onNotice?.(res.error.message);
     }
-  }, [buildEnv, editColor, editNote, highlight.id, onChanged, onNotice]);
+  }, [
+    buildEnv,
+    editColor,
+    editNote,
+    highlight.id,
+    onChanged,
+    onNotice,
+    restoreMenuFocus,
+  ]);
 
   const handleShareCardConfirm = useCallback(async () => {
     if (sharingCardRef.current) return;
@@ -452,6 +461,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setCardShareOpen(false);
             setCardShareUnconfirmed(false);
             shareCardRequestIdRef.current = null;
+            restoreMenuFocus();
             onNotice?.(
               outcome.cleanedUp
                 ? "Shared Highlight card."
@@ -472,6 +482,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setCardShareOpen(false);
             setCardShareUnconfirmed(false);
             shareCardRequestIdRef.current = null;
+            restoreMenuFocus();
             onNotice?.(
               outcome.cleanedUp
                 ? outcome.fallbackFromCard
@@ -485,6 +496,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setCardShareOpen(false);
             setCardShareUnconfirmed(false);
             shareCardRequestIdRef.current = null;
+            restoreMenuFocus();
             onNotice?.("Copied Highlight with attribution.");
             break;
           }
@@ -492,6 +504,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setCardShareOpen(false);
             setCardShareUnconfirmed(false);
             shareCardRequestIdRef.current = null;
+            restoreMenuFocus();
             onNotice?.(outcome.message);
             break;
           }
@@ -504,13 +517,14 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         setCardShareOpen(false);
         setCardShareUnconfirmed(false);
         shareCardRequestIdRef.current = null;
+        restoreMenuFocus();
         onNotice?.(res.error.message);
       }
     } finally {
       sharingCardRef.current = false;
       setSharingCard(false);
     }
-  }, [buildEnv, highlight.id, onNotice]);
+  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus]);
 
   const handleShareAttributedTextFallback = useCallback(async () => {
     const res = await highlightFlow(buildEnv(), {
@@ -520,10 +534,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     setCardShareOpen(false);
     setCardShareUnconfirmed(false);
     shareCardRequestIdRef.current = null;
+    restoreMenuFocus();
     onNotice?.(
       res.ok ? "Shared Highlight as attributed text." : res.error.message,
     );
-  }, [buildEnv, highlight.id, onNotice]);
+  }, [buildEnv, highlight.id, onNotice, restoreMenuFocus]);
 
   const projectsList = useMemo(() => {
     if (!projectsOpen) return [];
@@ -552,6 +567,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         mode,
       });
       setProjectsOpen(false);
+      restoreMenuFocus();
       if (res.ok) {
         onNotice?.(
           mode === "add"
@@ -563,12 +579,20 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         onNotice?.(res.error.message);
       }
     },
-    [assignedProjectIds, buildEnv, highlight.id, onChanged, onNotice],
+    [
+      assignedProjectIds,
+      buildEnv,
+      highlight.id,
+      onChanged,
+      onNotice,
+      restoreMenuFocus,
+    ],
   );
 
   return (
-    <View ref={menuAnchorRef}>
+    <View>
       <NativeContextMenu
+        triggerRef={menuAnchorRef}
         label={label ?? "Actions"}
         accessibilityLabel={`Highlight actions for ${highlight.text.slice(0, 32).trim()}`}
         actions={actions}

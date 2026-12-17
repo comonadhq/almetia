@@ -189,12 +189,25 @@ export function NativeStepper(props: NativeStepperProps) {
 export function NativeContextMenu(
   props: NativeContextMenuProps & {
     readonly accessibilityLabel?: string;
+    readonly triggerRef?: {
+      current: ComponentRef<typeof Pressable> | null;
+    };
   },
 ) {
   const tokens = useControlTokens(props.colorScheme);
   const reduceMotion = useReducedMotion();
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+  const externalTriggerRef = props.triggerRef;
+  const setTriggerNode = useCallback(
+    (node: ComponentRef<typeof Pressable> | null) => {
+      triggerRef.current = node;
+      if (externalTriggerRef !== undefined) {
+        externalTriggerRef.current = node;
+      }
+    },
+    [externalTriggerRef],
+  );
 
   const closeMenu = useCallback(() => {
     setOpen(false);
@@ -240,7 +253,7 @@ export function NativeContextMenu(
   return (
     <>
       <Pressable
-        ref={triggerRef}
+        ref={setTriggerNode}
         accessibilityRole="button"
         accessibilityLabel={props.accessibilityLabel ?? props.label}
         accessibilityState={{ expanded: open }}

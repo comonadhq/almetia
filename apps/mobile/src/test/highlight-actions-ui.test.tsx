@@ -7,6 +7,7 @@ import {
 import {
   cleanup,
   fireEvent,
+  getRecordedAccessibilityFocusTags,
   getRecordedClipboardTexts,
   getRecordedFileShares,
   getRecordedReleasedCaptures,
@@ -32,6 +33,8 @@ import {
 } from "../lib/sync-lifecycle";
 
 installMobileAppTestMocks();
+
+const { findNodeHandle } = await import("react-native");
 
 let activeTestStore: LocalSpaceStore | null = null;
 
@@ -908,5 +911,91 @@ store.close();
     await waitFor(() => {
       expect(screen.queryByTestId("highlight-share-card")).toBeNull();
     });
+  });
+
+  test("returns accessibility focus to the Actions trigger button after Save, Assign, Share, and backdrop dismiss", async () => {
+    await createSeededStore();
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: "Initial note",
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+        shareRuntime={{
+          captureCard: async () => "file:///tmp/focus-card.png",
+          isFileSharingAvailable: async () => true,
+          shareFile: async () => ({ cancelled: false }),
+          deleteTempFile: async () => undefined,
+        }}
+      />,
+    );
+
+    const triggerButton = screen.getByLabelText(
+      "Highlight actions for Attention deepens when passages",
+    );
+    const triggerTag = findNodeHandle(triggerButton);
+    expect(triggerTag).not.toBeNull();
+    const wrapperTag = findNodeHandle(triggerButton.parentElement);
+    expect(wrapperTag).not.toBe(triggerTag);
+
+    // 1. Save edit -> focuses trigger button
+    fireEvent.click(triggerButton);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    const countBeforeSave = getRecordedAccessibilityFocusTags().length;
+    fireEvent.click(screen.getByLabelText("Set Highlight color Green"));
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(getRecordedAccessibilityFocusTags().length).toBeGreaterThan(
+        countBeforeSave,
+      );
+    });
+    expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(triggerTag);
+
+    // 2. Assign project -> focuses trigger button
+    fireEvent.click(triggerButton);
+    fireEvent.click(screen.getByLabelText("Assign to Project"));
+    const countBeforeAssign = getRecordedAccessibilityFocusTags().length;
+    fireEvent.click(screen.getByLabelText("Add to Project Reading Habits"));
+    await waitFor(() => {
+      expect(getRecordedAccessibilityFocusTags().length).toBeGreaterThan(
+        countBeforeAssign,
+      );
+    });
+    expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(triggerTag);
+
+    // 3. Share PNG card -> focuses trigger button
+    fireEvent.click(triggerButton);
+    fireEvent.click(screen.getByLabelText("Share card image"));
+    const countBeforeShare = getRecordedAccessibilityFocusTags().length;
+    fireEvent.click(screen.getByLabelText("Share PNG card"));
+    await waitFor(() => {
+      expect(getRecordedAccessibilityFocusTags().length).toBeGreaterThan(
+        countBeforeShare,
+      );
+    });
+    expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(triggerTag);
+
+    // 4. Backdrop dismissal -> focuses trigger button, NOT wrapper View
+    fireEvent.click(triggerButton);
+    fireEvent.click(screen.getByLabelText("Assign to Project"));
+    const countBeforeBackdrop = getRecordedAccessibilityFocusTags().length;
+    fireEvent.click(screen.getByLabelText("Dismiss Project picker modal"));
+    await waitFor(() => {
+      expect(getRecordedAccessibilityFocusTags().length).toBeGreaterThan(
+        countBeforeBackdrop,
+      );
+    });
+    expect(getRecordedAccessibilityFocusTags().at(-1)).toBe(triggerTag);
+    expect(getRecordedAccessibilityFocusTags().at(-1)).not.toBe(wrapperTag);
   });
 });
