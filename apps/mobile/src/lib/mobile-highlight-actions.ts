@@ -1817,6 +1817,7 @@ export async function highlightFlow(
 export interface HighlightPromotionMapping {
   readonly draftId: string;
   readonly serverId: string;
+  readonly deduplicated?: boolean | undefined;
 }
 
 export interface PromotedHighlightRowKeyResult {
@@ -1851,6 +1852,9 @@ export function mergePromotedHighlightRowKeys(params: {
     const serverIsActive = activeSet?.has(serverId) === true;
     const draftIsActive = activeSet?.has(draftId) === true;
 
+    if (promotion.deduplicated === true && !draftIsActive) {
+      continue;
+    }
     if (serverAlreadyMounted && (serverIsActive || !draftIsActive)) {
       continue;
     }

@@ -108,6 +108,11 @@ export default function MobileTodayScreen() {
         nextIds: nextHighlightIds,
         resolveCreatedHighlightId: (spaceId, draftId) =>
           getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+        isCreatedHighlightDeduplicated: (spaceId, draftId) =>
+          getMobileSpaceStore().isCreatedHighlightDeduplicated(
+            spaceId,
+            draftId,
+          ),
       });
     } else {
       resetHighlightRowKeys();
@@ -664,6 +669,7 @@ export default function MobileTodayScreen() {
                     }}
                     onOpenContext={handleHighlightContext}
                     onChanged={reload}
+                    menuKey={stableHighlightRowKeys[hl.id] ?? hl.id}
                     onModalActiveChange={handleHighlightModalActiveChange}
                   />
                 </View>

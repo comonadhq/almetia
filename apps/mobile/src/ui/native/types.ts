@@ -40,5 +40,7 @@ export interface NativeContextMenuProps {
   readonly label: string;
   readonly actions: readonly ContextMenuAction[];
   readonly colorScheme?: MobileColorScheme;
+  readonly menuKey?: string | undefined;
+  readonly onOpenChange?: ((open: boolean) => void) | undefined;
   readonly onAction: (id: string) => void;
 }

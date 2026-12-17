@@ -182,7 +182,6 @@ export function NativeContextMenu(
     readonly triggerRef?: {
       current: ComponentRef<typeof Pressable> | null;
     };
-    readonly onOpenChange?: ((open: boolean) => void) | undefined;
   },
 ) {
   const tokens = useControlTokens(props.colorScheme);

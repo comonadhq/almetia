@@ -110,6 +110,11 @@ export default function MobileProjectDetailScreen() {
           nextIds: nextHighlightIds,
           resolveCreatedHighlightId: (spaceId, draftId) =>
             getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+          isCreatedHighlightDeduplicated: (spaceId, draftId) =>
+            getMobileSpaceStore().isCreatedHighlightDeduplicated(
+              spaceId,
+              draftId,
+            ),
         });
       } else {
         resetHighlightRowKeys();
@@ -572,6 +577,7 @@ export default function MobileProjectDetailScreen() {
                   }}
                   onOpenContext={handleHighlightContext}
                   onChanged={() => reload()}
+                  menuKey={stableHighlightRowKeys[hl.id] ?? hl.id}
                   onModalActiveChange={trackActiveHighlight}
                 />
               </View>

@@ -100,6 +100,7 @@ export interface HighlightActionsMenuProps {
   readonly onOpenContext?:
     ((resolution: HighlightContextLinkResolution) => void) | undefined;
   readonly onChanged?: (() => void) | undefined;
+  readonly menuKey?: string | undefined;
   readonly onModalActiveChange?:
     ((highlightId: string, active: boolean) => void) | undefined;
 }
@@ -148,6 +149,8 @@ export function useStableHighlightRowKeys() {
         spaceId: string,
         draftId: string,
       ) => string | null;
+      readonly isCreatedHighlightDeduplicated?:
+        ((spaceId: string, draftId: string) => boolean) | undefined;
       readonly extraResolveIds?:
         readonly (string | null | undefined)[] | undefined;
     }): ReadonlyMap<string, string> => {
@@ -163,7 +166,20 @@ export function useStableHighlightRowKeys() {
             );
             if (resolved !== null && resolved !== prevId) {
               resolvedIds.set(prevId, resolved);
-              promotions.push({ draftId: prevId, serverId: resolved });
+              let deduplicated = false;
+              if (params.isCreatedHighlightDeduplicated !== undefined) {
+                try {
+                  deduplicated = params.isCreatedHighlightDeduplicated(
+                    params.spaceId,
+                    prevId,
+                  );
+                } catch {}
+              }
+              promotions.push({
+                draftId: prevId,
+                serverId: resolved,
+                deduplicated,
+              });
             }
           } catch {}
         }
@@ -330,6 +346,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     onDeleted,
     onOpenContext,
     onChanged,
+    menuKey,
     onModalActiveChange,
   } = props;
   const { tokens } = useMobileTheme();
@@ -981,6 +998,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     <View>
       <NativeContextMenu
         triggerRef={menuAnchorRef}
+        menuKey={menuKey ?? highlight.id}
         label={label ?? "Actions"}
         accessibilityLabel={`Highlight actions for ${highlight.text.slice(0, 32).trim()}`}
         actions={actions}

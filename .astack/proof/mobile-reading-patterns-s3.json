@@ -228,6 +228,14 @@
       "obligation": "UX-2"
     },
     {
+      "path": "apps/mobile/src/ui/native/controls.ios.tsx",
+      "obligation": "ACT-1"
+    },
+    {
+      "path": "apps/mobile/src/ui/native/types.ts",
+      "obligation": "ACT-1"
+    },
+    {
       "path": "apps/mobile/app/_layout.tsx",
       "obligation": "UX-2"
     },

@@ -101,8 +101,12 @@ export function NativeContextMenu(
     return null;
   }
   return (
-    <Host matchContents colorScheme={props.colorScheme ?? scheme}>
-      <ContextMenu>
+    <Host
+      key={props.menuKey}
+      matchContents
+      colorScheme={props.colorScheme ?? scheme}
+    >
+      <ContextMenu key={props.menuKey}>
         <ContextMenu.Trigger>
           <SwiftText
             modifiers={[

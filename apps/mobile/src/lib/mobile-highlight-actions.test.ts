@@ -2458,6 +2458,34 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       activeIds: new Set(["draft-1"]),
     });
     expect(collisionPrevented).toEqual({ rowKeys: {}, activeTransfers: [] });
+
+    const dedupInactiveSkipsTransfer = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["draft-1"],
+      nextIds: ["server-1"],
+      promotions: [
+        { draftId: "draft-1", serverId: "server-1", deduplicated: true },
+      ],
+      activeIds: new Set(),
+    });
+    expect(dedupInactiveSkipsTransfer).toEqual({
+      rowKeys: {},
+      activeTransfers: [],
+    });
+
+    const dedupActivePreservesModal = mergePromotedHighlightRowKeys({
+      current: {},
+      previousIds: ["draft-1"],
+      nextIds: ["server-1"],
+      promotions: [
+        { draftId: "draft-1", serverId: "server-1", deduplicated: true },
+      ],
+      activeIds: new Set(["draft-1"]),
+    });
+    expect(dedupActivePreservesModal).toEqual({
+      rowKeys: { "server-1": "draft-1" },
+      activeTransfers: [{ draftId: "draft-1", serverId: "server-1" }],
+    });
   });
 
   test("blocks Project removal and Daily Review pause via a deduplicated draft alias while allowing them on the live server ID", async () => {

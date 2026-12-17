@@ -2125,7 +2125,9 @@ async function runCase(surface, mode, editOn) {
       render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
       if (withSnapshot) {
         await waitFor(() => {
-          if (getActiveMockWebView() === null) throw new Error("waiting webview");
+          if (screen.queryByLabelText("Document Highlights") === null) {
+            throw new Error("waiting Document Highlights trigger");
+          }
         });
         fireEvent.click(screen.getByLabelText("Document Highlights"));
       }
@@ -3907,6 +3909,437 @@ console.log("SHARE_CARD_DOC_AUTHOR_OK");
     expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
       exitCode: 0,
       stdout: expect.stringContaining("SHARE_CARD_DOC_AUTHOR_OK"),
+      stderr: expect.any(String),
+    });
+  });
+
+  test("dismisses stale iOS SwiftUI ContextMenu on deduplicated Highlight collapse across all surfaces while preserving normal promotion and detail edit modals", () => {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
+import { createLocalSpaceStore, flushOutbox, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  installMobileAppTestMocks,
+  render,
+  resetMobileTestHarness,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouterCanGoBack,
+  setTestPlatformOs,
+  setTestWindowDimensions,
+  waitFor,
+} from "./src/test/native.tsx";
+
+installMobileAppTestMocks();
+
+const MenuOpenCtx = React.createContext(null);
+function MockSwiftHost({ children }) {
+  return React.createElement("div", { "data-swift-host": "true" }, children);
+}
+function MockSwiftContextMenu({ children }) {
+  const [open, setOpen] = React.useState(false);
+  return React.createElement(
+    MenuOpenCtx.Provider,
+    { value: { open, setOpen } },
+    React.createElement("div", { "data-swift-context-menu": open ? "open" : "closed" }, children),
+  );
+}
+MockSwiftContextMenu.Trigger = function Trigger({ children }) {
+  const ctx = React.useContext(MenuOpenCtx);
+  return React.createElement(
+    "div",
+    {
+      onClick: () => ctx?.setOpen((v) => !v),
+    },
+    children,
+  );
+};
+MockSwiftContextMenu.Items = function Items({ children }) {
+  const ctx = React.useContext(MenuOpenCtx);
+  if (!ctx?.open) return null;
+  return React.createElement("div", { "data-swift-menu-items": "true" }, children);
+};
+function MockSwiftText({ children, modifiers }) {
+  let a11y;
+  if (Array.isArray(modifiers)) {
+    for (const m of modifiers) {
+      if (m && typeof m === "object" && "accessibilityLabel" in m) {
+        a11y = m.accessibilityLabel;
+      }
+    }
+  }
+  return React.createElement(
+    "button",
+    { type: "button", "aria-label": a11y ?? String(children ?? "") },
+    children,
+  );
+}
+function MockSwiftButton({ label, onPress }) {
+  const ctx = React.useContext(MenuOpenCtx);
+  return React.createElement(
+    "button",
+    {
+      type: "button",
+      "aria-label": label,
+      onClick: () => {
+        ctx?.setOpen(false);
+        onPress?.();
+      },
+    },
+    label,
+  );
+}
+mock.module("@expo/ui/swift-ui", () => ({
+  Button: MockSwiftButton,
+  ContextMenu: MockSwiftContextMenu,
+  Host: MockSwiftHost,
+  HStack: ({ children }) => React.createElement("div", null, children),
+  Picker: ({ children }) => React.createElement("div", null, children),
+  Stepper: () => null,
+  Text: MockSwiftText,
+}));
+mock.module("@expo/ui/swift-ui/modifiers", () => ({
+  accessibilityLabel: (value) => ({ accessibilityLabel: value }),
+  pickerStyle: (value) => ({ pickerStyle: value }),
+  tag: (value) => ({ tag: value }),
+}));
+
+const iosControls = await import("./src/ui/native/controls.ios.tsx");
+mock.module("@/ui/native/controls", () => iosControls);
+
+let activeRouteParams = {};
+const stableRouter = {
+  push: () => {},
+  replace: () => {},
+  back: () => {},
+  canGoBack: () => true,
+};
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children ?? null,
+  Stack: Object.assign(() => null, { Screen: () => null }),
+  useRouter: () => stableRouter,
+  usePathname: () => "/highlights",
+  useLocalSearchParams: () => activeRouteParams,
+  useFocusEffect: (cb) => {
+    React.useEffect(() => cb(), [cb]);
+  },
+}));
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { notifyMobileSpaceViewChange, resetMobileSpaceVerificationState } = await import("./src/lib/mobile-space-view.ts");
+const { queueAnchoredHighlight, queueOfflineHighlight } = await import("./src/lib/mobile-sync.ts");
+const { resetMobileSessionUser } = await import("./src/lib/sync-lifecycle.ts");
+const { highlightFlow } = await import("./src/lib/mobile-highlight-actions.ts");
+const { MobileThemeProvider } = await import("./src/theme/theme-context.tsx");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id].tsx");
+const { default: MobileHighlightsScreen } = await import("./app/highlights.tsx");
+const { default: MobileTodayScreen } = await import("./app/(tabs)/index.tsx");
+const { default: MobileProjectDetailScreen } = await import("./app/projects/[id].tsx");
+
+const USER_ID = "user-r10-ios-dedup";
+const SPACE_ID = "11111111-1111-4111-8111-111111111950";
+const DOC_ID = "22222222-2222-4222-8222-222222222950";
+const SNAP_ID = "33333333-3333-4333-8333-333333333950";
+const PROJECT_ID = "66666666-6666-4666-8666-666666666950";
+const SERVER_ID = "44444444-4444-4444-8444-444444444950";
+const SERVER_ID_2 = "44444444-4444-4444-8444-444444444952";
+const DRAFT_ID = "99999999-9999-4999-8999-999999999950";
+const NOW = "2026-12-18T12:00:00.000Z";
+const P1 = "Feedback loops stabilize adaptive reading environments.";
+const P2 = "Independent iOS draft passage for normal promotion control.";
+const MARKDOWN = "# Heading\\n\\n" + P1 + "\\n\\n" + P2;
+const PLAIN = projectMarkdownToReaderText(MARKDOWN).plainText;
+const ACTION_LABEL_P1 = "Highlight actions for " + P1.slice(0, 32).trim();
+const ACTION_LABEL_P2 = "Highlight actions for " + P2.slice(0, 32).trim();
+
+async function runSurface(surface, opts) {
+  resetMobileTestHarness();
+  resetMobileSpaceVerificationState();
+  resetMobileSessionUser();
+  setTestPlatformOs("ios");
+  setTestWindowDimensions(
+    surface === "highlights_detail"
+      ? { width: 1200, height: 844 }
+      : { width: 390, height: 844 },
+  );
+  setMockRouterCanGoBack(true);
+  setMockMobileAuthState({
+    session: { access_token: "tok", user: { id: USER_ID, app_metadata: {} } },
+    userEmail: "reader@example.com",
+    configured: true,
+    loading: false,
+  });
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  const withSnapshot = surface === "reader_live";
+  const start = PLAIN.indexOf(P1);
+  store.applyDelta({
+    cursorXid: 5,
+    cursorSeq: 5,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "article",
+        title: "Adaptive Reader",
+        author: "M. Reader",
+        canonicalUrl: "https://example.com/a",
+        fetchStatus: "ready",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        readingProgress: 0,
+        readingProgressUnit: "utf16",
+        activeSnapshotId: withSnapshot ? SNAP_ID : null,
+        syncSeq: 1,
+        deletedAt: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    snapshots: withSnapshot
+      ? [
+          {
+            id: SNAP_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            markdownContent: MARKDOWN,
+            extractedWith: "defuddle",
+            contentHash: "h-snap",
+            capturedAt: NOW,
+            syncSeq: 2,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ]
+      : [],
+    highlights: opts.serverOnDevice
+      ? [
+          {
+            id: SERVER_ID,
+            spaceId: SPACE_ID,
+            documentId: DOC_ID,
+            text: P1,
+            note: "Existing thesis",
+            color: "amber",
+            locationStart: "offset:" + start,
+            contentHash: "h-s1",
+            anchor: withSnapshot
+              ? { snapshotId: SNAP_ID, startOffset: start, endOffset: start + P1.length, exact: P1 }
+              : null,
+            syncSeq: 3,
+            syncXid: 3,
+            deletedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ]
+      : [],
+    projects: [
+      {
+        id: PROJECT_ID,
+        spaceId: SPACE_ID,
+        name: "Reading Craft",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+        syncSeq: 4,
+        syncXid: 4,
+        updatedAt: NOW,
+        deletedAt: null,
+      },
+    ],
+    projectItems: [],
+    notes: [],
+    recallCards: [],
+    reviewEvents: [],
+  });
+  setMockMobileSpaceStore(store);
+
+  const passage = opts.deduplicated ? P1 : P2;
+  const actionLabel = opts.deduplicated ? ACTION_LABEL_P1 : ACTION_LABEL_P2;
+  let draftId = DRAFT_ID;
+  if (withSnapshot) {
+    const s = PLAIN.indexOf(passage);
+    const created = queueAnchoredHighlight(store, {
+      documentId: DOC_ID,
+      selection: { snapshotId: SNAP_ID, plainText: PLAIN, startOffset: s, endOffset: s + passage.length, exact: passage },
+      color: "amber",
+      sessionUserId: USER_ID,
+      authorizeSpace: () => SPACE_ID,
+    });
+    if (!created.ok) throw new Error("queueAnchoredHighlight failed");
+    draftId = created.value.highlightId ?? created.value.outboxId;
+  } else {
+    queueOfflineHighlight(store, { id: DRAFT_ID, documentId: DOC_ID, text: passage, spaceId: SPACE_ID });
+  }
+  if (surface === "project") {
+    const assigned = await highlightFlow(
+      { sessionUserId: USER_ID, getStore: () => store },
+      { kind: "assign_project", highlightId: draftId, projectId: PROJECT_ID, mode: "add" },
+    );
+    if (!assigned.ok) throw new Error("assign failed");
+  }
+
+  try {
+    if (surface === "reader_live" || surface === "reader_offline") {
+      activeRouteParams = { id: DOC_ID };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+      if (withSnapshot) {
+        await waitFor(() => {
+          if (screen.queryByLabelText("Document Highlights") === null) {
+            throw new Error("waiting Document Highlights trigger");
+          }
+        });
+        fireEvent.click(screen.getByLabelText("Document Highlights"));
+      }
+    } else if (surface === "highlights_list") {
+      activeRouteParams = {};
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileHighlightsScreen)));
+    } else if (surface === "highlights_detail") {
+      activeRouteParams = { highlightId: draftId };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileHighlightsScreen)));
+    } else if (surface === "today") {
+      activeRouteParams = {};
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileTodayScreen)));
+    } else {
+      activeRouteParams = { id: PROJECT_ID };
+      render(React.createElement(MobileThemeProvider, null, React.createElement(MobileProjectDetailScreen)));
+    }
+
+    await waitFor(() => {
+      const triggers = screen.queryAllByLabelText(actionLabel);
+      const minTriggers = surface === "highlights_detail" ? (opts.serverOnDevice ? 3 : 2) : 1;
+      if (triggers.length < minTriggers) throw new Error(surface + ": waiting triggers");
+    });
+    const triggers = screen.getAllByLabelText(actionLabel);
+    const trigger = surface === "highlights_detail" ? triggers[triggers.length - 1] : triggers[0];
+    fireEvent.click(trigger);
+    if (screen.queryByLabelText("Delete Highlight") === null) {
+      throw new Error(surface + ": expected iOS ContextMenu to open on D");
+    }
+
+    const targetServerId = opts.deduplicated ? SERVER_ID : SERVER_ID_2;
+    const flushRes = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok",
+      nowIso: "2026-12-18T12:30:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) =>
+              op.kind === "highlight.create"
+                ? {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    entityId: targetServerId,
+                    ...(opts.deduplicated ? { deduplicated: true } : {}),
+                    serverRecord: {
+                      id: targetServerId,
+                      documentId: DOC_ID,
+                      text: passage,
+                      note: opts.deduplicated ? "Existing thesis" : null,
+                      color: "amber",
+                      anchor: op.anchor ?? null,
+                      syncSeq: opts.deduplicated ? 3 : 40,
+                      syncXid: opts.deduplicated ? 3 : 40,
+                      updatedAt: NOW,
+                    },
+                  }
+                : {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                  },
+            ),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    if (flushRes.failedCount !== 0) throw new Error(surface + ": flush failed");
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    if (opts.deduplicated) {
+      if (screen.queryByLabelText("Delete Highlight") !== null) {
+        throw new Error(surface + ": stale iOS ContextMenu stayed open on S after deduplicated collapse");
+      }
+      // Control: explicitly opening S's fresh iOS menu deletes S cleanly.
+      const freshTriggers = screen.getAllByLabelText(actionLabel);
+      fireEvent.click(freshTriggers[freshTriggers.length - 1]);
+      fireEvent.click(screen.getByLabelText("Delete Highlight"));
+      await waitFor(() => {
+        const dels = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+        if (dels.length !== 1) throw new Error(surface + ": expected explicit S menu delete to queue 1 op");
+      });
+    } else {
+      // Control: normal non-dedup promotion keeps iOS menu open and deletes promoted S2 with Undo.
+      if (screen.queryByLabelText("Delete Highlight") === null) {
+        throw new Error(surface + ": normal promotion unexpectedly closed iOS ContextMenu");
+      }
+      fireEvent.click(screen.getByLabelText("Delete Highlight"));
+      await waitFor(() => {
+        const dels = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+        if (dels.length !== 1 || JSON.parse(dels[0].payload_json).id !== SERVER_ID_2) {
+          throw new Error(surface + ": expected normal promotion delete to target S2");
+        }
+      });
+    }
+  } finally {
+    cleanup();
+    store.close();
+  }
+}
+
+for (const surface of ["reader_live", "reader_offline", "highlights_list", "highlights_detail", "today", "project"]) {
+  await runSurface(surface, { serverOnDevice: false, deduplicated: true });
+}
+await runSurface("project", { serverOnDevice: true, deduplicated: true });
+await runSurface("highlights_detail", { serverOnDevice: true, deduplicated: true });
+await runSurface("reader_live", { serverOnDevice: false, deduplicated: false });
+await runSurface("highlights_detail", { serverOnDevice: false, deduplicated: false });
+
+console.log("IOS_DEDUP_CONTEXT_MENU_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("IOS_DEDUP_CONTEXT_MENU_OK"),
       stderr: expect.any(String),
     });
   });

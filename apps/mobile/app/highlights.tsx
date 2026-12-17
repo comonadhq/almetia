@@ -128,6 +128,9 @@ export default function MobileHighlightsScreen() {
     readonly highlightId: string;
     readonly session: HighlightEditDraftSession;
   } | null>(null);
+  const [detailMenuKeys, setDetailMenuKeys] = useState<
+    Readonly<Record<string, string>>
+  >({});
   const detailEditDraftRef = useRef<{
     readonly highlightId: string;
     readonly session: HighlightEditDraftSession;
@@ -167,12 +170,18 @@ export default function MobileHighlightsScreen() {
     const nextIds = nextView.items.map((item) => item.id);
     if (nextSpaceId === null) {
       resetHighlightRowKeys();
+      setDetailMenuKeys({});
     } else {
       const resolvedIds = reconcileHighlightRowKeys({
         spaceId: nextSpaceId,
         nextIds,
         resolveCreatedHighlightId: (spaceId, draftId) =>
           getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+        isCreatedHighlightDeduplicated: (spaceId, draftId) =>
+          getMobileSpaceStore().isCreatedHighlightDeduplicated(
+            spaceId,
+            draftId,
+          ),
         extraResolveIds: [
           selectedHighlightIdRef.current,
           editingIdRef.current,
@@ -187,6 +196,24 @@ export default function MobileHighlightsScreen() {
             resolvedSelected !== undefined &&
             resolvedSelected !== currentSelected
           ) {
+            let selectedDeduplicated = false;
+            try {
+              selectedDeduplicated =
+                getMobileSpaceStore().isCreatedHighlightDeduplicated(
+                  nextSpaceId,
+                  currentSelected,
+                );
+            } catch {}
+            setDetailMenuKeys((prev) => {
+              if (selectedDeduplicated) {
+                if (!(resolvedSelected in prev)) return prev;
+                const { [resolvedSelected]: _removed, ...rest } = prev;
+                return rest;
+              }
+              const stableKey = prev[currentSelected] ?? currentSelected;
+              if (prev[resolvedSelected] === stableKey) return prev;
+              return { ...prev, [resolvedSelected]: stableKey };
+            });
             selectedHighlightIdRef.current = resolvedSelected;
             setSelectedHighlightIdState((prev) =>
               prev !== null ? (resolvedIds.get(prev) ?? prev) : null,
@@ -249,6 +276,7 @@ export default function MobileHighlightsScreen() {
     if (lastSessionUserIdRef.current !== sessionUserId) {
       lastSessionUserIdRef.current = sessionUserId;
       resetHighlightRowKeys();
+      setDetailMenuKeys({});
     }
     reload();
   }, [reload, resetHighlightRowKeys, sessionUserId]);
@@ -976,6 +1004,7 @@ export default function MobileHighlightsScreen() {
                   }}
                   onOpenContext={handleContextNavigation}
                   onChanged={reload}
+                  menuKey={stableHighlightRowKeys[item.id] ?? item.id}
                   onModalActiveChange={trackActiveHighlight}
                 />
               </View>
@@ -1066,6 +1095,9 @@ export default function MobileHighlightsScreen() {
             }}
             onOpenContext={handleContextNavigation}
             onChanged={reload}
+            menuKey={
+              detailMenuKeys[selectedHighlight.id] ?? selectedHighlight.id
+            }
           />
         </View>
       </ScrollView>

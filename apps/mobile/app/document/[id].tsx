@@ -373,6 +373,11 @@ export default function MobileDocumentReaderScreen() {
         nextIds: nextHighlightIds,
         resolveCreatedHighlightId: (spaceId, draftId) =>
           getMobileSpaceStore().resolveCreatedHighlightId(spaceId, draftId),
+        isCreatedHighlightDeduplicated: (spaceId, draftId) =>
+          getMobileSpaceStore().isCreatedHighlightDeduplicated(
+            spaceId,
+            draftId,
+          ),
         extraResolveIds: [focusedHighlightIdRef.current],
       });
       if (resolvedIds.size > 0) {
@@ -1886,6 +1891,7 @@ export default function MobileDocumentReaderScreen() {
                 setStatusNotice(undo.message);
               }}
               onChanged={reloadView}
+              menuKey={item.rowKey ?? item.id}
               onModalActiveChange={trackActiveHighlight}
             />
           )}
@@ -2070,6 +2076,7 @@ export default function MobileDocumentReaderScreen() {
                   setStatusNotice(undo.message);
                 }}
                 onChanged={reloadView}
+                menuKey={item.rowKey ?? item.id}
                 onModalActiveChange={trackActiveHighlight}
               />
             )}
