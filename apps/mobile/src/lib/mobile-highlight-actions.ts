@@ -1511,8 +1511,11 @@ export type HighlightEditSaveBaseResolution =
       readonly message: string;
     };
 
-const OutboxHighlightTargetSchema = z.object({
+const OutboxHighlightUpdatePayloadSchema = z.object({
   id: z.string().min(1),
+  note: z.string().nullable().optional(),
+  baseSyncSeq: z.number().int().nonnegative().optional(),
+  baseUpdatedAt: z.string().optional(),
 });
 
 export const HIGHLIGHT_REMOTE_CONFLICT_NOTICE =
@@ -1535,6 +1538,7 @@ export function captureHighlightEditSessionBase(
       : store.getHighlightById(resolvedId);
 
   let openedPendingUpdateOpId: string | null = null;
+  let earliestPendingNoteBase: HighlightEditRevisionAnchor | null = null;
   if (spaceId !== null) {
     for (const row of store.listOutbox({ spaceId, status: "queued" })) {
       if (
@@ -1543,25 +1547,43 @@ export function captureHighlightEditSessionBase(
       ) {
         continue;
       }
-      let matches =
+      let parsedPayload: z.infer<
+        typeof OutboxHighlightUpdatePayloadSchema
+      > | null = null;
+      try {
+        const parsed = OutboxHighlightUpdatePayloadSchema.safeParse(
+          JSON.parse(row.payload_json),
+        );
+        if (parsed.success) {
+          parsedPayload = parsed.data;
+        }
+      } catch {}
+      const matches =
         row.pending_highlight_id === highlightId ||
         row.pending_highlight_id === resolvedId ||
-        row.depends_on_op_id === highlightId;
+        row.depends_on_op_id === highlightId ||
+        (parsedPayload !== null &&
+          (parsedPayload.id === highlightId ||
+            parsedPayload.id === resolvedId));
       if (!matches) {
-        try {
-          const parsed = OutboxHighlightTargetSchema.safeParse(
-            JSON.parse(row.payload_json),
-          );
-          if (
-            parsed.success &&
-            (parsed.data.id === highlightId || parsed.data.id === resolvedId)
-          ) {
-            matches = true;
-          }
-        } catch {}
+        continue;
       }
-      if (matches) {
-        openedPendingUpdateOpId = row.id;
+      openedPendingUpdateOpId = row.id;
+      if (
+        parsedPayload !== null &&
+        parsedPayload.note !== undefined &&
+        parsedPayload.baseSyncSeq !== undefined &&
+        parsedPayload.baseSyncSeq > 0 &&
+        (earliestPendingNoteBase === null ||
+          parsedPayload.baseSyncSeq < earliestPendingNoteBase.syncSeq)
+      ) {
+        earliestPendingNoteBase = {
+          syncSeq: parsedPayload.baseSyncSeq,
+          ...(parsedPayload.baseUpdatedAt !== undefined &&
+          parsedPayload.baseUpdatedAt.length > 0
+            ? { updatedAt: parsedPayload.baseUpdatedAt }
+            : {}),
+        };
       }
     }
   }
@@ -1580,6 +1602,14 @@ export function captureHighlightEditSessionBase(
     };
   } else if (current.sync_xid === 0) {
     openedAwaitingRevision = true;
+  }
+
+  if (
+    earliestPendingNoteBase !== null &&
+    (initialBase === null ||
+      earliestPendingNoteBase.syncSeq < initialBase.syncSeq)
+  ) {
+    initialBase = earliestPendingNoteBase;
   }
 
   return {

@@ -1567,4 +1567,244 @@ console.log("reader-back-stack: ok");
         ),
     ).toBe(false);
   });
+
+  test("preserves earliest pending note base revision when reopening an edit after a hidden remote pull in both inline and detail editors", async () => {
+    await seedHighlightsStore();
+    const store = currentStore;
+    if (store === null) throw new Error("Expected seeded store");
+    const standaloneId = "77777777-7777-4777-8777-777777777788";
+    store.applyDelta({
+      cursorSeq: 30,
+      cursorXid: 30,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: standaloneId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Pending overlay standalone passage.",
+          note: "Original standalone note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Overlay Notes",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-overlay-standalone",
+          syncSeq: 30,
+          syncXid: 30,
+          updatedAt: "2026-12-18T12:10:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+    render(
+      <MobileThemeProvider>
+        <MobileHighlightsScreen />
+      </MobileThemeProvider>,
+    );
+
+    // 1. Standalone inline editor: save first edit (seq 30), pull remote (seq 31), reopen & save second edit
+    const editButtons = screen.getAllByText("Edit note");
+    const targetInlineBtn = editButtons[0];
+    if (targetInlineBtn === undefined) {
+      throw new Error("Expected inline Edit note button");
+    }
+    fireEvent.click(targetInlineBtn);
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Edit Highlight note raw Markdown"),
+      { target: { value: "First local pending edit" } },
+    );
+    fireEvent.click(screen.getByText("Save Note"));
+
+    store.applyDelta({
+      cursorSeq: 31,
+      cursorXid: 31,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: standaloneId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Pending overlay standalone passage.",
+          note: "Remote hidden by optimistic note",
+          color: "amber",
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Overlay Notes",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-overlay-standalone",
+          syncSeq: 31,
+          syncXid: 31,
+          updatedAt: "2026-12-18T12:11:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    const editButtons2 = screen.getAllByText("Edit note");
+    const targetInlineBtn2 = editButtons2[0];
+    if (targetInlineBtn2 === undefined) {
+      throw new Error("Expected second inline Edit note button");
+    }
+    fireEvent.click(targetInlineBtn2);
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Edit Highlight note raw Markdown"),
+      { target: { value: "Second local pending edit" } },
+    );
+    fireEvent.click(screen.getByText("Save Note"));
+
+    const standaloneUpdates = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .filter((row) => row.kind === "highlight.standalone.update")
+      .map((row) => JSON.parse(row.payload_json));
+    expect(standaloneUpdates).toHaveLength(2);
+    expect(standaloneUpdates[0]).toMatchObject({
+      id: standaloneId,
+      note: "First local pending edit",
+      baseSyncSeq: 30,
+      baseUpdatedAt: "2026-12-18T12:10:00.000Z",
+    });
+    expect(standaloneUpdates[1]).toMatchObject({
+      id: standaloneId,
+      note: "Second local pending edit",
+      baseSyncSeq: 30,
+      baseUpdatedAt: "2026-12-18T12:10:00.000Z",
+    });
+
+    // 2. Document Highlight detail pane menu: save first edit (seq 2), pull remote (seq 32), reopen & save second edit
+    fireEvent.click(
+      screen.getByLabelText(
+        "Select Highlight Feedback loops stabilize adaptiv",
+      ),
+    );
+    const detailPane = screen.getByTestId("tablet-detail-pane");
+    const detailBtn1 = detailPane.querySelector(
+      '[aria-label="Highlight actions for Feedback loops stabilize adaptiv"]',
+    );
+    if (detailBtn1 === null) {
+      throw new Error("Expected detail Actions button");
+    }
+    fireEvent.click(detailBtn1);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "First detail pending edit" } },
+    );
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .some((row) => row.kind === "highlight.update"),
+      ).toBe(true);
+    });
+
+    store.applyDelta({
+      cursorSeq: 32,
+      cursorXid: 32,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: HL_A,
+          spaceId: SPACE_ID,
+          documentId: DOC_ID,
+          text: "Feedback loops stabilize adaptive reading environments across form factors.",
+          note: "Remote detail note hidden by optimistic edit",
+          color: "amber",
+          locationStart: "10",
+          provenance: null,
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "h-a",
+          syncSeq: 32,
+          syncXid: 32,
+          updatedAt: "2026-12-18T12:12:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      notes: [],
+      recallCards: [],
+    });
+    act(() => {
+      notifyMobileSpaceViewChange();
+    });
+
+    const detailBtn2 = screen
+      .getByTestId("tablet-detail-pane")
+      .querySelector(
+        '[aria-label="Highlight actions for Feedback loops stabilize adaptiv"]',
+      );
+    if (detailBtn2 === null) {
+      throw new Error("Expected detail Actions button after pull");
+    }
+    fireEvent.click(detailBtn2);
+    fireEvent.click(screen.getByLabelText("Edit note & color"));
+    fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+    fireEvent.change(
+      screen.getByLabelText("Highlight note editor raw Markdown"),
+      { target: { value: "Second detail pending edit" } },
+    );
+    fireEvent.click(screen.getByLabelText("Save Highlight edit"));
+    await waitFor(() => {
+      expect(
+        store
+          .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+          .filter((row) => row.kind === "highlight.update"),
+      ).toHaveLength(2);
+    });
+
+    const docUpdates = store
+      .listOutbox({ spaceId: SPACE_ID, status: "queued" })
+      .filter((row) => row.kind === "highlight.update")
+      .map((row) => JSON.parse(row.payload_json));
+    expect(docUpdates[0]).toMatchObject({
+      id: HL_A,
+      note: "First detail pending edit",
+      baseSyncSeq: 3,
+      baseUpdatedAt: "2026-12-18T12:00:00.000Z",
+    });
+    expect(docUpdates[1]).toMatchObject({
+      id: HL_A,
+      note: "Second detail pending edit",
+      baseSyncSeq: 3,
+      baseUpdatedAt: "2026-12-18T12:00:00.000Z",
+    });
+  });
 });
