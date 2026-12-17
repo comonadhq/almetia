@@ -1,25 +1,15 @@
-import {
-  type ComponentRef,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { type ComponentRef, useCallback, useRef, useState } from "react";
 import {
   AccessibilityInfo,
-  BackHandler,
   findNodeHandle,
   Modal,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import {
-  bindHardwareBackLayers,
-  returnAccessibilityFocus,
-} from "@/lib/back-layer";
+import { returnAccessibilityFocus } from "@/lib/back-layer";
+import { useAndroidBackLayers } from "@/lib/use-android-back-layers";
 import {
   resolveModalAnimationType,
   useReducedMotion,
@@ -220,31 +210,26 @@ export function NativeContextMenu(
     });
   }, []);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    return bindHardwareBackLayers({
-      platformOs: Platform.OS,
-      addEventListener: (eventName, handler) =>
-        BackHandler.addEventListener(eventName, handler),
-      getLayers: () => [
-        {
-          kind: "modal",
-          active: true,
-          id: props.accessibilityLabel ?? props.label,
-          dismiss: () => setOpen(false),
-          returnFocus: () => {
-            returnAccessibilityFocus({
-              node: triggerRef.current,
-              findNodeHandle: () => findNodeHandle(triggerRef.current),
-              setAccessibilityFocus: (tag) => {
-                AccessibilityInfo.setAccessibilityFocus(tag);
-              },
-            });
-          },
+  useAndroidBackLayers(
+    () => [
+      {
+        kind: "modal",
+        active: true,
+        id: props.accessibilityLabel ?? props.label,
+        dismiss: () => setOpen(false),
+        returnFocus: () => {
+          returnAccessibilityFocus({
+            node: triggerRef.current,
+            findNodeHandle: () => findNodeHandle(triggerRef.current),
+            setAccessibilityFocus: (tag) => {
+              AccessibilityInfo.setAccessibilityFocus(tag);
+            },
+          });
         },
-      ],
-    });
-  }, [open, props.accessibilityLabel, props.label]);
+      },
+    ],
+    open,
+  );
 
   if (props.actions.length === 0) {
     return null;

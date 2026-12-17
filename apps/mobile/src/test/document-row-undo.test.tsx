@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
-import { cleanup, fireEvent, render, screen } from "./native";
+import {
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  screen,
+} from "./native";
 import { discardFailedOutboxEntry } from "../lib/failed-outbox";
 import {
   queueMobileDocumentTriage,
@@ -14,6 +20,8 @@ import {
   resetMobileSpaceVerificationState,
 } from "../lib/mobile-space-view";
 import { getMobileSyncEpoch } from "../lib/sync-lifecycle";
+
+installMobileAppTestMocks();
 
 mock.module("expo-secure-store", () => ({
   getItemAsync: async () => null,

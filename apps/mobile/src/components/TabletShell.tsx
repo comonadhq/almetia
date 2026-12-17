@@ -1,18 +1,14 @@
-import { useFocusEffect } from "expo-router";
 import {
   type ComponentRef,
   type ReactNode,
   useCallback,
-  useEffect,
   useRef,
   useState,
 } from "react";
 import {
   AccessibilityInfo,
-  BackHandler,
   findNodeHandle,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,42 +16,21 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import {
-  type BackLayerRegistration,
-  bindHardwareBackLayers,
-  returnAccessibilityFocus,
-} from "@/lib/back-layer";
+import { returnAccessibilityFocus } from "@/lib/back-layer";
 import { MOBILE_TAB_DESCRIPTORS, type MobileTab } from "@/lib/navigation";
 import {
   resolveTabletLayout,
   resolveTabRouteHref,
   type TabletLayoutMode,
 } from "@/lib/tablet-layout";
+import { useAndroidBackLayers } from "@/lib/use-android-back-layers";
 import {
   resolveModalAnimationType,
   useReducedMotion,
 } from "@/lib/use-reduced-motion";
 import { useMobileTheme } from "@/theme/theme-context";
 
-export function useAndroidBackLayers(
-  getLayers: () => readonly BackLayerRegistration[],
-): void {
-  const getLayersRef = useRef(getLayers);
-  useEffect(() => {
-    getLayersRef.current = getLayers;
-  }, [getLayers]);
-
-  useFocusEffect(
-    useCallback(() => {
-      return bindHardwareBackLayers({
-        platformOs: Platform.OS,
-        addEventListener: (eventName, handler) =>
-          BackHandler.addEventListener(eventName, handler),
-        getLayers: () => getLayersRef.current(),
-      });
-    }, []),
-  );
-}
+export { useAndroidBackLayers } from "@/lib/use-android-back-layers";
 
 export type FocusableNativeNode =
   number | ComponentRef<typeof View> | ComponentRef<typeof Pressable> | null;

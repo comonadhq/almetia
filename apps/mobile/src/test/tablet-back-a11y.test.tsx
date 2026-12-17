@@ -2066,4 +2066,95 @@ console.log("READER_BACK_FOCUS_OK");
       "Unsaved detail note across resize Back",
     );
   });
+
+  test("releases HighlightActionsMenu and NativeContextMenu Android Back handlers while unfocused and preserves modal-over-detail priority on refocus", async () => {
+    await seedHighlightsStore();
+    setTestPlatformOs("android");
+    setMockRouteParams({});
+    setTestWindowDimensions({ width: 1024, height: 900 });
+
+    let navGoBackCalls = 0;
+    const { BackHandler } = await import("react-native");
+    const navSub = BackHandler.addEventListener("hardwareBackPress", () => {
+      navGoBackCalls += 1;
+      return true;
+    });
+    try {
+      render(
+        <MobileThemeProvider>
+          <MobileHighlightsScreen />
+        </MobileThemeProvider>,
+      );
+
+      fireEvent.click(
+        screen.getByLabelText(
+          "Select Highlight Feedback loops stabilize adaptiv",
+        ),
+      );
+      const detailPane = screen.getByTestId("tablet-detail-pane");
+      const detailActionsBtn = detailPane.querySelector(
+        '[aria-label="Highlight actions for Feedback loops stabilize adaptiv"]',
+      );
+      if (detailActionsBtn === null) {
+        throw new Error("Expected detail pane Actions button");
+      }
+      fireEvent.click(detailActionsBtn);
+      fireEvent.click(screen.getByLabelText("Edit note & color"));
+      fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+      fireEvent.change(
+        screen.getByLabelText("Highlight note editor raw Markdown"),
+        { target: { value: "Draft across focus blur" } },
+      );
+
+      act(() => {
+        setMockScreenFocused(false);
+      });
+      act(() => {
+        triggerMockHardwareBackPress();
+      });
+      expect(navGoBackCalls).toBe(1);
+      expect(screen.queryByLabelText("Save Highlight edit")).not.toBeNull();
+
+      act(() => {
+        setMockScreenFocused(true);
+      });
+      const inputAfterRefocus = screen.getByLabelText(
+        "Highlight note editor raw Markdown",
+      );
+      expect(
+        "value" in inputAfterRefocus ? inputAfterRefocus.value : null,
+      ).toBe("Draft across focus blur");
+
+      act(() => {
+        triggerMockHardwareBackPress();
+      });
+      expect(navGoBackCalls).toBe(1);
+      expect(screen.queryByLabelText("Save Highlight edit")).toBeNull();
+      expect(screen.queryByText("Highlight detail")).not.toBeNull();
+
+      cleanup();
+      navGoBackCalls = 0;
+      render(
+        <MobileThemeProvider>
+          <NativeContextMenu
+            label="Menu trigger"
+            actions={[{ id: "act", title: "Run action" }]}
+            onAction={() => {}}
+          />
+        </MobileThemeProvider>,
+      );
+      fireEvent.click(screen.getByLabelText("Menu trigger"));
+      expect(screen.getByLabelText("Run action")).toBeDefined();
+      act(() => {
+        setMockScreenFocused(false);
+      });
+      act(() => {
+        triggerMockHardwareBackPress();
+      });
+      expect(navGoBackCalls).toBe(1);
+      expect(screen.queryByLabelText("Run action")).not.toBeNull();
+    } finally {
+      navSub.remove();
+    }
+  });
 });

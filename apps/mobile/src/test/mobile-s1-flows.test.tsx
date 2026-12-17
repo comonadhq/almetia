@@ -11,7 +11,13 @@ import {
   openAutoSqlite,
   type SyncFetch,
 } from "@almetia/sqlite-sync";
-import { cleanup, fireEvent, render, screen } from "./native";
+import {
+  cleanup,
+  fireEvent,
+  installMobileAppTestMocks,
+  render,
+  screen,
+} from "./native";
 import {
   performMobileLocalWipe,
   recoverPendingMobileMediaPurge,
@@ -45,6 +51,8 @@ import {
   createCoalescedSyncScheduler,
   getMobileSyncEpoch,
 } from "../lib/sync-lifecycle";
+
+installMobileAppTestMocks();
 
 mock.module("expo-secure-store", () => ({
   getItemAsync: async () => null,

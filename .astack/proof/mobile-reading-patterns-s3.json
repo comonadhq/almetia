@@ -200,6 +200,22 @@
       "obligation": "NAV-2"
     },
     {
+      "path": "apps/mobile/src/lib/use-android-back-layers.ts",
+      "obligation": "NAV-2"
+    },
+    {
+      "path": "apps/mobile/src/test/document-row-undo.test.tsx",
+      "obligation": "NAV-2"
+    },
+    {
+      "path": "apps/mobile/src/test/mobile-s1-flows.test.tsx",
+      "obligation": "NAV-2"
+    },
+    {
+      "path": "apps/mobile/src/test/reader-s2-ui.test.tsx",
+      "obligation": "NAV-2"
+    },
+    {
       "path": "apps/mobile/src/lib/use-reduced-motion.ts",
       "obligation": "UX-2"
     },

@@ -8,10 +8,8 @@ import {
 } from "react";
 import {
   AccessibilityInfo,
-  BackHandler,
   findNodeHandle,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,10 +19,8 @@ import {
 } from "react-native";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { HIGHLIGHT_SWATCHES } from "@/components/reader/geist-theme";
-import {
-  bindHardwareBackLayers,
-  returnAccessibilityFocus,
-} from "@/lib/back-layer";
+import { returnAccessibilityFocus } from "@/lib/back-layer";
+import { useAndroidBackLayers } from "@/lib/use-android-back-layers";
 import type {
   HighlightCardCaptureTarget,
   HighlightShareGuard,
@@ -300,48 +296,36 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
 
-  useEffect(() => {
-    if (!anyModalOpen) return undefined;
-    return bindHardwareBackLayers({
-      platformOs: Platform.OS,
-      addEventListener: (eventName, handler) =>
-        BackHandler.addEventListener(eventName, handler),
-      getLayers: () => [
-        {
-          kind: "modal",
-          active: cardShareOpen,
-          id: "highlight-card-share",
-          dismiss: () => {
-            setCardShareOpen(false);
-            setCardShareUnconfirmed(false);
-            shareCardRequestIdRef.current = null;
-          },
-          returnFocus: restoreMenuFocus,
+  useAndroidBackLayers(
+    () => [
+      {
+        kind: "modal",
+        active: cardShareOpen,
+        id: "highlight-card-share",
+        dismiss: () => {
+          setCardShareOpen(false);
+          setCardShareUnconfirmed(false);
+          shareCardRequestIdRef.current = null;
         },
-        {
-          kind: "modal",
-          active: projectsOpen,
-          id: "highlight-project-picker",
-          dismiss: () => setProjectsOpen(false),
-          returnFocus: restoreMenuFocus,
-        },
-        {
-          kind: "modal",
-          active: editOpen,
-          id: "highlight-edit-modal",
-          dismiss: () => setActiveEditDraft(null),
-          returnFocus: restoreMenuFocus,
-        },
-      ],
-    });
-  }, [
+        returnFocus: restoreMenuFocus,
+      },
+      {
+        kind: "modal",
+        active: projectsOpen,
+        id: "highlight-project-picker",
+        dismiss: () => setProjectsOpen(false),
+        returnFocus: restoreMenuFocus,
+      },
+      {
+        kind: "modal",
+        active: editOpen,
+        id: "highlight-edit-modal",
+        dismiss: () => setActiveEditDraft(null),
+        returnFocus: restoreMenuFocus,
+      },
+    ],
     anyModalOpen,
-    cardShareOpen,
-    editOpen,
-    projectsOpen,
-    restoreMenuFocus,
-    setActiveEditDraft,
-  ]);
+  );
 
   const isStandalone =
     highlight.isStandalone === true || highlight.documentId === null;
