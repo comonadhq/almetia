@@ -88,6 +88,8 @@ let mockMobileAuthState: {
 };
 let mockRouteParams: Record<string, string | undefined> = {};
 let mockPathname = "/";
+let mockScreenFocused = true;
+const mockScreenFocusListeners = new Set<() => void>();
 let mockRouterCanGoBack = true;
 let mockRouterBackCount = 0;
 const recordedRouterPushes: unknown[] = [];
@@ -361,6 +363,13 @@ export function setMockPathname(pathname: string): void {
   mockPathname = pathname;
 }
 
+export function setMockScreenFocused(focused: boolean): void {
+  mockScreenFocused = focused;
+  for (const listener of mockScreenFocusListeners) {
+    listener();
+  }
+}
+
 export function setMockRouterCanGoBack(canGoBack: boolean): void {
   mockRouterCanGoBack = canGoBack;
 }
@@ -439,6 +448,8 @@ export function resetMobileTestHarness(): void {
   };
   mockRouteParams = {};
   mockPathname = "/";
+  mockScreenFocused = true;
+  mockScreenFocusListeners.clear();
   mockRouterCanGoBack = true;
   mockRouterBackCount = 0;
   recordedRouterPushes.length = 0;
@@ -1368,7 +1379,19 @@ export function installMobileAppTestMocks(): void {
     usePathname: () => mockPathname,
     useLocalSearchParams: () => mockRouteParams,
     useFocusEffect: (cb: () => void | (() => void)) => {
-      React.useEffect(() => cb(), [cb]);
+      const focused = React.useSyncExternalStore(
+        (listener) => {
+          mockScreenFocusListeners.add(listener);
+          return () => {
+            mockScreenFocusListeners.delete(listener);
+          };
+        },
+        () => mockScreenFocused,
+      );
+      React.useEffect(() => {
+        if (!focused) return undefined;
+        return cb();
+      }, [cb, focused]);
     },
   }));
 

@@ -40,6 +40,7 @@ import {
   setMockMobileSpaceStore,
   setMockPathname,
   setMockRouteParams,
+  setMockScreenFocused,
   setTestPlatformOs,
   setTestReduceMotion,
   setTestWindowDimensions,
@@ -1805,6 +1806,208 @@ console.log("reader-back-stack: ok");
       note: "Second detail pending edit",
       baseSyncSeq: 3,
       baseUpdatedAt: "2026-12-18T12:00:00.000Z",
+    });
+  });
+
+  test("unregisters Android hardware Back handlers while the screen is unfocused so pushed routes do not discard Reader selections or notes", async () => {
+    setTestPlatformOs("android");
+    setTestWindowDimensions({ width: 820, height: 1024 });
+
+    render(
+      <MobileThemeProvider>
+        <TabletShell activeTab="today" activePath="/" onNavigate={() => {}}>
+          <div data-testid="shell-child">Child content</div>
+        </TabletShell>
+      </MobileThemeProvider>,
+    );
+
+    fireEvent.click(screen.getByLabelText("Open navigation sidebar"));
+    await waitFor(() => {
+      expect(screen.getByTestId("tablet-sidebar-overlay")).toBeDefined();
+    });
+
+    act(() => {
+      setMockScreenFocused(false);
+    });
+    let handledWhileBlurred = true;
+    act(() => {
+      handledWhileBlurred = triggerMockHardwareBackPress();
+    });
+    expect(handledWhileBlurred).toBe(false);
+    expect(screen.getByTestId("tablet-sidebar-overlay")).toBeDefined();
+
+    act(() => {
+      setMockScreenFocused(true);
+    });
+    let handledAfterRefocus = false;
+    act(() => {
+      handledAfterRefocus = triggerMockHardwareBackPress();
+    });
+    expect(handledAfterRefocus).toBe(true);
+    expect(screen.queryByTestId("tablet-sidebar-overlay")).toBeNull();
+
+    const script = `
+import { mock } from "bun:test";
+import * as React from "react";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getActiveMockWebView,
+  installMobileAppTestMocks,
+  render,
+  screen,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
+  setMockRouteParams,
+  setMockRouterCanGoBack,
+  setMockScreenFocused,
+  setTestPlatformOs,
+  triggerMockHardwareBackPress,
+  waitFor,
+} from "./src/test/native";
+
+installMobileAppTestMocks();
+
+mock.module("@/lib/mobile-media-fs", () => ({
+  createExpoMediaFileBackend: () => ({
+    mediaFilePath: () => "file:///tmp/cache/m.png",
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async () => false,
+    getFileSize: async () => null,
+    readFileBytes: async () => null,
+    downloadToPath: async () => {},
+    deleteFile: async () => {},
+    copyFile: async () => {},
+    listFiles: async () => [],
+  }),
+}));
+
+const { MobileThemeProvider } = await import("./src/theme/theme-context");
+const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+const USER_ID = "${USER_ID}";
+const SPACE_ID = "${SPACE_ID}";
+const DOC_ID = "${DOC_ID}";
+const SNAP_ID = "${SNAP_ID}";
+
+setTestPlatformOs("android");
+setMockRouteParams({ id: DOC_ID });
+setMockRouterCanGoBack(true);
+setMockMobileAuthState({
+  session: { access_token: "token-s3", user: { id: USER_ID, app_metadata: {} } },
+  userEmail: "reader@example.com",
+  configured: true,
+  loading: false,
+});
+
+const db = await openAutoSqlite(":memory:");
+const store = createLocalSpaceStore(db);
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+const now = "2026-12-18T12:00:00.000Z";
+const markdown = "# Heading\\n\\nFeedback loops stabilize adaptive reading environments across form factors.\\n\\nNext paragraph.";
+const projected = projectMarkdownToReaderText(markdown);
+const selExact = "Next paragraph.";
+const selStart = projected.plainText.indexOf(selExact);
+const selEnd = selStart + selExact.length;
+store.applyDelta({
+  cursorXid: 10, cursorSeq: 10, hasMore: false,
+  documents: [{
+    id: DOC_ID, spaceId: SPACE_ID, kind: "article", title: "Adaptive Reading Systems",
+    author: "M. Reader", canonicalUrl: "https://example.com/adaptive-reading",
+    fetchStatus: "ready", readingStatus: "inbox", brainStatus: "none",
+    readingProgress: 0.25, readingProgressUnit: "utf16", syncSeq: 1,
+    deletedAt: null, createdAt: now, updatedAt: now,
+  }],
+  snapshots: [{
+    id: SNAP_ID, spaceId: SPACE_ID, documentId: DOC_ID, markdownContent: markdown,
+    extractedWith: "defuddle", contentHash: "h-snap", capturedAt: now, syncSeq: 2,
+    deletedAt: null, createdAt: now, updatedAt: now,
+  }],
+  highlights: [], projects: [], projectItems: [], notes: [], recallCards: [], reviewEvents: [],
+});
+setMockMobileSpaceStore(store);
+
+render(React.createElement(MobileThemeProvider, null, React.createElement(MobileDocumentReaderScreen)));
+
+function readWebViewInfo() {
+  const wv = getActiveMockWebView();
+  if (wv === null) throw new Error("Missing Android WebView");
+  const html = typeof wv.props.source === "object" && wv.props.source !== null && "html" in wv.props.source ? String(wv.props.source.html) : "";
+  const nonce = html.match(/script-src 'nonce-([^']+)'/)?.[1] ?? "";
+  const documentKey = html.match(/"documentKey":"([^"]*)"/)?.[1] ?? "";
+  return { wv, nonce, documentKey };
+}
+
+await waitFor(() => {
+  const info = readWebViewInfo();
+  if (info.nonce.length === 0 || info.documentKey.length === 0) {
+    throw new Error("Waiting for Android WebView HTML");
+  }
+});
+
+const info = readWebViewInfo();
+act(() => {
+  info.wv.sendMessage(JSON.stringify({
+    type: "selection",
+    nonce: info.nonce,
+    documentKey: info.documentKey,
+    startOffset: selStart,
+    endOffset: selEnd,
+    exact: selExact,
+  }));
+});
+
+fireEvent.click(screen.getByLabelText("Switch to raw Markdown"));
+fireEvent.change(screen.getByLabelText("Highlight note editor raw Markdown"), {
+  target: { value: "Unsaved reader draft note" },
+});
+
+act(() => {
+  setMockScreenFocused(false);
+});
+let handledBlurred = true;
+act(() => {
+  handledBlurred = triggerMockHardwareBackPress();
+});
+if (handledBlurred) throw new Error("Blurred Reader must not handle Back");
+if (screen.queryByLabelText("Save Highlight") === null) {
+  throw new Error("Blurred Reader must preserve active selection");
+}
+const rawInput = screen.getByLabelText("Highlight note editor raw Markdown");
+if (!("value" in rawInput) || rawInput.value !== "Unsaved reader draft note") {
+  throw new Error("Blurred Reader must preserve unsaved noteDraft");
+}
+
+act(() => {
+  setMockScreenFocused(true);
+});
+let handledFocused = false;
+act(() => {
+  handledFocused = triggerMockHardwareBackPress();
+});
+if (!handledFocused) throw new Error("Refocused Reader must handle Back");
+if (screen.queryByLabelText("Save Highlight") !== null) {
+  throw new Error("Refocused Reader must dismiss selection on Back");
+}
+
+cleanup();
+store.close();
+console.log("READER_BACK_FOCUS_OK");
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: MOBILE_ROOT,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining("READER_BACK_FOCUS_OK"),
+      stderr: expect.any(String),
     });
   });
 });

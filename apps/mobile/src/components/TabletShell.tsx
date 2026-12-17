@@ -1,3 +1,4 @@
+import { useFocusEffect } from "expo-router";
 import {
   type ComponentRef,
   type ReactNode,
@@ -44,14 +45,16 @@ export function useAndroidBackLayers(
     getLayersRef.current = getLayers;
   }, [getLayers]);
 
-  useEffect(() => {
-    return bindHardwareBackLayers({
-      platformOs: Platform.OS,
-      addEventListener: (eventName, handler) =>
-        BackHandler.addEventListener(eventName, handler),
-      getLayers: () => getLayersRef.current(),
-    });
-  }, []);
+  useFocusEffect(
+    useCallback(() => {
+      return bindHardwareBackLayers({
+        platformOs: Platform.OS,
+        addEventListener: (eventName, handler) =>
+          BackHandler.addEventListener(eventName, handler),
+        getLayers: () => getLayersRef.current(),
+      });
+    }, []),
+  );
 }
 
 export type FocusableNativeNode =
