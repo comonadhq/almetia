@@ -779,6 +779,7 @@ mock.module("expo-router", () => ({
   Link: ({ children }) => children,
   useFocusEffect: () => {},
   useLocalSearchParams: () => ({ highlightId: REMOTE_HL_ID }),
+  useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
 }));
 mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
 mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));

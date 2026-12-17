@@ -235,7 +235,10 @@ export default function MobileLoginScreen() {
         contentContainerStyle={styles.container}
       >
         <View style={cardStyle}>
-          <Text style={[styles.heading, { color: tokens.colors.text }]}>
+          <Text
+            accessibilityRole="header"
+            style={[styles.heading, { color: tokens.colors.text }]}
+          >
             Signed in
           </Text>
           <Text style={[styles.subtitle, { color: tokens.colors.textMuted }]}>
@@ -247,16 +250,24 @@ export default function MobileLoginScreen() {
             )}
           </Text>
           {notice ? (
-            <Text style={[styles.notice, { color: tokens.colors.success }]}>
+            <Text
+              accessibilityLiveRegion="polite"
+              style={[styles.notice, { color: tokens.colors.success }]}
+            >
               {notice}
             </Text>
           ) : null}
           {error ? (
-            <Text style={[styles.error, { color: tokens.colors.danger }]}>
+            <Text
+              accessibilityRole="alert"
+              style={[styles.error, { color: tokens.colors.danger }]}
+            >
               {error}
             </Text>
           ) : null}
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Sync Space now"
             style={primaryButtonStyle}
             disabled={busy}
             onPress={() => void handleSyncNow()}
@@ -268,6 +279,8 @@ export default function MobileLoginScreen() {
             </Text>
           </Pressable>
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Sign out"
             style={secondaryButtonStyle}
             disabled={busy}
             onPress={() => void handleSignOut()}
@@ -289,7 +302,10 @@ export default function MobileLoginScreen() {
       keyboardShouldPersistTaps="handled"
     >
       <View style={cardStyle}>
-        <Text style={[styles.heading, { color: tokens.colors.text }]}>
+        <Text
+          accessibilityRole="header"
+          style={[styles.heading, { color: tokens.colors.text }]}
+        >
           Sign in to Almetia
         </Text>
         <Text style={[styles.subtitle, { color: tokens.colors.textMuted }]}>
@@ -298,18 +314,27 @@ export default function MobileLoginScreen() {
         </Text>
 
         {!configured ? (
-          <Text style={[styles.error, { color: tokens.colors.danger }]}>
+          <Text
+            accessibilityRole="alert"
+            style={[styles.error, { color: tokens.colors.danger }]}
+          >
             Set EXPO_PUBLIC_SUPABASE_URL and
             EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY to sign in.
           </Text>
         ) : null}
         {notice ? (
-          <Text style={[styles.notice, { color: tokens.colors.success }]}>
+          <Text
+            accessibilityLiveRegion="polite"
+            style={[styles.notice, { color: tokens.colors.success }]}
+          >
             {notice}
           </Text>
         ) : null}
         {error ? (
-          <Text style={[styles.error, { color: tokens.colors.danger }]}>
+          <Text
+            accessibilityRole="alert"
+            style={[styles.error, { color: tokens.colors.danger }]}
+          >
             {error}
           </Text>
         ) : null}
@@ -320,6 +345,8 @@ export default function MobileLoginScreen() {
         />
 
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Continue with Google"
           style={secondaryButtonStyle}
           disabled={busy || !configured}
           onPress={() => void handleGoogle()}
@@ -338,6 +365,7 @@ export default function MobileLoginScreen() {
           onChangeText={setEmail}
           placeholder="you@domain.com"
           placeholderTextColor={tokens.colors.textFaint}
+          accessibilityLabel="Email address"
           autoCapitalize="none"
           autoCorrect={false}
           keyboardType="email-address"
@@ -352,12 +380,15 @@ export default function MobileLoginScreen() {
               onChangeText={(value) => setCode(sanitizeMobileOtpCode(value))}
               placeholder="6-digit code"
               placeholderTextColor={tokens.colors.textFaint}
+              accessibilityLabel="6-digit sign-in code"
               keyboardType="number-pad"
               maxLength={6}
               editable={!busy}
               style={[inputStyle, styles.codeInput]}
             />
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Verify and sign in"
               style={primaryButtonStyle}
               disabled={busy || code.length !== 6}
               onPress={() => void handleVerifyCode()}
@@ -369,6 +400,8 @@ export default function MobileLoginScreen() {
               </Text>
             </Pressable>
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Use a different email"
               style={styles.ghostButton}
               disabled={busy}
               onPress={() => {
@@ -384,6 +417,8 @@ export default function MobileLoginScreen() {
           </>
         ) : (
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Send 6-digit sign-in code"
             style={primaryButtonStyle}
             disabled={busy || !configured || email.trim().length === 0}
             onPress={() => void handleSendCode()}

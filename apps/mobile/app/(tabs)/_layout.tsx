@@ -1,7 +1,12 @@
-import { Link, Tabs } from "expo-router";
-import { Pressable, StyleSheet, Text } from "react-native";
+import { Link, Tabs, usePathname, useRouter } from "expo-router";
+import { Pressable, StyleSheet, Text, useWindowDimensions } from "react-native";
+import { TabletShell, type TabletNavTarget } from "@/components/TabletShell";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { MOBILE_TAB_DESCRIPTORS } from "@/lib/navigation";
+import {
+  resolveActiveMobileTabFromPathname,
+  resolveTabletLayout,
+} from "@/lib/tablet-layout";
 import { useMobileTheme } from "@/theme/theme-context";
 
 function AccountHeaderButton() {
@@ -31,28 +36,47 @@ function AccountHeaderButton() {
 
 export default function TabsLayout() {
   const { tokens } = useMobileTheme();
+  const { width } = useWindowDimensions();
+  const pathname = usePathname();
+  const router = useRouter();
+  const layout = resolveTabletLayout(width);
+  const activeTab = resolveActiveMobileTabFromPathname(pathname);
+
+  const handleNavigate = (href: TabletNavTarget["href"]) => {
+    router.push(href);
+  };
+
   return (
-    <Tabs
-      screenOptions={{
-        headerStyle: { backgroundColor: tokens.colors.surface },
-        headerTitleStyle: { color: tokens.colors.text, fontWeight: "600" },
-        tabBarStyle: {
-          backgroundColor: tokens.colors.surface,
-          borderTopColor: tokens.colors.border,
-        },
-        tabBarActiveTintColor: tokens.colors.accent,
-        tabBarInactiveTintColor: tokens.colors.textMuted,
-        headerRight: () => <AccountHeaderButton />,
-      }}
+    <TabletShell
+      activeTab={activeTab}
+      activePath={pathname}
+      onNavigate={handleNavigate}
+      headerAction={<AccountHeaderButton />}
     >
-      {MOBILE_TAB_DESCRIPTORS.map((tab) => (
-        <Tabs.Screen
-          key={tab.id}
-          name={tab.routeName}
-          options={{ title: tab.title }}
-        />
-      ))}
-    </Tabs>
+      <Tabs
+        screenOptions={{
+          headerStyle: { backgroundColor: tokens.colors.surface },
+          headerTitleStyle: { color: tokens.colors.text, fontWeight: "600" },
+          tabBarStyle: layout.showBottomTabs
+            ? {
+                backgroundColor: tokens.colors.surface,
+                borderTopColor: tokens.colors.border,
+              }
+            : { display: "none" },
+          tabBarActiveTintColor: tokens.colors.accent,
+          tabBarInactiveTintColor: tokens.colors.textMuted,
+          headerRight: () => <AccountHeaderButton />,
+        }}
+      >
+        {MOBILE_TAB_DESCRIPTORS.map((tab) => (
+          <Tabs.Screen
+            key={tab.id}
+            name={tab.routeName}
+            options={{ title: tab.title }}
+          />
+        ))}
+      </Tabs>
+    </TabletShell>
   );
 }
 

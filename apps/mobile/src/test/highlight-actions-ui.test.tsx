@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   createLocalSpaceStore,
   type LocalSpaceStore,
@@ -11,10 +11,13 @@ import {
   getRecordedFileShares,
   getRecordedReleasedCaptures,
   getRecordedTextShares,
+  installMobileAppTestMocks,
   render,
   resetMobileTestHarness,
   screen,
   setMockCaptureRefHandler,
+  setMockMobileAuthState,
+  setMockMobileSpaceStore,
   waitFor,
 } from "./native";
 import {
@@ -27,67 +30,9 @@ import {
   syncMobileSessionUser,
 } from "../lib/sync-lifecycle";
 
+installMobileAppTestMocks();
+
 let activeTestStore: LocalSpaceStore | null = null;
-
-mock.module("@/lib/local-db", () => ({
-  getMobileSpaceStore: () => {
-    if (activeTestStore === null) {
-      throw new Error("Test store not initialized");
-    }
-    return activeTestStore;
-  },
-}));
-
-mock.module("@/lib/auth/auth-context", () => ({
-  useMobileAuth: () => ({
-    session: { user: { id: "user-s3-ui" }, access_token: "tok" },
-    userEmail: "reader@example.com",
-    loading: false,
-    signOut: async () => {},
-  }),
-}));
-
-mock.module("expo", () => ({
-  CodedError: Error,
-  UnavailabilityError: Error,
-  NativeModule: class {},
-  EventEmitter: class {},
-  SharedObject: class {},
-  requireNativeView: () => null,
-  requireOptionalNativeModule: () => null,
-  requireNativeModule: () => ({}),
-}));
-
-mock.module("expo-linking", () => ({
-  openURL: async () => true,
-  canOpenURL: async () => true,
-  createURL: (path: string) => `almetia://${path}`,
-}));
-
-mock.module("expo-secure-store", () => ({
-  getItemAsync: async () => null,
-  setItemAsync: async () => {},
-  deleteItemAsync: async () => {},
-}));
-
-mock.module("expo-file-system", () => ({
-  File: class MockFile {
-    readonly exists = true;
-    delete() {}
-  },
-}));
-
-mock.module("expo-router", () => ({
-  Link: ({ children }: { readonly children?: unknown }) => children,
-  useRouter: () => ({ push: () => {}, replace: () => {}, back: () => {} }),
-  useLocalSearchParams: () => ({}),
-  useFocusEffect: () => {},
-  Stack: { Screen: () => null },
-}));
-
-mock.module("expo-web-browser", () => ({
-  openBrowserAsync: async () => ({ type: "opened" }),
-}));
 
 const { HighlightActionsMenu, HighlightUndoBar } =
   await import("../components/HighlightActionsMenu");
@@ -226,6 +171,16 @@ async function createSeededStore() {
     ],
   });
   activeTestStore = store;
+  setMockMobileSpaceStore(store);
+  setMockMobileAuthState({
+    session: {
+      user: { id: USER_ID, app_metadata: {} },
+      access_token: "tok",
+    },
+    userEmail: "reader@example.com",
+    loading: false,
+    configured: true,
+  });
   return store;
 }
 

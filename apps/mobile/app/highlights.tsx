@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -15,6 +16,7 @@ import {
 } from "@/components/HighlightActionsMenu";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
+import { TabletListDetailPane } from "@/components/TabletShell";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
@@ -80,6 +82,9 @@ export default function MobileHighlightsScreen() {
   const [pendingUndo, setPendingUndo] = useState<PendingHighlightUndo | null>(
     null,
   );
+  const [selectedHighlightId, setSelectedHighlightId] = useState<string | null>(
+    targetHighlightId,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -128,6 +133,7 @@ export default function MobileHighlightsScreen() {
     if (targetHighlightId !== null) {
       setFilter("all");
       setQuery("");
+      setSelectedHighlightId(targetHighlightId);
     }
   }, [sessionUserId, targetHighlightId]);
 
@@ -366,24 +372,219 @@ export default function MobileHighlightsScreen() {
     [editNoteDraft, reload],
   );
 
-  return (
-    <View
-      style={[styles.screen, { backgroundColor: tokens.colors.background }]}
-    >
-      <FlatList
-        ref={listRef}
-        data={orderedItems}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.listContent}
-        ListHeaderComponent={
-          <View style={styles.headerBlock}>
-            <View style={styles.headerRow}>
-              <Text style={[styles.heading, { color: tokens.colors.text }]}>
-                Highlights ({String(view.items.length)})
+  const selectedHighlight = useMemo(() => {
+    if (selectedHighlightId === null) {
+      return null;
+    }
+    return orderedItems.find((item) => item.id === selectedHighlightId) ?? null;
+  }, [orderedItems, selectedHighlightId]);
+
+  const listNode = (
+    <FlatList
+      ref={listRef}
+      data={orderedItems}
+      keyExtractor={(item) => item.id}
+      contentContainerStyle={styles.listContent}
+      ListHeaderComponent={
+        <View style={styles.headerBlock}>
+          <View style={styles.headerRow}>
+            <Text
+              accessibilityRole="header"
+              style={[styles.heading, { color: tokens.colors.text }]}
+            >
+              Highlights ({String(view.items.length)})
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setComposerOpen((open) => !open)}
+              style={[
+                styles.primaryButton,
+                {
+                  backgroundColor: tokens.colors.accent,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.primaryLabel, { color: tokens.colors.onAccent }]}
+              >
+                {composerOpen ? "Cancel" : "Add Quote"}
+              </Text>
+            </Pressable>
+          </View>
+
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Filter Highlights..."
+            placeholderTextColor={tokens.colors.textFaint}
+            accessibilityLabel="Filter Highlights"
+            style={[
+              styles.input,
+              {
+                borderColor: tokens.colors.border,
+                backgroundColor: tokens.colors.surface,
+                color: tokens.colors.text,
+                borderRadius: tokens.radii.small,
+              },
+            ]}
+          />
+
+          <View style={styles.filterRow}>
+            {(["all", "document", "standalone"] as const).map((entry) => {
+              const active = filter === entry;
+              return (
+                <Pressable
+                  key={entry}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setFilter(entry)}
+                  style={[
+                    styles.chip,
+                    {
+                      borderColor: active
+                        ? tokens.colors.accent
+                        : tokens.colors.border,
+                      backgroundColor: active
+                        ? tokens.colors.accent
+                        : tokens.colors.surface,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.chipLabel,
+                      {
+                        color: active
+                          ? tokens.colors.onAccent
+                          : tokens.colors.text,
+                      },
+                    ]}
+                  >
+                    {entry === "all"
+                      ? "All"
+                      : entry === "document"
+                        ? "Documents"
+                        : "Standalone"}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {notice !== null ? (
+            <Text
+              accessibilityLiveRegion="polite"
+              style={[styles.notice, { color: tokens.colors.accent }]}
+            >
+              {notice}
+            </Text>
+          ) : null}
+
+          <HighlightUndoBar
+            entry={pendingUndo}
+            sessionUserId={sessionUserId}
+            onRestored={(message) => {
+              setNotice(message);
+              reload();
+            }}
+            onError={(message) => setNotice(message)}
+            onDismiss={() => setPendingUndo(null)}
+          />
+
+          {hydratingTarget ? (
+            <Text style={[styles.notice, { color: tokens.colors.textMuted }]}>
+              Loading Highlight...
+            </Text>
+          ) : null}
+
+          {targetNotFound && targetHighlightId !== null && !hydratingTarget ? (
+            <View style={styles.filterRow}>
+              <Text style={[styles.notice, { color: tokens.colors.textMuted }]}>
+                Highlight not found in the local Space cache.
               </Text>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setComposerOpen((open) => !open)}
+                accessibilityLabel="Retry Highlight sync"
+                onPress={() => {
+                  pendingHydrateKeyRef.current = null;
+                  completedHydrateKeyRef.current = null;
+                  setHydrateAttempt((prev) => prev + 1);
+                }}
+                style={[
+                  styles.chip,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
+                <Text style={[styles.chipLabel, { color: tokens.colors.text }]}>
+                  Retry sync
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {composerOpen ? (
+            <View
+              style={[
+                styles.composerCard,
+                {
+                  backgroundColor: tokens.colors.surface,
+                  borderColor: tokens.colors.border,
+                  borderRadius: tokens.radii.medium,
+                },
+              ]}
+            >
+              <TextInput
+                value={quoteText}
+                onChangeText={setQuoteText}
+                placeholder="Verbatim passage or quote..."
+                placeholderTextColor={tokens.colors.textFaint}
+                multiline
+                accessibilityLabel="Standalone highlight text"
+                style={[
+                  styles.input,
+                  styles.quoteInput,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    color: tokens.colors.text,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              />
+              <TextInput
+                value={workTitle}
+                onChangeText={setWorkTitle}
+                placeholder="Book or source title (optional)"
+                placeholderTextColor={tokens.colors.textFaint}
+                accessibilityLabel="Source title"
+                style={[
+                  styles.input,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    color: tokens.colors.text,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              />
+              <MobileMarkdownEditor
+                value={noteDraft}
+                onChange={setNoteDraft}
+                documentKey={`standalone-hl-${composerKey}`}
+                placeholder="Optional Markdown note..."
+                variant="compact"
+                minHeight={96}
+                accessibilityLabel="Standalone highlight note editor"
+              />
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleCreateStandalone}
                 style={[
                   styles.primaryButton,
                   {
@@ -398,399 +599,286 @@ export default function MobileHighlightsScreen() {
                     { color: tokens.colors.onAccent },
                   ]}
                 >
-                  {composerOpen ? "Cancel" : "Add Quote"}
+                  Save Highlight Offline
                 </Text>
               </Pressable>
             </View>
-
-            <TextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder="Filter Highlights..."
-              placeholderTextColor={tokens.colors.textFaint}
-              accessibilityLabel="Filter Highlights"
-              style={[
-                styles.input,
-                {
-                  borderColor: tokens.colors.border,
-                  backgroundColor: tokens.colors.surface,
-                  color: tokens.colors.text,
-                  borderRadius: tokens.radii.small,
-                },
-              ]}
-            />
-
-            <View style={styles.filterRow}>
-              {(["all", "document", "standalone"] as const).map((entry) => {
-                const active = filter === entry;
-                return (
+          ) : null}
+        </View>
+      }
+      ListEmptyComponent={
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: tokens.colors.surface,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.medium,
+            },
+          ]}
+        >
+          <Text style={[styles.emptyTitle, { color: tokens.colors.text }]}>
+            {view.authorized
+              ? "No matching Highlights"
+              : "Sign in to view Highlights"}
+          </Text>
+        </View>
+      }
+      renderItem={({ item }) => {
+        const isEditing = editingId === item.id;
+        const isSelectedTarget =
+          (selectedHighlightId !== null && item.id === selectedHighlightId) ||
+          (targetHighlightId !== null && item.id === targetHighlightId);
+        return (
+          <View
+            style={[
+              styles.card,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: isSelectedTarget
+                  ? tokens.colors.accent
+                  : tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            {isSelectedTarget ? (
+              <Text style={[styles.notice, { color: tokens.colors.accent }]}>
+                Selected Highlight
+              </Text>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Select Highlight ${item.text.slice(0, 32).trim()}`}
+              accessibilityState={{ selected: isSelectedTarget }}
+              onPress={() => setSelectedHighlightId(item.id)}
+            >
+              <Text style={[styles.quote, { color: tokens.colors.text }]}>
+                {item.text}
+              </Text>
+            </Pressable>
+            {!isEditing && item.note !== null && item.note.trim().length > 0 ? (
+              <MobileMarkdownContent markdown={item.note} compact />
+            ) : null}
+            {isEditing ? (
+              <View style={styles.editBlock}>
+                <MobileMarkdownEditor
+                  value={editNoteDraft}
+                  onChange={setEditNoteDraft}
+                  documentKey={`edit-hl:${item.id}`}
+                  placeholder="Highlight note..."
+                  variant="compact"
+                  minHeight={96}
+                  accessibilityLabel="Edit Highlight note"
+                />
+                <View style={styles.filterRow}>
                   <Pressable
-                    key={entry}
                     accessibilityRole="button"
-                    onPress={() => setFilter(entry)}
+                    onPress={() => handleSaveNoteEdit(item)}
                     style={[
-                      styles.chip,
+                      styles.primaryButton,
                       {
-                        borderColor: active
-                          ? tokens.colors.accent
-                          : tokens.colors.border,
-                        backgroundColor: active
-                          ? tokens.colors.accent
-                          : tokens.colors.surface,
+                        backgroundColor: tokens.colors.accent,
                         borderRadius: tokens.radii.small,
                       },
                     ]}
                   >
                     <Text
                       style={[
-                        styles.chipLabel,
-                        {
-                          color: active
-                            ? tokens.colors.onAccent
-                            : tokens.colors.text,
-                        },
+                        styles.primaryLabel,
+                        { color: tokens.colors.onAccent },
                       ]}
                     >
-                      {entry === "all"
-                        ? "All"
-                        : entry === "document"
-                          ? "Documents"
-                          : "Standalone"}
+                      Save Note
                     </Text>
                   </Pressable>
-                );
-              })}
-            </View>
-
-            {notice !== null ? (
-              <Text
-                accessibilityLiveRegion="polite"
-                style={[styles.notice, { color: tokens.colors.accent }]}
-              >
-                {notice}
-              </Text>
-            ) : null}
-
-            <HighlightUndoBar
-              entry={pendingUndo}
-              sessionUserId={sessionUserId}
-              onRestored={(message) => {
-                setNotice(message);
-                reload();
-              }}
-              onError={(message) => setNotice(message)}
-              onDismiss={() => setPendingUndo(null)}
-            />
-
-            {hydratingTarget ? (
-              <Text style={[styles.notice, { color: tokens.colors.textMuted }]}>
-                Loading Highlight...
-              </Text>
-            ) : null}
-
-            {targetNotFound &&
-            targetHighlightId !== null &&
-            !hydratingTarget ? (
-              <View style={styles.filterRow}>
-                <Text
-                  style={[styles.notice, { color: tokens.colors.textMuted }]}
-                >
-                  Highlight not found in the local Space cache.
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Retry Highlight sync"
-                  onPress={() => {
-                    pendingHydrateKeyRef.current = null;
-                    completedHydrateKeyRef.current = null;
-                    setHydrateAttempt((prev) => prev + 1);
-                  }}
-                  style={[
-                    styles.chip,
-                    {
-                      borderColor: tokens.colors.border,
-                      backgroundColor: tokens.colors.surfaceRaised,
-                      borderRadius: tokens.radii.small,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[styles.chipLabel, { color: tokens.colors.text }]}
-                  >
-                    Retry sync
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null}
-
-            {composerOpen ? (
-              <View
-                style={[
-                  styles.composerCard,
-                  {
-                    backgroundColor: tokens.colors.surface,
-                    borderColor: tokens.colors.border,
-                    borderRadius: tokens.radii.medium,
-                  },
-                ]}
-              >
-                <TextInput
-                  value={quoteText}
-                  onChangeText={setQuoteText}
-                  placeholder="Verbatim passage or quote..."
-                  placeholderTextColor={tokens.colors.textFaint}
-                  multiline
-                  accessibilityLabel="Standalone highlight text"
-                  style={[
-                    styles.input,
-                    styles.quoteInput,
-                    {
-                      borderColor: tokens.colors.border,
-                      backgroundColor: tokens.colors.surfaceRaised,
-                      color: tokens.colors.text,
-                      borderRadius: tokens.radii.small,
-                    },
-                  ]}
-                />
-                <TextInput
-                  value={workTitle}
-                  onChangeText={setWorkTitle}
-                  placeholder="Book or source title (optional)"
-                  placeholderTextColor={tokens.colors.textFaint}
-                  accessibilityLabel="Source title"
-                  style={[
-                    styles.input,
-                    {
-                      borderColor: tokens.colors.border,
-                      backgroundColor: tokens.colors.surfaceRaised,
-                      color: tokens.colors.text,
-                      borderRadius: tokens.radii.small,
-                    },
-                  ]}
-                />
-                <MobileMarkdownEditor
-                  value={noteDraft}
-                  onChange={setNoteDraft}
-                  documentKey={`standalone-hl-${composerKey}`}
-                  placeholder="Optional Markdown note..."
-                  variant="compact"
-                  minHeight={96}
-                  accessibilityLabel="Standalone highlight note editor"
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={handleCreateStandalone}
-                  style={[
-                    styles.primaryButton,
-                    {
-                      backgroundColor: tokens.colors.accent,
-                      borderRadius: tokens.radii.small,
-                    },
-                  ]}
-                >
-                  <Text
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setEditingId(null)}
                     style={[
-                      styles.primaryLabel,
-                      { color: tokens.colors.onAccent },
+                      styles.chip,
+                      {
+                        borderColor: tokens.colors.border,
+                        backgroundColor: tokens.colors.surfaceRaised,
+                        borderRadius: tokens.radii.small,
+                      },
                     ]}
                   >
-                    Save Highlight Offline
-                  </Text>
-                </Pressable>
+                    <Text
+                      style={[styles.chipLabel, { color: tokens.colors.text }]}
+                    >
+                      Cancel
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             ) : null}
-          </View>
-        }
-        ListEmptyComponent={
-          <View
-            style={[
-              styles.card,
-              {
-                backgroundColor: tokens.colors.surface,
-                borderColor: tokens.colors.border,
-                borderRadius: tokens.radii.medium,
-              },
-            ]}
-          >
-            <Text style={[styles.emptyTitle, { color: tokens.colors.text }]}>
-              {view.authorized
-                ? "No matching Highlights"
-                : "Sign in to view Highlights"}
-            </Text>
-          </View>
-        }
-        renderItem={({ item }) => {
-          const isEditing = editingId === item.id;
-          const isSelectedTarget =
-            targetHighlightId !== null && item.id === targetHighlightId;
-          return (
-            <View
-              style={[
-                styles.card,
-                {
-                  backgroundColor: tokens.colors.surface,
-                  borderColor: isSelectedTarget
-                    ? tokens.colors.accent
-                    : tokens.colors.border,
-                  borderRadius: tokens.radii.medium,
-                },
-              ]}
-            >
-              {isSelectedTarget ? (
-                <Text style={[styles.notice, { color: tokens.colors.accent }]}>
-                  Selected Highlight
+            <View style={styles.footerRow}>
+              {item.documentId !== null ? (
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel={`Open Document ${item.sourceTitle}`}
+                  onPress={() => handleOpenSourceLink(item)}
+                >
+                  <Text
+                    style={[styles.sourceLink, { color: tokens.colors.accent }]}
+                    numberOfLines={1}
+                  >
+                    {item.sourceTitle}
+                  </Text>
+                </Pressable>
+              ) : (
+                <Text
+                  style={[
+                    styles.sourceText,
+                    { color: tokens.colors.textMuted },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {item.sourceTitle}
                 </Text>
-              ) : null}
-              <Text style={[styles.quote, { color: tokens.colors.text }]}>
-                {item.text}
-              </Text>
-              {!isEditing &&
-              item.note !== null &&
-              item.note.trim().length > 0 ? (
-                <MobileMarkdownContent markdown={item.note} compact />
-              ) : null}
-              {isEditing ? (
-                <View style={styles.editBlock}>
-                  <MobileMarkdownEditor
-                    value={editNoteDraft}
-                    onChange={setEditNoteDraft}
-                    documentKey={`edit-hl:${item.id}`}
-                    placeholder="Highlight note..."
-                    variant="compact"
-                    minHeight={96}
-                    accessibilityLabel="Edit Highlight note"
-                  />
-                  <View style={styles.filterRow}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => handleSaveNoteEdit(item)}
-                      style={[
-                        styles.primaryButton,
-                        {
-                          backgroundColor: tokens.colors.accent,
-                          borderRadius: tokens.radii.small,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.primaryLabel,
-                          { color: tokens.colors.onAccent },
-                        ]}
-                      >
-                        Save Note
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => setEditingId(null)}
-                      style={[
-                        styles.chip,
-                        {
-                          borderColor: tokens.colors.border,
-                          backgroundColor: tokens.colors.surfaceRaised,
-                          borderRadius: tokens.radii.small,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.chipLabel,
-                          { color: tokens.colors.text },
-                        ]}
-                      >
-                        Cancel
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : null}
-              <View style={styles.footerRow}>
-                {item.documentId !== null ? (
+              )}
+              <View style={styles.footerActions}>
+                {item.enrolled === true ? (
+                  <Text
+                    style={[
+                      styles.enrolledTag,
+                      { color: tokens.colors.accent },
+                    ]}
+                  >
+                    In Review
+                  </Text>
+                ) : null}
+                {item.isStandalone && !item.isLocalDraft && !isEditing ? (
                   <Pressable
-                    accessibilityRole="link"
-                    accessibilityLabel={`Open Document ${item.sourceTitle}`}
-                    onPress={() => handleOpenSourceLink(item)}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setEditingId(item.id);
+                      setEditNoteDraft(item.note ?? "");
+                    }}
                   >
                     <Text
                       style={[
                         styles.sourceLink,
                         { color: tokens.colors.accent },
                       ]}
-                      numberOfLines={1}
                     >
-                      {item.sourceTitle}
+                      Edit note
                     </Text>
                   </Pressable>
-                ) : (
-                  <Text
-                    style={[
-                      styles.sourceText,
-                      { color: tokens.colors.textMuted },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {item.sourceTitle}
-                  </Text>
-                )}
-                <View style={styles.footerActions}>
-                  {item.enrolled === true ? (
-                    <Text
-                      style={[
-                        styles.enrolledTag,
-                        { color: tokens.colors.accent },
-                      ]}
-                    >
-                      In Review
-                    </Text>
-                  ) : null}
-                  {item.isStandalone && !item.isLocalDraft && !isEditing ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setEditingId(item.id);
-                        setEditNoteDraft(item.note ?? "");
-                      }}
-                    >
-                      <Text
-                        style={[
-                          styles.sourceLink,
-                          { color: tokens.colors.accent },
-                        ]}
-                      >
-                        Edit note
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  <HighlightActionsMenu
-                    highlight={{
-                      id: item.id,
-                      documentId: item.documentId,
-                      text: item.text,
-                      note: item.note,
-                      color: item.color,
-                      sourceTitle: item.sourceTitle,
-                      author: item.attributedTo,
-                      locator: item.locationStart ?? item.attributedLocator,
-                      enrolled: item.enrolled,
-                      projectIds: item.projectIds,
-                      isStandalone: item.isStandalone,
-                    }}
-                    sessionUserId={sessionUserId}
-                    showOpenContext={item.documentId !== null}
-                    onNotice={setNotice}
-                    onDeleted={(undo) => {
-                      setPendingUndo(undo);
-                      setNotice(undo.message);
-                    }}
-                    onOpenContext={handleContextNavigation}
-                    onChanged={reload}
-                  />
-                </View>
+                ) : null}
+                <HighlightActionsMenu
+                  highlight={{
+                    id: item.id,
+                    documentId: item.documentId,
+                    text: item.text,
+                    note: item.note,
+                    color: item.color,
+                    sourceTitle: item.sourceTitle,
+                    author: item.attributedTo,
+                    locator: item.locationStart ?? item.attributedLocator,
+                    enrolled: item.enrolled,
+                    projectIds: item.projectIds,
+                    isStandalone: item.isStandalone,
+                  }}
+                  sessionUserId={sessionUserId}
+                  showOpenContext={item.documentId !== null}
+                  onNotice={setNotice}
+                  onDeleted={(undo) => {
+                    setPendingUndo(undo);
+                    setNotice(undo.message);
+                  }}
+                  onOpenContext={handleContextNavigation}
+                  onChanged={reload}
+                />
               </View>
             </View>
-          );
-        }}
+          </View>
+        );
+      }}
+    />
+  );
+
+  const detailNode =
+    selectedHighlight !== null ? (
+      <ScrollView contentContainerStyle={styles.detailContent}>
+        <Text
+          accessibilityRole="header"
+          style={[styles.detailHeading, { color: tokens.colors.text }]}
+        >
+          Highlight detail
+        </Text>
+        <Text style={[styles.quote, { color: tokens.colors.text }]}>
+          {selectedHighlight.text}
+        </Text>
+        {selectedHighlight.note !== null &&
+        selectedHighlight.note.trim().length > 0 ? (
+          <MobileMarkdownContent markdown={selectedHighlight.note} compact />
+        ) : null}
+        <Text style={[styles.sourceText, { color: tokens.colors.textMuted }]}>
+          {selectedHighlight.sourceTitle}
+        </Text>
+        <View style={styles.filterRow}>
+          {selectedHighlight.documentId !== null ? (
+            <Pressable
+              accessibilityRole="link"
+              accessibilityLabel={`Open Document ${selectedHighlight.sourceTitle} from detail`}
+              onPress={() => handleOpenSourceLink(selectedHighlight)}
+              style={[
+                styles.chip,
+                {
+                  borderColor: tokens.colors.accent,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
+            >
+              <Text style={[styles.chipLabel, { color: tokens.colors.accent }]}>
+                Open in Reader
+              </Text>
+            </Pressable>
+          ) : null}
+          <HighlightActionsMenu
+            highlight={{
+              id: selectedHighlight.id,
+              documentId: selectedHighlight.documentId,
+              text: selectedHighlight.text,
+              note: selectedHighlight.note,
+              color: selectedHighlight.color,
+              sourceTitle: selectedHighlight.sourceTitle,
+              author: selectedHighlight.attributedTo,
+              locator:
+                selectedHighlight.locationStart ??
+                selectedHighlight.attributedLocator,
+              enrolled: selectedHighlight.enrolled,
+              projectIds: selectedHighlight.projectIds,
+              isStandalone: selectedHighlight.isStandalone,
+            }}
+            sessionUserId={sessionUserId}
+            showOpenContext={selectedHighlight.documentId !== null}
+            onNotice={setNotice}
+            onDeleted={(undo) => {
+              setSelectedHighlightId(null);
+              setPendingUndo(undo);
+              setNotice(undo.message);
+            }}
+            onOpenContext={handleContextNavigation}
+            onChanged={reload}
+          />
+        </View>
+      </ScrollView>
+    ) : null;
+
+  return (
+    <View
+      style={[styles.screen, { backgroundColor: tokens.colors.background }]}
+    >
+      <TabletListDetailPane
+        list={listNode}
+        detail={detailNode}
+        selectedId={selectedHighlight?.id ?? null}
+        emptyDetailMessage="Select a Highlight to inspect its quote, note, and actions."
+        onClearSelection={() => setSelectedHighlightId(null)}
       />
     </View>
   );
@@ -842,4 +930,6 @@ const styles = StyleSheet.create({
   enrolledTag: { fontSize: 11, fontWeight: "700" },
   sourceLink: { fontSize: 12, fontWeight: "600" },
   sourceText: { fontSize: 12 },
+  detailContent: { gap: 12, paddingBottom: 24 },
+  detailHeading: { fontSize: 16, fontWeight: "700" },
 });

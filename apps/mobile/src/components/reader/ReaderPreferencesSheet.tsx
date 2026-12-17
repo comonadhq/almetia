@@ -66,7 +66,10 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
       accessibilityLabel="Reader typography preferences"
     >
       <View style={styles.headerRow}>
-        <Text style={[styles.title, { color: palette.text }]}>
+        <Text
+          accessibilityRole="header"
+          style={[styles.title, { color: palette.text }]}
+        >
           Appearance & Type
         </Text>
         <NativeActionButton
@@ -85,6 +88,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
             return (
               <Pressable
                 key={item.value}
+                accessibilityRole="button"
                 accessibilityLabel={`Font ${item.label}`}
                 accessibilityState={{ selected: active }}
                 onPress={() =>
@@ -120,6 +124,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
         </Text>
         <View style={styles.row}>
           <Pressable
+            accessibilityRole="button"
             accessibilityLabel="Decrease font size"
             onPress={() => stepFontSize(-1)}
             style={[
@@ -133,6 +138,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
             <Text style={[styles.chipText, { color: palette.text }]}>A-</Text>
           </Pressable>
           <Pressable
+            accessibilityRole="button"
             accessibilityLabel="Increase font size"
             onPress={() => stepFontSize(1)}
             style={[
@@ -155,6 +161,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
             return (
               <Pressable
                 key={spacing.label}
+                accessibilityRole="button"
                 accessibilityLabel={`Line spacing ${spacing.label}`}
                 accessibilityState={{ selected: active }}
                 onPress={() => stepLineHeight(spacing.value)}
@@ -192,6 +199,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
             return (
               <Pressable
                 key={item.value}
+                accessibilityRole="button"
                 accessibilityLabel={`Margins ${item.label}`}
                 accessibilityState={{ selected: active }}
                 onPress={() =>
@@ -229,6 +237,7 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
             return (
               <Pressable
                 key={item.value}
+                accessibilityRole="button"
                 accessibilityLabel={`Theme ${item.label}`}
                 accessibilityState={{ selected: active }}
                 onPress={() => onChange({ ...preferences, theme: item.value })}

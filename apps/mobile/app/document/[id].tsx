@@ -10,8 +10,14 @@ import {
   type TriageState,
 } from "@almetia/schemas";
 import { createClientOpId } from "@almetia/sqlite-sync";
-import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
 import {
+  Stack,
+  useFocusEffect,
+  useLocalSearchParams,
+  useRouter,
+} from "expo-router";
+import {
+  type ComponentRef,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -20,6 +26,7 @@ import {
   useState,
 } from "react";
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Platform,
   Pressable,
@@ -34,6 +41,10 @@ import {
   HighlightUndoBar,
   type PendingHighlightUndo,
 } from "@/components/HighlightActionsMenu";
+import {
+  focusAccessibilityNode,
+  useAndroidBackLayers,
+} from "@/components/TabletShell";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import {
   DEFAULT_READER_PREFERENCES,
@@ -157,6 +168,7 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
 };
 
 export default function MobileDocumentReaderScreen() {
+  const router = useRouter();
   const { id, highlightId, snapshotId, startOffset, endOffset } =
     useLocalSearchParams<{
       id?: string;
@@ -243,6 +255,13 @@ export default function MobileDocumentReaderScreen() {
   const pendingHighlightHydrateKeyRef = useRef<string | null>(null);
   const completedHighlightHydrateKeyRef = useRef<string | null>(null);
   const userScrolledAfterRequestIdRef = useRef<number | null>(null);
+  const tocTriggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+  const findTriggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+  const prefsTriggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+  const highlightsTriggerRef = useRef<ComponentRef<typeof Pressable> | null>(
+    null,
+  );
+  const prevChromeVisibleRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1379,6 +1398,89 @@ export default function MobileDocumentReaderScreen() {
     hasProjection: projection !== null,
   });
 
+  useEffect(() => {
+    if (prevChromeVisibleRef.current === null) {
+      prevChromeVisibleRef.current = isChromeVisible;
+      return;
+    }
+    if (prevChromeVisibleRef.current !== isChromeVisible) {
+      prevChromeVisibleRef.current = isChromeVisible;
+      if (isChromeVisible) {
+        focusAccessibilityNode(
+          tocTriggerRef.current,
+          "Reader controls visible",
+        );
+      } else {
+        AccessibilityInfo.announceForAccessibility("Reader controls hidden");
+      }
+    }
+  }, [isChromeVisible]);
+
+  const closeOpenReaderPanel = useCallback(() => {
+    if (showPrefs) {
+      setShowPrefs(false);
+      focusAccessibilityNode(prefsTriggerRef.current, "Preferences closed");
+      return;
+    }
+    if (showFind) {
+      setShowFind(false);
+      setFindQuery("");
+      focusAccessibilityNode(findTriggerRef.current, "Find bar closed");
+      return;
+    }
+    if (showToc) {
+      setShowToc(false);
+      focusAccessibilityNode(tocTriggerRef.current, "Table of contents closed");
+      return;
+    }
+    if (showHighlights) {
+      setShowHighlights(false);
+      setFocusedHighlightId(null);
+      focusAccessibilityNode(
+        highlightsTriggerRef.current,
+        "Highlights panel closed",
+      );
+    }
+  }, [showFind, showHighlights, showPrefs, showToc]);
+
+  useAndroidBackLayers(() => [
+    {
+      kind: "selection",
+      active: selection !== null,
+      id: "reader-selection",
+      dismiss: () => {
+        setBoundSelection(null);
+        setNoteDraft("");
+      },
+      returnFocus: () => {
+        focusAccessibilityNode(
+          highlightsTriggerRef.current ?? tocTriggerRef.current,
+          "Selection cleared",
+        );
+      },
+    },
+    {
+      kind: "reader_panel",
+      active: hasOpenDrawer,
+      id: showPrefs
+        ? "reader-prefs"
+        : showFind
+          ? "reader-find"
+          : showToc
+            ? "reader-toc"
+            : "reader-highlights",
+      dismiss: closeOpenReaderPanel,
+    },
+    {
+      kind: "router",
+      active: typeof router.canGoBack === "function" && router.canGoBack(),
+      id: "reader-router-back",
+      dismiss: () => {
+        router.back();
+      },
+    },
+  ]);
+
   if (!view.authorized) {
     return (
       <View
@@ -1458,8 +1560,10 @@ export default function MobileDocumentReaderScreen() {
             style={styles.toolbarActionsGroup}
           >
             <Pressable
+              ref={tocTriggerRef}
               accessibilityRole="button"
               accessibilityLabel="Table of contents"
+              accessibilityState={{ expanded: showToc }}
               onPress={() => {
                 setShowToc((prev) => !prev);
                 setShowFind(false);
@@ -1480,8 +1584,10 @@ export default function MobileDocumentReaderScreen() {
             </Pressable>
 
             <Pressable
+              ref={findTriggerRef}
               accessibilityRole="button"
               accessibilityLabel="Find in Document"
+              accessibilityState={{ expanded: showFind }}
               onPress={() => {
                 setShowFind((prev) => !prev);
                 setShowPrefs(false);
@@ -1502,8 +1608,10 @@ export default function MobileDocumentReaderScreen() {
             </Pressable>
 
             <Pressable
+              ref={prefsTriggerRef}
               accessibilityRole="button"
               accessibilityLabel="Reader typography preferences"
+              accessibilityState={{ expanded: showPrefs }}
               onPress={() => {
                 setShowPrefs((prev) => !prev);
                 setShowFind(false);
@@ -1524,8 +1632,10 @@ export default function MobileDocumentReaderScreen() {
             </Pressable>
 
             <Pressable
+              ref={highlightsTriggerRef}
               accessibilityRole="button"
               accessibilityLabel="Document Highlights"
+              accessibilityState={{ expanded: showHighlights }}
               onPress={() => {
                 setShowHighlights((prev) => !prev);
                 setShowFind(false);
@@ -1603,10 +1713,14 @@ export default function MobileDocumentReaderScreen() {
             },
           ]}
         >
-          <Text style={[styles.noticeText, { color: palette.accent }]}>
+          <Text
+            accessibilityLiveRegion="polite"
+            style={[styles.noticeText, { color: palette.accent }]}
+          >
             {statusNotice}
           </Text>
           <Pressable
+            accessibilityRole="button"
             accessibilityLabel="Dismiss notice"
             onPress={() => setStatusNotice(null)}
           >
@@ -1637,7 +1751,10 @@ export default function MobileDocumentReaderScreen() {
           preferences={preferences}
           palette={palette}
           onChange={handleChangePreferences}
-          onClose={() => setShowPrefs(false)}
+          onClose={() => {
+            setShowPrefs(false);
+            focusAccessibilityNode(prefsTriggerRef.current);
+          }}
         />
       ) : null}
 
@@ -1648,8 +1765,12 @@ export default function MobileDocumentReaderScreen() {
           onSelectItem={(item) => {
             jumpToOffset(item.startOffset);
             setShowToc(false);
+            focusAccessibilityNode(tocTriggerRef.current);
           }}
-          onClose={() => setShowToc(false)}
+          onClose={() => {
+            setShowToc(false);
+            focusAccessibilityNode(tocTriggerRef.current);
+          }}
         />
       ) : null}
 
@@ -1679,6 +1800,7 @@ export default function MobileDocumentReaderScreen() {
           onClose={() => {
             setShowFind(false);
             setFindQuery("");
+            focusAccessibilityNode(findTriggerRef.current);
           }}
         />
       ) : null}
@@ -1691,6 +1813,7 @@ export default function MobileDocumentReaderScreen() {
           onSelectHighlight={(offset) => {
             jumpToOffset(offset);
             setShowHighlights(false);
+            focusAccessibilityNode(highlightsTriggerRef.current);
           }}
           renderItemActions={(item) => (
             <HighlightActionsMenu
@@ -1717,6 +1840,7 @@ export default function MobileDocumentReaderScreen() {
           onClose={() => {
             setShowHighlights(false);
             setFocusedHighlightId(null);
+            focusAccessibilityNode(highlightsTriggerRef.current);
           }}
         />
       ) : null}
@@ -1843,6 +1967,7 @@ export default function MobileDocumentReaderScreen() {
               </Text>
             ) : null}
             <Pressable
+              accessibilityRole="button"
               accessibilityLabel="Download article body"
               disabled={refetching}
               onPress={() => void handleDownloadSnapshot()}
@@ -1919,7 +2044,9 @@ export default function MobileDocumentReaderScreen() {
               return (
                 <Pressable
                   key={swatch.color}
+                  accessibilityRole="button"
                   accessibilityLabel={`Highlight color ${swatch.label}`}
+                  accessibilityState={{ selected: active }}
                   onPress={() => setSelectedColor(swatch.color)}
                   style={[
                     styles.swatch,
@@ -1932,6 +2059,7 @@ export default function MobileDocumentReaderScreen() {
               );
             })}
             <Pressable
+              accessibilityRole="button"
               accessibilityLabel="Save Highlight"
               onPress={() =>
                 handleSaveSelection(selection, selectedColor, noteDraft, {
@@ -2096,7 +2224,8 @@ const styles = StyleSheet.create({
   },
   noteInput: {
     flex: 1,
-    height: 34,
+    minHeight: 38,
+    paddingVertical: 6,
     borderRadius: 8,
     borderWidth: 1,
     paddingHorizontal: 10,

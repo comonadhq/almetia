@@ -1,5 +1,29 @@
-import { useState } from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  AccessibilityInfo,
+  BackHandler,
+  findNodeHandle,
+  Modal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import {
+  bindHardwareBackLayers,
+  returnAccessibilityFocus,
+} from "@/lib/back-layer";
+import {
+  resolveModalAnimationType,
+  useReducedMotion,
+} from "@/lib/use-reduced-motion";
 import type {
   MobileColorScheme,
   MobileThemeTokens,
@@ -168,7 +192,46 @@ export function NativeContextMenu(
   },
 ) {
   const tokens = useControlTokens(props.colorScheme);
+  const reduceMotion = useReducedMotion();
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+
+  const closeMenu = useCallback(() => {
+    setOpen(false);
+    returnAccessibilityFocus({
+      node: triggerRef.current,
+      findNodeHandle: () => findNodeHandle(triggerRef.current),
+      setAccessibilityFocus: (tag) => {
+        AccessibilityInfo.setAccessibilityFocus(tag);
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    return bindHardwareBackLayers({
+      platformOs: Platform.OS,
+      addEventListener: (eventName, handler) =>
+        BackHandler.addEventListener(eventName, handler),
+      getLayers: () => [
+        {
+          kind: "modal",
+          active: true,
+          id: props.accessibilityLabel ?? props.label,
+          dismiss: () => setOpen(false),
+          returnFocus: () => {
+            returnAccessibilityFocus({
+              node: triggerRef.current,
+              findNodeHandle: () => findNodeHandle(triggerRef.current),
+              setAccessibilityFocus: (tag) => {
+                AccessibilityInfo.setAccessibilityFocus(tag);
+              },
+            });
+          },
+        },
+      ],
+    });
+  }, [open, props.accessibilityLabel, props.label]);
 
   if (props.actions.length === 0) {
     return null;
@@ -177,8 +240,10 @@ export function NativeContextMenu(
   return (
     <>
       <Pressable
+        ref={triggerRef}
         accessibilityRole="button"
         accessibilityLabel={props.accessibilityLabel ?? props.label}
+        accessibilityState={{ expanded: open }}
         onPress={() => setOpen(true)}
         style={[
           styles.chip,
@@ -196,15 +261,15 @@ export function NativeContextMenu(
       <Modal
         transparent
         visible={open}
-        animationType="fade"
-        onRequestClose={() => setOpen(false)}
+        animationType={resolveModalAnimationType(reduceMotion)}
+        onRequestClose={closeMenu}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close actions menu"
             style={styles.scrimBackdrop}
-            onPress={() => setOpen(false)}
+            onPress={closeMenu}
           />
           <View
             style={[
@@ -222,7 +287,7 @@ export function NativeContextMenu(
                 accessibilityRole="button"
                 accessibilityLabel={action.title}
                 onPress={() => {
-                  setOpen(false);
+                  closeMenu();
                   props.onAction(action.id);
                 }}
                 style={styles.menuItem}
@@ -244,7 +309,7 @@ export function NativeContextMenu(
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Cancel"
-              onPress={() => setOpen(false)}
+              onPress={closeMenu}
               style={[
                 styles.menuItem,
                 {

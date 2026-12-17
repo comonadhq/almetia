@@ -1,13 +1,17 @@
 import {
   type ComponentRef,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import {
+  AccessibilityInfo,
+  BackHandler,
   findNodeHandle,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,6 +20,10 @@ import {
 } from "react-native";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { HIGHLIGHT_SWATCHES } from "@/components/reader/geist-theme";
+import {
+  bindHardwareBackLayers,
+  returnAccessibilityFocus,
+} from "@/lib/back-layer";
 import type {
   HighlightCardCaptureTarget,
   HighlightShareGuard,
@@ -27,6 +35,10 @@ import {
   type HighlightContextLinkResolution,
   highlightFlow,
 } from "@/lib/mobile-highlight-actions";
+import {
+  resolveModalAnimationType,
+  useReducedMotion,
+} from "@/lib/use-reduced-motion";
 import { useMobileTheme } from "@/theme/theme-context";
 import {
   type ContextMenuAction,
@@ -167,7 +179,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     onChanged,
   } = props;
   const { tokens } = useMobileTheme();
+  const reduceMotion = useReducedMotion();
+  const modalAnimationType = resolveModalAnimationType(reduceMotion);
   const cardRef = useRef<ComponentRef<typeof View> | null>(null);
+  const menuAnchorRef = useRef<ComponentRef<typeof View> | null>(null);
 
   const [editOpen, setEditOpen] = useState(false);
   const [editNote, setEditNote] = useState(highlight.note ?? "");
@@ -175,6 +190,50 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [cardShareOpen, setCardShareOpen] = useState(false);
   const [sharingCard, setSharingCard] = useState(false);
+
+  const restoreMenuFocus = useCallback(() => {
+    returnAccessibilityFocus({
+      node: menuAnchorRef.current,
+      findNodeHandle: () => findNodeHandle(menuAnchorRef.current),
+      setAccessibilityFocus: (tag) => {
+        AccessibilityInfo.setAccessibilityFocus(tag);
+      },
+    });
+  }, []);
+
+  const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
+
+  useEffect(() => {
+    if (!anyModalOpen) return undefined;
+    return bindHardwareBackLayers({
+      platformOs: Platform.OS,
+      addEventListener: (eventName, handler) =>
+        BackHandler.addEventListener(eventName, handler),
+      getLayers: () => [
+        {
+          kind: "modal",
+          active: cardShareOpen,
+          id: "highlight-card-share",
+          dismiss: () => setCardShareOpen(false),
+          returnFocus: restoreMenuFocus,
+        },
+        {
+          kind: "modal",
+          active: projectsOpen,
+          id: "highlight-project-picker",
+          dismiss: () => setProjectsOpen(false),
+          returnFocus: restoreMenuFocus,
+        },
+        {
+          kind: "modal",
+          active: editOpen,
+          id: "highlight-edit-modal",
+          dismiss: () => setEditOpen(false),
+          returnFocus: restoreMenuFocus,
+        },
+      ],
+    });
+  }, [anyModalOpen, cardShareOpen, editOpen, projectsOpen, restoreMenuFocus]);
 
   const isStandalone =
     highlight.isStandalone === true || highlight.documentId === null;
@@ -407,7 +466,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   );
 
   return (
-    <>
+    <View ref={menuAnchorRef}>
       <NativeContextMenu
         label={label ?? "Actions"}
         accessibilityLabel={`Highlight actions for ${highlight.text.slice(0, 32).trim()}`}
@@ -418,8 +477,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       <Modal
         transparent
         visible={editOpen}
-        animationType="fade"
-        onRequestClose={() => setEditOpen(false)}
+        animationType={modalAnimationType}
+        onRequestClose={() => {
+          setEditOpen(false);
+          restoreMenuFocus();
+        }}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
           <View
@@ -539,8 +601,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       <Modal
         transparent
         visible={projectsOpen}
-        animationType="fade"
-        onRequestClose={() => setProjectsOpen(false)}
+        animationType={modalAnimationType}
+        onRequestClose={() => {
+          setProjectsOpen(false);
+          restoreMenuFocus();
+        }}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
           <View
@@ -628,8 +693,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       <Modal
         transparent
         visible={cardShareOpen}
-        animationType="fade"
-        onRequestClose={() => setCardShareOpen(false)}
+        animationType={modalAnimationType}
+        onRequestClose={() => {
+          setCardShareOpen(false);
+          restoreMenuFocus();
+        }}
       >
         <View style={[styles.scrim, { backgroundColor: tokens.colors.scrim }]}>
           <View
@@ -704,7 +772,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           </View>
         </View>
       </Modal>
-    </>
+    </View>
   );
 }
 

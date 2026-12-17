@@ -95,7 +95,10 @@ export function ReaderTocDrawer(props: ReaderTocDrawerProps) {
       accessibilityLabel="Table of contents"
     >
       <View style={styles.header}>
-        <Text style={[styles.title, { color: palette.text }]}>
+        <Text
+          accessibilityRole="header"
+          style={[styles.title, { color: palette.text }]}
+        >
           Contents ({String(items.length)})
         </Text>
         <Pressable
