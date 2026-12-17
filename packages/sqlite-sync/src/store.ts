@@ -405,6 +405,19 @@ const CanonicalProjectItemRowSchema = z.object({
   deleted_at: z.string().nullable(),
   updated_at: z.string(),
 });
+const CanonicalProjectItemRevisionRowSchema = z.object({
+  deleted_at: z.string().nullable(),
+  updated_at: z.string(),
+  sync_xid: z.number(),
+  sync_seq: z.number(),
+});
+const ProjectItemsOpCursorSchema = z.object({
+  xid: z.number().int().nonnegative(),
+  seq: z.number().int().nonnegative(),
+});
+const OutboxCreatedAtRowSchema = z.object({
+  created_at: z.string(),
+});
 const UpdatedAtRowSchema = z.object({
   updated_at: z.string(),
 });
@@ -6021,6 +6034,43 @@ export function createLocalSpaceStore(
 
   const AWAITING_HIGHLIGHT_BASE_NOTE_META_PREFIX =
     "awaiting_highlight_base_note:";
+  const PROJECT_ITEMS_OP_CURSOR_META_PREFIX = "project_items_op_cursor:";
+
+  function writeProjectItemsOpCursor(outboxId: string): void {
+    if (outboxId.length === 0) return;
+    const cursor = getSyncCursor();
+    writeMeta(
+      `${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`,
+      JSON.stringify({ xid: cursor.xid, seq: cursor.seq }),
+    );
+  }
+
+  function readProjectItemsOpCursor(
+    outboxId: string,
+  ): { readonly xid: number; readonly seq: number } | null {
+    if (outboxId.length === 0) return null;
+    const rows = driver.all(
+      "select value from sync_meta where key = ? limit 1",
+      [`${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`],
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    try {
+      const parsed = ProjectItemsOpCursorSchema.safeParse(
+        JSON.parse(MetaRowSchema.parse(first).value),
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearProjectItemsOpCursor(outboxId: string): void {
+    if (outboxId.length === 0) return;
+    driver.run("delete from sync_meta where key = ?", [
+      `${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`,
+    ]);
+  }
 
   const AwaitingHighlightBaseNoteSchema = z.object({
     note: z.string().nullable(),
@@ -8152,6 +8202,12 @@ export function createLocalSpaceStore(
               : null;
           writeAwaitingHighlightBaseNote(op.clientOpId, provisionalNote);
         }
+        if (
+          op.kind === "project.items.add" ||
+          op.kind === "project.items.remove"
+        ) {
+          writeProjectItemsOpCursor(op.clientOpId);
+        }
         if (dedupProtectedServerId !== null) {
           const inserted = driver.all(
             "select error_reason from sync_outbox where id = ? and kind = 'highlight.delete' limit 1",
@@ -8499,6 +8555,7 @@ export function createLocalSpaceStore(
         driver.run("delete from sync_outbox where id = ?", [id]);
         clearDeduplicatedDeleteProtected(id);
         clearAwaitingHighlightBaseNote(id);
+        clearProjectItemsOpCursor(id);
       });
     },
     deleteOutboxItem(id) {
@@ -8510,6 +8567,7 @@ export function createLocalSpaceStore(
         driver.run("delete from sync_outbox where id = ?", [id]);
         clearDeduplicatedDeleteProtected(id);
         clearAwaitingHighlightBaseNote(id);
+        clearProjectItemsOpCursor(id);
       });
     },
     acknowledgeReviewOutboxItem(params) {
@@ -9030,11 +9088,24 @@ export function createLocalSpaceStore(
     acknowledgeProjectItemsOutboxItem(params) {
       driver.transaction(() => {
         const ackIso = normalizeComparableIso(params.acknowledgedAtIso);
-        if (
-          params.replayed !== true &&
-          params.spaceId.length > 0 &&
-          params.projectId.length > 0
-        ) {
+        const isReplayed = params.replayed === true;
+        const [outboxRow] = driver.all(
+          "select created_at from sync_outbox where id = ? limit 1",
+          [params.outboxId],
+        );
+        const opCreatedAtIso =
+          outboxRow !== undefined
+            ? normalizeComparableIso(
+                OutboxCreatedAtRowSchema.parse(outboxRow).created_at,
+              )
+            : null;
+        const enqueuedCursor = readProjectItemsOpCursor(params.outboxId);
+        clearProjectItemsOpCursor(params.outboxId);
+        const effectiveIso =
+          isReplayed && opCreatedAtIso !== null && opCreatedAtIso <= ackIso
+            ? opCreatedAtIso
+            : ackIso;
+        if (params.spaceId.length > 0 && params.projectId.length > 0) {
           if (params.mode === "add") {
             const [liveProject] = driver.all(
               "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",
@@ -9054,7 +9125,7 @@ export function createLocalSpaceStore(
                 }
                 const canonicalRows = driver
                   .all(
-                    `select deleted_at, updated_at
+                    `select deleted_at, updated_at, sync_xid, sync_seq
                      from project_items
                      where space_id = ?
                        and project_id = ?
@@ -9067,15 +9138,23 @@ export function createLocalSpaceStore(
                       `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
                     ],
                   )
-                  .map((row) => CanonicalProjectItemRowSchema.parse(row));
+                  .map((row) =>
+                    CanonicalProjectItemRevisionRowSchema.parse(row),
+                  );
                 const hasLiveCanonical = canonicalRows.some(
                   (row) => row.deleted_at === null,
                 );
-                const hasNewerCanonicalTombstone = canonicalRows.some(
-                  (row) =>
-                    row.deleted_at !== null &&
-                    normalizeComparableIso(row.updated_at) > ackIso,
-                );
+                const hasNewerCanonicalTombstone = canonicalRows.some((row) => {
+                  if (row.deleted_at === null) return false;
+                  if (isReplayed && enqueuedCursor !== null) {
+                    return (
+                      row.sync_xid > enqueuedCursor.xid ||
+                      (row.sync_xid === enqueuedCursor.xid &&
+                        row.sync_seq > enqueuedCursor.seq)
+                    );
+                  }
+                  return normalizeComparableIso(row.updated_at) > effectiveIso;
+                });
                 if (!hasLiveCanonical && !hasNewerCanonicalTombstone) {
                   driver.run(
                     `insert into project_items (
@@ -9094,7 +9173,7 @@ export function createLocalSpaceStore(
                       params.spaceId,
                       params.projectId,
                       item.highlightId,
-                      ackIso,
+                      effectiveIso,
                     ],
                   );
                 }
@@ -9104,54 +9183,192 @@ export function createLocalSpaceStore(
             for (const item of params.items) {
               switch (item.kind) {
                 case "highlight": {
-                  driver.run(
-                    "delete from project_items where id = ? and space_id = ?",
-                    [
-                      provisionalHighlightProjectItemId(
+                  if (isReplayed) {
+                    driver.run(
+                      "delete from project_items where id = ? and space_id = ? and updated_at <= ?",
+                      [
+                        provisionalHighlightProjectItemId(
+                          params.projectId,
+                          item.highlightId,
+                        ),
+                        params.spaceId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      "delete from project_items where id = ? and space_id = ?",
+                      [
+                        provisionalHighlightProjectItemId(
+                          params.projectId,
+                          item.highlightId,
+                        ),
+                        params.spaceId,
+                      ],
+                    );
+                  }
+                  if (isReplayed && enqueuedCursor !== null) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and highlight_id = ?
+                         and deleted_at is null
+                         and (sync_xid < ? or (sync_xid = ? and sync_seq <= ?))`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
                         params.projectId,
                         item.highlightId,
-                      ),
-                      params.spaceId,
-                    ],
-                  );
-                  driver.run(
-                    `update project_items
-                     set deleted_at = coalesce(deleted_at, ?)
-                     where space_id = ?
-                       and project_id = ?
-                       and highlight_id = ?
-                       and deleted_at is null`,
-                    [
-                      ackIso,
-                      params.spaceId,
-                      params.projectId,
-                      item.highlightId,
-                    ],
-                  );
+                        enqueuedCursor.xid,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      ],
+                    );
+                  } else if (isReplayed) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and highlight_id = ?
+                         and deleted_at is null
+                         and updated_at <= ?`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.highlightId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and highlight_id = ?
+                         and deleted_at is null`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.highlightId,
+                      ],
+                    );
+                  }
                   break;
                 }
                 case "document": {
-                  driver.run(
-                    `update project_items
-                     set deleted_at = coalesce(deleted_at, ?)
-                     where space_id = ?
-                       and project_id = ?
-                       and document_id = ?
-                       and deleted_at is null`,
-                    [ackIso, params.spaceId, params.projectId, item.documentId],
-                  );
+                  if (isReplayed && enqueuedCursor !== null) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and document_id = ?
+                         and deleted_at is null
+                         and (sync_xid < ? or (sync_xid = ? and sync_seq <= ?))`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.documentId,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      ],
+                    );
+                  } else if (isReplayed) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and document_id = ?
+                         and deleted_at is null
+                         and updated_at <= ?`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.documentId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and document_id = ?
+                         and deleted_at is null`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.documentId,
+                      ],
+                    );
+                  }
                   break;
                 }
                 case "note": {
-                  driver.run(
-                    `update project_items
-                     set deleted_at = coalesce(deleted_at, ?)
-                     where space_id = ?
-                       and project_id = ?
-                       and note_id = ?
-                       and deleted_at is null`,
-                    [ackIso, params.spaceId, params.projectId, item.noteId],
-                  );
+                  if (isReplayed && enqueuedCursor !== null) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and note_id = ?
+                         and deleted_at is null
+                         and (sync_xid < ? or (sync_xid = ? and sync_seq <= ?))`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.noteId,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.xid,
+                        enqueuedCursor.seq,
+                      ],
+                    );
+                  } else if (isReplayed) {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and note_id = ?
+                         and deleted_at is null
+                         and updated_at <= ?`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.noteId,
+                        effectiveIso,
+                      ],
+                    );
+                  } else {
+                    driver.run(
+                      `update project_items
+                       set deleted_at = coalesce(deleted_at, ?)
+                       where space_id = ?
+                         and project_id = ?
+                         and note_id = ?
+                         and deleted_at is null`,
+                      [
+                        effectiveIso,
+                        params.spaceId,
+                        params.projectId,
+                        item.noteId,
+                      ],
+                    );
+                  }
                   break;
                 }
                 default: {
