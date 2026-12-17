@@ -133,7 +133,8 @@ export type HighlightContextLinkResolution =
 export type HighlightActionResolveError =
   | { readonly kind: "unauthorized"; readonly message: string }
   | { readonly kind: "invalid_input"; readonly message: string }
-  | { readonly kind: "not_found"; readonly message: string };
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "conflict"; readonly message: string };
 
 export type HighlightActionApplyError =
   | { readonly kind: "conflict"; readonly message: string }
@@ -157,6 +158,7 @@ interface ResolvedHighlightTarget {
   readonly isLocalDraft: boolean;
   readonly pendingCreateOpId: string | null;
   readonly pendingHighlightId: string | null;
+  readonly resolvedViaDeduplicatedDraftAlias: boolean;
 }
 
 export type HighlightActionPlan =
@@ -497,6 +499,10 @@ function resolveHighlightTargetInStore(
   if (trimmedId.length === 0) return "not_found";
   const aliasedId = store.resolveCreatedHighlightId(spaceId, trimmedId);
   const resolvedId = aliasedId ?? trimmedId;
+  const resolvedViaDeduplicatedDraftAlias =
+    aliasedId !== null &&
+    aliasedId !== trimmedId &&
+    store.isCreatedHighlightDeduplicated(spaceId, trimmedId);
   const queued = readQueuedHighlightState(store, spaceId);
   if (
     queued.queuedDeletedIds.has(trimmedId) ||
@@ -531,6 +537,7 @@ function resolveHighlightTargetInStore(
       isLocalDraft: false,
       pendingCreateOpId: null,
       pendingHighlightId: null,
+      resolvedViaDeduplicatedDraftAlias,
     };
   }
 
@@ -565,6 +572,7 @@ function resolveHighlightTargetInStore(
       isLocalDraft: true,
       pendingCreateOpId: draft.item.id,
       pendingHighlightId: draftId,
+      resolvedViaDeduplicatedDraftAlias: false,
     };
   }
 
@@ -832,6 +840,16 @@ export function resolveHighlightAction(
         };
       }
       case "delete": {
+        if (target.resolvedViaDeduplicatedDraftAlias) {
+          return {
+            ok: false,
+            error: {
+              kind: "conflict",
+              message:
+                "This capture matched an existing Highlight. Open the synced Highlight to delete it.",
+            },
+          };
+        }
         if (target.documentId === null) {
           return {
             ok: false,

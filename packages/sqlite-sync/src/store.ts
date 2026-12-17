@@ -1152,6 +1152,10 @@ export interface LocalSpaceStore {
     spaceId: string,
     draftId: string,
   ) => string | null;
+  readonly isCreatedHighlightDeduplicated: (
+    spaceId: string,
+    draftId: string,
+  ) => boolean;
   readonly getHighlightDocumentPresence: (
     highlightId: string,
     documentId: string,
@@ -7022,6 +7026,7 @@ export function createLocalSpaceStore(
       return first === undefined ? null : LocalHighlightRowSchema.parse(first);
     },
     resolveCreatedHighlightId,
+    isCreatedHighlightDeduplicated,
     getHighlightDocumentPresence(highlightId, documentId, spaceId) {
       const resolvedSpaceId = spaceId ?? getActiveSpaceId();
       const rows =
@@ -7764,6 +7769,25 @@ export function createLocalSpaceStore(
                 }
               }
             }
+          }
+        } else if (
+          op.kind === "highlight.delete" &&
+          spaceId.length > 0 &&
+          isCreatedHighlightDeduplicated(spaceId, op.id)
+        ) {
+          const resolvedServerId = resolveCreatedHighlightId(spaceId, op.id);
+          if (resolvedServerId !== null && resolvedServerId !== op.id) {
+            payloadJson = rewriteDependentHighlightPayload({
+              kind: op.kind,
+              payloadJson,
+              fromDraftId: op.id,
+              serverId: resolvedServerId,
+            });
+            pendingHighlightId = resolvedServerId;
+            awaitingRevision = 0;
+            status = "failed";
+            errorReason = DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+            dedupProtectedServerId = resolvedServerId;
           }
         }
         driver.run(

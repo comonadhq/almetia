@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SyncPushInputSchema, type TodayQuote } from "@almetia/schemas";
 import {
   createLocalSpaceStore,
@@ -1144,6 +1147,151 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       });
     } finally {
       store.close();
+    }
+  });
+
+  test("blocks deleting a deduplicated Highlight by stale draft ID after restart while allowing deletion by live server ID", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r1-f2-"));
+    const dbPath = join(dir, "space.sqlite");
+    const staleDraftId = "66666666-6666-4666-8666-666666666682";
+    const createOpId = "77777777-7777-4777-8777-777777777782";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        store1.applyDelta({
+          cursorSeq: 10,
+          cursorXid: 110,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: HL_LIVE_ID,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Existing canonical highlight",
+              note: "Keep me",
+              color: "yellow",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-canonical-r1-f2",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: createOpId,
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Existing canonical highlight",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T10:04:00.000Z",
+            pendingHighlightId: staleDraftId,
+          },
+        );
+
+        const flushRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "tok",
+          nowIso: "2026-12-18T10:05:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = SyncPushInputSchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  deduplicated: true,
+                  entityId: HL_LIVE_ID,
+                  serverRecord: {
+                    id: HL_LIVE_ID,
+                    documentId: DOC_ID,
+                    text: "Existing canonical highlight",
+                    note: "Keep me",
+                    color: "yellow",
+                    syncSeq: 10,
+                    syncXid: 110,
+                    updatedAt: "2026-12-18T10:00:00.000Z",
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(flushRes.flushedCount).toBe(1);
+      } finally {
+        store1.close();
+      }
+
+      // Reopen on-disk SQLite after restart
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        syncMobileSessionUser(USER_ID);
+        const env2: HighlightActionEnv = {
+          sessionUserId: USER_ID,
+          getStore: () => store2,
+          nowIso: () => "2026-12-18T10:10:00.000Z",
+        };
+
+        const blockedByDraft = await highlightFlow(env2, {
+          kind: "delete",
+          highlightId: staleDraftId,
+        });
+        expect(blockedByDraft.ok).toBe(false);
+        if (!blockedByDraft.ok) {
+          expect(blockedByDraft.error.kind).toBe("conflict");
+        }
+        expect(store2.listOutbox({ spaceId: SPACE_ID })).toEqual([]);
+        expect(store2.getHighlightById(HL_LIVE_ID, SPACE_ID)?.id).toBe(
+          HL_LIVE_ID,
+        );
+
+        const blockedByCreateOpId = await highlightFlow(env2, {
+          kind: "delete",
+          highlightId: createOpId,
+        });
+        expect(blockedByCreateOpId.ok).toBe(false);
+        expect(store2.listOutbox({ spaceId: SPACE_ID })).toEqual([]);
+
+        const allowedByLiveId = await highlightFlow(env2, {
+          kind: "delete",
+          highlightId: HL_LIVE_ID,
+        });
+        expect(allowedByLiveId.ok).toBe(true);
+        expect(
+          store2
+            .listOutbox({ spaceId: SPACE_ID })
+            .filter((item) => item.kind === "highlight.delete"),
+        ).toHaveLength(1);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
