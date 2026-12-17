@@ -49,6 +49,40 @@ export const DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON =
   "deduplicated_highlight_protected: Existing server highlight matched this capture; queued delete was blocked";
 const DEDUPLICATED_DELETE_PROTECTED_META_PREFIX = "dedup_protected_delete_op:";
 
+export function deduplicatedProtectedReasonForOp(kind: OutboxKind): string {
+  if (kind === "project.items.remove") {
+    return `${DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX}: Existing server highlight matched this capture; queued project removal was blocked`;
+  }
+  if (kind === "learning.enrolment.set") {
+    return `${DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX}: Existing server highlight matched this capture; queued Daily Review pause was blocked`;
+  }
+  return DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+}
+
+const EnrolmentStatusPayloadSchema = z.object({
+  status: z.string().optional(),
+});
+
+function isDeduplicatedProtectedDependentOp(
+  kind: OutboxKind,
+  payloadJson: string,
+): boolean {
+  if (kind === "highlight.delete" || kind === "project.items.remove") {
+    return true;
+  }
+  if (kind === "learning.enrolment.set") {
+    try {
+      const parsed = EnrolmentStatusPayloadSchema.safeParse(
+        JSON.parse(payloadJson),
+      );
+      return parsed.success && parsed.data.status === "paused";
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 const utf8Encoder = new TextEncoder();
 
 export function computeUtf8ByteLength(text: string): number {
@@ -361,6 +395,7 @@ const OutboxAttemptRowSchema = z.object({
 
 const OutboxRetryRowSchema = z.object({
   status: OutboxStatusSchema,
+  kind: z.enum(OUTBOX_KINDS),
   payload_json: z.string(),
   error_reason: z.string().nullable(),
 });
@@ -8434,7 +8469,10 @@ export function createLocalSpaceStore(
               const wasDeduplicated =
                 isCreatedHighlightDeduplicated(spaceId, lookupKey) ||
                 isCreatedHighlightDeduplicated(spaceId, dependsOnOpId);
-              if (wasDeduplicated && op.kind === "highlight.delete") {
+              if (
+                wasDeduplicated &&
+                isDeduplicatedProtectedDependentOp(op.kind, payloadJson)
+              ) {
                 payloadJson = rewriteDependentHighlightPayload({
                   kind: op.kind,
                   payloadJson,
@@ -8445,7 +8483,7 @@ export function createLocalSpaceStore(
                 pendingHighlightId = resolvedServerId;
                 awaitingRevision = 0;
                 status = "failed";
-                errorReason = DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+                errorReason = deduplicatedProtectedReasonForOp(op.kind);
                 dedupProtectedServerId = resolvedServerId;
               } else {
                 const [hlRow] = driver.all(
@@ -8551,24 +8589,52 @@ export function createLocalSpaceStore(
               }
             }
           }
-        } else if (
-          op.kind === "highlight.delete" &&
-          spaceId.length > 0 &&
-          isCreatedHighlightDeduplicated(spaceId, op.id)
-        ) {
-          const resolvedServerId = resolveCreatedHighlightId(spaceId, op.id);
-          if (resolvedServerId !== null && resolvedServerId !== op.id) {
-            payloadJson = rewriteDependentHighlightPayload({
-              kind: op.kind,
-              payloadJson,
-              fromDraftId: op.id,
-              serverId: resolvedServerId,
-            });
-            pendingHighlightId = resolvedServerId;
-            awaitingRevision = 0;
-            status = "failed";
-            errorReason = DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
-            dedupProtectedServerId = resolvedServerId;
+        } else if (spaceId.length > 0) {
+          let directDraftId: string | null = null;
+          if (
+            op.kind === "highlight.delete" &&
+            isCreatedHighlightDeduplicated(spaceId, op.id)
+          ) {
+            directDraftId = op.id;
+          } else if (op.kind === "project.items.remove") {
+            for (const item of op.items) {
+              if (
+                item.kind === "highlight" &&
+                isCreatedHighlightDeduplicated(spaceId, item.highlightId)
+              ) {
+                directDraftId = item.highlightId;
+                break;
+              }
+            }
+          } else if (
+            op.kind === "learning.enrolment.set" &&
+            op.status === "paused" &&
+            op.subject.kind === "highlight" &&
+            isCreatedHighlightDeduplicated(spaceId, op.subject.highlightId)
+          ) {
+            directDraftId = op.subject.highlightId;
+          }
+          if (directDraftId !== null) {
+            const resolvedServerId = resolveCreatedHighlightId(
+              spaceId,
+              directDraftId,
+            );
+            if (
+              resolvedServerId !== null &&
+              resolvedServerId !== directDraftId
+            ) {
+              payloadJson = rewriteDependentHighlightPayload({
+                kind: op.kind,
+                payloadJson,
+                fromDraftId: directDraftId,
+                serverId: resolvedServerId,
+              });
+              pendingHighlightId = resolvedServerId;
+              awaitingRevision = 0;
+              status = "failed";
+              errorReason = deduplicatedProtectedReasonForOp(op.kind);
+              dedupProtectedServerId = resolvedServerId;
+            }
           }
         }
         driver.run(
@@ -8624,7 +8690,7 @@ export function createLocalSpaceStore(
         }
         if (dedupProtectedServerId !== null) {
           const inserted = driver.all(
-            "select error_reason from sync_outbox where id = ? and kind = 'highlight.delete' limit 1",
+            "select error_reason from sync_outbox where id = ? limit 1",
             [op.clientOpId],
           )[0];
           const insertedReason =
@@ -8897,7 +8963,7 @@ export function createLocalSpaceStore(
       }
       driver.transaction(() => {
         const rows = driver.all(
-          "select status, payload_json, error_reason from sync_outbox where id = ? limit 1",
+          "select status, kind, payload_json, error_reason from sync_outbox where id = ? limit 1",
           [id],
         );
         const first = rows[0];
@@ -8910,7 +8976,7 @@ export function createLocalSpaceStore(
               DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX,
             )
               ? parsed.error_reason
-              : DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON;
+              : deduplicatedProtectedReasonForOp(parsed.kind);
           driver.run(
             `update sync_outbox
              set status = 'failed',
@@ -9402,7 +9468,10 @@ export function createLocalSpaceStore(
             dep.pending_highlight_id ??
             createPendingHighlightId ??
             params.outboxId;
-          if (isDeduplicated && dep.kind === "highlight.delete") {
+          if (
+            isDeduplicated &&
+            isDeduplicatedProtectedDependentOp(dep.kind, dep.payload_json)
+          ) {
             const nextPayloadJson = rewriteDependentHighlightPayload({
               kind: dep.kind,
               payloadJson: dep.payload_json,
@@ -9421,7 +9490,7 @@ export function createLocalSpaceStore(
                where id = ?`,
               [
                 nextPayloadJson,
-                DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
+                deduplicatedProtectedReasonForOp(dep.kind),
                 params.entityId,
                 dep.id,
               ],

@@ -2547,6 +2547,228 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
     }
   });
 
+  test("durably blocks dependent project.items.remove and paused learning.enrolment.set when draft Highlight creation deduplicates", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceId(SPACE_ID);
+      const docId = "11111111-1111-4111-8111-111111111250";
+      const projId = "55555555-5555-4555-8555-555555555250";
+      const existingId = "22222222-2222-4222-8222-222222222250";
+      const draftId = "99999999-9999-4999-8999-999999999250";
+      const createOpId = "88888888-8888-4888-8888-888888888251";
+      const addProjOpId = "88888888-8888-4888-8888-888888888252";
+      const removeProjOpId = "88888888-8888-4888-8888-888888888253";
+      const enrolActiveOpId = "88888888-8888-4888-8888-888888888254";
+      const enrolPauseOpId = "88888888-8888-4888-8888-888888888255";
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: docId,
+          text: "Pre-existing passage with Project and Review state",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: addProjOpId,
+          kind: "project.items.add",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: draftId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: removeProjOpId,
+          kind: "project.items.remove",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: draftId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:02.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: enrolActiveOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: draftId },
+          status: "active",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:03.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: enrolPauseOpId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: draftId },
+          status: "paused",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:04.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+
+      const sentOps: Array<{ kind: string; status?: string }> = [];
+      const flushRes = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok",
+        nowIso: "2026-12-18T12:01:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops) {
+            sentOps.push({
+              kind: op.kind,
+              ...(op.kind === "learning.enrolment.set"
+                ? { status: op.status }
+                : {}),
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) =>
+                op.kind === "highlight.create"
+                  ? {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      entityId: existingId,
+                      deduplicated: true,
+                      serverRecord: {
+                        id: existingId,
+                        documentId: docId,
+                        text: op.text,
+                        note: null,
+                        color: "amber",
+                        syncSeq: 10,
+                        syncXid: 10,
+                        updatedAt: "2026-12-18T11:00:00.000Z",
+                      },
+                    }
+                  : {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                    },
+              ),
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      expect(flushRes.failedCount).toBe(2);
+      expect(sentOps).toEqual([
+        { kind: "highlight.create" },
+        { kind: "project.items.add" },
+        { kind: "learning.enrolment.set", status: "active" },
+      ]);
+      for (const blockedId of [removeProjOpId, enrolPauseOpId]) {
+        const row = store.getOutboxItem(blockedId);
+        expect(row?.status).toBe("failed");
+        expect(row?.error_reason).toContain("deduplicated_highlight_protected");
+        expect(store.isDeduplicatedDeleteProtected(blockedId)).toBe(true);
+        store.retry(blockedId);
+        expect(store.getOutboxItem(blockedId)?.status).toBe("failed");
+      }
+
+      // Even if a protected row is manually reset to queued in SQLite, flushOutbox refuses dispatch.
+      driver.run(
+        "update sync_outbox set status = 'queued', error_reason = null where id in (?, ?)",
+        [removeProjOpId, enrolPauseOpId],
+      );
+      const sentAfterReset: string[] = [];
+      const flush2 = await flushOutbox({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok",
+        nowIso: "2026-12-18T12:02:00.000Z",
+        fetchFn: async (_url, init) => {
+          const parsed = SyncPushInputSchema.parse(
+            JSON.parse(String(init?.body ?? "{}")),
+          );
+          for (const op of parsed.ops) sentAfterReset.push(op.kind);
+          return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        },
+      });
+      expect(sentAfterReset).toEqual([]);
+      expect(flush2.failedCount).toBe(2);
+      expect(store.getOutboxItem(removeProjOpId)?.status).toBe("failed");
+      expect(store.getOutboxItem(enrolPauseOpId)?.status).toBe("failed");
+
+      // Late-enqueued destructive ops targeting the stale draft ID are also durably blocked.
+      const lateRemoveId = "88888888-8888-4888-8888-888888888256";
+      const latePauseId = "88888888-8888-4888-8888-888888888257";
+      store.enqueueSyncOp(
+        {
+          clientOpId: lateRemoveId,
+          kind: "project.items.remove",
+          projectId: projId,
+          items: [{ kind: "highlight", highlightId: draftId }],
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:03:00.000Z",
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: latePauseId,
+          kind: "learning.enrolment.set",
+          subject: { kind: "highlight", highlightId: draftId },
+          status: "paused",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:03:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+      for (const lateId of [lateRemoveId, latePauseId]) {
+        expect(store.getOutboxItem(lateId)?.status).toBe("failed");
+        expect(store.isDeduplicatedDeleteProtected(lateId)).toBe(true);
+        store.retry(lateId);
+        expect(store.getOutboxItem(lateId)?.status).toBe("failed");
+        store.discard(lateId);
+        expect(store.isDeduplicatedDeleteProtected(lateId)).toBe(false);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
   test("acknowledges highlight.standalone.create, rewrites dependent standalone update, project membership, and enrolment ops to the server UUID, and holds revisionless replays until delta pull", async () => {
     const driver = await openAutoSqlite(":memory:");
     const store = createLocalSpaceStore(driver);

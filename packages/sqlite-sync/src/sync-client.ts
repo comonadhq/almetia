@@ -22,7 +22,8 @@ import {
   type AcknowledgedRecallCardUpdate,
   compareSyncCursor,
   createClientOpId,
-  DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
+  DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX,
+  deduplicatedProtectedReasonForOp,
   formatAcknowledgedEntityKey,
   type LocalSpaceStore,
   needsGeneratedClientOpId,
@@ -1501,14 +1502,13 @@ export async function flushOutbox(
     if (options.signal?.aborted) {
       return { flushedCount, failedCount, queuedCount, requiresSignIn };
     }
-    if (
-      item.kind === "highlight.delete" &&
-      options.store.isDeduplicatedDeleteProtected(item.id)
-    ) {
-      options.store.markFailed(
-        item.id,
-        DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
-      );
+    if (options.store.isDeduplicatedDeleteProtected(item.id)) {
+      const protectedReason =
+        item.error_reason !== null &&
+        item.error_reason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
+          ? item.error_reason
+          : deduplicatedProtectedReasonForOp(item.kind);
+      options.store.markFailed(item.id, protectedReason);
       failedCount += 1;
       continue;
     }
@@ -1714,14 +1714,15 @@ export async function flushOutbox(
       } else {
         activeEntry = { item: refreshed, op: candidate.op };
       }
-      if (
-        activeEntry.op.kind === "highlight.delete" &&
-        options.store.isDeduplicatedDeleteProtected(activeEntry.item.id)
-      ) {
-        options.store.markFailed(
-          activeEntry.item.id,
-          DEDUPLICATED_HIGHLIGHT_PROTECTED_REASON,
-        );
+      if (options.store.isDeduplicatedDeleteProtected(activeEntry.item.id)) {
+        const protectedReason =
+          activeEntry.item.error_reason !== null &&
+          activeEntry.item.error_reason.startsWith(
+            DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX,
+          )
+            ? activeEntry.item.error_reason
+            : deduplicatedProtectedReasonForOp(activeEntry.item.kind);
+        options.store.markFailed(activeEntry.item.id, protectedReason);
         failedCount += 1;
         consumed += 1;
         continue;
