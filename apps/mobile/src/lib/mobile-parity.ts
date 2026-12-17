@@ -1508,16 +1508,14 @@ export function queueMobileStandaloneHighlightUpdate(
     kind: "highlight.standalone.update",
     id: target.id,
     note: params.note,
-    ...(awaitingRevision
-      ? { baseSyncSeq: 0 }
-      : target.sync_seq > 0
-        ? {
-            baseSyncSeq: target.sync_seq,
-            ...(target.updated_at.length > 0
-              ? { baseUpdatedAt: target.updated_at }
-              : {}),
-          }
-        : {}),
+    ...(!awaitingRevision && target.sync_seq > 0
+      ? {
+          baseSyncSeq: target.sync_seq,
+          ...(target.updated_at.length > 0
+            ? { baseUpdatedAt: target.updated_at }
+            : {}),
+        }
+      : {}),
   });
   if (!parsed.success) {
     return { kind: "invalid", message: "Invalid Highlight note." };
