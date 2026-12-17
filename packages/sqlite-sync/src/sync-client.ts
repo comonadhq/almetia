@@ -5,6 +5,7 @@ import {
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentStatusSchema,
   ProjectCreateSyncOpSchema,
+  ProjectDeleteSyncOpSchema,
   ProjectItemsAddSyncOpSchema,
   ProjectItemsRemoveSyncOpSchema,
   StandaloneHighlightCreateSyncOpSchema,
@@ -904,6 +905,18 @@ function finalizeSucceededOutboxItem(params: {
         syncSeq: record?.syncSeq ?? 0,
         syncXid: record?.syncXid ?? 0,
         updatedAt: record?.updatedAt ?? params.nowIso,
+      });
+      return null;
+    }
+  }
+  if (params.op?.kind === "project.delete") {
+    const parsedOp = ProjectDeleteSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      params.store.acknowledgeDeletedProjectOutboxItem({
+        outboxId: params.item.id,
+        spaceId,
+        entityId: parsedOp.data.id,
+        deletedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
       });
       return null;
     }

@@ -873,6 +873,13 @@ export interface AcknowledgeDeletedHighlightOutboxItemParams {
   readonly deletedAtIso: string;
 }
 
+export interface AcknowledgeDeletedProjectOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly deletedAtIso: string;
+}
+
 export interface AcknowledgeProjectItemsOutboxItemParams {
   readonly outboxId: string;
   readonly spaceId: string;
@@ -1277,6 +1284,9 @@ export interface LocalSpaceStore {
   ) => boolean;
   readonly acknowledgeCreatedProjectOutboxItem: (
     params: AcknowledgeCreatedProjectOutboxItemParams,
+  ) => void;
+  readonly acknowledgeDeletedProjectOutboxItem: (
+    params: AcknowledgeDeletedProjectOutboxItemParams,
   ) => void;
   readonly acknowledgeProjectItemsOutboxItem: (
     params: AcknowledgeProjectItemsOutboxItemParams,
@@ -8643,6 +8653,51 @@ export function createLocalSpaceStore(
         clearAcknowledgedEntityRevision(
           `learning_enrolment:highlight:${params.entityId}`,
         );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeDeletedProjectOutboxItem(params) {
+      driver.transaction(() => {
+        if (params.spaceId.length > 0) {
+          driver.run(
+            `update projects
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ? and space_id = ?`,
+            [params.deletedAtIso, params.entityId, params.spaceId],
+          );
+          driver.run(
+            `update project_items
+             set deleted_at = coalesce(deleted_at, ?)
+             where project_id = ? and space_id = ?`,
+            [params.deletedAtIso, params.entityId, params.spaceId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and space_id = ? and project_id = ?",
+            [
+              `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+              params.spaceId,
+              params.entityId,
+            ],
+          );
+        } else {
+          driver.run(
+            `update projects
+             set deleted_at = coalesce(deleted_at, ?)
+             where id = ?`,
+            [params.deletedAtIso, params.entityId],
+          );
+          driver.run(
+            `update project_items
+             set deleted_at = coalesce(deleted_at, ?)
+             where project_id = ?`,
+            [params.deletedAtIso, params.entityId],
+          );
+          driver.run(
+            "delete from project_items where id like ? and project_id = ?",
+            [`${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`, params.entityId],
+          );
+        }
+        clearAcknowledgedEntityRevision(`project:${params.entityId}`);
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },

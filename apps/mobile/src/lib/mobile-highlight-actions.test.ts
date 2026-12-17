@@ -18,6 +18,7 @@ import {
   applyHighlightAction,
   type HighlightActionEnv,
   highlightFlow,
+  listAssignableProjectsForHighlight,
   resolveHighlightAction,
   verifyHighlightContextLink,
 } from "./mobile-highlight-actions";
@@ -2085,6 +2086,136 @@ describe("mobile Highlight actions, card share, context verification, and tombst
           getStore: () => store2,
         });
         expect(projBView.highlights.map((hl) => hl.id)).toEqual([HL_LIVE_ID]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tombstones deleted Projects on project.delete ack so restarts before pull hide and reject them", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r2-f4-"));
+    const dbPath = join(dir, "space.sqlite");
+    const delProjOpId = "77777777-7777-4777-8777-777777777794";
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceOwner(SPACE_ID, USER_ID);
+        syncMobileSessionUser(USER_ID);
+        store1.applyDelta({
+          cursorSeq: 10,
+          cursorXid: 110,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: HL_LIVE_ID,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Highlight after project delete",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "hash-hl-r2-f4",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projects: [
+            {
+              id: PROJECT_ID,
+              spaceId: SPACE_ID,
+              name: "Soon Deleted Project",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T10:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projectItems: [],
+          recallCards: [],
+          notes: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: delProjOpId,
+            kind: "project.delete",
+            id: PROJECT_ID,
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T11:00:00.000Z" },
+        );
+
+        const flushRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "tok",
+          nowIso: "2026-12-18T11:01:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = SyncPushInputSchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T11:01:00.000Z",
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(flushRes.flushedCount).toBe(1);
+      } finally {
+        store1.close();
+      }
+
+      // Restart SQLite before delta pull
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        syncMobileSessionUser(USER_ID);
+        expect(listAssignableProjectsForHighlight(store2, SPACE_ID)).toEqual(
+          [],
+        );
+        expect(store2.listDeletedProjectIds(SPACE_ID)).toContain(PROJECT_ID);
+
+        const assignRes = await highlightFlow(
+          {
+            sessionUserId: USER_ID,
+            getStore: () => store2,
+            nowIso: () => "2026-12-18T11:02:00.000Z",
+          },
+          {
+            kind: "assign_project",
+            highlightId: HL_LIVE_ID,
+            projectId: PROJECT_ID,
+            mode: "add",
+          },
+        );
+        expect(assignRes.ok).toBe(false);
+        if (!assignRes.ok) {
+          expect(assignRes.error.kind).toBe("not_found");
+        }
       } finally {
         store2.close();
       }
