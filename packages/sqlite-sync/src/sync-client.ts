@@ -813,6 +813,7 @@ function finalizeSucceededOutboxItem(params: {
         updatedAt: authoritativeRevision?.updatedAt ?? params.nowIso,
         hasAuthoritativeRevision: authoritativeRevision !== null,
         deduplicated: params.deduplicated === true,
+        draftBaseNote: parsedOp.data.note ?? null,
       });
       return null;
     }
@@ -892,6 +893,7 @@ function finalizeSucceededOutboxItem(params: {
         updatedAt: authoritativeRevision?.updatedAt ?? params.nowIso,
         hasAuthoritativeRevision: authoritativeRevision !== null,
         deduplicated: params.deduplicated === true,
+        draftBaseNote: parsedOp.data.note ?? null,
         ...(canonicalProjectItems !== undefined &&
         canonicalProjectItems.length > 0
           ? { canonicalProjectItems }

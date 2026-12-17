@@ -5457,4 +5457,392 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves existing server notes when rebasing dependent edits after deduplicated Highlight creation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-dedup-note-conflict-"));
+    const dbPath = join(dir, "space.sqlite");
+    const serverAuthId = "77777777-7777-4777-8777-777777777711";
+    const serverRevlessId = "77777777-7777-4777-8777-777777777712";
+    const serverSameNoteId = "77777777-7777-4777-8777-777777777713";
+    const serverColorOnlyId = "77777777-7777-4777-8777-777777777714";
+
+    try {
+      const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store.initSchema();
+        store.setActiveSpaceId(SPACE_ID);
+
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-create-auth",
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Shared passage auth",
+            note: "draft initial note",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:00.000Z",
+            pendingHighlightId: "draft-dedup-auth",
+          },
+        );
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-edit-auth",
+            kind: "highlight.update",
+            id: "draft-dedup-auth",
+            note: "offline edit on draft",
+            baseSyncSeq: 0,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:01.000Z",
+            dependsOnOpId: "op-dedup-create-auth",
+            pendingHighlightId: "draft-dedup-auth",
+          },
+        );
+
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-create-revless",
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Shared passage revless",
+            note: null,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:02.000Z",
+            pendingHighlightId: "draft-dedup-revless",
+          },
+        );
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-edit-revless",
+            kind: "highlight.update",
+            id: "draft-dedup-revless",
+            note: "offline edit on revless draft",
+            baseSyncSeq: 0,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:03.000Z",
+            dependsOnOpId: "op-dedup-create-revless",
+            pendingHighlightId: "draft-dedup-revless",
+          },
+        );
+
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-create-same-note",
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Shared passage same note",
+            note: "    matching code block",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:04.000Z",
+            pendingHighlightId: "draft-dedup-same-note",
+          },
+        );
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-edit-same-note",
+            kind: "highlight.update",
+            id: "draft-dedup-same-note",
+            note: "updated from matching note",
+            baseSyncSeq: 0,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:05.000Z",
+            dependsOnOpId: "op-dedup-create-same-note",
+            pendingHighlightId: "draft-dedup-same-note",
+          },
+        );
+
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-create-color-only",
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Shared passage color only",
+            note: null,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:06.000Z",
+            pendingHighlightId: "draft-dedup-color-only",
+          },
+        );
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-edit-color-only",
+            kind: "highlight.update",
+            id: "draft-dedup-color-only",
+            color: "blue",
+            baseSyncSeq: 0,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:07.000Z",
+            dependsOnOpId: "op-dedup-create-color-only",
+            pendingHighlightId: "draft-dedup-color-only",
+          },
+        );
+
+        const dispatchedUpdates: {
+          readonly clientOpId: string;
+          readonly id: string;
+          readonly baseSyncSeq: number | undefined;
+        }[] = [];
+
+        const PushOpSchema = z.object({
+          clientOpId: z.string(),
+          kind: z.string(),
+          id: z.string().optional(),
+          baseSyncSeq: z.number().optional(),
+        });
+        const PushBodySchema = z.object({ ops: z.array(PushOpSchema) });
+
+        await flushOutbox({
+          store,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:01:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T12:01:00.000Z",
+                results: parsed.ops.map((op) => {
+                  if (op.kind === "highlight.update") {
+                    dispatchedUpdates.push({
+                      clientOpId: op.clientOpId,
+                      id: op.id ?? "",
+                      baseSyncSeq: op.baseSyncSeq,
+                    });
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      entityId: op.id,
+                      serverRecord: {
+                        id: op.id,
+                        syncSeq: 60,
+                        syncXid: 160,
+                        updatedAt: "2026-12-18T12:01:00.000Z",
+                      },
+                    };
+                  }
+                  if (op.clientOpId === "op-dedup-create-auth") {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      deduplicated: true,
+                      entityId: serverAuthId,
+                      serverRecord: {
+                        id: serverAuthId,
+                        documentId: DOC_ID,
+                        text: "Shared passage auth",
+                        note: "existing server note",
+                        color: "amber",
+                        syncSeq: 50,
+                        syncXid: 150,
+                        updatedAt: "2026-12-18T12:00:30.000Z",
+                      },
+                    };
+                  }
+                  if (op.clientOpId === "op-dedup-create-revless") {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: true,
+                      deduplicated: true,
+                      entityId: serverRevlessId,
+                      serverRecord: {
+                        id: serverRevlessId,
+                        documentId: DOC_ID,
+                        text: "Shared passage revless",
+                        note: "existing revless server note",
+                        color: "amber",
+                      },
+                    };
+                  }
+                  if (op.clientOpId === "op-dedup-create-same-note") {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: false,
+                      deduplicated: true,
+                      entityId: serverSameNoteId,
+                      serverRecord: {
+                        id: serverSameNoteId,
+                        documentId: DOC_ID,
+                        text: "Shared passage same note",
+                        note: "    matching code block",
+                        color: "amber",
+                        syncSeq: 52,
+                        syncXid: 152,
+                        updatedAt: "2026-12-18T12:00:30.000Z",
+                      },
+                    };
+                  }
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    deduplicated: true,
+                    entityId: serverColorOnlyId,
+                    serverRecord: {
+                      id: serverColorOnlyId,
+                      documentId: DOC_ID,
+                      text: "Shared passage color only",
+                      note: "untouched server note",
+                      color: "amber",
+                      syncSeq: 53,
+                      syncXid: 153,
+                      updatedAt: "2026-12-18T12:00:30.000Z",
+                    },
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+
+        await flushOutbox({
+          store,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:01:05.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T12:01:05.000Z",
+                results: parsed.ops.map((op) => {
+                  dispatchedUpdates.push({
+                    clientOpId: op.clientOpId,
+                    id: op.id ?? "",
+                    baseSyncSeq: op.baseSyncSeq,
+                  });
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    entityId: op.id,
+                    serverRecord: {
+                      id: op.id,
+                      syncSeq: 61,
+                      syncXid: 161,
+                      updatedAt: "2026-12-18T12:01:05.000Z",
+                    },
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+
+        expect(
+          dispatchedUpdates.map((entry) => entry.clientOpId).sort(),
+        ).toEqual(["op-dedup-edit-color-only", "op-dedup-edit-same-note"]);
+        const failedAuth = store.getOutboxItem("op-dedup-edit-auth");
+        expect(failedAuth?.status).toBe("failed");
+        expect(failedAuth?.error_reason).toContain("stale_base");
+        const failedAuthPayload = z
+          .object({
+            id: z.string(),
+            baseSyncSeq: z.number(),
+            baseUpdatedAt: z.string(),
+          })
+          .parse(JSON.parse(failedAuth?.payload_json ?? "{}"));
+        expect(failedAuthPayload.id).toBe(serverAuthId);
+        expect(failedAuthPayload.baseSyncSeq).toBe(49);
+        expect(
+          failedAuthPayload.baseUpdatedAt < "2026-12-18T12:00:30.000Z",
+        ).toBe(true);
+
+        store.enqueueSyncOp(
+          {
+            clientOpId: "op-dedup-late-edit-auth",
+            kind: "highlight.update",
+            id: "draft-dedup-auth",
+            note: "late draft edit after dedup ack",
+            baseSyncSeq: 0,
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:01:06.000Z",
+            dependsOnOpId: "op-dedup-create-auth",
+            pendingHighlightId: "draft-dedup-auth",
+          },
+        );
+        const failedLate = store.getOutboxItem("op-dedup-late-edit-auth");
+        expect(failedLate?.status).toBe("failed");
+        expect(failedLate?.error_reason).toContain("stale_base");
+
+        store.applyDelta({
+          cursorXid: 155,
+          cursorSeq: 55,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: serverRevlessId,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Shared passage revless",
+              note: "existing revless server note",
+              color: "amber",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-revless-dedup",
+              syncSeq: 55,
+              syncXid: 155,
+              updatedAt: "2026-12-18T12:00:30.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+          captureEvents: [],
+          learningEnrolments: [],
+        });
+        const failedRevless = store.getOutboxItem("op-dedup-edit-revless");
+        expect(failedRevless?.status).toBe("failed");
+        expect(failedRevless?.error_reason).toContain("stale_base");
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

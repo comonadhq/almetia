@@ -577,6 +577,7 @@ export interface CreatedHighlightRevision {
   readonly syncSeq: number;
   readonly updatedAt: string | null;
   readonly note: string | null;
+  readonly draftBaseNote?: string | null | undefined;
   readonly color: string | null;
   readonly hasAuthoritativeRevision: boolean;
   readonly deduplicated: boolean;
@@ -594,6 +595,7 @@ const CreatedHighlightRevisionSchema = z.object({
   syncSeq: z.number().int().nonnegative(),
   updatedAt: z.string().nullable(),
   note: z.string().nullable(),
+  draftBaseNote: z.string().nullable().optional(),
   color: z.string().nullable(),
   hasAuthoritativeRevision: z.boolean(),
   deduplicated: z.boolean(),
@@ -914,6 +916,7 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly updatedAt: string;
   readonly hasAuthoritativeRevision?: boolean | undefined;
   readonly deduplicated?: boolean | undefined;
+  readonly draftBaseNote?: string | null | undefined;
   readonly projectId?: string | null | undefined;
   readonly projectAttachedAt?: string | undefined;
   readonly projectAllowAfterTombstone?: boolean | undefined;
@@ -8353,6 +8356,8 @@ export function createLocalSpaceStore(
       let status: "queued" | "failed" = "queued";
       let errorReason: string | null = null;
       let dedupProtectedServerId: string | null = null;
+      let awaitingBaseNoteOverride:
+        { readonly note: string | null } | undefined;
 
       driver.transaction(() => {
         if (dependsOnOpId !== null && spaceId.length > 0) {
@@ -8401,14 +8406,19 @@ export function createLocalSpaceStore(
                   const createdRev =
                     resolveCreatedHighlightRevision(spaceId, lookupKey) ??
                     resolveCreatedHighlightRevision(spaceId, dependsOnOpId);
+                  const expectedDraftBaseNote =
+                    createdRev !== null &&
+                    createdRev.draftBaseNote !== undefined
+                      ? createdRev.draftBaseNote
+                      : (createdRev?.note ?? null);
                   if (
                     (op.kind === "highlight.update" ||
                       op.kind === "highlight.standalone.update") &&
                     op.note !== undefined &&
                     createdRev !== null &&
-                    !createdRev.hasAuthoritativeRevision &&
+                    (!createdRev.hasAuthoritativeRevision || wasDeduplicated) &&
                     normalizeComparableHighlightNote(state.note) !==
-                      normalizeComparableHighlightNote(createdRev.note)
+                      normalizeComparableHighlightNote(expectedDraftBaseNote)
                   ) {
                     const staleSyncSeq = Math.max(0, state.sync_seq - 1);
                     const stateUpdatedMs = Date.parse(state.updated_at);
@@ -8429,8 +8439,9 @@ export function createLocalSpaceStore(
                     pendingHighlightId = null;
                     awaitingRevision = 0;
                     status = "failed";
-                    errorReason =
-                      "conflict: stale_base (Highlight note changed on another device before authoritative revision arrived)";
+                    errorReason = wasDeduplicated
+                      ? "conflict: stale_base (Highlight deduplicated onto an existing Highlight with a different note)"
+                      : "conflict: stale_base (Highlight note changed on another device before authoritative revision arrived)";
                   } else {
                     const targetRev =
                       createdRev !== null &&
@@ -8456,6 +8467,18 @@ export function createLocalSpaceStore(
                     awaitingRevision = 0;
                   }
                 } else {
+                  const createdRev =
+                    resolveCreatedHighlightRevision(spaceId, lookupKey) ??
+                    resolveCreatedHighlightRevision(spaceId, dependsOnOpId);
+                  if (
+                    wasDeduplicated &&
+                    createdRev !== null &&
+                    createdRev.draftBaseNote !== undefined
+                  ) {
+                    awaitingBaseNoteOverride = {
+                      note: createdRev.draftBaseNote,
+                    };
+                  }
                   payloadJson = rewriteDependentHighlightPayload({
                     kind: op.kind,
                     payloadJson,
@@ -8525,10 +8548,13 @@ export function createLocalSpaceStore(
                   targetId,
                 ]);
           const provisionalNote =
-            provisionalRow !== undefined
-              ? z.object({ note: z.string().nullable() }).parse(provisionalRow)
-                  .note
-              : null;
+            awaitingBaseNoteOverride !== undefined
+              ? awaitingBaseNoteOverride.note
+              : provisionalRow !== undefined
+                ? z
+                    .object({ note: z.string().nullable() })
+                    .parse(provisionalRow).note
+                : null;
           writeAwaitingHighlightBaseNote(op.clientOpId, provisionalNote);
         }
         if (
@@ -9036,15 +9062,39 @@ export function createLocalSpaceStore(
           params.hasAuthoritativeRevision !== false;
         const isDeduplicated = params.deduplicated === true;
         const [createMetaRow] = driver.all(
-          "select pending_highlight_id from sync_outbox where id = ? limit 1",
+          "select pending_highlight_id, payload_json from sync_outbox where id = ? limit 1",
           [params.outboxId],
         );
-        const createPendingHighlightId =
+        const parsedCreateMeta =
           createMetaRow !== undefined
             ? z
-                .object({ pending_highlight_id: z.string().nullable() })
-                .parse(createMetaRow).pending_highlight_id
+                .object({
+                  pending_highlight_id: z.string().nullable(),
+                  payload_json: z.string(),
+                })
+                .parse(createMetaRow)
             : null;
+        const createPendingHighlightId =
+          parsedCreateMeta?.pending_highlight_id ?? null;
+        let draftBaseNote: string | null =
+          params.draftBaseNote !== undefined
+            ? params.draftBaseNote
+            : params.note;
+        if (params.draftBaseNote === undefined && parsedCreateMeta !== null) {
+          try {
+            const parsedPayload = OutboxPayloadRecordSchema.safeParse(
+              JSON.parse(parsedCreateMeta.payload_json),
+            );
+            if (parsedPayload.success) {
+              draftBaseNote =
+                typeof parsedPayload.data.note === "string"
+                  ? parsedPayload.data.note
+                  : null;
+            }
+          } catch {
+            draftBaseNote = params.note;
+          }
+        }
 
         if (hasAuthoritativeRevision) {
           driver.run(
@@ -9337,8 +9387,53 @@ export function createLocalSpaceStore(
                 dep.kind === "highlight.standalone.update") &&
               hasHighlightUpdateNotePatch(nextPayloadJson)
             ) {
-              writeAwaitingHighlightBaseNote(dep.id, params.note);
+              writeAwaitingHighlightBaseNote(
+                dep.id,
+                isDeduplicated ? draftBaseNote : params.note,
+              );
             }
+            continue;
+          }
+          if (
+            isDeduplicated &&
+            (dep.kind === "highlight.update" ||
+              dep.kind === "highlight.standalone.update") &&
+            hasHighlightUpdateNotePatch(dep.payload_json) &&
+            normalizeComparableHighlightNote(params.note) !==
+              normalizeComparableHighlightNote(draftBaseNote)
+          ) {
+            const staleSyncSeq = Math.max(0, params.syncSeq - 1);
+            const serverUpdatedMs = Date.parse(params.updatedAt);
+            const staleUpdatedAt = Number.isFinite(serverUpdatedMs)
+              ? new Date(serverUpdatedMs - 1).toISOString()
+              : params.updatedAt;
+            const stalePayloadJson = rewriteDependentHighlightPayload({
+              kind: dep.kind,
+              payloadJson: dep.payload_json,
+              fromDraftId,
+              serverId: params.entityId,
+              revision: {
+                syncSeq: staleSyncSeq,
+                updatedAt: staleUpdatedAt,
+              },
+            });
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?,
+                   status = 'failed',
+                   error_reason = ?,
+                   attempt_count = attempt_count + 1,
+                   depends_on_op_id = null,
+                   pending_highlight_id = null,
+                   awaiting_revision = 0,
+                   next_attempt_at = null
+               where id = ?`,
+              [
+                stalePayloadJson,
+                "conflict: stale_base (Highlight deduplicated onto an existing Highlight with a different note)",
+                dep.id,
+              ],
+            );
             continue;
           }
           const nextPayloadJson = rewriteDependentHighlightPayload({
@@ -9401,6 +9496,7 @@ export function createLocalSpaceStore(
             syncSeq: hasAuthoritativeRevision ? params.syncSeq : 0,
             updatedAt: hasAuthoritativeRevision ? params.updatedAt : null,
             note: params.note,
+            ...(isDeduplicated ? { draftBaseNote } : {}),
             color: params.color,
             hasAuthoritativeRevision,
             deduplicated: isDeduplicated,

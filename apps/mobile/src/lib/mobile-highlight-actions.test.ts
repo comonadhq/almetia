@@ -16,10 +16,12 @@ import {
 } from "./highlight-share";
 import {
   applyHighlightAction,
+  captureHighlightEditSessionBase,
   type HighlightActionEnv,
   highlightFlow,
   listAssignableProjectsForHighlight,
   resolveHighlightAction,
+  resolveHighlightEditSaveBase,
   verifyHighlightContextLink,
 } from "./mobile-highlight-actions";
 import {
@@ -2297,6 +2299,75 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       } else {
         throw new Error("Expected share_error");
       }
+    } finally {
+      store.close();
+    }
+  });
+
+  test("returns conflict from resolveHighlightEditSaveBase when a draft with a queued note edit deduplicates onto a Highlight with a different note", async () => {
+    const { store } = await createSeededStore();
+    try {
+      const createOpId = "99999999-9999-4999-8999-999999999801";
+      const draftId = "draft-dedup-reopen-1";
+      const existingServerId = "77777777-7777-4777-8777-777777777801";
+
+      store.enqueueSyncOp(
+        {
+          clientOpId: createOpId,
+          kind: "highlight.create",
+          documentId: DOC_ID,
+          text: "Dedup reopened passage",
+          note: "draft note",
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:00.000Z",
+          pendingHighlightId: draftId,
+        },
+      );
+      store.enqueueSyncOp(
+        {
+          clientOpId: "99999999-9999-4999-8999-999999999802",
+          kind: "highlight.update",
+          id: draftId,
+          note: "queued draft edit",
+          baseSyncSeq: 0,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: "2026-12-18T12:00:01.000Z",
+          dependsOnOpId: createOpId,
+          pendingHighlightId: draftId,
+        },
+      );
+
+      const session = captureHighlightEditSessionBase(
+        store,
+        draftId,
+        "queued draft edit",
+      );
+
+      store.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: createOpId,
+        clientOpId: createOpId,
+        spaceId: SPACE_ID,
+        entityId: existingServerId,
+        documentId: DOC_ID,
+        text: "Dedup reopened passage",
+        note: "unseen server note",
+        color: "amber",
+        locationStart: null,
+        anchorJson: null,
+        contentHash: "h-dedup-reopen",
+        syncSeq: 50,
+        syncXid: 150,
+        updatedAt: "2026-12-18T12:00:30.000Z",
+        hasAuthoritativeRevision: true,
+        deduplicated: true,
+      });
+
+      const resolved = resolveHighlightEditSaveBase(store, draftId, session);
+      expect(resolved.kind).toBe("conflict");
     } finally {
       store.close();
     }

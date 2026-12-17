@@ -1685,6 +1685,15 @@ export function resolveHighlightEditSaveBase(
           createdRev.hasAuthoritativeRevision &&
           createdRev.syncSeq > 0
         ) {
+          if (
+            normalizeComparableHighlightNote(createdRev.note) !==
+            session.initialNote
+          ) {
+            return {
+              kind: "conflict",
+              message: HIGHLIGHT_REMOTE_CONFLICT_NOTICE,
+            };
+          }
           return {
             kind: "ok",
             expectedBase: {
