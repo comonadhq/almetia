@@ -1317,4 +1317,499 @@ describe("sync.push capture.create title_embedding", () => {
     expect(failedRow).toBeDefined();
     expect(failedRow?.titleEmbedding).toBeNull();
   });
+
+  test("[criterion:OPS-2] [criterion:OPS-3] [criterion:OPS-4] [criterion:OPS-5] [criterion:OPS-6] [criterion:OPS-7] [criterion:OPS-8] [control:reading-s3-sync-ops] executes Document Highlight create ack revisions, highlight.update, and highlight.delete with scope, RLS, converted-target, stale_base, target_conflict, 100-op replay, and deduplicated delete guarantees", async () => {
+    const fullPrincipal = principal;
+    const transport: JobTransport = createInMemoryJobTransport();
+    const otherUserId = randomUUID();
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${otherUserId}, ${`sync-hl-other-${otherUserId}@almetia.test`})
+    `;
+    try {
+      const otherSpaces = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, otherUserId))
+        .limit(1);
+      const otherSpaceId = otherSpaces[0]?.id ?? "";
+      expect(otherSpaceId.length).toBeGreaterThan(0);
+      const otherPrincipal: SpacePrincipal = {
+        kind: "jwt",
+        userId: otherUserId,
+        spaceId: otherSpaceId,
+        scopes: [...API_SCOPES],
+        plan: "beta",
+        trialEndsAt: null,
+      };
+
+      const [docRow] = await spaceDb.db
+        .insert(documents)
+        .values({
+          spaceId,
+          kind: "web",
+          title: "S3 Highlight Ops Essay",
+          canonicalUrl: `https://s3-hl-ops.example.test/${randomUUID()}`,
+        })
+        .returning({ id: documents.id });
+      const docId = docRow?.id ?? "";
+      expect(docId.length).toBeGreaterThan(0);
+
+      const createOpId = `hl-create-${randomUUID()}`;
+      const createRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: createOpId,
+              kind: "highlight.create",
+              documentId: docId,
+              text: "Passage alpha",
+              note: "Initial note",
+              color: "amber",
+              locationStart: "10",
+            },
+          ],
+        }),
+      );
+      const created = createRes.results[0];
+      expect(created?.status).toBe("applied");
+      if (created?.status !== "applied") throw new Error("expected applied");
+      const hlId = created.entityId ?? "";
+      expect(hlId.length).toBeGreaterThan(0);
+      expect(created.deduplicated).toBe(false);
+      const createSeq = Number(created.serverRecord?.["syncSeq"]);
+      const createXid = Number(created.serverRecord?.["syncXid"]);
+      const createUpdatedAt = String(created.serverRecord?.["updatedAt"] ?? "");
+      expect(Number.isInteger(createSeq) && createSeq > 0).toBe(true);
+      expect(Number.isInteger(createXid) && createXid > 0).toBe(true);
+      expect(Number.isFinite(Date.parse(createUpdatedAt))).toBe(true);
+
+      const dedupCreateRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-create-dedup-${randomUUID()}`,
+              kind: "highlight.create",
+              documentId: docId,
+              text: "Passage alpha",
+              locationStart: "10",
+            },
+          ],
+        }),
+      );
+      const deduped = dedupCreateRes.results[0];
+      expect(deduped?.status).toBe("applied");
+      if (deduped?.status !== "applied") throw new Error("expected applied");
+      expect(deduped.entityId).toBe(hlId);
+      expect(deduped.deduplicated).toBe(true);
+      expect(deduped.serverRecord?.["syncSeq"]).toBe(createSeq);
+      expect(deduped.serverRecord?.["syncXid"]).toBe(createXid);
+      expect(deduped.serverRecord?.["updatedAt"]).toBe(createUpdatedAt);
+
+      const secondCreateRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-create-2-${randomUUID()}`,
+              kind: "highlight.create",
+              documentId: docId,
+              text: "Passage beta",
+              locationStart: "10",
+            },
+          ],
+        }),
+      );
+      const secondCreated = secondCreateRes.results[0];
+      expect(secondCreated?.status).toBe("applied");
+      const secondHlId =
+        secondCreated?.status === "applied"
+          ? (secondCreated.entityId ?? "")
+          : "";
+      const secondSeq =
+        secondCreated?.status === "applied"
+          ? Number(secondCreated.serverRecord?.["syncSeq"])
+          : -1;
+
+      const noScopePrincipal: SpacePrincipal = {
+        ...fullPrincipal,
+        kind: "pat",
+        tokenId: randomUUID(),
+        scopes: ["documents:write"],
+      };
+      const scopedOpId = `hl-upd-scope-${randomUUID()}`;
+      const scopedRes = await pushSpaceOps(
+        spaceDb,
+        noScopePrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: scopedOpId,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Blocked by scope",
+              baseSyncSeq: createSeq,
+            },
+            {
+              clientOpId: `hl-del-scope-${randomUUID()}`,
+              kind: "highlight.delete",
+              id: hlId,
+            },
+          ],
+        }),
+      );
+      expect(scopedRes.results[0]?.status).toBe("rejected");
+      expect(
+        scopedRes.results[0]?.status === "rejected"
+          ? scopedRes.results[0].reason
+          : null,
+      ).toBe("forbidden_scope");
+      expect(scopedRes.results[1]?.status).toBe("rejected");
+      expect(
+        scopedRes.results[1]?.status === "rejected"
+          ? scopedRes.results[1].reason
+          : null,
+      ).toBe("forbidden_scope");
+
+      const recordedForbidden = await spaceDb.db
+        .select({ id: syncOps.id })
+        .from(syncOps)
+        .where(
+          and(eq(syncOps.spaceId, spaceId), eq(syncOps.clientOpId, scopedOpId)),
+        );
+      expect(recordedForbidden).toHaveLength(0);
+
+      const rlsRes = await pushSpaceOps(
+        spaceDb,
+        otherPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-rls-upd-${randomUUID()}`,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Cross-space attempt",
+              baseSyncSeq: createSeq,
+            },
+            {
+              clientOpId: `hl-rls-del-${randomUUID()}`,
+              kind: "highlight.delete",
+              id: hlId,
+            },
+          ],
+        }),
+      );
+      expect(rlsRes.results[0]?.status).toBe("rejected");
+      expect(
+        rlsRes.results[0]?.status === "rejected"
+          ? rlsRes.results[0].reason
+          : null,
+      ).toBe("not_found");
+      expect(rlsRes.results[1]?.status).toBe("rejected");
+      expect(
+        rlsRes.results[1]?.status === "rejected"
+          ? rlsRes.results[1].reason
+          : null,
+      ).toBe("not_found");
+
+      const upd1Res = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: scopedOpId,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Updated after scope grant",
+              color: "blue",
+              baseSyncSeq: createSeq,
+              baseUpdatedAt: createUpdatedAt,
+            },
+          ],
+        }),
+      );
+      const upd1 = upd1Res.results[0];
+      expect(upd1?.status).toBe("applied");
+      if (upd1?.status !== "applied") throw new Error("expected applied");
+      const upd1Seq = Number(upd1.serverRecord?.["syncSeq"]);
+      expect(upd1Seq).toBeGreaterThan(createSeq);
+      expect(upd1.serverRecord?.["note"]).toBe("Updated after scope grant");
+      expect(upd1.serverRecord?.["color"]).toBe("blue");
+
+      const staleRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-stale-${randomUUID()}`,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Stale write",
+              baseSyncSeq: createSeq,
+            },
+          ],
+        }),
+      );
+      const stale = staleRes.results[0];
+      expect(stale?.status).toBe("conflict");
+      if (stale?.status !== "conflict") throw new Error("expected conflict");
+      expect(stale.reason).toBe("stale_base");
+      expect(stale.serverRecord?.["syncSeq"]).toBe(upd1Seq);
+
+      const collisionRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-collision-${randomUUID()}`,
+              kind: "highlight.update",
+              id: secondHlId,
+              text: "Passage alpha",
+              baseSyncSeq: secondSeq,
+            },
+          ],
+        }),
+      );
+      const collision = collisionRes.results[0];
+      expect(collision?.status).toBe("conflict");
+      if (collision?.status !== "conflict")
+        throw new Error("expected conflict");
+      expect(collision.reason).toBe("target_conflict");
+      expect(collision.existingHighlightId).toBe(hlId);
+      expect(collision.serverRecord?.["id"]).toBe(hlId);
+
+      const batchOp1Id = `hl-batch-1-${randomUUID()}`;
+      const batchOp2Id = `hl-batch-2-${randomUUID()}`;
+      const paddingOps = Array.from({ length: 99 }, (_, index) => ({
+        clientOpId: `hl-pad-${index}-${randomUUID()}`,
+        kind: "project.delete" as const,
+        id: randomUUID(),
+      }));
+      const batch1Ops = [
+        ...paddingOps,
+        {
+          clientOpId: batchOp1Id,
+          kind: "highlight.update" as const,
+          id: hlId,
+          note: "Batch 1 tail edit",
+          baseSyncSeq: upd1Seq,
+        },
+      ];
+      expect(batch1Ops).toHaveLength(100);
+      const batch1Res = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({ ops: batch1Ops }),
+      );
+      const batch1Tail = batch1Res.results[99];
+      expect(batch1Tail?.status).toBe("applied");
+      if (batch1Tail?.status !== "applied") throw new Error("expected applied");
+      const batch1Seq = Number(batch1Tail.serverRecord?.["syncSeq"]);
+      expect(batch1Seq).toBeGreaterThan(upd1Seq);
+
+      const batch2Res = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: batchOp1Id,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Batch 1 tail edit",
+              baseSyncSeq: upd1Seq,
+            },
+            {
+              clientOpId: batchOp2Id,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Batch 2 chained edit",
+              baseSyncSeq: upd1Seq,
+            },
+          ],
+        }),
+      );
+      expect(batch2Res.results[0]?.status).toBe("applied");
+      expect(batch2Res.results[0]?.replayed).toBe(true);
+      expect(batch2Res.results[1]?.status).toBe("applied");
+      expect(batch2Res.results[1]?.replayed).toBe(false);
+      const batch2Seq =
+        batch2Res.results[1]?.status === "applied"
+          ? Number(batch2Res.results[1].serverRecord?.["syncSeq"])
+          : -1;
+      expect(batch2Seq).toBeGreaterThan(batch1Seq);
+
+      const [projectRow] = await spaceDb.db
+        .insert(projects)
+        .values({ spaceId, name: `HL Del Project ${randomUUID()}` })
+        .returning({ id: projects.id });
+      const projectId = projectRow?.id ?? "";
+      await spaceDb.db.insert(projectItems).values({
+        spaceId,
+        projectId,
+        highlightId: hlId,
+      });
+      await spaceDb.db.insert(learningEnrolments).values({
+        spaceId,
+        highlightId: hlId,
+        status: "active",
+      });
+      await spaceDb.db.insert(recallCards).values({
+        spaceId,
+        highlightId: hlId,
+        mode: "cloze",
+        front: "Passage [...]",
+        back: "alpha",
+      });
+
+      const del1Res = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-del-1-${randomUUID()}`,
+              kind: "highlight.delete",
+              id: hlId,
+            },
+          ],
+        }),
+      );
+      expect(del1Res.results[0]?.status).toBe("applied");
+      if (del1Res.results[0]?.status !== "applied") {
+        throw new Error("expected applied");
+      }
+      expect(del1Res.results[0].deduplicated).toBeUndefined();
+
+      const [tombstoneBefore] = await spaceDb.db
+        .select({
+          deletedAt: highlights.deletedAt,
+          syncSeq: highlights.syncSeq,
+        })
+        .from(highlights)
+        .where(eq(highlights.id, hlId));
+      const [enrolBefore] = await spaceDb.db
+        .select({ deletedAt: learningEnrolments.deletedAt })
+        .from(learningEnrolments)
+        .where(eq(learningEnrolments.highlightId, hlId));
+      expect(tombstoneBefore?.deletedAt).not.toBeNull();
+      expect(enrolBefore?.deletedAt).not.toBeNull();
+
+      const del2Res = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-del-repeat-${randomUUID()}`,
+              kind: "highlight.delete",
+              id: hlId,
+            },
+            {
+              clientOpId: `hl-upd-after-del-${randomUUID()}`,
+              kind: "highlight.update",
+              id: hlId,
+              note: "Edit after delete",
+              baseSyncSeq: batch2Seq,
+            },
+          ],
+        }),
+      );
+      expect(del2Res.results[0]?.status).toBe("applied");
+      if (del2Res.results[0]?.status !== "applied") {
+        throw new Error("expected applied");
+      }
+      expect(del2Res.results[0].deduplicated).toBe(true);
+      expect(del2Res.results[1]?.status).toBe("rejected");
+      expect(
+        del2Res.results[1]?.status === "rejected"
+          ? del2Res.results[1].reason
+          : null,
+      ).toBe("not_found");
+
+      const [tombstoneAfter] = await spaceDb.db
+        .select({
+          deletedAt: highlights.deletedAt,
+          syncSeq: highlights.syncSeq,
+        })
+        .from(highlights)
+        .where(eq(highlights.id, hlId));
+      expect(tombstoneAfter?.deletedAt?.getTime()).toBe(
+        tombstoneBefore?.deletedAt?.getTime(),
+      );
+      expect(tombstoneAfter?.syncSeq).toBe(tombstoneBefore?.syncSeq);
+
+      const docDelRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `doc-del-convert-${randomUUID()}`,
+              kind: "document.delete",
+              documentId: docId,
+            },
+          ],
+        }),
+      );
+      expect(docDelRes.results[0]?.status).toBe("applied");
+
+      const convertedRes = await pushSpaceOps(
+        spaceDb,
+        fullPrincipal,
+        transport,
+        SyncPushInputSchema.parse({
+          ops: [
+            {
+              clientOpId: `hl-converted-upd-${randomUUID()}`,
+              kind: "highlight.update",
+              id: secondHlId,
+              note: "Update converted target",
+              baseSyncSeq: secondSeq,
+            },
+            {
+              clientOpId: `hl-converted-del-${randomUUID()}`,
+              kind: "highlight.delete",
+              id: secondHlId,
+            },
+          ],
+        }),
+      );
+      expect(convertedRes.results[0]?.status).toBe("rejected");
+      expect(
+        convertedRes.results[0]?.status === "rejected"
+          ? convertedRes.results[0].reason
+          : null,
+      ).toBe("not_found");
+      expect(convertedRes.results[1]?.status).toBe("rejected");
+      expect(
+        convertedRes.results[1]?.status === "rejected"
+          ? convertedRes.results[1].reason
+          : null,
+      ).toBe("not_found");
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${otherUserId}`;
+    }
+  });
 });

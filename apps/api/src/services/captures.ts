@@ -1324,6 +1324,9 @@ export interface CapturedHighlightRecord {
   readonly attributedLocator: string | null;
   readonly convertedFromDocumentId: string | null;
   readonly anchor: HighlightAnchor | null;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
   readonly createdAt: string;
 }
 
@@ -1369,6 +1372,9 @@ export async function getCapturedHighlightById(
         attributedLocator: row.attributedLocator,
         convertedFromDocumentId: row.convertedFromDocumentId,
         anchor: parsedAnchor.success ? parsedAnchor.data : null,
+        syncSeq: row.syncSeq,
+        syncXid: row.syncXid,
+        updatedAt: row.updatedAt.toISOString(),
         createdAt: row.createdAt.toISOString(),
       };
     },

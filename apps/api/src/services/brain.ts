@@ -225,6 +225,9 @@ export interface HighlightDto {
   readonly attributedLocator: string | null;
   readonly convertedFromDocumentId: string | null;
   readonly anchor: HighlightAnchor | null;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
   readonly createdAt: string;
 }
 
@@ -275,6 +278,9 @@ function serializeHighlightRow(
     attributedLocator: row.attributedLocator,
     convertedFromDocumentId: row.convertedFromDocumentId,
     anchor: parseHighlightAnchor(row.anchor),
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    updatedAt: row.updatedAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
   };
 }

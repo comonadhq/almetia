@@ -19,6 +19,8 @@ create table public.sync_ops (
       'project.items.add',
       'project.items.remove',
       'highlight.create',
+      'highlight.update',
+      'highlight.delete',
       'highlight.standalone.create',
       'highlight.standalone.update',
       'document.triage',

@@ -78,12 +78,22 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         reason,
         createdAt: item.created_at,
       };
+    case "highlight.update":
     case "highlight.standalone.update":
       return {
         id: item.id,
         kind: item.kind,
         label: "Highlight edit",
         detail: truncateExcerpt(payload.text) ?? payload.id ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "highlight.delete":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Highlight delete",
+        detail: payload.id ?? null,
         reason,
         createdAt: item.created_at,
       };

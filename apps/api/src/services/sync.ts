@@ -68,7 +68,9 @@ import {
   createHighlightAndIndex,
   createStandaloneHighlight,
   deleteDocumentConvertingHighlights,
+  deleteHighlightById,
   submitRecallReview,
+  updateHighlightById,
   updateStandaloneHighlight,
   upsertEvergreenNote,
 } from "./brain";
@@ -192,6 +194,7 @@ function entityRevisionKeyForOp(
       return `project:${op.id}`;
     case "project.learning_pause.set":
       return `project:${op.projectId}`;
+    case "highlight.update":
     case "highlight.standalone.update":
       return `highlight:${op.id}`;
     case "note.upsert": {
@@ -396,6 +399,9 @@ function serializeHighlightConflictRecord(
     text: row.text,
     note: row.note,
     color: row.color,
+    locationStart: row.locationStart,
+    chapter: row.chapter,
+    isFavorite: row.isFavorite,
     provenance: row.provenance,
     attributedTo: row.attributedTo,
     attributedWork: row.attributedWork,
@@ -1146,6 +1152,232 @@ async function executeOnePushOp(
           return exhaustive;
         }
       }
+    }
+
+    case "highlight.update": {
+      const existingRows = await sp
+        .select()
+        .from(highlights)
+        .where(
+          and(
+            eq(highlights.spaceId, spaceId),
+            eq(highlights.id, op.id),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined || existing.documentId === null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      const highlightRevisionKey = `highlight:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(highlightRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Highlight has a newer version on the server",
+            serverRecord: serializeHighlightConflictRecord(existing),
+          },
+        };
+      }
+      const outcome = await updateHighlightById(sp, spaceId, {
+        id: op.id,
+        text: op.text,
+        note: op.note,
+        color: op.color,
+        chapter: op.chapter,
+        isFavorite: op.isFavorite,
+      });
+      switch (outcome.kind) {
+        case "ok": {
+          const latestRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.value.highlight.id),
+              ),
+            )
+            .limit(1);
+          const latest = latestRows[0];
+          return {
+            entityId: outcome.value.highlight.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.highlight.id,
+              serverRecord:
+                latest !== undefined
+                  ? serializeHighlightConflictRecord(latest)
+                  : { ...outcome.value.highlight },
+            },
+            ...(latest !== undefined
+              ? {
+                  entityRevision: {
+                    key: highlightRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: latest.syncSeq,
+                      updatedAt: latest.updatedAt,
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "conflict": {
+          const colliderRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.existingHighlightId),
+                isNull(highlights.deletedAt),
+              ),
+            )
+            .limit(1);
+          const collider = colliderRows[0];
+          return {
+            entityId: outcome.existingHighlightId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "target_conflict",
+              existingHighlightId: outcome.existingHighlightId,
+              message: outcome.message,
+              ...(collider !== undefined
+                ? { serverRecord: serializeHighlightConflictRecord(collider) }
+                : {}),
+            },
+          };
+        }
+        case "bad_request":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "bad_request",
+              message: outcome.message,
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "highlight.delete": {
+      const existingRows = await sp
+        .select({
+          id: highlights.id,
+          documentId: highlights.documentId,
+          deletedAt: highlights.deletedAt,
+        })
+        .from(highlights)
+        .where(and(eq(highlights.spaceId, spaceId), eq(highlights.id, op.id)))
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined || existing.documentId === null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      if (existing.deletedAt !== null) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: existing.id,
+            deduplicated: true,
+          },
+        };
+      }
+      const deleted = await deleteHighlightById(sp, spaceId, op.id);
+      if (deleted === null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      return {
+        entityId: deleted.highlightId,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          entityId: deleted.highlightId,
+          serverRecord: { ...deleted },
+        },
+      };
     }
 
     case "highlight.standalone.create": {

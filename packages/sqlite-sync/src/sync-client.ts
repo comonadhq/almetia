@@ -518,6 +518,8 @@ export function translateOutboxItemToSyncPushOp(
     case "project.items.add":
     case "project.items.remove":
     case "highlight.create":
+    case "highlight.update":
+    case "highlight.delete":
     case "highlight.standalone.create":
     case "highlight.standalone.update":
     case "document.triage":
