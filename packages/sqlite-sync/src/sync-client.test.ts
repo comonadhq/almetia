@@ -5845,4 +5845,271 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("supersedes older live canonical Project Membership rows when a newer canonical row arrives for a different row ID", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-canonical-sibling-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projAddId = "55555555-5555-4555-8555-555555555701";
+    const projRemoveId = "55555555-5555-4555-8555-555555555702";
+    const projPreserveId = "55555555-5555-4555-8555-555555555703";
+    const hlId = "77777777-7777-4777-8777-777777777701";
+    const oldAddRowId = "66666666-6666-4666-8666-666666666701";
+    const newAddRowId = "66666666-6666-4666-8666-666666666702";
+    const oldRemoveRowId = "66666666-6666-4666-8666-666666666703";
+    const newRemoveRowId = "66666666-6666-4666-8666-666666666704";
+    const staleRemoveRowId = "66666666-6666-4666-8666-666666666705";
+    const newerLiveRowId = "66666666-6666-4666-8666-666666666706";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.applyDelta({
+          cursorXid: 112,
+          cursorSeq: 12,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: hlId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Canonical sibling highlight",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-canon-sibling",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+          projects: [projAddId, projRemoveId, projPreserveId].map(
+            (id, idx) => ({
+              id,
+              spaceId: SPACE_ID,
+              name: `Sibling Project ${idx}`,
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              syncSeq: idx + 1,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            }),
+          ),
+          projectItems: [
+            {
+              id: oldAddRowId,
+              spaceId: SPACE_ID,
+              projectId: projAddId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: oldRemoveRowId,
+              spaceId: SPACE_ID,
+              projectId: projRemoveId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: newerLiveRowId,
+              spaceId: SPACE_ID,
+              projectId: projPreserveId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 12,
+              syncXid: 112,
+              updatedAt: "2026-12-18T12:02:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          captureEvents: [],
+          learningEnrolments: [],
+        });
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-canon-sibling-add",
+            kind: "project.items.add",
+            projectId: projAddId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:03:00.000Z" },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-canon-sibling-remove",
+            kind: "project.items.remove",
+            projectId: projRemoveId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:03:01.000Z" },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: "op-canon-sibling-stale-remove",
+            kind: "project.items.remove",
+            projectId: projPreserveId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:00.000Z" },
+        );
+
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:03:02.000Z",
+          fetchFn: async () => {
+            throw new Error("dropped push response");
+          },
+        });
+
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        const replayRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:03:10.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T12:03:10.000Z",
+                results: parsed.ops.map((op) => {
+                  if (op.clientOpId === "op-canon-sibling-add") {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: true,
+                      serverRecord: {
+                        projectId: projAddId,
+                        addedCount: 1,
+                        alreadyPresentCount: 0,
+                        projectItems: [
+                          {
+                            id: newAddRowId,
+                            spaceId: SPACE_ID,
+                            projectId: projAddId,
+                            documentId: null,
+                            highlightId: hlId,
+                            noteId: null,
+                            syncSeq: 14,
+                            syncXid: 114,
+                            updatedAt: "2026-12-18T12:03:02.000Z",
+                            deletedAt: null,
+                          },
+                        ],
+                      },
+                    };
+                  }
+                  if (op.clientOpId === "op-canon-sibling-remove") {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: true,
+                      serverRecord: {
+                        projectId: projRemoveId,
+                        removedCount: 1,
+                        projectItems: [
+                          {
+                            id: newRemoveRowId,
+                            spaceId: SPACE_ID,
+                            projectId: projRemoveId,
+                            documentId: null,
+                            highlightId: hlId,
+                            noteId: null,
+                            syncSeq: 15,
+                            syncXid: 115,
+                            updatedAt: "2026-12-18T12:03:03.000Z",
+                            deletedAt: "2026-12-18T12:03:03.000Z",
+                          },
+                        ],
+                      },
+                    };
+                  }
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: true,
+                    serverRecord: {
+                      projectId: projPreserveId,
+                      removedCount: 1,
+                      projectItems: [
+                        {
+                          id: staleRemoveRowId,
+                          spaceId: SPACE_ID,
+                          projectId: projPreserveId,
+                          documentId: null,
+                          highlightId: hlId,
+                          noteId: null,
+                          syncSeq: 11,
+                          syncXid: 111,
+                          updatedAt: "2026-12-18T12:01:00.000Z",
+                          deletedAt: "2026-12-18T12:01:00.000Z",
+                        },
+                      ],
+                    },
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(replayRes.flushedCount).toBe(3);
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(store2.listProjectItems(projAddId).map((row) => row.id)).toEqual(
+          [newAddRowId],
+        );
+        expect(store2.listProjectItems(projRemoveId)).toEqual([]);
+        expect(
+          store2.listProjectItems(projPreserveId).map((row) => row.id),
+        ).toEqual([newerLiveRowId]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

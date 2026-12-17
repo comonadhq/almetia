@@ -5814,35 +5814,7 @@ export function createLocalSpaceStore(
             },
           );
         }
-        driver.run(
-          `insert into project_items (
-            id, space_id, project_id, document_id, highlight_id, note_id,
-            sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          on conflict(id) do update set
-            project_id = excluded.project_id,
-            document_id = excluded.document_id,
-            highlight_id = excluded.highlight_id,
-            note_id = excluded.note_id,
-            sync_seq = excluded.sync_seq,
-            sync_xid = excluded.sync_xid,
-            updated_at = excluded.updated_at,
-            deleted_at = excluded.deleted_at
-          where excluded.sync_xid > project_items.sync_xid
-             or (excluded.sync_xid = project_items.sync_xid and excluded.sync_seq >= project_items.sync_seq)`,
-          [
-            item.id,
-            item.spaceId,
-            item.projectId,
-            item.documentId,
-            item.highlightId,
-            item.noteId,
-            item.syncSeq,
-            item.syncXid,
-            item.updatedAt,
-            item.deletedAt,
-          ],
-        );
+        upsertCanonicalProjectItemInTx(item, item.spaceId);
       }
       for (const pair of touchedHighlightProjectPairs.values()) {
         const provisionalId = provisionalHighlightProjectItemId(
@@ -6322,6 +6294,8 @@ export function createLocalSpaceStore(
         return false;
       }
     }
+    const rowDeletedIso =
+      row.deletedAt !== null ? normalizeComparableIso(row.deletedAt) : null;
     driver.run(
       `insert into project_items (
          id, space_id, project_id, document_id, highlight_id, note_id,
@@ -6348,9 +6322,76 @@ export function createLocalSpaceStore(
         row.syncSeq,
         row.syncXid,
         rowUpdatedIso,
-        row.deletedAt !== null ? normalizeComparableIso(row.deletedAt) : null,
+        rowDeletedIso,
       ],
     );
+    const supersededAtIso = rowDeletedIso ?? rowUpdatedIso;
+    if (row.highlightId !== null) {
+      driver.run(
+        `update project_items
+         set deleted_at = coalesce(deleted_at, ?)
+         where space_id = ?
+           and project_id = ?
+           and highlight_id = ?
+           and id != ?
+           and id not like ?
+           and deleted_at is null
+           and (sync_xid < ? or (sync_xid = ? and sync_seq < ?))`,
+        [
+          supersededAtIso,
+          rowSpaceId,
+          row.projectId,
+          row.highlightId,
+          row.id,
+          `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+          row.syncXid,
+          row.syncXid,
+          row.syncSeq,
+        ],
+      );
+    } else if (row.documentId !== null) {
+      driver.run(
+        `update project_items
+         set deleted_at = coalesce(deleted_at, ?)
+         where space_id = ?
+           and project_id = ?
+           and document_id = ?
+           and id != ?
+           and deleted_at is null
+           and (sync_xid < ? or (sync_xid = ? and sync_seq < ?))`,
+        [
+          supersededAtIso,
+          rowSpaceId,
+          row.projectId,
+          row.documentId,
+          row.id,
+          row.syncXid,
+          row.syncXid,
+          row.syncSeq,
+        ],
+      );
+    } else if (row.noteId !== null) {
+      driver.run(
+        `update project_items
+         set deleted_at = coalesce(deleted_at, ?)
+         where space_id = ?
+           and project_id = ?
+           and note_id = ?
+           and id != ?
+           and deleted_at is null
+           and (sync_xid < ? or (sync_xid = ? and sync_seq < ?))`,
+        [
+          supersededAtIso,
+          rowSpaceId,
+          row.projectId,
+          row.noteId,
+          row.id,
+          row.syncXid,
+          row.syncXid,
+          row.syncSeq,
+        ],
+      );
+    }
     return true;
   }
 
