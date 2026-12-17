@@ -185,6 +185,8 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const modalAnimationType = resolveModalAnimationType(reduceMotion);
   const cardRef = useRef<ComponentRef<typeof View> | null>(null);
   const menuAnchorRef = useRef<ComponentRef<typeof View> | null>(null);
+  const sharingCardRef = useRef(false);
+  const shareCardRequestIdRef = useRef<string | null>(null);
 
   const [editOpen, setEditOpen] = useState(false);
   const [editNote, setEditNote] = useState(highlight.note ?? "");
@@ -323,6 +325,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           return;
         }
         case "share_card": {
+          shareCardRequestIdRef.current = `card:${highlight.id}:${String(Date.now())}`;
           setCardShareOpen(true);
           return;
         }
@@ -417,19 +420,25 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   }, [buildEnv, editColor, editNote, highlight.id, onChanged, onNotice]);
 
   const handleShareCardConfirm = useCallback(async () => {
-    if (sharingCard) return;
+    if (sharingCardRef.current) return;
+    sharingCardRef.current = true;
     setSharingCard(true);
     try {
       const targetRef: HighlightCardCaptureTarget =
         cardRef.current !== null
           ? (findNodeHandle(cardRef.current) ?? null)
           : null;
+      const requestId =
+        shareCardRequestIdRef.current ??
+        `card:${highlight.id}:${String(Date.now())}`;
+      shareCardRequestIdRef.current = requestId;
       const res = await highlightFlow(buildEnv(targetRef), {
         kind: "share_card",
         highlightId: highlight.id,
-        requestId: `card:${highlight.id}:${String(Date.now())}`,
+        requestId,
       });
       setCardShareOpen(false);
+      shareCardRequestIdRef.current = null;
       if (res.ok && res.value.event.kind === "shared") {
         const outcome = res.value.event.outcome;
         onNotice?.(
@@ -441,9 +450,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         onNotice?.(res.error.message);
       }
     } finally {
+      sharingCardRef.current = false;
       setSharingCard(false);
     }
-  }, [buildEnv, highlight.id, onNotice, sharingCard]);
+  }, [buildEnv, highlight.id, onNotice]);
 
   const projectsList = useMemo(() => {
     if (!projectsOpen) return [];

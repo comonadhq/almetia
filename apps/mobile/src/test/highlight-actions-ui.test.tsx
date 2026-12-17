@@ -795,4 +795,57 @@ store.close();
       screen.getByText("No active Projects in this Space yet."),
     ).toBeTruthy();
   });
+
+  test("ignores a synchronous double tap on Share PNG before React re-renders", async () => {
+    await createSeededStore();
+    const releaseCaptures: Array<() => void> = [];
+    setMockCaptureRefHandler(async () => {
+      await new Promise<void>((resolve) => {
+        releaseCaptures.push(resolve);
+      });
+      return "file:///tmp/double-tap-card.png";
+    });
+
+    render(
+      <HighlightActionsMenu
+        highlight={{
+          id: HL_ID,
+          documentId: DOC_ID,
+          text: "Attention deepens when passages are revisited.",
+          note: null,
+          color: "amber",
+          sourceTitle: "Slow Reading Craft",
+          author: "M. Wolf",
+          locator: "p. 14",
+          enrolled: false,
+          projectIds: [],
+          isStandalone: false,
+        }}
+        sessionUserId={USER_ID}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "Highlight actions for Attention deepens when passages",
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Share card image"));
+
+    const shareButton = screen.getByLabelText("Share PNG card");
+    shareButton.click();
+    shareButton.click();
+
+    await waitFor(() => {
+      expect(releaseCaptures.length).toBeGreaterThan(0);
+    });
+    for (const release of releaseCaptures) {
+      release();
+    }
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("highlight-share-card")).toBeNull();
+    });
+    expect(getRecordedFileShares()).toHaveLength(1);
+  });
 });

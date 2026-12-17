@@ -11,6 +11,7 @@ import {
 import {
   createHighlightShareGuard,
   formatAttributedHighlightText,
+  shareAttributedHighlightText,
   shareHighlightCardPng,
 } from "./highlight-share";
 import {
@@ -1724,6 +1725,80 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       ).toEqual([]);
     } finally {
       store.close();
+    }
+  });
+
+  test("deduplicates concurrent shareHighlightCardPng and shareAttributedHighlightText calls sharing one requestId", async () => {
+    const guard = createHighlightShareGuard();
+    let captureCalls = 0;
+    let fileShareCalls = 0;
+    const releaseFileShares: Array<() => void> = [];
+    const runtime = {
+      captureCard: async () => {
+        captureCalls += 1;
+        return "file:///tmp/concurrent-card.png";
+      },
+      isFileSharingAvailable: async () => true,
+      shareFile: async () => {
+        fileShareCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseFileShares.push(resolve);
+        });
+      },
+      deleteTempFile: async () => undefined,
+      shareText: async () => ({ action: "sharedAction" as const }),
+    };
+
+    const p1 = shareHighlightCardPng(
+      { text: "Concurrent card share quote", sourceTitle: "Craft" },
+      { viewRef: 11, requestId: "req-concurrent-card", guard, runtime },
+    );
+    const p2 = shareHighlightCardPng(
+      { text: "Concurrent card share quote", sourceTitle: "Craft" },
+      { viewRef: 11, requestId: "req-concurrent-card", guard, runtime },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const release of releaseFileShares) {
+      release();
+    }
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(captureCalls).toBe(1);
+    expect(fileShareCalls).toBe(1);
+    expect(r1.kind).toBe("shared_card");
+    expect(r2.kind).toBe("shared_card");
+    if (r2.kind === "shared_card") {
+      expect(r2.replayed).toBe(true);
+    }
+
+    let textShareCalls = 0;
+    const releaseTextShares: Array<() => void> = [];
+    const textRuntime = {
+      shareText: async () => {
+        textShareCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseTextShares.push(resolve);
+        });
+        return { action: "sharedAction" as const };
+      },
+    };
+    const t1 = shareAttributedHighlightText(
+      { text: "Concurrent text share quote" },
+      { requestId: "req-concurrent-text", guard, runtime: textRuntime },
+    );
+    const t2 = shareAttributedHighlightText(
+      { text: "Concurrent text share quote" },
+      { requestId: "req-concurrent-text", guard, runtime: textRuntime },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const release of releaseTextShares) {
+      release();
+    }
+    const [tr1, tr2] = await Promise.all([t1, t2]);
+    expect(textShareCalls).toBe(1);
+    expect(tr1.kind).toBe("shared_text");
+    expect(tr2.kind).toBe("shared_text");
+    if (tr2.kind === "shared_text") {
+      expect(tr2.replayed).toBe(true);
     }
   });
 });

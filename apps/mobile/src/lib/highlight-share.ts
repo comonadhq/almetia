@@ -66,6 +66,14 @@ export interface HighlightShareGuard {
     requestId: string,
     outcome: HighlightShareOutcome,
   ) => void;
+  readonly getInFlight: (
+    requestId: string,
+  ) => Promise<HighlightShareOutcome> | null;
+  readonly setInFlight: (
+    requestId: string,
+    promise: Promise<HighlightShareOutcome>,
+  ) => void;
+  readonly clearInFlight: (requestId: string) => void;
   readonly clear: () => void;
 }
 
@@ -73,6 +81,7 @@ const MAX_GUARD_ENTRIES = 64;
 
 export function createHighlightShareGuard(): HighlightShareGuard {
   const completed = new Map<string, HighlightShareOutcome>();
+  const inFlight = new Map<string, Promise<HighlightShareOutcome>>();
   return {
     getCompleted(requestId) {
       return completed.get(requestId) ?? null;
@@ -86,8 +95,18 @@ export function createHighlightShareGuard(): HighlightShareGuard {
       }
       completed.set(requestId, outcome);
     },
+    getInFlight(requestId) {
+      return inFlight.get(requestId) ?? null;
+    },
+    setInFlight(requestId, promise) {
+      inFlight.set(requestId, promise);
+    },
+    clearInFlight(requestId) {
+      inFlight.delete(requestId);
+    },
     clear() {
       completed.clear();
+      inFlight.clear();
     },
   };
 }
@@ -260,30 +279,46 @@ export async function shareAttributedHighlightText(
     if (previous !== null) {
       return replayOutcome(previous);
     }
-  }
-  try {
-    const shareText = options?.runtime?.shareText ?? defaultShareText;
-    const title = cleanPart(input.sourceTitle) ?? "Almetia Highlight";
-    await shareText({ message: formatted, title });
-    const outcome: HighlightShareOutcome = {
-      kind: "shared_text",
-      text: formatted,
-      fallbackFromCard: false,
-      cleanedUp: true,
-    };
-    if (requestId !== undefined && requestId.length > 0) {
-      guard.recordCompleted(requestId, outcome);
+    const existingInFlight = guard.getInFlight(requestId);
+    if (existingInFlight !== null) {
+      return replayOutcome(await existingInFlight);
     }
-    return outcome;
-  } catch (error) {
-    return {
-      kind: "error",
-      code: "share_failed",
-      message:
-        error instanceof Error ? error.message : "Could not share Highlight.",
-      cleanedUp: true,
-    };
   }
+  const run = async (): Promise<HighlightShareOutcome> => {
+    try {
+      const shareText = options?.runtime?.shareText ?? defaultShareText;
+      const title = cleanPart(input.sourceTitle) ?? "Almetia Highlight";
+      await shareText({ message: formatted, title });
+      const outcome: HighlightShareOutcome = {
+        kind: "shared_text",
+        text: formatted,
+        fallbackFromCard: false,
+        cleanedUp: true,
+      };
+      if (requestId !== undefined && requestId.length > 0) {
+        guard.recordCompleted(requestId, outcome);
+      }
+      return outcome;
+    } catch (error) {
+      return {
+        kind: "error",
+        code: "share_failed",
+        message:
+          error instanceof Error ? error.message : "Could not share Highlight.",
+        cleanedUp: true,
+      };
+    }
+  };
+  if (requestId !== undefined && requestId.length > 0) {
+    const promise = run();
+    guard.setInFlight(requestId, promise);
+    try {
+      return await promise;
+    } finally {
+      guard.clearInFlight(requestId);
+    }
+  }
+  return run();
 }
 
 export async function shareHighlightCardPng(
@@ -311,95 +346,112 @@ export async function shareHighlightCardPng(
     if (previous !== null) {
       return replayOutcome(previous);
     }
+    const existingInFlight = guard.getInFlight(requestId);
+    if (existingInFlight !== null) {
+      return replayOutcome(await existingInFlight);
+    }
   }
 
-  const captureCard = options.runtime?.captureCard ?? defaultCaptureCard;
-  const isFileSharingAvailable =
-    options.runtime?.isFileSharingAvailable ?? defaultIsFileSharingAvailable;
-  const shareFile = options.runtime?.shareFile ?? defaultShareFile;
-  const shareText = options.runtime?.shareText ?? defaultShareText;
-  const deleteTempFile =
-    options.runtime?.deleteTempFile ?? defaultDeleteTempFile;
-  const dialogTitle = cleanPart(input.sourceTitle) ?? "Share Highlight Card";
+  const run = async (): Promise<HighlightShareOutcome> => {
+    const captureCard = options.runtime?.captureCard ?? defaultCaptureCard;
+    const isFileSharingAvailable =
+      options.runtime?.isFileSharingAvailable ?? defaultIsFileSharingAvailable;
+    const shareFile = options.runtime?.shareFile ?? defaultShareFile;
+    const shareText = options.runtime?.shareText ?? defaultShareText;
+    const deleteTempFile =
+      options.runtime?.deleteTempFile ?? defaultDeleteTempFile;
+    const dialogTitle = cleanPart(input.sourceTitle) ?? "Share Highlight Card";
 
-  let tempUri: string | null = null;
-  let cleanedUp = true;
-  let fallbackReason: string | null = null;
+    let tempUri: string | null = null;
+    let cleanedUp = true;
+    let fallbackReason: string | null = null;
 
-  try {
-    const captured = (await captureCard(options.viewRef)).trim();
-    if (captured.length === 0) {
-      fallbackReason = "Card image capture returned an empty file path.";
-    } else {
-      tempUri = captured;
-      cleanedUp = false;
-      const available = await isFileSharingAvailable();
-      if (!available) {
-        fallbackReason = "Image sharing is unavailable on this device.";
+    try {
+      const captured = (await captureCard(options.viewRef)).trim();
+      if (captured.length === 0) {
+        fallbackReason = "Card image capture returned an empty file path.";
       } else {
-        const shareResult = await shareFile(tempUri, {
-          mimeType: "image/png",
-          UTI: "public.png",
-          dialogTitle,
-        });
-        if (
-          shareResult !== undefined &&
-          typeof shareResult === "object" &&
-          shareResult !== null &&
-          shareResult.cancelled === true
-        ) {
-          fallbackReason = "Image share was cancelled.";
+        tempUri = captured;
+        cleanedUp = false;
+        const available = await isFileSharingAvailable();
+        if (!available) {
+          fallbackReason = "Image sharing is unavailable on this device.";
+        } else {
+          const shareResult = await shareFile(tempUri, {
+            mimeType: "image/png",
+            UTI: "public.png",
+            dialogTitle,
+          });
+          if (
+            shareResult !== undefined &&
+            typeof shareResult === "object" &&
+            shareResult !== null &&
+            shareResult.cancelled === true
+          ) {
+            fallbackReason = "Image share was cancelled.";
+          }
         }
       }
-    }
-  } catch (error) {
-    fallbackReason =
-      error instanceof Error
-        ? error.message
-        : "Card image capture or share failed.";
-  } finally {
-    if (tempUri !== null) {
-      try {
-        await deleteTempFile(tempUri);
-      } catch {}
-      cleanedUp = true;
-    }
-  }
-
-  if (fallbackReason === null && tempUri !== null) {
-    const outcome: HighlightShareOutcome = {
-      kind: "shared_card",
-      fileUri: tempUri,
-      cleanedUp,
-    };
-    if (requestId !== undefined && requestId.length > 0) {
-      guard.recordCompleted(requestId, outcome);
-    }
-    return outcome;
-  }
-
-  try {
-    await shareText({ message: formatted, title: dialogTitle });
-    const fallbackOutcome: HighlightShareOutcome = {
-      kind: "shared_text",
-      text: formatted,
-      fallbackFromCard: true,
-      ...(fallbackReason !== null ? { fallbackReason } : {}),
-      cleanedUp,
-    };
-    if (requestId !== undefined && requestId.length > 0) {
-      guard.recordCompleted(requestId, fallbackOutcome);
-    }
-    return fallbackOutcome;
-  } catch (error) {
-    return {
-      kind: "error",
-      code: "share_failed",
-      message:
+    } catch (error) {
+      fallbackReason =
         error instanceof Error
           ? error.message
-          : "Could not share Highlight card or fallback text.",
-      cleanedUp,
-    };
+          : "Card image capture or share failed.";
+    } finally {
+      if (tempUri !== null) {
+        try {
+          await deleteTempFile(tempUri);
+        } catch {}
+        cleanedUp = true;
+      }
+    }
+
+    if (fallbackReason === null && tempUri !== null) {
+      const outcome: HighlightShareOutcome = {
+        kind: "shared_card",
+        fileUri: tempUri,
+        cleanedUp,
+      };
+      if (requestId !== undefined && requestId.length > 0) {
+        guard.recordCompleted(requestId, outcome);
+      }
+      return outcome;
+    }
+
+    try {
+      await shareText({ message: formatted, title: dialogTitle });
+      const fallbackOutcome: HighlightShareOutcome = {
+        kind: "shared_text",
+        text: formatted,
+        fallbackFromCard: true,
+        ...(fallbackReason !== null ? { fallbackReason } : {}),
+        cleanedUp,
+      };
+      if (requestId !== undefined && requestId.length > 0) {
+        guard.recordCompleted(requestId, fallbackOutcome);
+      }
+      return fallbackOutcome;
+    } catch (error) {
+      return {
+        kind: "error",
+        code: "share_failed",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not share Highlight card or fallback text.",
+        cleanedUp,
+      };
+    }
+  };
+
+  if (requestId !== undefined && requestId.length > 0) {
+    const promise = run();
+    guard.setInFlight(requestId, promise);
+    try {
+      return await promise;
+    } finally {
+      guard.clearInFlight(requestId);
+    }
   }
+  return run();
 }
