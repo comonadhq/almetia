@@ -3923,4 +3923,291 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fails awaiting Highlight note updates as stale_base when first authoritative pull brings a different remote note while releasing unchanged and color-only edits", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r4-f2-"));
+    const dbPath = join(dir, "space.sqlite");
+    const standaloneCreateOpId = "99999999-9999-4999-8999-999999999201";
+    const standaloneServerId = "99999999-9999-4999-8999-999999999202";
+    const standaloneUpdateOpId = "99999999-9999-4999-8999-999999999203";
+    const standaloneColorOpId = "99999999-9999-4999-8999-999999999204";
+
+    const docCreateOpId = "99999999-9999-4999-8999-999999999211";
+    const docServerId = "99999999-9999-4999-8999-999999999212";
+    const docUpdateOpId = "99999999-9999-4999-8999-999999999213";
+
+    const okCreateOpId = "99999999-9999-4999-8999-999999999221";
+    const okServerId = "99999999-9999-4999-8999-999999999222";
+    const okUpdateOpId = "99999999-9999-4999-8999-999999999223";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+
+        store1.enqueueSyncOp(
+          {
+            clientOpId: standaloneCreateOpId,
+            kind: "highlight.standalone.create",
+            text: "Standalone revisionless replay quote",
+            note: "Initial standalone note",
+            color: "amber",
+            provenance: "unverified",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:00.000Z",
+            pendingHighlightId: standaloneCreateOpId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: docCreateOpId,
+            kind: "highlight.create",
+            documentId: DOC_ID,
+            text: "Document revisionless replay quote",
+            note: "Initial doc note",
+            color: "amber",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:01.000Z",
+            pendingHighlightId: docCreateOpId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: docUpdateOpId,
+            kind: "highlight.update",
+            id: docCreateOpId,
+            baseSyncSeq: 0,
+            note: "Local doc note before pull",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:02.000Z",
+            dependsOnOpId: docCreateOpId,
+            pendingHighlightId: docCreateOpId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: okCreateOpId,
+            kind: "highlight.standalone.create",
+            text: "Unchanged remote note quote",
+            note: "Same note",
+            color: "amber",
+            provenance: "unverified",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:03.000Z",
+            pendingHighlightId: okCreateOpId,
+          },
+        );
+
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:00:10.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: true,
+                  entityId:
+                    op.clientOpId === standaloneCreateOpId
+                      ? standaloneServerId
+                      : op.clientOpId === docCreateOpId
+                        ? docServerId
+                        : okServerId,
+                })),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+
+        // Queue standalone note edit, standalone color-only edit, and unchanged-note edit BEFORE first delta pull
+        store1.enqueueSyncOp(
+          {
+            clientOpId: standaloneUpdateOpId,
+            kind: "highlight.standalone.update",
+            id: standaloneServerId,
+            note: "Local before first pull",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:15.000Z",
+            awaitingRevision: true,
+            pendingHighlightId: standaloneServerId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: standaloneColorOpId,
+            kind: "highlight.standalone.update",
+            id: standaloneServerId,
+            color: "green",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:16.000Z",
+            awaitingRevision: true,
+            pendingHighlightId: standaloneServerId,
+          },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: okUpdateOpId,
+            kind: "highlight.standalone.update",
+            id: okServerId,
+            note: "Local safe edit",
+          },
+          {
+            spaceId: SPACE_ID,
+            createdAtIso: "2026-12-18T12:00:17.000Z",
+            awaitingRevision: true,
+            pendingHighlightId: okServerId,
+          },
+        );
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store2.applyDelta({
+          cursorSeq: 90,
+          cursorXid: 190,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: standaloneServerId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Standalone revisionless replay quote",
+              note: "Remote before first pull",
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-r4-f2-standalone",
+              syncSeq: 88,
+              syncXid: 188,
+              updatedAt: "2026-12-18T12:00:20.000Z",
+              deletedAt: null,
+            },
+            {
+              id: docServerId,
+              spaceId: SPACE_ID,
+              documentId: DOC_ID,
+              text: "Document revisionless replay quote",
+              note: "Remote doc before first pull",
+              color: "amber",
+              locationStart: null,
+              provenance: "document",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-r4-f2-doc",
+              syncSeq: 89,
+              syncXid: 189,
+              updatedAt: "2026-12-18T12:00:21.000Z",
+              deletedAt: null,
+            },
+            {
+              id: okServerId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Unchanged remote note quote",
+              note: "Same note",
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-r4-f2-ok",
+              syncSeq: 90,
+              syncXid: 190,
+              updatedAt: "2026-12-18T12:00:22.000Z",
+              deletedAt: null,
+            },
+          ],
+          projects: [],
+          projectItems: [],
+          notes: [],
+          recallCards: [],
+        });
+
+        const failedStandalone = store2.getOutboxItem(standaloneUpdateOpId);
+        expect(failedStandalone?.status).toBe("failed");
+        expect(failedStandalone?.awaiting_revision).toBe(0);
+        expect(failedStandalone?.error_reason).toContain("stale_base");
+        expect(
+          JSON.parse(failedStandalone?.payload_json ?? "{}"),
+        ).toMatchObject({
+          id: standaloneServerId,
+          baseSyncSeq: 87,
+        });
+
+        const failedDoc = store2.getOutboxItem(docUpdateOpId);
+        expect(failedDoc?.status).toBe("failed");
+        expect(failedDoc?.awaiting_revision).toBe(0);
+        expect(failedDoc?.error_reason).toContain("stale_base");
+        expect(JSON.parse(failedDoc?.payload_json ?? "{}")).toMatchObject({
+          id: docServerId,
+          baseSyncSeq: 88,
+        });
+
+        const colorOp = store2.getOutboxItem(standaloneColorOpId);
+        expect(colorOp?.status).toBe("queued");
+        expect(colorOp?.awaiting_revision).toBe(0);
+        expect(JSON.parse(colorOp?.payload_json ?? "{}")).toMatchObject({
+          id: standaloneServerId,
+          color: "green",
+          baseSyncSeq: 88,
+        });
+
+        const okOp = store2.getOutboxItem(okUpdateOpId);
+        expect(okOp?.status).toBe("queued");
+        expect(okOp?.awaiting_revision).toBe(0);
+        expect(JSON.parse(okOp?.payload_json ?? "{}")).toMatchObject({
+          id: okServerId,
+          note: "Local safe edit",
+          baseSyncSeq: 90,
+        });
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
