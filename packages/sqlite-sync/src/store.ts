@@ -927,6 +927,19 @@ export interface AcknowledgeDeletedProjectOutboxItemParams {
   readonly deletedAtIso: string;
 }
 
+export interface CanonicalProjectItemAck {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly projectId: string;
+  readonly documentId: string | null;
+  readonly highlightId: string | null;
+  readonly noteId: string | null;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+  readonly deletedAt: string | null;
+}
+
 export interface AcknowledgeProjectItemsOutboxItemParams {
   readonly outboxId: string;
   readonly spaceId: string;
@@ -939,6 +952,8 @@ export interface AcknowledgeProjectItemsOutboxItemParams {
   )[];
   readonly acknowledgedAtIso: string;
   readonly replayed?: boolean | undefined;
+  readonly canonicalProjectItems?:
+    readonly CanonicalProjectItemAck[] | undefined;
 }
 
 export interface AcknowledgeCreatedProjectOutboxItemParams {
@@ -6036,9 +6051,11 @@ export function createLocalSpaceStore(
     "awaiting_highlight_base_note:";
   const PROJECT_ITEMS_OP_CURSOR_META_PREFIX = "project_items_op_cursor:";
 
-  function writeProjectItemsOpCursor(outboxId: string): void {
+  function writeProjectItemsOpCursor(
+    outboxId: string,
+    cursor: SyncCursor = getSyncCursor(),
+  ): void {
     if (outboxId.length === 0) return;
-    const cursor = getSyncCursor();
     writeMeta(
       `${PROJECT_ITEMS_OP_CURSOR_META_PREFIX}${outboxId}`,
       JSON.stringify({ xid: cursor.xid, seq: cursor.seq }),
@@ -8314,7 +8331,23 @@ export function createLocalSpaceStore(
     markOutboxDispatched(ids) {
       if (ids.length === 0) return;
       driver.transaction(() => {
+        const cursor = getSyncCursor();
         for (const id of ids) {
+          const [row] = driver.all(
+            "select kind, dispatched from sync_outbox where id = ? and status = 'queued' limit 1",
+            [id],
+          );
+          if (row === undefined) continue;
+          const parsed = z
+            .object({ kind: z.string(), dispatched: z.number() })
+            .parse(row);
+          if (
+            parsed.dispatched === 0 &&
+            (parsed.kind === "project.items.add" ||
+              parsed.kind === "project.items.remove")
+          ) {
+            writeProjectItemsOpCursor(id, cursor);
+          }
           driver.run(
             "update sync_outbox set dispatched = 1 where id = ? and status = 'queued'",
             [id],
@@ -9113,7 +9146,126 @@ export function createLocalSpaceStore(
           isReplayed && opCreatedAtIso !== null && opCreatedAtIso <= ackIso
             ? opCreatedAtIso
             : ackIso;
-        if (params.spaceId.length > 0 && params.projectId.length > 0) {
+        if (
+          params.canonicalProjectItems !== undefined &&
+          params.canonicalProjectItems.length > 0
+        ) {
+          for (const row of params.canonicalProjectItems) {
+            const rowSpaceId =
+              row.spaceId.length > 0 ? row.spaceId : params.spaceId;
+            const rowUpdatedIso = normalizeComparableIso(row.updatedAt);
+            if (row.deletedAt === null) {
+              let hasNewerCanonical = false;
+              if (row.highlightId !== null) {
+                const newerRows = driver.all(
+                  `select 1 as found
+                   from project_items
+                   where space_id = ?
+                     and project_id = ?
+                     and highlight_id = ?
+                     and id not like ?
+                     and (sync_xid > ? or (sync_xid = ? and sync_seq > ?))
+                   limit 1`,
+                  [
+                    rowSpaceId,
+                    row.projectId,
+                    row.highlightId,
+                    `${PROVISIONAL_HIGHLIGHT_PROJECT_ITEM_PREFIX}%`,
+                    row.syncXid,
+                    row.syncXid,
+                    row.syncSeq,
+                  ],
+                );
+                hasNewerCanonical = newerRows.length > 0;
+              } else if (row.documentId !== null) {
+                const newerRows = driver.all(
+                  `select 1 as found
+                   from project_items
+                   where space_id = ?
+                     and project_id = ?
+                     and document_id = ?
+                     and (sync_xid > ? or (sync_xid = ? and sync_seq > ?))
+                   limit 1`,
+                  [
+                    rowSpaceId,
+                    row.projectId,
+                    row.documentId,
+                    row.syncXid,
+                    row.syncXid,
+                    row.syncSeq,
+                  ],
+                );
+                hasNewerCanonical = newerRows.length > 0;
+              } else if (row.noteId !== null) {
+                const newerRows = driver.all(
+                  `select 1 as found
+                   from project_items
+                   where space_id = ?
+                     and project_id = ?
+                     and note_id = ?
+                     and (sync_xid > ? or (sync_xid = ? and sync_seq > ?))
+                   limit 1`,
+                  [
+                    rowSpaceId,
+                    row.projectId,
+                    row.noteId,
+                    row.syncXid,
+                    row.syncXid,
+                    row.syncSeq,
+                  ],
+                );
+                hasNewerCanonical = newerRows.length > 0;
+              }
+              if (hasNewerCanonical) {
+                continue;
+              }
+            }
+            driver.run(
+              `insert into project_items (
+                 id, space_id, project_id, document_id, highlight_id, note_id,
+                 sync_seq, sync_xid, updated_at, deleted_at
+               ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               on conflict(id) do update set
+                 project_id = excluded.project_id,
+                 document_id = excluded.document_id,
+                 highlight_id = excluded.highlight_id,
+                 note_id = excluded.note_id,
+                 sync_seq = excluded.sync_seq,
+                 sync_xid = excluded.sync_xid,
+                 updated_at = excluded.updated_at,
+                 deleted_at = excluded.deleted_at
+               where excluded.sync_xid > project_items.sync_xid
+                  or (excluded.sync_xid = project_items.sync_xid and excluded.sync_seq >= project_items.sync_seq)`,
+              [
+                row.id,
+                rowSpaceId,
+                row.projectId,
+                row.documentId,
+                row.highlightId,
+                row.noteId,
+                row.syncSeq,
+                row.syncXid,
+                rowUpdatedIso,
+                row.deletedAt !== null
+                  ? normalizeComparableIso(row.deletedAt)
+                  : null,
+              ],
+            );
+            if (row.highlightId !== null) {
+              driver.run(
+                "delete from project_items where id = ? and space_id = ? and updated_at <= ?",
+                [
+                  provisionalHighlightProjectItemId(
+                    row.projectId,
+                    row.highlightId,
+                  ),
+                  rowSpaceId,
+                  rowUpdatedIso,
+                ],
+              );
+            }
+          }
+        } else if (params.spaceId.length > 0 && params.projectId.length > 0) {
           if (params.mode === "add") {
             const [liveProject] = driver.all(
               "select 1 as found from projects where id = ? and space_id = ? and deleted_at is null limit 1",

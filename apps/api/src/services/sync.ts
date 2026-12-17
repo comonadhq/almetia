@@ -52,8 +52,10 @@ import {
 import {
   and,
   asc,
+  desc,
   eq,
   gt,
+  inArray,
   isNotNull,
   isNull,
   lt,
@@ -337,6 +339,109 @@ function resolveReviewEventId(
 ): string | undefined {
   if (eventId !== undefined) return eventId;
   return UuidSchema.safeParse(clientOpId).success ? clientOpId : undefined;
+}
+
+async function loadCommittedProjectItemRecords(
+  sp: AlmetiaDb,
+  spaceId: string,
+  projectId: string,
+  items: readonly (
+    | { readonly kind: "document"; readonly documentId: string }
+    | { readonly kind: "highlight"; readonly highlightId: string }
+    | { readonly kind: "note"; readonly noteId: string }
+  )[],
+  mode: "add" | "remove",
+): Promise<
+  readonly {
+    readonly id: string;
+    readonly spaceId: string;
+    readonly projectId: string;
+    readonly documentId: string | null;
+    readonly highlightId: string | null;
+    readonly noteId: string | null;
+    readonly syncSeq: number;
+    readonly syncXid: number;
+    readonly updatedAt: string;
+    readonly deletedAt: string | null;
+  }[]
+> {
+  const docIds: string[] = [];
+  const hlIds: string[] = [];
+  const noteIds: string[] = [];
+  for (const item of items) {
+    switch (item.kind) {
+      case "document":
+        docIds.push(item.documentId);
+        break;
+      case "highlight":
+        hlIds.push(item.highlightId);
+        break;
+      case "note":
+        noteIds.push(item.noteId);
+        break;
+      default: {
+        const exhaustive: never = item;
+        return exhaustive;
+      }
+    }
+  }
+  const predicates = [];
+  if (docIds.length > 0) {
+    predicates.push(inArray(projectItems.documentId, docIds));
+  }
+  if (hlIds.length > 0) {
+    predicates.push(inArray(projectItems.highlightId, hlIds));
+  }
+  if (noteIds.length > 0) {
+    predicates.push(inArray(projectItems.noteId, noteIds));
+  }
+  if (predicates.length === 0) {
+    return [];
+  }
+  const rows = await sp
+    .select()
+    .from(projectItems)
+    .where(
+      and(
+        eq(projectItems.spaceId, spaceId),
+        eq(projectItems.projectId, projectId),
+        mode === "add"
+          ? isNull(projectItems.deletedAt)
+          : isNotNull(projectItems.deletedAt),
+        or(...predicates),
+      ),
+    )
+    .orderBy(desc(projectItems.syncXid), desc(projectItems.syncSeq));
+
+  const seenSubjects = new Set<string>();
+  const committed = [];
+  for (const row of rows) {
+    const subjectKey =
+      row.highlightId !== null
+        ? `h:${row.highlightId}`
+        : row.documentId !== null
+          ? `d:${row.documentId}`
+          : row.noteId !== null
+            ? `n:${row.noteId}`
+            : `id:${row.id}`;
+    if (seenSubjects.has(subjectKey)) {
+      continue;
+    }
+    seenSubjects.add(subjectKey);
+    committed.push({
+      id: row.id,
+      spaceId: row.spaceId,
+      projectId: row.projectId,
+      documentId: row.documentId,
+      highlightId: row.highlightId,
+      noteId: row.noteId,
+      syncSeq: Number(row.syncSeq),
+      syncXid: Number(row.syncXid),
+      updatedAt: row.updatedAt.toISOString(),
+      deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
+    });
+  }
+  return committed;
 }
 
 function serializeProjectConflictRecord(
@@ -1002,7 +1107,14 @@ async function executeOnePushOp(
         items: op.items,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const committedProjectItems = await loadCommittedProjectItemRecords(
+            sp,
+            spaceId,
+            op.projectId,
+            op.items,
+            "add",
+          );
           return {
             entityId: outcome.value.projectId,
             result: {
@@ -1014,9 +1126,13 @@ async function executeOnePushOp(
               deduplicated:
                 outcome.value.addedCount === 0 &&
                 outcome.value.alreadyPresentCount > 0,
-              serverRecord: { ...outcome.value },
+              serverRecord: {
+                ...outcome.value,
+                projectItems: committedProjectItems,
+              },
             },
           };
+        }
         case "not_found":
           return {
             entityId: null,
@@ -1054,7 +1170,14 @@ async function executeOnePushOp(
         items: op.items,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const committedProjectItems = await loadCommittedProjectItemRecords(
+            sp,
+            spaceId,
+            op.projectId,
+            op.items,
+            "remove",
+          );
           return {
             entityId: outcome.value.projectId,
             result: {
@@ -1064,9 +1187,13 @@ async function executeOnePushOp(
               replayed: false,
               entityId: outcome.value.projectId,
               deduplicated: outcome.value.removedCount === 0,
-              serverRecord: { ...outcome.value },
+              serverRecord: {
+                ...outcome.value,
+                projectItems: committedProjectItems,
+              },
             },
           };
+        }
         case "not_found":
           return {
             entityId: null,

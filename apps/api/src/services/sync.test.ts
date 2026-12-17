@@ -1857,4 +1857,100 @@ describe("sync.push capture.create title_embedding", () => {
       await spaceDb.client`delete from auth.users where id = ${otherUserId}`;
     }
   });
+
+  test("returns and replays authoritative projectItems records for project.items.add and project.items.remove", async () => {
+    const transport: JobTransport = createInMemoryJobTransport();
+    const [projectRow] = await spaceDb.db
+      .insert(projects)
+      .values({
+        spaceId,
+        name: `Canonical Project Items ${randomUUID().slice(0, 8)}`,
+        descriptionMarkdown: "",
+      })
+      .returning({ id: projects.id });
+    const projectId = projectRow?.id ?? "";
+    expect(projectId.length).toBeGreaterThan(0);
+
+    const hlCreateRes = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `pi-hl-${randomUUID()}`,
+            kind: "highlight.standalone.create",
+            text: "Highlight for canonical project item ack",
+            provenance: "unverified",
+          },
+        ],
+      }),
+    );
+    const hlRes = hlCreateRes.results[0];
+    expect(hlRes?.status).toBe("applied");
+    if (hlRes?.status !== "applied") throw new Error("expected applied");
+    const highlightId = hlRes.entityId ?? "";
+
+    const addOpId = `pi-add-${randomUUID()}`;
+    const addInput = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: addOpId,
+          kind: "project.items.add",
+          projectId,
+          items: [{ kind: "highlight", highlightId }],
+        },
+      ],
+    });
+    const addRes1 = await pushSpaceOps(spaceDb, principal, transport, addInput);
+    const addItem1 = addRes1.results[0];
+    expect(addItem1?.status).toBe("applied");
+    if (addItem1?.status !== "applied") throw new Error("expected applied");
+    expect(addItem1.replayed).toBe(false);
+    const addRows1 = addItem1.serverRecord?.["projectItems"];
+    expect(Array.isArray(addRows1) && addRows1.length === 1).toBe(true);
+
+    const addRes2 = await pushSpaceOps(spaceDb, principal, transport, addInput);
+    const addItem2 = addRes2.results[0];
+    expect(addItem2?.status).toBe("applied");
+    if (addItem2?.status !== "applied") throw new Error("expected applied");
+    expect(addItem2.replayed).toBe(true);
+    expect(addItem2.serverRecord?.["projectItems"]).toEqual(addRows1);
+
+    const removeOpId = `pi-remove-${randomUUID()}`;
+    const removeInput = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: removeOpId,
+          kind: "project.items.remove",
+          projectId,
+          items: [{ kind: "highlight", highlightId }],
+        },
+      ],
+    });
+    const removeRes1 = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      removeInput,
+    );
+    const removeItem1 = removeRes1.results[0];
+    expect(removeItem1?.status).toBe("applied");
+    if (removeItem1?.status !== "applied") throw new Error("expected applied");
+    expect(removeItem1.replayed).toBe(false);
+    const removeRows1 = removeItem1.serverRecord?.["projectItems"];
+    expect(Array.isArray(removeRows1) && removeRows1.length === 1).toBe(true);
+
+    const removeRes2 = await pushSpaceOps(
+      spaceDb,
+      principal,
+      transport,
+      removeInput,
+    );
+    const removeItem2 = removeRes2.results[0];
+    expect(removeItem2?.status).toBe("applied");
+    if (removeItem2?.status !== "applied") throw new Error("expected applied");
+    expect(removeItem2.replayed).toBe(true);
+    expect(removeItem2.serverRecord?.["projectItems"]).toEqual(removeRows1);
+  });
 });

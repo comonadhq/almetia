@@ -693,6 +693,50 @@ function latestIsoTimestamp(
   return bestIso;
 }
 
+const AcknowledgedProjectItemRecordSchema = z.object({
+  id: z.string().min(1),
+  spaceId: z.string().optional(),
+  projectId: z.string().min(1),
+  documentId: z.string().nullable().optional(),
+  highlightId: z.string().nullable().optional(),
+  noteId: z.string().nullable().optional(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative(),
+  updatedAt: z.string().min(1),
+  deletedAt: z.string().nullable().optional(),
+});
+
+const AcknowledgedProjectItemsServerRecordSchema = z.object({
+  projectItems: z.array(AcknowledgedProjectItemRecordSchema).optional(),
+});
+
+function parseCanonicalProjectItemAcks(
+  serverRecord: Record<string, unknown> | undefined,
+  fallbackSpaceId: string,
+) {
+  if (serverRecord === undefined) return undefined;
+  const parsed =
+    AcknowledgedProjectItemsServerRecordSchema.safeParse(serverRecord);
+  if (!parsed.success || parsed.data.projectItems === undefined) {
+    return undefined;
+  }
+  return parsed.data.projectItems.map((row) => ({
+    id: row.id,
+    spaceId:
+      row.spaceId !== undefined && row.spaceId.length > 0
+        ? row.spaceId
+        : fallbackSpaceId,
+    projectId: row.projectId,
+    documentId: row.documentId ?? null,
+    highlightId: row.highlightId ?? null,
+    noteId: row.noteId ?? null,
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    updatedAt: row.updatedAt,
+    deletedAt: row.deletedAt ?? null,
+  }));
+}
+
 function finalizeSucceededOutboxItem(params: {
   readonly store: LocalSpaceStore;
   readonly item: OutboxItem;
@@ -924,6 +968,10 @@ function finalizeSucceededOutboxItem(params: {
   if (params.op?.kind === "project.items.add") {
     const parsedOp = ProjectItemsAddSyncOpSchema.safeParse(params.op);
     if (parsedOp.success) {
+      const canonicalProjectItems = parseCanonicalProjectItemAcks(
+        params.serverRecord,
+        spaceId,
+      );
       params.store.acknowledgeProjectItemsOutboxItem({
         outboxId: params.item.id,
         spaceId,
@@ -932,6 +980,9 @@ function finalizeSucceededOutboxItem(params: {
         items: parsedOp.data.items,
         acknowledgedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
         replayed: params.replayed === true,
+        ...(canonicalProjectItems !== undefined
+          ? { canonicalProjectItems }
+          : {}),
       });
       return null;
     }
@@ -939,6 +990,10 @@ function finalizeSucceededOutboxItem(params: {
   if (params.op?.kind === "project.items.remove") {
     const parsedOp = ProjectItemsRemoveSyncOpSchema.safeParse(params.op);
     if (parsedOp.success) {
+      const canonicalProjectItems = parseCanonicalProjectItemAcks(
+        params.serverRecord,
+        spaceId,
+      );
       params.store.acknowledgeProjectItemsOutboxItem({
         outboxId: params.item.id,
         spaceId,
@@ -947,6 +1002,9 @@ function finalizeSucceededOutboxItem(params: {
         items: parsedOp.data.items,
         acknowledgedAtIso: latestIsoTimestamp(params.nowIso, params.serverTime),
         replayed: params.replayed === true,
+        ...(canonicalProjectItems !== undefined
+          ? { canonicalProjectItems }
+          : {}),
       });
       return null;
     }

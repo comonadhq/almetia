@@ -4554,6 +4554,14 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
           { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:03.000Z" },
         );
 
+        // First push commits on server at cursor (110, 10) before response drops
+        store1.markOutboxDispatched([
+          opAddReplay,
+          opRemoveReplay,
+          opStaleAddReplay,
+          opStaleRemoveReplay,
+        ]);
+
         // Before retries finish, newer canonical deltas arrive for the two stale-replay projects
         store1.applyDelta({
           cursorSeq: 12,
@@ -4637,6 +4645,340 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
             .listProjectItems(projStaleRemoveId)
             .map((row) => row.highlight_id),
         ).toEqual([hlId]);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("persists replayed project.items.add and project.items.remove when remote deltas arrive between enqueue and first dispatch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r5-f2-"));
+    const dbPath = join(dir, "space.sqlite");
+    const projAddId = "55555555-5555-4555-8555-555555555501";
+    const projRemoveId = "55555555-5555-4555-8555-555555555502";
+    const projCanonicalAddId = "55555555-5555-4555-8555-555555555503";
+    const projCanonicalStaleAddId = "55555555-5555-4555-8555-555555555504";
+    const hlId = "77777777-7777-4777-8777-777777777501";
+
+    const opAddId = "99999999-9999-4999-8999-999999999501";
+    const opRemoveId = "99999999-9999-4999-8999-999999999502";
+    const opCanonicalAddId = "99999999-9999-4999-8999-999999999503";
+    const opCanonicalStaleAddId = "99999999-9999-4999-8999-999999999504";
+
+    try {
+      const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        store1.initSchema();
+        store1.setActiveSpaceId(SPACE_ID);
+        store1.applyDelta({
+          cursorSeq: 10,
+          cursorXid: 110,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: hlId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Highlight for remote-before-commit replay check",
+              note: null,
+              color: "amber",
+              locationStart: null,
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              contentHash: "h-r5-f2",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projects: [
+            {
+              id: projAddId,
+              spaceId: SPACE_ID,
+              name: "Remote Before Commit Add",
+              descriptionMarkdown: "",
+              status: "active",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: projRemoveId,
+              spaceId: SPACE_ID,
+              name: "Remote Before Commit Remove",
+              descriptionMarkdown: "",
+              status: "active",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: projCanonicalAddId,
+              spaceId: SPACE_ID,
+              name: "Canonical Replay Add",
+              descriptionMarkdown: "",
+              status: "active",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+            {
+              id: projCanonicalStaleAddId,
+              spaceId: SPACE_ID,
+              name: "Canonical Stale Replay Add",
+              descriptionMarkdown: "",
+              status: "active",
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projectItems: [
+            {
+              id: "66666666-6666-4666-8666-666666666501",
+              spaceId: SPACE_ID,
+              projectId: projRemoveId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 10,
+              syncXid: 110,
+              updatedAt: "2026-12-18T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          notes: [],
+          recallCards: [],
+        });
+
+        // Step 1: Queue add and remove at cursor (110, 10)
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opAddId,
+            kind: "project.items.add",
+            projectId: projAddId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:00.000Z" },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opRemoveId,
+            kind: "project.items.remove",
+            projectId: projRemoveId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:01.000Z" },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opCanonicalAddId,
+            kind: "project.items.add",
+            projectId: projCanonicalAddId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:02.000Z" },
+        );
+        store1.enqueueSyncOp(
+          {
+            clientOpId: opCanonicalStaleAddId,
+            kind: "project.items.add",
+            projectId: projCanonicalStaleAddId,
+            items: [{ kind: "highlight", highlightId: hlId }],
+          },
+          { spaceId: SPACE_ID, createdAtIso: "2026-12-18T12:01:03.000Z" },
+        );
+
+        // Step 2: Client B changes both projects BEFORE client A's first dispatch, and client A pulls
+        store1.applyDelta({
+          cursorSeq: 12,
+          cursorXid: 112,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          projects: [],
+          projectItems: [
+            {
+              id: "66666666-6666-4666-8666-666666666510",
+              spaceId: SPACE_ID,
+              projectId: projAddId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 11,
+              syncXid: 111,
+              updatedAt: "2026-12-18T12:02:00.000Z",
+              deletedAt: "2026-12-18T12:02:00.000Z",
+            },
+            {
+              id: "66666666-6666-4666-8666-666666666511",
+              spaceId: SPACE_ID,
+              projectId: projRemoveId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 12,
+              syncXid: 112,
+              updatedAt: "2026-12-18T12:02:05.000Z",
+              deletedAt: null,
+            },
+            {
+              id: "66666666-6666-4666-8666-666666666512",
+              spaceId: SPACE_ID,
+              projectId: projCanonicalAddId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 12,
+              syncXid: 112,
+              updatedAt: "2026-12-18T12:02:06.000Z",
+              deletedAt: "2026-12-18T12:02:06.000Z",
+            },
+            {
+              id: "66666666-6666-4666-8666-666666666513",
+              spaceId: SPACE_ID,
+              projectId: projCanonicalStaleAddId,
+              documentId: null,
+              highlightId: hlId,
+              noteId: null,
+              syncSeq: 20,
+              syncXid: 120,
+              updatedAt: "2026-12-18T12:04:00.000Z",
+              deletedAt: "2026-12-18T12:04:00.000Z",
+            },
+          ],
+          notes: [],
+          recallCards: [],
+        });
+
+        // Step 3: First push commits on server, then HTTP response drops
+        await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:03:00.000Z",
+          fetchFn: async () => {
+            throw new Error("dropped response after commit");
+          },
+        });
+
+        // Step 4: Retry returns replayed=true (without canonical rows for first two, with canonical rows for last two)
+        const PushBodySchema = z.object({
+          ops: z.array(z.object({ clientOpId: z.string(), kind: z.string() })),
+        });
+        const retryRes = await flushOutbox({
+          store: store1,
+          spaceId: SPACE_ID,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-1",
+          nowIso: "2026-12-18T12:05:00.000Z",
+          fetchFn: async (_url, init) => {
+            const parsed = PushBodySchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            return new Response(
+              JSON.stringify({
+                serverTime: "2026-12-18T12:05:00.000Z",
+                results: parsed.ops.map((op) => {
+                  if (op.clientOpId === opCanonicalAddId) {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: true,
+                      serverRecord: {
+                        projectId: projCanonicalAddId,
+                        addedCount: 1,
+                        alreadyPresentCount: 0,
+                        projectItems: [
+                          {
+                            id: "66666666-6666-4666-8666-666666666522",
+                            spaceId: SPACE_ID,
+                            projectId: projCanonicalAddId,
+                            documentId: null,
+                            highlightId: hlId,
+                            noteId: null,
+                            syncSeq: 15,
+                            syncXid: 115,
+                            updatedAt: "2026-12-18T12:03:00.000Z",
+                            deletedAt: null,
+                          },
+                        ],
+                      },
+                    };
+                  }
+                  if (op.clientOpId === opCanonicalStaleAddId) {
+                    return {
+                      clientOpId: op.clientOpId,
+                      kind: op.kind,
+                      status: "applied",
+                      replayed: true,
+                      serverRecord: {
+                        projectId: projCanonicalStaleAddId,
+                        addedCount: 1,
+                        alreadyPresentCount: 0,
+                        projectItems: [
+                          {
+                            id: "66666666-6666-4666-8666-666666666523",
+                            spaceId: SPACE_ID,
+                            projectId: projCanonicalStaleAddId,
+                            documentId: null,
+                            highlightId: hlId,
+                            noteId: null,
+                            syncSeq: 15,
+                            syncXid: 115,
+                            updatedAt: "2026-12-18T12:03:00.000Z",
+                            deletedAt: null,
+                          },
+                        ],
+                      },
+                    };
+                  }
+                  return {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: true,
+                  };
+                }),
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        expect(retryRes.flushedCount).toBe(4);
+      } finally {
+        store1.close();
+      }
+
+      const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        expect(
+          store2.listProjectItems(projAddId).map((row) => row.highlight_id),
+        ).toEqual([hlId]);
+        expect(store2.listProjectItems(projRemoveId)).toEqual([]);
+        expect(
+          store2
+            .listProjectItems(projCanonicalAddId)
+            .map((row) => row.highlight_id),
+        ).toEqual([hlId]);
+        expect(store2.listProjectItems(projCanonicalStaleAddId)).toEqual([]);
       } finally {
         store2.close();
       }
