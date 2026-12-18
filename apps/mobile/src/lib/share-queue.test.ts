@@ -3152,3 +3152,272 @@ test("[criterion:CAP-2] [criterion:CAP-3] stageImageShare repairs missing or cor
     }
   }
 });
+
+test("[criterion:AG-PATH-1] [control:ios-app-group-path-private-var] resolves non-existent and existing App Group paths identically across /private/var symlinks while blocking traversal and symlinks", () => {
+  const moduleSwift = readFileSync(
+    path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-app-group/ios/AlmetiaAppGroupModule.swift",
+    ),
+    "utf8",
+  );
+  const pathSwiftPath = path.resolve(
+    import.meta.dir,
+    "../../modules/almetia-app-group/ios/AlmetiaAppGroupPath.swift",
+  );
+  const pathSwift = readFileSync(pathSwiftPath, "utf8");
+
+  if (process.platform === "darwin") {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "almetia-app-group-path-"),
+    );
+    try {
+      const harnessPath = path.join(tmpDir, "main.swift");
+      const binPath = path.join(tmpDir, "app-group-path-test");
+      fs.writeFileSync(
+        harnessPath,
+        `
+import Darwin
+import Foundation
+
+func fail(_ message: String) -> Never {
+  fputs("FAIL: \\(message)\\n", stderr)
+  exit(1)
+}
+
+func assertTrue(_ condition: Bool, _ message: String) {
+  if !condition {
+    fail(message)
+  }
+}
+
+func assertNil(_ value: URL?, _ message: String) {
+  if let actual = value {
+    fail("\\(message) — expected nil, got \\(actual.path)")
+  }
+}
+
+let fm = FileManager.default
+let unique = "almetia-ag-path-\\(UUID().uuidString)"
+let privateContainerPath = "/private/var/tmp/\\(unique)"
+let varContainerPath = "/var/tmp/\\(unique)"
+let outsidePath = "/private/var/tmp/\\(unique)-outside"
+
+defer {
+  try? fm.removeItem(atPath: privateContainerPath)
+  try? fm.removeItem(atPath: outsidePath)
+}
+
+do {
+  try fm.createDirectory(atPath: privateContainerPath, withIntermediateDirectories: true)
+  try fm.createDirectory(atPath: outsidePath, withIntermediateDirectories: true)
+  try "secret".write(
+    toFile: "\\(outsidePath)/secret.txt",
+    atomically: true,
+    encoding: .utf8
+  )
+} catch {
+  fail("setup failed: \\(error)")
+}
+
+let privateContainerUrl = URL(fileURLWithPath: privateContainerPath, isDirectory: true)
+let varContainerUrl = URL(fileURLWithPath: varContainerPath, isDirectory: true)
+
+guard let fromPrivate = AlmetiaAppGroupPath.resolveSafeUrl(
+  containerUrl: privateContainerUrl,
+  relativePath: "projects-snapshot.json"
+) else {
+  fail("non-existent projects-snapshot.json under /private/var/tmp returned nil")
+}
+
+guard let fromVar = AlmetiaAppGroupPath.resolveSafeUrl(
+  containerUrl: varContainerUrl,
+  relativePath: "projects-snapshot.json"
+) else {
+  fail("non-existent projects-snapshot.json under /var/tmp returned nil")
+}
+
+assertTrue(
+  fromPrivate.path == fromVar.path,
+  "canonical paths differ: \\(fromPrivate.path) vs \\(fromVar.path)"
+)
+
+let snapshotJson = "{\\"version\\":1,\\"spaceId\\":\\"space-1\\",\\"projects\\":[]}"
+assertTrue(
+  AlmetiaAppGroupPath.writeAtomic(contents: snapshotJson, to: fromPrivate),
+  "writeAtomic failed for projects-snapshot.json"
+)
+
+guard let afterWrite = AlmetiaAppGroupPath.resolveSafeUrl(
+  containerUrl: privateContainerUrl,
+  relativePath: "projects-snapshot.json"
+) else {
+  fail("existing projects-snapshot.json returned nil")
+}
+
+assertTrue(
+  afterWrite.path == fromPrivate.path,
+  "existing path changed after write: \\(afterWrite.path) vs \\(fromPrivate.path)"
+)
+assertTrue(
+  (try? String(contentsOf: afterWrite, encoding: .utf8)) == snapshotJson,
+  "written snapshot contents did not round-trip"
+)
+
+guard let nestedCapture = AlmetiaAppGroupPath.resolveSafeUrl(
+  containerUrl: privateContainerUrl,
+  relativePath: "pending-captures/cap-1.json"
+) else {
+  fail("non-existent nested capture path returned nil")
+}
+assertTrue(
+  AlmetiaAppGroupPath.writeAtomic(contents: "{\\"ok\\":true}", to: nestedCapture),
+  "writeAtomic failed for nested capture"
+)
+assertTrue(
+  AlmetiaAppGroupPath.removeIgnoringMissing(at: nestedCapture),
+  "removeIgnoringMissing failed for existing file"
+)
+assertTrue(
+  AlmetiaAppGroupPath.removeIgnoringMissing(at: nestedCapture),
+  "removeIgnoringMissing failed for missing file"
+)
+
+let invalidPaths = [
+  "",
+  "   ",
+  "/etc/passwd",
+  "pending-captures/",
+  "pending-captures//a.json",
+  "pending-captures\\\\a.json",
+  "a\\u{0}b.json",
+  ".",
+  "..",
+  "../outside.json",
+  "pending-captures/../outside.json",
+  "pending-captures/./a.json",
+]
+for bad in invalidPaths {
+  assertNil(
+    AlmetiaAppGroupPath.resolveSafeUrl(containerUrl: privateContainerUrl, relativePath: bad),
+    "invalid path was accepted: \\(bad.debugDescription)"
+  )
+}
+
+do {
+  try fm.createSymbolicLink(
+    atPath: "\\(privateContainerPath)/escape-dir",
+    withDestinationPath: outsidePath
+  )
+  try fm.createSymbolicLink(
+    atPath: "\\(privateContainerPath)/escape-file.txt",
+    withDestinationPath: "\\(outsidePath)/secret.txt"
+  )
+  try fm.createSymbolicLink(
+    atPath: "\\(privateContainerPath)/dangling.json",
+    withDestinationPath: "\\(outsidePath)/does-not-exist.json"
+  )
+  try "plain".write(
+    toFile: "\\(privateContainerPath)/not-a-dir",
+    atomically: true,
+    encoding: .utf8
+  )
+} catch {
+  fail("symlink setup failed: \\(error)")
+}
+
+assertNil(
+  AlmetiaAppGroupPath.resolveSafeUrl(containerUrl: privateContainerUrl, relativePath: "escape-file.txt"),
+  "symlink file was accepted"
+)
+assertNil(
+  AlmetiaAppGroupPath.resolveSafeUrl(containerUrl: privateContainerUrl, relativePath: "dangling.json"),
+  "dangling symlink was accepted"
+)
+assertNil(
+  AlmetiaAppGroupPath.resolveSafeUrl(containerUrl: privateContainerUrl, relativePath: "escape-dir/secret.txt"),
+  "symlink dir existing child was accepted"
+)
+assertNil(
+  AlmetiaAppGroupPath.resolveSafeUrl(containerUrl: privateContainerUrl, relativePath: "escape-dir/new.json"),
+  "symlink dir non-existent child was accepted"
+)
+assertNil(
+  AlmetiaAppGroupPath.resolveSafeUrl(containerUrl: privateContainerUrl, relativePath: "not-a-dir/child.json"),
+  "file-as-parent path was accepted"
+)
+assertNil(
+  AlmetiaAppGroupPath.resolveSafeUrl(
+    containerUrl: URL(fileURLWithPath: "/private/var/tmp/\\(unique)-missing-root", isDirectory: true),
+    relativePath: "projects-snapshot.json"
+  ),
+  "missing container root was accepted"
+)
+
+print("app-group-path: all scenarios passed")
+`,
+        "utf8",
+      );
+
+      const compile = spawnSync(
+        "xcrun",
+        ["swiftc", pathSwiftPath, harnessPath, "-o", binPath],
+        {
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      expect(compile.status).toBe(0);
+      const run = spawnSync(binPath, [], {
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(run.stderr).toBe("");
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("app-group-path: all scenarios passed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  expect(moduleSwift).not.toContain("standardizedFileURL");
+  expect(pathSwift).not.toContain("standardizedFileURL");
+  expect(pathSwift).not.toContain("resolvingSymlinksInPath");
+}, 30_000);
+
+test("[criterion:AG-PATH-2] [control:sync-projects-snapshot-write-failure] returns unavailable when App Group writeFileAtomic or deleteFile fails", async () => {
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceId(SPACE_A);
+
+  let readCalls = 0;
+  const failingWriteBackend = {
+    ...createInMemoryAppGroupBackend(),
+    writeFileAtomic: async () => false,
+    readFile: async () => {
+      readCalls += 1;
+      return null;
+    },
+  };
+
+  const writeResult = await syncProjectsSnapshot({
+    store,
+    spaceId: SPACE_A,
+    backend: failingWriteBackend,
+    nowIso: "2026-12-18T10:00:00.000Z",
+  });
+  expect(writeResult).toEqual({ status: "unavailable" });
+  expect(readCalls).toBe(0);
+
+  const failingDeleteBackend = {
+    ...createInMemoryAppGroupBackend(),
+    deleteFile: async () => false,
+  };
+  const clearResult = await syncProjectsSnapshot({
+    store,
+    spaceId: null,
+    backend: failingDeleteBackend,
+  });
+  expect(clearResult).toEqual({ status: "unavailable" });
+});
