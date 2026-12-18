@@ -9,7 +9,7 @@ const {
 const DEFAULT_EXTENSION_NAME = "ShareExtension";
 const DEFAULT_BUNDLE_IDENTIFIER = "com.almetia.app.share-extension";
 const DEFAULT_APP_GROUP_IDENTIFIER = "group.com.almetia.shared";
-const DEFAULT_DEPLOYMENT_TARGET = "16.0";
+const DEFAULT_DEPLOYMENT_TARGET = "27.0";
 const DEFAULT_APPLE_TEAM_ID = "2NXKTJVY86";
 
 const SOURCE_FILES = [
@@ -49,7 +49,11 @@ function resolveShareExtensionOptions(config, options = {}) {
     typeof options.deploymentTarget === "string" &&
     options.deploymentTarget.length > 0
       ? options.deploymentTarget
-      : DEFAULT_DEPLOYMENT_TARGET;
+      : config.ios &&
+          typeof config.ios.deploymentTarget === "string" &&
+          config.ios.deploymentTarget.length > 0
+        ? config.ios.deploymentTarget
+        : DEFAULT_DEPLOYMENT_TARGET;
 
   return {
     extensionName,

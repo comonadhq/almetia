@@ -19,6 +19,7 @@
     },
     "platforms": ["ios", "android"],
     "ios": {
+      "deploymentTarget": "27.0",
       "supportsTablet": true,
       "usesAppleSignIn": true,
       "bundleIdentifier": "com.almetia.app",

@@ -18,6 +18,7 @@ const EXTENSION_DIR = path.join(
 const AppJsonSchema = z.object({
   expo: z.object({
     ios: z.object({
+      deploymentTarget: z.literal("27.0"),
       bundleIdentifier: z.string(),
       appleTeamId: z.string(),
       entitlements: z.object({
@@ -111,8 +112,55 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
       bundleIdentifier: "com.almetia.app.share-extension",
       appGroupIdentifier: "group.com.almetia.shared",
       appleTeamId: "2NXKTJVY86",
-      deploymentTarget: "16.0",
+      deploymentTarget: "27.0",
     });
+
+    const inherited = plugin.resolveShareExtensionOptions(
+      {
+        ios: {
+          bundleIdentifier: "com.almetia.app",
+          appleTeamId: "2NXKTJVY86",
+          deploymentTarget: "27.2",
+        },
+      },
+      {},
+    );
+    expect(inherited.deploymentTarget).toBe("27.2");
+
+    const overridden = plugin.resolveShareExtensionOptions(
+      {
+        ios: {
+          bundleIdentifier: "com.almetia.app",
+          appleTeamId: "2NXKTJVY86",
+          deploymentTarget: "27.2",
+        },
+      },
+      { deploymentTarget: "27.4" },
+    );
+    expect(overridden.deploymentTarget).toBe("27.4");
+
+    const appGroupPodspec = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules",
+        "almetia-app-group",
+        "ios",
+        "AlmetiaAppGroup.podspec",
+      ),
+      "utf8",
+    );
+    const readerTextPodspec = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules",
+        "almetia-reader-text",
+        "ios",
+        "AlmetiaReaderText.podspec",
+      ),
+      "utf8",
+    );
+    expect(appGroupPodspec).toContain(":ios => '27.0'");
+    expect(readerTextPodspec).toContain(":ios => '27.0'");
 
     const once = plugin.ensureShareExtensionEasEntry({ extra: {} }, resolved);
     const twice = plugin.ensureShareExtensionEasEntry(once, resolved);
@@ -362,6 +410,7 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
     const evaluated = z
       .object({
         ios: z.object({
+          deploymentTarget: z.literal("27.0"),
           bundleIdentifier: z.literal("com.almetia.app"),
           appleTeamId: z.literal("2NXKTJVY86"),
           usesAppleSignIn: z.literal(true),
@@ -406,7 +455,7 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
     ).toBe(true);
   });
 
-  test("[criterion:NAV-1] [control:reading-s3-orientation-introspect] unlocks tablet orientation while preserving iPhone portrait lock in expo config --type introspect --json", () => {
+  test("[criterion:NAV-1] [criterion:IOS-TARGET-1] [control:reading-s3-orientation-introspect] [control:ios-deployment-target-27] unlocks tablet orientation, enforces iOS 27.0 deployment target, and preserves iPhone portrait lock in expo config --type introspect --json", () => {
     const directPlist = orientationPlugin.applyAlmetiaOrientationPlist({
       UIBackgroundModes: ["processing"],
     });
@@ -436,11 +485,15 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
       .object({
         orientation: z.literal("default"),
         ios: z.object({
+          deploymentTarget: z.literal("27.0"),
           supportsTablet: z.literal(true),
         }),
         _internal: z.object({
           modResults: z.object({
             ios: z.object({
+              podfileProperties: z.object({
+                "ios.deploymentTarget": z.literal("27.0"),
+              }),
               infoPlist: z.object({
                 UISupportedInterfaceOrientations: z.array(z.string()),
                 "UISupportedInterfaceOrientations~ipad": z.array(z.string()),
