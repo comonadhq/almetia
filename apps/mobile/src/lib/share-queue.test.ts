@@ -3385,19 +3385,26 @@ print("app-group-path: all scenarios passed")
   expect(pathSwift).not.toContain("resolvingSymlinksInPath");
 }, 30_000);
 
-test("[criterion:AG-PATH-2] [control:sync-projects-snapshot-write-failure] returns unavailable when App Group writeFileAtomic or deleteFile fails", async () => {
+test("[criterion:AG-PATH-2] [control:sync-projects-snapshot-write-failure] returns unavailable when App Group writeFileAtomic or deleteFile fails and preserves ordered effect composition", async () => {
   const driver = await openAutoSqlite(":memory:");
   const store = createLocalSpaceStore(driver);
   store.initSchema();
   store.setActiveSpaceId(SPACE_A);
 
-  let readCalls = 0;
+  const failedWriteEffects: string[] = [];
   const failingWriteBackend = {
     ...createInMemoryAppGroupBackend(),
-    writeFileAtomic: async () => false,
-    readFile: async () => {
-      readCalls += 1;
+    writeFileAtomic: async (file: string) => {
+      failedWriteEffects.push(`write:${file}`);
+      return false;
+    },
+    readFile: async (file: string) => {
+      failedWriteEffects.push(`read:${file}`);
       return null;
+    },
+    deleteFile: async (file: string) => {
+      failedWriteEffects.push(`delete:${file}`);
+      return true;
     },
   };
 
@@ -3408,11 +3415,15 @@ test("[criterion:AG-PATH-2] [control:sync-projects-snapshot-write-failure] retur
     nowIso: "2026-12-18T10:00:00.000Z",
   });
   expect(writeResult).toEqual({ status: "unavailable" });
-  expect(readCalls).toBe(0);
+  expect(failedWriteEffects).toEqual([`write:${PROJECTS_SNAPSHOT_FILE}`]);
 
+  const failedClearEffects: string[] = [];
   const failingDeleteBackend = {
     ...createInMemoryAppGroupBackend(),
-    deleteFile: async () => false,
+    deleteFile: async (file: string) => {
+      failedClearEffects.push(`delete:${file}`);
+      return false;
+    },
   };
   const clearResult = await syncProjectsSnapshot({
     store,
@@ -3420,4 +3431,78 @@ test("[criterion:AG-PATH-2] [control:sync-projects-snapshot-write-failure] retur
     backend: failingDeleteBackend,
   });
   expect(clearResult).toEqual({ status: "unavailable" });
+  expect(failedClearEffects).toEqual([
+    `delete:${PROJECTS_SNAPSHOT_FILE}`,
+    `delete:${RECENT_PROJECTS_FILE}`,
+  ]);
+
+  type SyncSnapshotRes = Awaited<ReturnType<typeof syncProjectsSnapshot>>;
+  const pureOk = async (res: SyncSnapshotRes): Promise<SyncSnapshotRes> => res;
+  const bindSnapshot = async (
+    first: Promise<SyncSnapshotRes>,
+    next: (value: SyncSnapshotRes) => Promise<SyncSnapshotRes>,
+  ): Promise<SyncSnapshotRes> => {
+    const res = await first;
+    return res.status === "unavailable" ? res : next(res);
+  };
+  const runLogged = async (
+    mode: "ok" | "fail",
+  ): Promise<{
+    readonly result: SyncSnapshotRes;
+    readonly effects: readonly string[];
+  }> => {
+    const effects: string[] = [];
+    const base = createInMemoryAppGroupBackend();
+    const backend = {
+      ...base,
+      writeFileAtomic: async (file: string, contents: string) => {
+        effects.push(`write:${file}`);
+        return mode === "ok" ? base.writeFileAtomic(file, contents) : false;
+      },
+      readFile: async (file: string) => {
+        effects.push(`read:${file}`);
+        return base.readFile(file);
+      },
+      deleteFile: async (file: string) => {
+        effects.push(`delete:${file}`);
+        return mode === "ok" ? base.deleteFile(file) : false;
+      },
+    };
+    const result = await syncProjectsSnapshot({
+      store,
+      spaceId: SPACE_A,
+      backend,
+      nowIso: "2026-12-18T10:00:00.000Z",
+    });
+    return { result, effects };
+  };
+
+  for (const mode of ["ok", "fail"] as const) {
+    const direct = await runLogged(mode);
+    const leftId = await runLogged(mode);
+    const leftBound = await bindSnapshot(pureOk(leftId.result), async (r) => r);
+    const rightId = await runLogged(mode);
+    const rightBound = await bindSnapshot(
+      Promise.resolve(rightId.result),
+      pureOk,
+    );
+    expect(leftBound).toEqual(direct.result);
+    expect(rightBound).toEqual(direct.result);
+    expect(leftId.effects).toEqual(direct.effects);
+    expect(rightId.effects).toEqual(direct.effects);
+
+    const step1 = async (r: SyncSnapshotRes): Promise<SyncSnapshotRes> =>
+      r.status === "written" ? { ...r, projectCount: r.projectCount + 1 } : r;
+    const step2 = async (r: SyncSnapshotRes): Promise<SyncSnapshotRes> =>
+      r.status === "written" ? { ...r, projectCount: r.projectCount * 2 } : r;
+    const assocLeft = await bindSnapshot(
+      bindSnapshot(Promise.resolve(direct.result), step1),
+      step2,
+    );
+    const assocRight = await bindSnapshot(
+      Promise.resolve(direct.result),
+      async (r) => bindSnapshot(step1(r), step2),
+    );
+    expect(assocLeft).toEqual(assocRight);
+  }
 });

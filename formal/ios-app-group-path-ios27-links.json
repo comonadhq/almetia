@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "specs": ["formal/ios-app-group-path-ios27-contract.md"],
+  "tests": [
+    "apps/mobile/src/lib/share-queue.test.ts",
+    "apps/mobile/plugins/with-almetia-share-extension.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "AG-PATH-1",
+      "controls": ["ios-app-group-path-private-var"]
+    },
+    {
+      "criterion": "AG-PATH-2",
+      "controls": ["sync-projects-snapshot-write-failure"]
+    },
+    {
+      "criterion": "IOS-TARGET-1",
+      "controls": ["ios-deployment-target-27"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b12-projects-snapshot",
+      "kind": "regression",
+      "reason": "Preserves existing active Projects snapshot regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b12-queue-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing Share Extension queue drainer regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-recent-projects-bounds",
+      "kind": "regression",
+      "reason": "Preserves existing recent Projects MRU bounds regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-passage-project-drain",
+      "kind": "regression",
+      "reason": "Preserves existing passage Project drain regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-app-group-atomic-io",
+      "kind": "regression",
+      "reason": "Preserves existing Swift App Group atomic IO regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b14-share-queue",
+      "kind": "regression",
+      "reason": "Preserves existing image share queue regression test in share-queue.test.ts."
+    },
+    {
+      "control": "finalized-ack-restart",
+      "kind": "regression",
+      "reason": "Preserves existing finalized ack cleanup regression test in share-queue.test.ts."
+    },
+    {
+      "control": "reading-s2-ios-swift",
+      "kind": "regression",
+      "reason": "Preserves existing S2 iOS Reader Swift regression test in share-queue.test.ts."
+    },
+    {
+      "control": "android-byte-limit",
+      "kind": "regression",
+      "reason": "Preserves existing Android image byte limit regression test in share-queue.test.ts."
+    },
+    {
+      "control": "android-write-order",
+      "kind": "regression",
+      "reason": "Preserves existing Android staged image write order regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b12-no-host-launch",
+      "kind": "regression",
+      "reason": "Preserves existing iOS Share Extension no-host-launch regression test in with-almetia-share-extension.test.ts."
+    },
+    {
+      "control": "b14-xcode-plugin",
+      "kind": "regression",
+      "reason": "Preserves existing ShareExtension Xcode target DevelopmentTeam regression test in with-almetia-share-extension.test.ts."
+    },
+    {
+      "control": "reading-s3-orientation-introspect",
+      "kind": "regression",
+      "reason": "Preserves existing S3 tablet orientation introspection regression test in with-almetia-share-extension.test.ts."
+    }
+  ]
+}
