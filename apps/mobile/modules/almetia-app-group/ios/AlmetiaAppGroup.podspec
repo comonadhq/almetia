@@ -5,7 +5,7 @@ Pod::Spec.new do |s|
   s.description    = 'Reads, atomically writes, quarantines, and wipes Space-tagged Share Extension files in group.com.almetia.shared.'
   s.author         = 'Almetia'
   s.homepage       = 'https://almetia.com'
-  s.platforms      = { :ios => '16.0' }
+  s.platforms      = { :ios => '27.0' }
   s.source         = { :git => '' }
   s.static_framework = true
 

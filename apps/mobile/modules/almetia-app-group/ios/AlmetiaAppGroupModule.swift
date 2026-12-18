@@ -28,7 +28,7 @@ public final class AlmetiaAppGroupModule: Module {
       ) else {
         return false
       }
-      return Self.writeAtomic(contents: contents, to: destinationUrl)
+      return AlmetiaAppGroupPath.writeAtomic(contents: contents, to: destinationUrl)
     }
 
     AsyncFunction("readFile") {
@@ -88,7 +88,7 @@ public final class AlmetiaAppGroupModule: Module {
       ) else {
         return false
       }
-      return Self.removeIgnoringMissing(at: fileUrl)
+      return AlmetiaAppGroupPath.removeIgnoringMissing(at: fileUrl)
     }
 
     AsyncFunction("moveFileAtomic") {
@@ -135,7 +135,7 @@ public final class AlmetiaAppGroupModule: Module {
       ]
       var allCleared = true
       for target in targets {
-        if !Self.removeIgnoringMissing(at: target) {
+        if !AlmetiaAppGroupPath.removeIgnoringMissing(at: target) {
           allCleared = false
         }
       }
@@ -158,74 +158,9 @@ public final class AlmetiaAppGroupModule: Module {
     guard let containerUrl = resolveContainerUrl(appGroupId: appGroupId) else {
       return nil
     }
-    let normalized = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !normalized.isEmpty, !normalized.hasPrefix("/") else {
-      return nil
-    }
-    let components = normalized.split(separator: "/")
-    guard !components.isEmpty else {
-      return nil
-    }
-    for segment in components {
-      if segment == "." || segment == ".." {
-        return nil
-      }
-    }
-    let resolved = containerUrl.appendingPathComponent(normalized).standardizedFileURL
-    let canonicalRoot = containerUrl.standardizedFileURL.path
-    let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-    guard resolved.path.hasPrefix(prefix) else {
-      return nil
-    }
-    return resolved
-  }
-
-  private static func writeAtomic(contents: String, to destinationUrl: URL) -> Bool {
-    let fm = FileManager.default
-    let parentDir = destinationUrl.deletingLastPathComponent()
-    do {
-      try fm.createDirectory(
-        at: parentDir,
-        withIntermediateDirectories: true,
-        attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-      )
-    } catch {
-      return false
-    }
-
-    let tmpName = "\(destinationUrl.lastPathComponent).\(UUID().uuidString).tmp"
-    let tmpUrl = parentDir.appendingPathComponent(tmpName, isDirectory: false)
-    guard let data = contents.data(using: .utf8) else {
-      return false
-    }
-
-    do {
-      try data.write(to: tmpUrl, options: [.completeFileProtectionUntilFirstUserAuthentication])
-    } catch {
-      _ = removeIgnoringMissing(at: tmpUrl)
-      return false
-    }
-
-    if Darwin.rename(tmpUrl.path, destinationUrl.path) != 0 {
-      _ = removeIgnoringMissing(at: tmpUrl)
-      return false
-    }
-    return true
-  }
-
-  private static func removeIgnoringMissing(at url: URL) -> Bool {
-    let fm = FileManager.default
-    do {
-      try fm.removeItem(at: url)
-      return true
-    } catch let error as NSError {
-      if error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
-        return true
-      }
-      if error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
-        return true
-      }
-      return false
-    }
+    return AlmetiaAppGroupPath.resolveSafeUrl(
+      containerUrl: containerUrl,
+      relativePath: relativePath
+    )
   }
 }

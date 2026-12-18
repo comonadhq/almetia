@@ -948,9 +948,11 @@ export async function syncProjectsSnapshot(
     return { status: "unavailable" };
   }
   if (options.spaceId === null || options.spaceId.trim().length === 0) {
-    await backend.deleteFile(PROJECTS_SNAPSHOT_FILE);
-    await backend.deleteFile(RECENT_PROJECTS_FILE);
-    return { status: "cleared" };
+    const snapshotCleared = await backend.deleteFile(PROJECTS_SNAPSHOT_FILE);
+    const recentsCleared = await backend.deleteFile(RECENT_PROJECTS_FILE);
+    return snapshotCleared && recentsCleared
+      ? { status: "cleared" }
+      : { status: "unavailable" };
   }
 
   const snapshot = buildActiveProjectsSnapshot(
@@ -961,10 +963,13 @@ export async function syncProjectsSnapshot(
   if (options.signal?.aborted) {
     return { status: "unavailable" };
   }
-  await backend.writeFileAtomic(
+  const wroteSnapshot = await backend.writeFileAtomic(
     PROJECTS_SNAPSHOT_FILE,
     JSON.stringify(snapshot),
   );
+  if (!wroteSnapshot) {
+    return { status: "unavailable" };
+  }
   const rawRecents = await backend.readFile(RECENT_PROJECTS_FILE);
   if (rawRecents !== null) {
     const parsedRecents = parseRecentProjects(rawRecents, snapshot.spaceId);
