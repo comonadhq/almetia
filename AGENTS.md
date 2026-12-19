@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Read [CONTEXT.md](./CONTEXT.md), [docs/adr/README.md](./docs/adr/README.md), and the active plan under `docs/plans/` before you edit code.
+Read [CONTEXT.md](./CONTEXT.md), [docs/adr/README.md](./docs/adr/README.md), and the active plan under `docs/plans/`, when there is one, before you edit code.
 
 ## Commands
 
