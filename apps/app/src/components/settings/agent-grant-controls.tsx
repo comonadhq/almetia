@@ -7,6 +7,7 @@ import {
   type ApiScope,
   closeGrantOperations,
   type GrantDecision,
+  hasAgentActionTarget,
 } from "@almetia/schemas";
 import {
   Collapsible,
@@ -267,8 +268,6 @@ export function ActionControl({
   const { preset, operations } = value;
   const supported = new Set(available.operations);
   const checked = new Set(operations);
-  const canReadSources =
-    checked.has("documents:read") || checked.has("brain:read");
   const options = AGENT_ACTIONS.filter((action) =>
     supported.has(action.operation),
   );
@@ -330,7 +329,7 @@ export function ActionControl({
                     key={operation}
                     className={optionStyle}
                     pressed={checked.has(operation)}
-                    disabled={operation === "source:read" && !canReadSources}
+                    disabled={!hasAgentActionTarget(operation, operations)}
                     onPressedChange={(pressed) => toggle(operation, pressed)}
                   >
                     <Mark />

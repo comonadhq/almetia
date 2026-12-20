@@ -107,7 +107,7 @@ function buildSpacedRetrievalGamePrompt(
     );
   }
 
-  if (has("brain:read")) {
+  if (has("brain:read") && has("documents:read")) {
     lines.push(
       "   - Optionally call `brain_related_highlights` with `documentId` after a round to connect related Highlights.",
     );
@@ -186,7 +186,7 @@ function buildStudyPodcastBriefPrompt(
     );
   }
 
-  if (has("brain:read")) {
+  if (has("brain:read") && has("documents:read")) {
     lines.push(
       "   - Call `brain_related_highlights` with `documentId` to weave cross-source links between related passages.",
     );

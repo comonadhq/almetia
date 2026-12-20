@@ -1268,6 +1268,61 @@ describe("B19 Agent Grant lifecycle", () => {
     }).toEqual({ status: 0, errors: "" });
   });
 
+  test("Custom grants list only tools with a readable target [control:custom-tools]", async () => {
+    const tokenId = randomUUID();
+    const token = `alm_pat_${tokenId}`;
+    const operations = ["projects:write", "brain:read", "documents:read"];
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values(${tokenId},${space},'Tools',${hash(token)},${operations})`;
+    const created = await rest("/grants", ownerJwt, {
+      scopeKind: "entire_library",
+      operations,
+      credential: { kind: "pat", apiTokenId: tokenId },
+      label: "Custom",
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+    async function tools(scopes: string[]) {
+      await db.client`update private.api_tokens set scopes=${scopes} where id=${tokenId}`;
+      const response = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...mcpHeaders, ...auth(token) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(response.status).toBe(200);
+      return z
+        .object({
+          result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+        })
+        .parse(await response.json())
+        .result.tools.map(({ name }) => name);
+    }
+    expect(await tools(operations)).toEqual(
+      expect.arrayContaining([
+        "brain_related_highlights",
+        "projects_add_items",
+        "projects_suggest_for_item",
+      ]),
+    );
+    const notes = await tools(["brain:read", "projects:write"]);
+    expect(notes).toContain("projects_add_items");
+    expect(notes).toContain("notes_get");
+    expect(notes).not.toContain("brain_related_highlights");
+    expect(notes).not.toContain("projects_suggest_for_item");
+    expect(
+      (
+        await rest(
+          `/brain/related-highlights?documentId=${ids.documentA}`,
+          token,
+        )
+      ).status,
+    ).toBe(403);
+    expect((await tools(["projects:write"])).sort()).toEqual([
+      "projects_get",
+      "projects_list",
+    ]);
+  });
+
   test("Highlight edits retain only visible source context before and after conversion [control:edit-source-mask]", async () => {
     const document = randomUUID();
     const passage = randomUUID();

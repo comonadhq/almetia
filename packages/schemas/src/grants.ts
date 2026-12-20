@@ -280,6 +280,23 @@ export function closeGrantOperations(
   return [...closed].sort();
 }
 
+export function hasAgentActionTarget(
+  operation: AgentOperation,
+  selected: readonly ApiScope[],
+): boolean {
+  if (operation === "source:read")
+    return (
+      selected.includes("documents:read") || selected.includes("brain:read")
+    );
+  if (operation === "projects:write")
+    return (
+      selected.includes("documents:read") ||
+      selected.includes("highlights:read") ||
+      selected.includes("brain:read")
+    );
+  return true;
+}
+
 export function liveGrantOperations(
   granted: readonly ApiScope[],
   scopes: readonly ApiScope[],
@@ -293,9 +310,7 @@ export function liveGrantOperations(
       available.includes(operation) &&
       (READ_OPERATIONS[operation] === undefined ||
         available.includes(READ_OPERATIONS[operation])) &&
-      (operation !== "source:read" ||
-        available.includes("documents:read") ||
-        available.includes("brain:read")),
+      hasAgentActionTarget(operation, available),
   );
 }
 

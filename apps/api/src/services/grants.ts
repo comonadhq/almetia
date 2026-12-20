@@ -41,6 +41,7 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  type DoorScopeRequirement,
   principalHasScope,
   sessionClaimsForPrincipal,
   sha256Hex,
@@ -52,6 +53,7 @@ export type AgentPolicy =
   | {
       readonly access: "granted";
       readonly operation: ApiScope;
+      readonly requires?: DoorScopeRequirement;
       readonly projectTarget:
         "rls" | "input_project_id" | "input_destination_project_id";
     }
@@ -60,14 +62,13 @@ export type AgentPolicy =
       readonly operation: {
         readonly anyOf: readonly [ApiScope, ApiScope, ...ApiScope[]];
       };
+      readonly requires?: never;
       readonly projectTarget: "rls";
     };
 
-type GrantedAgentPolicy = Extract<AgentPolicy, { readonly access: "granted" }>;
-
 function grantHoldsOperation(
   principal: SpacePrincipal,
-  operation: GrantedAgentPolicy["operation"],
+  operation: DoorScopeRequirement,
 ): boolean {
   const candidates =
     typeof operation === "string" ? [operation] : operation.anyOf;
@@ -85,7 +86,9 @@ export function agentGrantAllows(
   if (principal.grantId === undefined) return true;
   return (
     policy.access === "granted" &&
-    grantHoldsOperation(principal, policy.operation)
+    grantHoldsOperation(principal, policy.operation) &&
+    (policy.requires === undefined ||
+      grantHoldsOperation(principal, policy.requires))
   );
 }
 

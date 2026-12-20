@@ -7089,6 +7089,7 @@ export const appRouter = createTRPCRouter({
         agentPolicy: {
           access: "granted",
           operation: "brain:read",
+          requires: "documents:read",
           projectTarget: "rls",
         },
         rest: { method: "GET", path: "/brain/related-highlights" },
@@ -7745,6 +7746,7 @@ export const appRouter = createTRPCRouter({
         agentPolicy: {
           access: "granted",
           operation: "projects:read",
+          requires: { anyOf: ["documents:read", "highlights:read"] },
           projectTarget: "rls",
         },
         rest: { method: "GET", path: "/projects/suggestions/item" },
