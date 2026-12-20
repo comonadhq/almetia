@@ -21,6 +21,7 @@ import {
   createAgentGrant,
   enforceGrantBoundary,
   listAgentGrants,
+  listAgentGrantEvents,
   previewAgentGrant,
   recordGrantCall,
   revokeAgentGrant,
@@ -436,6 +437,12 @@ test("[control:consent-replay] PAT replacement rolls back after invalidation and
     ok: true,
     principal: { grantId: grant.id, grantOperations: grant.operations },
   });
+  await recordGrantCall(
+    db,
+    { userId, grantId: grant.id },
+    "documents.get",
+    "allowed",
+  );
   const results = await Promise.allSettled([
     updateAgentGrant(db, owner, current),
     updateAgentGrant(db, owner, current),
@@ -473,7 +480,17 @@ test("[control:consent-replay] PAT replacement rolls back after invalidation and
       lastUsedAt: expect.any(String),
       status: "active",
     },
-    { id: grant.id, status: "revoked" },
+  ]);
+  const [prior] =
+    await db.client`select revoked_at is not null as revoked from public.agent_grants where id = ${grant.id}`;
+  expect(prior?.revoked).toBe(true);
+  const history = await listAgentGrantEvents(db, owner, {
+    id: replacement.id,
+    limit: 10,
+  });
+  expect(history.map(({ grantId, door }) => [grantId, door])).toEqual([
+    [replacement.id, "documents.list"],
+    [grant.id, "documents.get"],
   ]);
   await revokeAgentGrant(db, owner, replacement.id);
   expect(await resolve(replacement.rawToken)).toMatchObject({

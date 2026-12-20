@@ -216,7 +216,9 @@ describe("apps/api OAuth2 PKCE flow", () => {
       },
       resource,
     );
-    await revokeAgentGrant(spaceDb, owner, pending.grant.id);
+    expect(await listAgentGrants(spaceDb, owner)).toEqual([pending.grant]);
+    const revoked = await revokeAgentGrant(spaceDb, owner, pending.grant.id);
+    expect(await listAgentGrants(spaceDb, owner)).toEqual([revoked]);
     expect((await exchange(pending.code, nextVerifier)).status).toBe(400);
     const [code] =
       await spaceDb.client`select consumed_at is not null as consumed from private.oauth_codes

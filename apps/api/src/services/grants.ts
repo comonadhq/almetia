@@ -267,7 +267,12 @@ async function readGrants(
            greatest(case when t.last_used_at between g.created_at and coalesce(g.revoked_at, now()) then t.last_used_at end,
              (select max(e.occurred_at) from public.agent_grant_events e
               where e.space_id = g.space_id and e.grant_id = g.id and e.kind = 'call')) as last_used_at
-    from public.agent_grants g
+    from (
+      select distinct on (api_token_id, oauth_client_id) *
+      from public.agent_grants
+      where space_id = ${principal.spaceId} ${id === undefined ? sql`` : sql`and id = ${id}`}
+      order by api_token_id, oauth_client_id, (revoked_at is null) desc, created_at desc, id desc
+    ) g
     join public.spaces s on s.id = g.space_id and s.owner_id = ${principal.userId}
     left join private.api_tokens t on t.space_id = g.space_id and t.id = g.api_token_id
     left join lateral (
@@ -282,7 +287,6 @@ async function readGrants(
         on p.space_id = gp.space_id and p.id = gp.project_id and p.deleted_at is null
       where gp.space_id = g.space_id and gp.grant_id = g.id
     ) m on true
-    where g.space_id = ${principal.spaceId} ${id === undefined ? sql`` : sql`and g.id = ${id}`}
     order by g.created_at desc, g.id desc
   `);
   return GrantDetailsSchema.array().parse(rows).map(grantDto);
@@ -935,7 +939,13 @@ export async function listAgentGrantEvents(
         .where(
           and(
             eq(agentGrantEvents.spaceId, principal.spaceId),
-            eq(agentGrantEvents.grantId, input.id),
+            sql`${agentGrantEvents.grantId} in (
+              select history.id from public.agent_grants current_grant
+              join public.agent_grants history on history.space_id = current_grant.space_id
+                and (history.api_token_id = current_grant.api_token_id
+                  or history.oauth_client_id = current_grant.oauth_client_id)
+              where current_grant.space_id = ${principal.spaceId} and current_grant.id = ${input.id}
+            )`,
           ),
         )
         .orderBy(desc(agentGrantEvents.occurredAt), desc(agentGrantEvents.id))
