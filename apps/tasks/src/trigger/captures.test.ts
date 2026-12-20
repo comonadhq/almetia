@@ -36,7 +36,11 @@ import {
   executeCaptureReplay,
   executePurgeCompletedCapturePayloads,
 } from "./captures";
-import { executeCacheDocumentUrl, sweepStalled } from "./documents";
+import {
+  executeCacheDocumentUrl,
+  lockAgentCapture,
+  sweepStalled,
+} from "./documents";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -2390,62 +2394,127 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
   });
 
-  test("revocation during a link fetch stops the Snapshot and search chunks [control:capture-fetch-revoke]", async () => {
-    const token = randomUUID();
-    const grant = randomUUID();
-    const captureEventId = randomUUID();
-    const claimToken = randomUUID();
-    const url = "https://example.com/" + captureEventId;
-    const clip = {
-      kind: "web_clip",
-      url,
-      readingStatus: "inbox",
-      fallbackToInbox: false,
-    };
-    await spaceDb.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+  test.each(["permission", "credential"])(
+    "a Project lock outlasts the capture %s [control:capture-lock-expiry]",
+    async (expiry) => {
+      const token = randomUUID();
+      const grant = randomUUID();
+      const project = randomUUID();
+      const claim = { captureEventId: randomUUID(), claimToken: randomUUID() };
+      await spaceDb.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values (${token},${spaceId},'Reader',${token},array['capture:write'])`;
+      await spaceDb.client`insert into public.agent_grants(id,space_id,api_token_id,label,operations,expires_at)
+      values (${grant},${spaceId},${token},'Reader',array['capture:write'],now()+interval '1 day')`;
+      await spaceDb.client`insert into public.projects(id,space_id,name) values (${project},${spaceId},${project})`;
+      await spaceDb.client`insert into public.agent_grant_projects(space_id,grant_id,project_id) values (${spaceId},${grant},${project})`;
+      await spaceDb.client`insert into public.capture_events(id,space_id,grant_id,provider,idempotency_key,payload_digest,payload,
+      fallback_to_inbox,destination_project_id,state,claim_token,lease_expires_at)
+      values (${claim.captureEventId},${spaceId},${grant},'web_clip',${claim.captureEventId},'digest','{}',false,${project},'processing',${claim.claimToken},now()+interval '5 minutes')`;
+      const check = () =>
+        withSpaceTransaction(
+          spaceDb,
+          { userId: USER_ID, role: "authenticated" },
+          (tx) => lockAgentCapture(tx, claim),
+        );
+      expect(await check()).toBe("selected_projects");
+      const { waiting, blocked } = await spaceDb.client.begin(
+        async (holder) => {
+          await holder`select id from public.projects where id=${project} for update`;
+          if (expiry === "permission") {
+            await spaceDb.client`update public.agent_grants set expires_at=clock_timestamp()+interval '1 second' where id=${grant}`;
+          } else {
+            await spaceDb.client`update private.api_tokens set expires_at=clock_timestamp()+interval '1 second' where id=${token}`;
+          }
+          const waiting = check();
+          await holder`select pg_sleep_until(least(g.expires_at,t.expires_at)) from public.agent_grants g
+        join private.api_tokens t on t.id=g.api_token_id where g.id=${grant}`;
+          const [state] = await holder`select exists(
+        select 1 from pg_stat_activity where pg_backend_pid()=any(pg_blocking_pids(pid))
+      ) as blocked`;
+          return { waiting, blocked: state?.blocked };
+        },
+      );
+      expect(blocked).toBe(true);
+      expect(await waiting).toBeNull();
+    },
+  );
+
+  test.each(["revocation", "expiry during a Document lock"])(
+    "%s during a link fetch stops the Snapshot and search chunks [control:capture-fetch-revoke]",
+    async (withdrawal) => {
+      const token = randomUUID();
+      const grant = randomUUID();
+      const captureEventId = randomUUID();
+      const claimToken = randomUUID();
+      const url = "https://example.com/" + captureEventId;
+      const clip = {
+        kind: "web_clip",
+        url,
+        readingStatus: "inbox",
+        fallbackToInbox: false,
+      };
+      await spaceDb.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
       values (${token},${spaceId},'Assistant',${token},array['capture:read','capture:write'])`;
-    await spaceDb.client`insert into public.agent_grants(id,space_id,api_token_id,label,operations,expires_at,scope_kind)
+      await spaceDb.client`insert into public.agent_grants(id,space_id,api_token_id,label,operations,expires_at,scope_kind)
       values (${grant},${spaceId},${token},'Assistant',array['capture:read','capture:write'],now()+interval '1 day','entire_library')`;
-    await spaceDb.client`insert into public.capture_events(id,space_id,grant_id,provider,idempotency_key,payload_digest,payload,fallback_to_inbox)
+      await spaceDb.client`insert into public.capture_events(id,space_id,grant_id,provider,idempotency_key,payload_digest,payload,fallback_to_inbox)
       values (${captureEventId},${spaceId},${grant},'web_clip',${captureEventId},'digest',${JSON.stringify(clip)}::jsonb,false)`;
-    await withSpaceTransaction(
-      spaceDb,
-      { userId: USER_ID, role: "authenticated" },
-      (tx) =>
-        tx.execute(
-          sql`select id from public.begin_capture_processing(${spaceId},${captureEventId},${claimToken},300)`,
-        ),
-    );
-    let fetches = 0;
-    const webFetchLayer = Layer.succeed(WebFetchService, {
-      fetchHtml: async () => {
-        fetches += 1;
-        await spaceDb.client`update public.agent_grants set revoked_at=now() where id=${grant}`;
-        return "<article><h1>Later</h1><p>The reader disconnected the assistant before this text arrived. Leave this passage out of search.</p></article>";
-      },
-    });
-    const outcome = await executeCaptureReplay(
-      { spaceId, captureEventId, claimToken },
-      { spaceDb, webFetchLayer },
-    );
-    expect(fetches).toBe(1);
-    expect(outcome).toMatchObject({
-      outcome: "failed",
-      errorCode: "grant_inactive",
-    });
-    const [stored] =
-      await spaceDb.client`select ce.state,ce.error_code,d.fetch_status,
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        (tx) =>
+          tx.execute(
+            sql`select id from public.begin_capture_processing(${spaceId},${captureEventId},${claimToken},300)`,
+          ),
+      );
+      let fetches = 0;
+      const locked = Promise.withResolvers<void>();
+      let blocker: Promise<void> | undefined;
+      const webFetchLayer = Layer.succeed(WebFetchService, {
+        fetchHtml: async () => {
+          fetches += 1;
+          if (withdrawal === "revocation") {
+            await spaceDb.client`update public.agent_grants set revoked_at=now() where id=${grant}`;
+          } else {
+            blocker = spaceDb.client.begin(async (holder) => {
+              await holder`select id from public.documents where space_id=${spaceId} and canonical_url=${url} for update`;
+              await spaceDb.client`update public.agent_grants set expires_at=clock_timestamp()+interval '1 second' where id=${grant}`;
+              locked.resolve();
+              await holder`select pg_sleep_until(expires_at) from public.agent_grants where id=${grant}`;
+              const [state] = await holder`select exists(
+              select 1 from pg_stat_activity where pg_backend_pid()=any(pg_blocking_pids(pid))
+            ) as blocked`;
+              expect(state?.blocked).toBe(true);
+            });
+            await locked.promise;
+          }
+          return "<article><h1>Later</h1><p>The reader disconnected the assistant before this text arrived. Leave this passage out of search.</p></article>";
+        },
+      });
+      const outcome = await executeCaptureReplay(
+        { spaceId, captureEventId, claimToken },
+        { spaceDb, webFetchLayer },
+      );
+      await blocker;
+      expect(fetches).toBe(1);
+      expect(outcome).toMatchObject({
+        outcome: "failed",
+        errorCode: "grant_inactive",
+      });
+      const [stored] =
+        await spaceDb.client`select ce.state,ce.error_code,d.fetch_status,
       (select count(*)::int from public.document_snapshots where document_id=d.id) as snapshots,
       (select count(*)::int from public.chunks where document_id=d.id) as chunks
       from public.capture_events ce join public.documents d on d.id=ce.result_document_id where ce.id=${captureEventId}`;
-    expect(stored).toEqual({
-      state: "failed",
-      error_code: "grant_inactive",
-      fetch_status: "failed",
-      snapshots: 0,
-      chunks: 0,
-    });
-  });
+      expect(stored).toEqual({
+        state: "failed",
+        error_code: "grant_inactive",
+        fetch_status: "failed",
+        snapshots: 0,
+        chunks: 0,
+      });
+    },
+  );
 
   test("an unfiled capture needs a live library grant at commit [control:capture-consent]", async () => {
     const token = randomUUID();

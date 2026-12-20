@@ -2008,6 +2008,7 @@ export async function executeCaptureReplay(
               .onConflictDoNothing();
           }
 
+          await lockCaptureGrant(tx, payload, loaded.grantId);
           const rawLinked = await tx.execute(sql`
             select id::text as id
             from public.link_capture_event_result(
@@ -2745,6 +2746,7 @@ export async function executeCaptureReplay(
               .onConflictDoNothing();
           }
 
+          await lockCaptureGrant(tx, payload, loaded.grantId);
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
@@ -3042,6 +3044,7 @@ export async function executeCaptureReplay(
               })
               .onConflictDoNothing();
           }
+          await lockCaptureGrant(tx, payload, loaded.grantId);
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,

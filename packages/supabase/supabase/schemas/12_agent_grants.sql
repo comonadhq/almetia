@@ -326,6 +326,7 @@ declare
   consent public.agent_grants%rowtype;
   destination uuid;
   credential uuid;
+  credential_expires_at timestamptz;
 begin
   select g.* into consent
   from public.capture_events ce
@@ -339,12 +340,12 @@ begin
 
   select destination_project_id, grant_token_id into destination, credential from public.capture_events where id = target_event;
   if consent.api_token_id is not null then
-    perform 1 from private.api_tokens
+    select expires_at into credential_expires_at from private.api_tokens
     where id = consent.api_token_id and space_id = consent.space_id
       and revoked_at is null and (expires_at is null or expires_at > clock_timestamp())
       and 'capture:write' = any(scopes) for share;
   else
-    perform 1 from private.oauth_tokens
+    select expires_at into credential_expires_at from private.oauth_tokens
     where id = credential and client_id = consent.oauth_client_id and space_id = consent.space_id and user_id = auth.uid()
       and revoked_at is null and expires_at > clock_timestamp() and 'capture:write' = any(scopes) for share;
   end if;
@@ -360,6 +361,7 @@ begin
     where space_id = consent.space_id and grant_id = consent.id and project_id = destination for share;
     if not found then return null; end if;
   end if;
+  if least(consent.expires_at, credential_expires_at) <= clock_timestamp() then return null; end if;
   return consent.scope_kind;
 end;
 $$;
