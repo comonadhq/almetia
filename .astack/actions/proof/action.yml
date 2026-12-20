@@ -15,9 +15,9 @@ runs:
         set -eo pipefail
         proof_bin=$(mktemp -d "$RUNNER_TEMP/almetia-proof.XXXXXXXX")
         curl --fail --silent --show-error --location \
-          https://raw.githubusercontent.com/vahaah/astack/dce01358b33b81dd94ef23e1b731ee52fad8160d/dist/cli/astack.js \
+          https://raw.githubusercontent.com/vahaah/astack/8b828aa8ac17cb13b7a5f5c35f3f814fb1f92699/dist/cli/astack.js \
           --output "$proof_bin/astack"
-        expected="1693272289a657beeb090cec6c3d98f9bed9251355dadd79841abe71828342ee"
+        expected="197a9c37a2d75bfb71057c1aef040b13308c23b22cde9711069d8b56a2729f86"
         actual=$(sha256sum "$proof_bin/astack" 2>/dev/null || shasum -a 256 "$proof_bin/astack")
         if [ "${actual%% *}" != "$expected" ]; then
           echo "astack checksum mismatch: expected $expected, got ${actual%% *}" >&2

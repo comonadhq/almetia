@@ -4,6 +4,10 @@
   "base": "2b1673eaa769c2d7143094823dfe8f5f3aa5fed1",
   "scope": [
     {
+      "path": ".astack/actions/proof/action.yml",
+      "obligation": "READ-RACE"
+    },
+    {
       "path": ".astack/proof/*",
       "obligation": "PLAN-READ"
     },
