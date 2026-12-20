@@ -216,53 +216,73 @@ const DEFAULT_SEARCH_INPUT = {
 };
 
 describe("B07 portal M2 regression guards", () => {
-  test("Reader returns to the selected Document on a later results page, after a mixed first page [control:reader-paged-return]", async () => {
-    const { default: SearchPage } = await import("../app/(portal)/search/page");
-    const { ReaderReturnProvider } =
-      await import("../components/reader/reader-return");
-    const id = "20000000-0000-4000-8000-000000000001";
-    const first = "20000000-0000-4000-8000-000000000002";
-    const cursor = searchCursor(first);
-    const searches = installSearchFetch([]);
-    const user = userEvent.setup();
-    testNavigation.pathname = "/search";
-    testNavigation.searchParams = new URLSearchParams({ q: "metis" });
-    const page = (
-      <ReaderReturnProvider>
-        <SearchPage />
-      </ReaderReturnProvider>
-    );
-    const view = render(page);
-    const firstPage = searchOutput("metis", [noteHit(first, "metis")], {
-      nextCursor: cursor,
-    });
-    const secondPage = searchOutput("metis", [
-      documentHit(id, "Last Document", "metis"),
-    ]);
-    await waitFor(() => expect(searches).toHaveLength(1));
-    await respondTo(searches[0], firstPage);
-    await user.click(await screen.findByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(searches).toHaveLength(2));
-    await respondTo(searches[1], secondPage);
-    const link = await screen.findByRole("link", { name: "Last Document" });
-    link.addEventListener("click", (event) => event.preventDefault());
-    await user.click(link);
-    testNavigation.pathname = `/documents/${id}`;
-    view.rerender(<ReaderReturnProvider>Reader</ReaderReturnProvider>);
-    testNavigation.pathname = "/search";
-    view.rerender(page);
-    await waitFor(() => expect(searches).toHaveLength(3));
-    await respondTo(searches[2], firstPage);
-    await waitFor(() => expect(searches).toHaveLength(4));
-    expect(searches[3]?.input).toEqual({
-      ...DEFAULT_SEARCH_INPUT,
-      query: "metis",
-      cursor,
-    });
-    await respondTo(searches[3], secondPage);
-    const restored = await screen.findByRole("link", { name: "Last Document" });
-    expect(document.activeElement === restored).toBe(true);
-  });
+  test.each([false, true])(
+    "Reader returns to the selected Document on a later page when the first page grows %s [control:reader-paged-return]",
+    async (grew) => {
+      const { default: SearchPage } =
+        await import("../app/(portal)/search/page");
+      const { ReaderReturnProvider } =
+        await import("../components/reader/reader-return");
+      const id = "20000000-0000-4000-8000-000000000001";
+      const first = "20000000-0000-4000-8000-000000000002";
+      const cursor = searchCursor(first);
+      const searches = installSearchFetch([]);
+      const user = userEvent.setup();
+      testNavigation.pathname = "/search";
+      testNavigation.searchParams = new URLSearchParams({ q: "metis" });
+      const page = (
+        <ReaderReturnProvider>
+          <SearchPage />
+        </ReaderReturnProvider>
+      );
+      const view = render(page);
+      const firstPage = searchOutput("metis", [noteHit(first, "metis")], {
+        nextCursor: cursor,
+      });
+      const secondPage = searchOutput("metis", [
+        documentHit(id, "Last Document", "metis"),
+      ]);
+      await waitFor(() => expect(searches).toHaveLength(1));
+      await respondTo(searches[0], firstPage);
+      await user.click(
+        await screen.findByRole("button", { name: "Load more" }),
+      );
+      await waitFor(() => expect(searches).toHaveLength(2));
+      await respondTo(searches[1], secondPage);
+      const link = await screen.findByRole("link", { name: "Last Document" });
+      link.addEventListener("click", (event) => event.preventDefault());
+      await user.click(link);
+      testNavigation.pathname = `/documents/${id}`;
+      view.rerender(<ReaderReturnProvider>Reader</ReaderReturnProvider>);
+      testNavigation.pathname = "/search";
+      view.rerender(page);
+      await waitFor(() => expect(searches).toHaveLength(3));
+      const expanded = searchOutput(
+        "metis",
+        [
+          noteHit(first, "metis"),
+          documentHit(
+            "20000000-0000-4000-8000-000000000003",
+            "New Document",
+            "metis",
+          ),
+        ],
+        { nextCursor: cursor },
+      );
+      await respondTo(searches[2], grew ? expanded : firstPage);
+      await waitFor(() => expect(searches).toHaveLength(4));
+      expect(searches[3]?.input).toEqual({
+        ...DEFAULT_SEARCH_INPUT,
+        query: "metis",
+        cursor,
+      });
+      await respondTo(searches[3], secondPage);
+      const restored = await screen.findByRole("link", {
+        name: "Last Document",
+      });
+      expect(document.activeElement === restored).toBe(true);
+    },
+  );
 
   test("Reader classifies existing Project membership past project 25 without dropping Remove control [control:reader-project-26-membership]", async () => {
     const docId = "30000000-0000-4000-8000-000000000001";

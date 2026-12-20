@@ -123,7 +123,7 @@ export function useRestoreReaderRow(
     );
     if (
       match < 0 &&
-      entry.index >= rows.length &&
+      requestedAt.current <= entry.index &&
       options?.loadMore &&
       requestedAt.current < rows.length
     ) {
