@@ -54,6 +54,7 @@ import {
   FeedPollOutcomeSchema,
   type FeedSubscriptionSummary,
   FeedSubscriptionSummarySchema,
+  FetchStatusSchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type GrantCredential,
@@ -961,12 +962,24 @@ export function getDocumentDetail(
 
 export function saveUrl(
   client: AlmetiaApiClient,
-  input: { readonly url: string; readonly title?: string },
+  input: Readonly<
+    Pick<
+      RouterInputs["documents"]["saveUrl"],
+      "url" | "title" | "idempotencyKey"
+    >
+  >,
 ) {
   return runTrpc(
     () => client.trpc.documents.saveUrl.mutate(input),
     z.object({
-      document: z.object({ id: z.string(), title: z.string() }),
+      document: z.object({
+        id: z.uuid(),
+        title: z.string(),
+        canonicalUrl: z.string().nullable(),
+        fetchStatus: FetchStatusSchema,
+        fetchError: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
       jobQueued: z.boolean(),
     }),
   );
@@ -1110,19 +1123,15 @@ export function listHighlights(
 
 export function createStandaloneHighlight(
   client: AlmetiaApiClient,
-  input: {
-    readonly text: string;
-    readonly note?: string | null;
-    readonly color?: string | null;
-    readonly provenance?: HighlightProvenance;
-    readonly attributedTo?: string | null;
-    readonly attributedWork?: string | null;
-    readonly attributedUrl?: string | null;
-    readonly attributedLocator?: string | null;
-  },
+  input: Readonly<
+    Omit<RouterInputs["highlights"]["createStandalone"], "projectId">
+  >,
 ): Promise<StandaloneHighlightCreateResponse> {
   const payload: RouterInputs["highlights"]["createStandalone"] = {
     text: input.text,
+    ...(input.idempotencyKey !== undefined
+      ? { idempotencyKey: input.idempotencyKey }
+      : {}),
     ...(input.note !== undefined ? { note: input.note } : {}),
     ...(input.color !== undefined ? { color: input.color } : {}),
     ...(input.provenance !== undefined ? { provenance: input.provenance } : {}),

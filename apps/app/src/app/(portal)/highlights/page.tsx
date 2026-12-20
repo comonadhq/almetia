@@ -53,7 +53,7 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
   useCallback,
@@ -66,10 +66,12 @@ import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
   addProjectItems,
+  ApiClientError,
   createApiClient,
   createStandaloneHighlight,
   deleteHighlight,
   type HighlightItem,
+  isOfflineNetworkFailure,
   listHighlights,
   listLearningEnrolmentsForSubjects,
   listProjects,
@@ -874,14 +876,23 @@ function AssignHighlightProjectDialog({
   );
 }
 
+type CaptureSave =
+  | { readonly kind: "idle" | "saving" }
+  | { readonly kind: "conflict"; readonly conflict: TargetConflictInfo }
+  | {
+      readonly kind: "error";
+      readonly payload: string;
+      readonly idempotencyKey: string;
+      readonly message: string;
+    };
+
 function CaptureStandaloneDialog({
   open,
   onOpenChange,
   sessionId,
   draft,
   onDraftChange,
-  saving,
-  conflict,
+  save,
   onSubmit,
   onOpenExisting,
 }: {
@@ -890,23 +901,23 @@ function CaptureStandaloneDialog({
   readonly sessionId: number;
   readonly draft: StandaloneDraft;
   readonly onDraftChange: React.Dispatch<React.SetStateAction<StandaloneDraft>>;
-  readonly saving: boolean;
-  readonly conflict: TargetConflictInfo | null;
+  readonly save: CaptureSave;
   readonly onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
   readonly onOpenExisting: (highlightId: string) => void;
 }) {
+  const saving = save.kind === "saving";
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogBackdrop />
       <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
         <DialogTitle>Capture Standalone Highlight</DialogTitle>
         <DialogDescription>
-          Save a quote, excerpt, or passage without needing a full Document.
+          Paste a passage. Add a source if you know it.
         </DialogDescription>
         <form onSubmit={onSubmit} className="flex flex-col gap-4">
-          {conflict !== null ? (
+          {save.kind === "conflict" ? (
             <TargetConflictAlert
-              conflict={conflict}
+              conflict={save.conflict}
               onOpenExisting={onOpenExisting}
             />
           ) : null}
@@ -916,10 +927,15 @@ function CaptureStandaloneDialog({
             onChange={onDraftChange}
             disabled={saving}
             noteDocumentKey={`capture-standalone:${String(sessionId)}`}
-            passagePlaceholder="Save a quote, excerpt, or passage without needing a full Document..."
+            passagePlaceholder="Paste or type a passage"
           />
 
-          <div className="mt-1 flex justify-end gap-2">
+          {save.kind === "error" ? (
+            <p role="alert" className="text-sm text-destructive">
+              {save.message}
+            </p>
+          ) : null}
+          <div className="mt-1 flex flex-wrap justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
             <Button type="submit" disabled={saving}>
               <Plus className="size-4" aria-hidden="true" />
@@ -1117,8 +1133,10 @@ function HighlightsFilterBar({
 }
 
 function HighlightsPageContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const searchEditParam = searchParams.get("edit");
+  const searchSaveParam = searchParams.get("save");
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
   const [provenanceFilter, setProvenanceFilter] =
     useState<ProvenanceFilter>("all");
@@ -1155,8 +1173,7 @@ function HighlightsPageContent() {
   const captureDialogOpenRef = useRef(false);
   const [captureSessionId, setCaptureSessionId] = useState(0);
   const [draft, setDraft] = useState<StandaloneDraft>(EMPTY_DRAFT);
-  const [saving, setSaving] = useState(false);
-  const [conflict, setConflict] = useState<TargetConflictInfo | null>(null);
+  const [captureSave, setCaptureSave] = useState<CaptureSave>({ kind: "idle" });
   const [editingHighlight, setEditingHighlight] =
     useState<HighlightItem | null>(null);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -1381,7 +1398,6 @@ function HighlightsPageContent() {
   const openCaptureDialog = useCallback(() => {
     editLookupSeqRef.current += 1;
     captureDialogOpenRef.current = true;
-    setConflict(null);
     setCaptureDialogOpen(true);
   }, []);
 
@@ -1427,24 +1443,26 @@ function HighlightsPageContent() {
   );
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const editParam = searchEditParam ?? params.get("edit");
+    const url = new URL(window.location.href);
+    const editParam = searchEditParam ?? url.searchParams.get("edit");
+    const savePassage =
+      (searchSaveParam ?? url.searchParams.get("save")) === "passage";
+    if (savePassage) url.searchParams.delete("save");
     if (editParam === null || editParam.length === 0) {
       consumedEditParamRef.current = null;
+      if (savePassage) {
+        window.history.replaceState(null, "", url);
+        openCaptureDialog();
+      }
       return;
     }
     if (consumedEditParamRef.current !== editParam) {
       consumedEditParamRef.current = editParam;
-      params.delete("edit");
-      const nextSearch = params.toString();
-      const nextUrl =
-        nextSearch.length > 0
-          ? `${window.location.pathname}?${nextSearch}`
-          : window.location.pathname;
-      window.history.replaceState(null, "", nextUrl);
+      url.searchParams.delete("edit");
+      window.history.replaceState(null, "", url);
       void openEditById(editParam);
     }
-  }, [openEditById, searchEditParam]);
+  }, [openCaptureDialog, openEditById, searchEditParam, searchSaveParam]);
 
   function transitionFilter(nextFilter: HighlightViewFilter) {
     const normalizedFilter: HighlightViewFilter = {
@@ -1530,26 +1548,32 @@ function HighlightsPageContent() {
     event.preventDefault();
     const submittedDraft = draft;
     const trimmedText = submittedDraft.text.trim();
-    if (trimmedText.length === 0) return;
-    setSaving(true);
-    setConflict(null);
+    if (captureSave.kind === "saving" || trimmedText.length === 0) return;
+    const input = {
+      text: trimmedText,
+      note: normalizeOptionalText(submittedDraft.note),
+      provenance: submittedDraft.provenance,
+      attributedTo: normalizeOptionalText(submittedDraft.attributedTo),
+      attributedWork: normalizeOptionalText(submittedDraft.attributedWork),
+      attributedUrl: normalizeOptionalText(submittedDraft.attributedUrl),
+      attributedLocator: normalizeOptionalText(
+        submittedDraft.attributedLocator,
+      ),
+    };
+    const payload = JSON.stringify(input);
+    const idempotencyKey =
+      captureSave.kind === "error" && captureSave.payload === payload
+        ? captureSave.idempotencyKey
+        : globalThis.crypto.randomUUID();
+    setCaptureSave({ kind: "saving" });
     try {
       await runWithViewRefresh(
         requestGuard,
         async () => {
           const client = createApiClient();
           const res = await createStandaloneHighlight(client, {
-            text: trimmedText,
-            note: normalizeOptionalText(submittedDraft.note),
-            provenance: submittedDraft.provenance,
-            attributedTo: normalizeOptionalText(submittedDraft.attributedTo),
-            attributedWork: normalizeOptionalText(
-              submittedDraft.attributedWork,
-            ),
-            attributedUrl: normalizeOptionalText(submittedDraft.attributedUrl),
-            attributedLocator: normalizeOptionalText(
-              submittedDraft.attributedLocator,
-            ),
+            ...input,
+            idempotencyKey,
           });
           setDraft((current) =>
             isSameStandaloneDraft(current, submittedDraft)
@@ -1557,29 +1581,36 @@ function HighlightsPageContent() {
               : current,
           );
           setCaptureSessionId((prev) => prev + 1);
-          setConflict(null);
+          setCaptureSave({ kind: "idle" });
           setCaptureDialogOpen(false);
           toast.success(
             res.deduplicated
               ? "Matching Standalone Highlight already saved."
               : "Standalone Highlight saved.",
           );
+          if (requestGuard.isActive() && captureDialogOpenRef.current) {
+            router.push(
+              `/highlights/${encodeURIComponent(res.highlight.id)}?from=%2Fhighlights`,
+            );
+          }
         },
         refreshLoadedHighlightsForView,
       );
     } catch (err) {
       const parsedConflict = parseTargetConflict(err);
       if (parsedConflict !== null) {
-        setConflict(parsedConflict);
+        setCaptureSave({ kind: "conflict", conflict: parsedConflict });
       } else {
-        toast.error(
-          err instanceof Error
-            ? err.message
-            : "Could not save Standalone Highlight.",
-        );
+        setCaptureSave({
+          kind: "error",
+          payload,
+          idempotencyKey,
+          message:
+            err instanceof ApiClientError && !isOfflineNetworkFailure(err)
+              ? err.message
+              : "Could not confirm the save. Try again.",
+        });
       }
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -1814,20 +1845,19 @@ function HighlightsPageContent() {
         onOpenChange={(nextOpen) => {
           captureDialogOpenRef.current = nextOpen;
           setCaptureDialogOpen(nextOpen);
-          if (!nextOpen) {
-            setConflict(null);
+          if (!nextOpen && captureSave.kind === "conflict") {
+            setCaptureSave({ kind: "idle" });
           }
         }}
         sessionId={captureSessionId}
         draft={draft}
         onDraftChange={setDraft}
-        saving={saving}
-        conflict={conflict}
+        save={captureSave}
         onSubmit={(event) => void handleCaptureSubmit(event)}
         onOpenExisting={(id) => {
           captureDialogOpenRef.current = false;
           setCaptureDialogOpen(false);
-          setConflict(null);
+          setCaptureSave({ kind: "idle" });
           void openEditById(id);
         }}
       />
