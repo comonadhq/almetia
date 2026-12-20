@@ -117,6 +117,7 @@ export function QuoteOfTheDayCard({
             )}
             <Link
               href={card.href}
+              data-reader-row="quote"
               data-quote-action="source"
               className="inline-flex max-w-full min-w-0 items-center gap-1 text-xs font-medium text-accent hover:underline"
             >

@@ -40,6 +40,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useState } from "react";
+import { passageHref } from "@/lib/passage";
+import { PassageLink } from "./reader-return";
 import {
   createApiClient,
   createHighlight,
@@ -66,6 +68,7 @@ function HighlightStatusBadge({
 }
 
 export function DocumentHighlightsSidebar({
+  from,
   documentId,
   highlights,
   resolvedByHighlightId,
@@ -76,6 +79,7 @@ export function DocumentHighlightsSidebar({
   onLocateHighlight,
   onHighlightsChanged,
 }: {
+  readonly from?: string;
   readonly documentId: string;
   readonly highlights: readonly HighlightItem[];
   readonly resolvedByHighlightId: ReadonlyMap<string, ResolvedHighlightAnchor>;
@@ -265,6 +269,12 @@ export function DocumentHighlightsSidebar({
               <CardContent className="flex flex-col gap-2.5 pt-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <HighlightStatusBadge resolved={resolved} />
+                  <PassageLink
+                    href={passageHref({ id: hl.id, documentId: null }, from)}
+                    className="inline-flex min-h-10 items-center text-xs text-accent hover:underline focus-visible:ring-2"
+                  >
+                    Notes and Projects
+                  </PassageLink>
                   {canLocate ? (
                     <Button
                       type="button"

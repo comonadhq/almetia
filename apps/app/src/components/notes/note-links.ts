@@ -5,22 +5,21 @@ import {
 import { useRouter } from "next/navigation";
 import type { MouseEventHandler } from "react";
 import type { NoteOutgoingLinkDto } from "@/lib/api";
+import { passageHref, type PassageHref } from "@/lib/passage";
 import type { NoteMentionTarget } from "./note-editor";
 
 export function noteTargetHref(
   { toType, toId }: Pick<NoteOutgoingLinkDto, "toType" | "toId">,
   noteId: string | null,
-): string {
+): PassageHref | `/notes/${string}` {
   switch (toType) {
     case "document":
       return `/documents/${toId}`;
-    case "highlight": {
-      const from =
-        noteId === null
-          ? ""
-          : `?from=${encodeURIComponent(`/notes/${noteId}`)}`;
-      return `/highlights/${toId}${from}`;
-    }
+    case "highlight":
+      return passageHref(
+        { id: toId, documentId: null },
+        noteId === null ? undefined : `/notes/${noteId}`,
+      );
     case "note":
       return `/notes/${toId}`;
     default: {

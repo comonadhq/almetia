@@ -247,7 +247,7 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
 
       await page.getByRole("button", { name: "New highlight" }).first().click();
       const captureDialog = page.getByRole("dialog", {
-        name: "Capture Standalone Highlight",
+        name: "Save a passage",
       });
       await expect(captureDialog).toBeVisible();
       const passageField = captureDialog.getByLabel("Passage text");
@@ -259,9 +259,7 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       );
       await noteField.click();
       await noteField.pressSequentially("Conflicting draft reflection");
-      await captureDialog
-        .getByRole("button", { name: "Save Standalone Highlight" })
-        .click();
+      await captureDialog.getByRole("button", { name: "Save passage" }).click();
       const conflictAlert = captureDialog.getByRole("alert").first();
       await expect(conflictAlert).toBeVisible();
       await expect(passageField).toHaveValue(
@@ -332,7 +330,7 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await page.goto("/brain", { waitUntil: "networkidle" });
       await expect(page).toHaveURL(/\/search/);
       await page.getByLabel("Search query").fill("Commonplace");
-      await page.getByRole("button", { name: "Search" }).click();
+      await page.getByRole("button", { name: "Search", exact: true }).click();
       const searchResults = page.getByRole("list", { name: "Search results" });
       await expect(searchResults).toBeVisible();
       await expect(

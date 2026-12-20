@@ -10,6 +10,8 @@ import {
   type NoteMentionTarget,
 } from "@/components/notes/note-editor";
 import { useNoteSessionActive } from "@/components/notes/use-note-session";
+import { useReaderReturn } from "@/components/reader/reader-return";
+import { backHref, resolveReaderBackOrigin } from "@/lib/passage";
 import {
   ApiClientError,
   createApiClient,
@@ -50,6 +52,18 @@ export default function NoteDetailPage() {
 
 function NoteDetail({ noteId }: { readonly noteId: string }) {
   const router = useRouter();
+  const { entry } = useReaderReturn();
+  const origin =
+    entry?.destination === `/notes/${noteId}` ? entry.origin : null;
+  const back = resolveReaderBackOrigin(
+    origin?.page === "search"
+      ? `/search?q=${encodeURIComponent(origin.query)}`
+      : origin?.page === "project"
+        ? `/projects/${origin.projectId}`
+        : origin?.page === "today"
+          ? "/"
+          : "/notes",
+  );
   const [status, setStatus] = useState<LoadStatus>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [spaceId, setSpaceId] = useState<string | null>(null);
@@ -250,11 +264,11 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
     <div className="flex flex-col gap-6">
       <div className="flex items-center gap-3">
         <Link
-          href="/notes"
+          href={backHref(back)}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground"
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
-          <span>Back to Evergreen Notes</span>
+          <span>{back.label}</span>
         </Link>
       </div>
 

@@ -76,6 +76,7 @@ import {
   readerMeasureClass,
 } from "@/components/reader/reader-preferences";
 import { useReadingProgressSync } from "@/components/reader/reader-progress";
+import { PassageLink } from "@/components/reader/reader-return";
 import {
   applyReader,
   resolveReader,
@@ -112,7 +113,13 @@ import {
   triageDocument,
 } from "@/lib/api";
 import { formatReadingStatusLabel } from "@/lib/portal-m2";
-import { internalPath } from "@/lib/auth/internal-path";
+import {
+  backHref,
+  passageHref,
+  requestedOrigin,
+  resolveReaderBackOrigin,
+  type ReaderBackOrigin,
+} from "@/lib/passage";
 import { createLatestRequestGuard } from "@/lib/latest-request";
 import { subscribeOfflineAuthInvalidation } from "@/lib/offline-store";
 
@@ -130,182 +137,6 @@ type DocumentReaderLoadState =
       readonly documentId: string;
       readonly detail: DocumentDetailResponse;
     };
-
-type StaticPortalRoute =
-  | "/"
-  | "/inbox"
-  | "/library"
-  | "/feeds"
-  | "/review"
-  | "/highlights"
-  | "/notes"
-  | "/projects"
-  | "/search";
-
-type StaticPortalHref = StaticPortalRoute | `${StaticPortalRoute}?${string}`;
-
-type ReaderBackOrigin =
-  | {
-      readonly kind: "static";
-      readonly href: StaticPortalHref;
-      readonly label: string;
-    }
-  | {
-      readonly kind: "project";
-      readonly id: string;
-      readonly search: string;
-      readonly label: "Back to Project";
-    }
-  | {
-      readonly kind: "note";
-      readonly id: string;
-      readonly search: string;
-      readonly label: "Back to Note";
-    };
-
-const DEFAULT_BACK_ORIGIN: ReaderBackOrigin = {
-  kind: "static",
-  href: "/library",
-  label: "Back to Library",
-};
-
-function withOptionalQuery(
-  base: StaticPortalRoute,
-  search: string,
-): StaticPortalHref {
-  return search.length > 1 ? `${base}?${search.slice(1)}` : base;
-}
-
-function resolveReaderBackOrigin(rawFrom: string | null): ReaderBackOrigin {
-  if (rawFrom === null) {
-    return DEFAULT_BACK_ORIGIN;
-  }
-  const trimmed = rawFrom.trim();
-  if (trimmed.length === 0 || internalPath(trimmed) !== trimmed) {
-    return DEFAULT_BACK_ORIGIN;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed, "http://almetia.local");
-  } catch {
-    return DEFAULT_BACK_ORIGIN;
-  }
-  if (parsed.origin !== "http://almetia.local") {
-    return DEFAULT_BACK_ORIGIN;
-  }
-  const { pathname, search } = parsed;
-  if (
-    pathname === "/login" ||
-    pathname.startsWith("/login/") ||
-    pathname === "/auth" ||
-    pathname.startsWith("/auth/") ||
-    pathname === "/documents" ||
-    pathname.startsWith("/documents/")
-  ) {
-    return DEFAULT_BACK_ORIGIN;
-  }
-  if (pathname === "/") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/", search),
-      label: "Back to Today",
-    };
-  }
-  if (pathname === "/inbox") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/inbox", search),
-      label: "Back to Inbox",
-    };
-  }
-  if (pathname === "/library") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/library", search),
-      label: "Back to Library",
-    };
-  }
-  if (pathname === "/feeds") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/feeds", search),
-      label: "Back to Feeds",
-    };
-  }
-  if (pathname === "/review") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/review", search),
-      label: "Back to Review",
-    };
-  }
-  if (pathname === "/highlights") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/highlights", search),
-      label: "Back to Highlights",
-    };
-  }
-  if (pathname === "/search") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/search", search),
-      label: "Back to results",
-    };
-  }
-  if (pathname === "/projects") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/projects", search),
-      label: "Back to Projects",
-    };
-  }
-  if (pathname.startsWith("/projects/")) {
-    const projectSegment = pathname.slice("/projects/".length);
-    if (projectSegment.length > 0 && !projectSegment.includes("/")) {
-      return {
-        kind: "project",
-        id: projectSegment,
-        search,
-        label: "Back to Project",
-      };
-    }
-  }
-  if (pathname === "/notes") {
-    return {
-      kind: "static",
-      href: withOptionalQuery("/notes", search),
-      label: "Back to Notes",
-    };
-  }
-  if (pathname.startsWith("/notes/")) {
-    const noteSegment = pathname.slice("/notes/".length);
-    if (noteSegment.length > 0 && !noteSegment.includes("/")) {
-      return {
-        kind: "note",
-        id: noteSegment,
-        search,
-        label: "Back to Note",
-      };
-    }
-  }
-  return DEFAULT_BACK_ORIGIN;
-}
-
-function backHref(origin: ReaderBackOrigin) {
-  switch (origin.kind) {
-    case "static":
-      return origin.href;
-    case "project":
-      return `/projects/${origin.id}${origin.search}` as const;
-    case "note":
-      return `/notes/${origin.id}${origin.search}` as const;
-    default: {
-      const unhandled: never = origin;
-      return unhandled;
-    }
-  }
-}
 
 function ReaderBackLink({
   origin,
@@ -617,7 +448,7 @@ function DocumentReaderView({
   const validDocumentId = z.uuid().safeParse(documentId).success;
   const searchParams = useSearchParams();
   const backOrigin = useMemo(
-    () => resolveReaderBackOrigin(searchParams.get("from")),
+    () => resolveReaderBackOrigin(requestedOrigin(searchParams)),
     [searchParams],
   );
   const [loadState, setLoadState] = useState<DocumentReaderLoadState>(
@@ -1383,7 +1214,16 @@ function DocumentReaderView({
             We could not locate this passage in the current copy.
           </p>
           <SavedPassage text={passage.text} />
-          <Link
+          <PassageLink
+            href={passageHref(
+              { id: passage.id, documentId: null },
+              backHref(backOrigin),
+            )}
+            className="inline-flex min-h-11 items-center self-start font-sans text-sm underline underline-offset-4"
+          >
+            Notes and Projects
+          </PassageLink>
+          <PassageLink
             href={buildDocumentReaderHref(
               documentId,
               searchParams.has("from") ? backHref(backOrigin) : undefined,
@@ -1391,7 +1231,7 @@ function DocumentReaderView({
             className="inline-flex min-h-11 items-center self-start font-sans text-sm underline underline-offset-4"
           >
             Open Document
-          </Link>
+          </PassageLink>
         </article>
       </div>
     );
@@ -1612,6 +1452,7 @@ function DocumentReaderView({
                   className="relative min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 pb-[calc(1rem+env(safe-area-inset-bottom))]"
                 >
                   <DocumentHighlightsSidebar
+                    from={backHref(backOrigin)}
                     documentId={loadState.detail.document.id}
                     highlights={loadState.detail.highlights}
                     resolvedByHighlightId={byHighlightId}

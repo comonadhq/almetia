@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   createContext,
@@ -10,11 +11,16 @@ import {
   useRef,
   useState,
 } from "react";
+import type { HighlightViewFilter } from "@/app/(portal)/highlights/page";
 import type { LibraryFilter } from "@/app/(portal)/library/page";
 import type { SearchFilters } from "@/app/(portal)/search/page";
+import type { PassageHref } from "@/lib/passage";
 import type { ReviewResume } from "../review/review-session";
 
 type Origin =
+  | { readonly page: "today" }
+  | { readonly page: "highlights"; readonly filters: HighlightViewFilter }
+  | { readonly page: "project"; readonly projectId: string }
   | { readonly page: "library"; readonly filter: LibraryFilter }
   | { readonly page: "inbox"; readonly tab: "inbox" | "later" }
   | {
@@ -31,7 +37,8 @@ type Origin =
 
 interface ReaderReturn {
   readonly origin: Origin;
-  readonly documentId: string;
+  readonly rowKey: string;
+  readonly destination: string;
   readonly index: number;
   readonly top: number;
 }
@@ -50,9 +57,7 @@ export function ReaderReturnProvider({
   const [current, remember] = useState<ReaderReturn | null>(null);
   useEffect(() => {
     remember((previous) =>
-      previous && pathname === `/documents/${previous.documentId}`
-        ? previous
-        : null,
+      previous && pathname === previous.destination ? previous : null,
     );
   }, [pathname]);
   return (
@@ -64,36 +69,71 @@ export function ReaderReturnProvider({
 
 function readerRows() {
   return Array.from(
-    document.querySelectorAll<HTMLAnchorElement>(
-      "a[data-reader-row],a[data-search-result]",
+    document.querySelectorAll<HTMLAnchorElement | HTMLButtonElement>(
+      "a[data-reader-row],button[data-reader-row]",
     ),
+  );
+}
+
+function followsInPlace(event: MouseEvent) {
+  return (
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.ctrlKey &&
+    !event.defaultPrevented
+  );
+}
+
+export function PassageLink({
+  href,
+  children,
+  className,
+}: {
+  readonly href: PassageHref;
+  readonly children: ReactNode;
+  readonly className: string;
+}) {
+  const context = useContext(ReturnContext);
+  return (
+    <Link
+      href={href}
+      className={className}
+      onClick={(event) => {
+        if (context?.current && followsInPlace(event)) {
+          context.remember({
+            ...context.current,
+            destination: event.currentTarget.pathname,
+          });
+        }
+      }}
+    >
+      {children}
+    </Link>
   );
 }
 
 export function useReaderReturn() {
   const context = useContext(ReturnContext);
   const [entry] = useState(context?.current ?? null);
-  function remember(documentId: string, origin: Origin) {
+  function remember(rowKey: string, origin: Origin, targetPath?: string) {
     const rows = readerRows();
-    const index = rows.findIndex((row) => row.dataset.readerRow === documentId);
+    const index = rows.findIndex((row) => row.dataset.readerRow === rowKey);
     const link = rows[index];
     if (!link) return;
+    const destination = "pathname" in link ? link.pathname : targetPath;
+    if (!destination) return;
     context?.remember({
       origin,
-      documentId,
+      rowKey,
+      destination,
       index,
       top: link.getBoundingClientRect().top,
     });
   }
   function capture(event: MouseEvent, origin: Origin) {
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.altKey ||
-      event.shiftKey ||
-      event.ctrlKey
-    )
-      return;
+    if (!followsInPlace(event)) return;
     const target = event.target;
     const id =
       target instanceof Element
@@ -119,7 +159,7 @@ export function useRestoreReaderRow(
     if (!entry || !ready || restored.current) return;
     const rows = readerRows();
     const match = rows.findIndex(
-      (link) => link.dataset.readerRow === entry.documentId,
+      (link) => link.dataset.readerRow === entry.rowKey,
     );
     if (
       match < 0 &&

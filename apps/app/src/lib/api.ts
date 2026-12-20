@@ -62,6 +62,7 @@ import {
   GrantScopeKindSchema,
   type HighlightAnchor,
   HighlightAnchorSchema,
+  HighlightCitationSchema,
   type HighlightProjectMembership,
   HighlightProjectMembershipSchema,
   type HighlightProvenance,
@@ -214,6 +215,9 @@ export const DocumentListResponseSchema = z.object({
 export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
 
 export const HighlightItemSchema = z.object({
+  citation: z
+    .object({ projectIds: HighlightCitationSchema.shape.projectIds })
+    .optional(),
   id: z.string(),
   documentId: z.string().nullable().optional().default(null),
   documentTitle: z.string().nullable().optional().default(null),

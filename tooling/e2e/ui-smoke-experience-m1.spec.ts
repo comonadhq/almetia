@@ -498,20 +498,24 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
 
         await page.getByRole("button", { name: "New highlight" }).click();
         const captureDialog = page.getByRole("dialog", {
-          name: "Capture Standalone Highlight",
+          name: "Save a passage",
         });
         await expect(captureDialog).toBeVisible();
         await captureDialog
           .getByRole("textbox", { name: "Passage text" })
           .fill("M1 browser dialog highlight capture passage.");
         await captureDialog
-          .getByRole("button", { name: "Save Standalone Highlight" })
+          .getByRole("button", { name: "Save passage" })
           .click();
         await expect(captureDialog).toBeHidden();
         await expect(
           page.getByText("M1 browser dialog highlight capture passage."),
         ).toBeVisible();
 
+        await expect(page.getByRole("blockquote")).toHaveText(
+          "M1 browser dialog highlight capture passage.",
+        );
+        await page.getByRole("link", { name: "Back to Highlights" }).click();
         const loadMoreBtn = page.getByRole("button", { name: "Load more" });
         await expect(loadMoreBtn).toBeVisible();
         await loadMoreBtn.click();
@@ -563,7 +567,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           name: "Search highlights",
         });
         await hlSearchInput.fill("Donella H. Meadows");
-        await page.getByRole("button", { name: "Search" }).click();
+        await page.getByRole("button", { name: "Search", exact: true }).click();
         await expect(
           page.getByText(
             "Feedback loops govern how resilient systems correct drift over time.",
@@ -711,7 +715,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await page
           .getByRole("textbox", { name: "Search query" })
           .fill("Systems");
-        await page.getByRole("button", { name: "Search" }).click();
+        await page.getByRole("button", { name: "Search", exact: true }).click();
         await expect(
           page.getByText("Thinking in Systems").first(),
         ).toBeVisible();

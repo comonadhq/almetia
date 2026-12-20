@@ -17,6 +17,8 @@ import {
   within,
 } from "./setup";
 
+const { ReaderReturnProvider } =
+  await import("@/components/reader/reader-return");
 const { default: HighlightsPage } =
   await import("@/app/(portal)/highlights/page");
 const { default: TriageQueuePage } = await import("@/app/(portal)/inbox/page");
@@ -35,7 +37,7 @@ function passageField() {
 }
 
 function saveButton() {
-  return screen.getByRole("button", { name: "Save Standalone Highlight" });
+  return screen.getByRole("button", { name: "Save passage" });
 }
 
 function renderCapture(
@@ -64,12 +66,29 @@ function renderCapture(
     },
   );
   const user = userEvent.setup();
-  const view = render(<Page />);
-  return { user, writes, rerender: () => view.rerender(<Page />) };
+  const view = render(
+    <ReaderReturnProvider>
+      <Page />
+    </ReaderReturnProvider>,
+  );
+  const rerender = () =>
+    view.rerender(
+      <ReaderReturnProvider>
+        <Page />
+      </ReaderReturnProvider>,
+    );
+  function returnToList() {
+    testNavigation.pathname = `/highlights/${highlight.id}`;
+    view.rerender(<ReaderReturnProvider>Saved Highlight</ReaderReturnProvider>);
+    testNavigation.pathname = "/highlights";
+    rerender();
+  }
+  return { user, writes, rerender, returnToList };
 }
 
 afterEach(() => {
   cleanup();
+  testNavigation.pathname = "/";
   testNavigation.pushed = [];
   testNavigation.searchParams = new URLSearchParams();
   window.history.replaceState(null, "", "/");
@@ -164,7 +183,8 @@ describe("Link and passage saves [control:passage-save]", () => {
   test.each([false, true])(
     "opens the receipt even when a filter hides the result (duplicate %p)",
     async (deduplicated) => {
-      const { user, writes } = renderCapture(HighlightsPage, () =>
+      testNavigation.pathname = "/highlights";
+      const { user, writes, returnToList } = renderCapture(HighlightsPage, () =>
         trpcOk({ highlight, deduplicated, recallCardCreated: false }),
       );
       await screen.findByText("No Highlights yet");
@@ -180,6 +200,14 @@ describe("Link and passage saves [control:passage-save]", () => {
       expect(testNavigation.pushed).toEqual([destination]);
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(writes).toEqual(["/trpc/highlights.createStandalone"]);
+      returnToList();
+      await screen.findByText("No Highlights match this filter");
+      expect(
+        screen.getByRole("textbox", { name: "Search highlights" }),
+      ).toHaveProperty("value", "unrelated");
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "New highlight" }),
+      );
     },
   );
 
@@ -240,10 +268,28 @@ describe("Link and passage saves [control:passage-save]", () => {
     });
     await user.type(passageField(), highlight.text);
     await user.click(saveButton());
+    const source = screen.getByRole("button", {
+      name: "Source and attribution",
+    });
+    expect(source.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("textbox", { name: "Attributed to" })).toBeNull();
+    await user.click(source);
     const author = screen.getByRole("textbox", { name: "Attributed to" });
     await user.type(author, "Ada");
+    const url = screen.getByRole("textbox", { name: "Source URL" });
+    await user.type(url, "https://");
+    expect(saveButton()).toHaveProperty("disabled", true);
+    await user.type(url, "example.com/lecture");
+    expect(saveButton()).toHaveProperty("disabled", false);
+    await user.click(source);
+    expect(source.textContent).toContain("Ada");
+    await user.click(source);
+    expect(
+      screen.getByRole("textbox", { name: "Attributed to" }),
+    ).toHaveProperty("value", "Ada");
     await user.click(saveButton());
     expect(attempts[1]?.attributedTo).toBe("Ada");
+    expect(attempts[1]?.attributedUrl).toBe("https://example.com/lecture");
     expect(attempts[1]?.idempotencyKey).toEqual(expect.any(String));
     expect(attempts[1]?.idempotencyKey).not.toBe(attempts[0]?.idempotencyKey);
     expect(
@@ -252,7 +298,9 @@ describe("Link and passage saves [control:passage-save]", () => {
         .getAttribute("href"),
     ).toBe(`/highlights?edit=${highlight.id}`);
     expect(passageField()).toHaveProperty("value", highlight.text);
-    expect(author).toHaveProperty("value", "Ada");
+    expect(
+      screen.getByRole("textbox", { name: "Attributed to" }),
+    ).toHaveProperty("value", "Ada");
     expect(testNavigation.pushed).toEqual([]);
   });
 });

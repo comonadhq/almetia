@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "specs": ["docs/plans/reading-memory/B04.md"],
+  "tests": [
+    "formal/PassageNavigation.tla",
+    "apps/app/src/test/passage.test.ts",
+    "apps/app/src/test/passage-save.test.tsx",
+    "apps/app/src/test/app-shell.test.tsx",
+    "apps/app/src/test/agent-passage.test.tsx",
+    "apps/app/src/test/portal-m2.test.tsx",
+    "tooling/e2e/ui-smoke-passages.spec.ts",
+    "apps/app/src/test/passage-notes.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "SAVE",
+      "controls": [
+        "model-save",
+        "passage-entry",
+        "passage-save",
+        "passage-link-browser",
+        "passage-capture-browser",
+        "conflict-page-limit",
+        "conflict-page-composition"
+      ]
+    },
+    {
+      "criterion": "OPEN",
+      "controls": [
+        "model-browse",
+        "passage-destination",
+        "cmdk-library-search",
+        "agent-passage",
+        "agent-passage-fallback",
+        "agent-passage-private",
+        "agent-passage-parent",
+        "agent-passage-standalone",
+        "agent-passage-masked",
+        "agent-passage-session",
+        "passage-project-browser"
+      ]
+    },
+    {
+      "criterion": "RETURN",
+      "controls": [
+        "model-browse",
+        "passage-origin",
+        "passage-composition",
+        "passage-search",
+        "passage-note-return-browser",
+        "passage-return-browser",
+        "passage-capture-browser",
+        "reader-paged-return",
+        "cmdk-abort-focus",
+        "search-stale-filter",
+        "search-url-history",
+        "search-filters-paging"
+      ]
+    },
+    {
+      "criterion": "NOTE",
+      "controls": ["model-note", "passage-note", "passage-note-browser"]
+    },
+    {
+      "criterion": "PROJECT",
+      "controls": [
+        "model-project",
+        "passage-project",
+        "passage-project-browser",
+        "passage-capture-browser",
+        "reader-project-26-membership",
+        "reader-retry-reloads-projects",
+        "reader-retry-clears-stale-suggestions",
+        "reader-projects-parallel-load"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b01-sidebar-ssr-collapse",
+      "kind": "regression",
+      "reason": "The existing shell check covers the saved sidebar preference. The Save menu uses the same shell."
+    }
+  ]
+}

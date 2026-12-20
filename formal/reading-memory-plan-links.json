@@ -91,6 +91,8 @@
         "reader-return",
         "reader-return-review",
         "reader-paged-return",
+        "passage-search",
+        "passage-project",
         "reader-finish",
         "search-url-history",
         "search-filters-paging",

@@ -315,6 +315,8 @@ test("a masked source shows only the permitted passage and clears it on sign-out
   render(<HighlightDetailPage />);
   expect((await screen.findByRole("blockquote")).textContent).toBe(saved.text);
   expect(document.body.textContent).not.toContain("Hidden");
+  expect(screen.queryByRole("region", { name: "Evergreen Notes" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Add to Project" })).toBeNull();
   expect(
     screen.getAllByRole("link").map((link) => link.getAttribute("href")),
   ).toEqual(["/highlights"]);
@@ -332,4 +334,22 @@ test("sign-out removes a linked passage from the Reader [control:agent-passage-s
   await screen.findByText("Highlight unavailable");
   expect(document.body.textContent).not.toContain(saved.text);
   expect(document.body.textContent).not.toContain(detail.document.title);
+});
+
+test("a saved passage can return to its Note or continue to the Reader with that origin", async () => {
+  openLink([{ ...saved, documentTitle: detail.document.title }]);
+  testNavigation.params = { id: highlightId };
+  testNavigation.searchParams = new URLSearchParams({
+    from: `/notes/${snapshotId}`,
+  });
+  render(<HighlightDetailPage />);
+  const source = await screen.findByRole("link", {
+    name: detail.document.title,
+  });
+  expect(source.getAttribute("href")).toBe(
+    `/documents/${documentId}?highlight=${highlightId}&from=%2Fnotes%2F${snapshotId}`,
+  );
+  expect(
+    screen.getByRole("link", { name: "Back to Note" }).getAttribute("href"),
+  ).toBe(`/notes/${snapshotId}`);
 });

@@ -264,6 +264,12 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     });
 
     await screen.findByText("3 due");
+    expect(
+      screen
+        .getByRole("link", { name: /Modules should be deep/ })
+        .getAttribute("href"),
+    ).toBe(`/documents/${DOC_2_ID}?highlight=${HL_1_ID}&from=%2F`);
+
     expect(screen.getByText(/1 Recall/)).toBeTruthy();
     expect(screen.getByText(/1 Rediscover/)).toBeTruthy();
     expect(screen.getByText(/1 Reflect/)).toBeTruthy();
@@ -877,7 +883,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     expect(resolveTodayQuoteCard(docHighlight)).toEqual({
       kind: "highlight",
       kindLabel: "Document Highlight",
-      href: `/documents/${DOC_1_ID}?from=%2F`,
+      href: `/documents/${DOC_1_ID}?highlight=${HL_1_ID}&from=%2F`,
       linkLabel: "Open Document",
       attribution: "Seeing Like a State · James C. Scott",
     });
@@ -900,7 +906,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     expect(resolveTodayQuoteCard(unattributedStandalone)).toEqual({
       kind: "highlight",
       kindLabel: "Standalone Highlight",
-      href: `/highlights?edit=${encodeURIComponent(HL_2_ID)}`,
+      href: `/highlights/${HL_2_ID}?from=%2F`,
       linkLabel: "Open Highlight",
       attribution: null,
     });
@@ -1014,7 +1020,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     ).toBeTruthy();
     const sourceLink = screen.getByRole("link", { name: "Open Document" });
     expect(sourceLink.getAttribute("href")).toBe(
-      `/documents/${DOC_1_ID}?from=%2F`,
+      `/documents/${DOC_1_ID}?highlight=${HL_1_ID}&from=%2F`,
     );
 
     const clearBtn = screen.getByRole("button", {
@@ -1173,9 +1179,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     const { container } = render(<TodayPage />);
     await screen.findByRole("heading", { name: "Quote of the Day" });
     const hlLink = screen.getByRole("link", { name: "Open Highlight" });
-    expect(hlLink.getAttribute("href")).toBe(
-      `/highlights?edit=${encodeURIComponent(HL_2_ID)}`,
-    );
+    expect(hlLink.getAttribute("href")).toBe(`/highlights/${HL_2_ID}?from=%2F`);
     const quoteSection = container.querySelector(
       'section[aria-labelledby="today-quote-heading"]',
     );

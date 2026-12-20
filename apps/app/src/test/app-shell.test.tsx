@@ -85,7 +85,7 @@ function libraryOutput(query: string) {
         matchedIn: ["title", "body"],
         sources: ["fts", "vector"],
         score: 0.9,
-        appUrl: null,
+        appUrl: `https://app.almetia.com/documents/${DOCUMENT_ID}`,
         citation: {
           kind: "document",
           documentId: DOCUMENT_ID,
@@ -104,7 +104,7 @@ function libraryOutput(query: string) {
         matchedIn: ["highlight"],
         sources: ["fts"],
         score: 0.8,
-        appUrl: null,
+        appUrl: `https://app.almetia.com/highlights/${HIGHLIGHT_ID}`,
         citation: {
           kind: "highlight",
           highlightId: HIGHLIGHT_ID,
@@ -410,6 +410,32 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     expect(document.activeElement).toBe(toggleButton);
   });
 
+  test("Save offers direct link and passage capture from the library [control:passage-entry]", async () => {
+    const user = userEvent.setup();
+    testNavigation.pathname = "/library";
+    const { AppShell } = await import("../components/app-shell");
+    render(
+      <AppShell userEmail="reader@example.com">
+        <div>Body</div>
+      </AppShell>,
+    );
+    const desktop = within(screen.getByRole("complementary"));
+    const trigger = desktop.getByRole("button", { name: "Save" });
+    await user.click(trigger);
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Save passage" }),
+    );
+    expect(testNavigation.pushed).toEqual(["/highlights?save=passage"]);
+    await user.click(trigger);
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Save link" }),
+    );
+    expect(testNavigation.pushed).toEqual([
+      "/highlights?save=passage",
+      "/inbox?save=link",
+    ]);
+  });
+
   test("Cmd+K debounces library.search, aborts stale requests, renders latest-only safe <mark> hits, and navigates to hits and /search [criterion:LIB-SEARCH-UX-1] [control:cmdk-library-search]", async () => {
     const user = userEvent.setup();
     const requests = installLibraryFetch();
@@ -479,7 +505,7 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
       ).toBeNull();
     });
     expect(testNavigation.pushed).toEqual([
-      `/highlights?edit=${encodeURIComponent(HIGHLIGHT_ID)}`,
+      `/highlights/${HIGHLIGHT_ID}?from=%2Fsearch%3Fq%3Dspacing`,
     ]);
 
     const reopened = await openPaletteFrom(trigger);
@@ -499,8 +525,8 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     await user.keyboard("{ArrowDown}{Enter}");
     await waitFor(() => {
       expect(testNavigation.pushed).toEqual([
-        `/highlights?edit=${encodeURIComponent(HIGHLIGHT_ID)}`,
-        `/documents/${DOCUMENT_ID}`,
+        `/highlights/${HIGHLIGHT_ID}?from=%2Fsearch%3Fq%3Dspacing`,
+        `/documents/${DOCUMENT_ID}?from=%2Fsearch%3Fq%3Dspacing`,
       ]);
     });
 

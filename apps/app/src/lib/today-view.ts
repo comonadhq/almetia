@@ -9,10 +9,9 @@ import {
   type TodayReviewCounts,
   type TodaySummary,
 } from "@almetia/schemas";
-import { buildDocumentReaderHref } from "@/components/document-list-card";
+import { passageHref, type PassageHref } from "./passage";
 
-export type TodayQuoteHref =
-  `/documents/${string}` | `/highlights?edit=${string}` | `/notes/${string}`;
+export type TodayQuoteHref = PassageHref | `/notes/${string}`;
 
 export interface TodayQuoteCardModel {
   readonly kind: TodayQuote["kind"];
@@ -59,13 +58,17 @@ function joinUniqueAttribution(
 export function resolveTodayQuoteCard(quote: TodayQuote): TodayQuoteCardModel {
   switch (quote.kind) {
     case "highlight": {
+      const href = passageHref(
+        { id: quote.subject.highlightId, documentId: quote.documentId },
+        "/",
+      );
       if (quote.documentId !== null) {
         const title = trimToNull(quote.sourceTitle);
         const author = trimToNull(quote.author);
         return {
           kind: "highlight",
           kindLabel: "Document Highlight",
-          href: buildDocumentReaderHref(quote.documentId, "/"),
+          href,
           linkLabel: "Open Document",
           attribution: joinUniqueAttribution([title, author]),
         };
@@ -75,7 +78,7 @@ export function resolveTodayQuoteCard(quote: TodayQuote): TodayQuoteCardModel {
       return {
         kind: "highlight",
         kindLabel: "Standalone Highlight",
-        href: `/highlights?edit=${encodeURIComponent(quote.subject.highlightId)}`,
+        href,
         linkLabel: "Open Highlight",
         attribution: joinUniqueAttribution([work, person]),
       };
