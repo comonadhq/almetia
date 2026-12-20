@@ -1082,7 +1082,9 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     setBusyTriage(false);
     if (result.kind === "failed") {
       const message =
-        result.error instanceof Error
+        result.error instanceof Error &&
+        (decision === null ||
+          (result.error instanceof ApiClientError && result.error.status === 0))
           ? result.error.message
           : "Could not update this document.";
       setNotice(
@@ -1117,13 +1119,14 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       updated.readingStatus === "archived"
         ? "Archive"
         : formatReadingStatusLabel(updated.readingStatus);
+    const curation = decision && "brainStatus" in decision;
+    const kept = updated.brainStatus !== "none";
     if (result.kind === "reconciled") {
-      const current =
-        decision && "brainStatus" in decision
-          ? updated.brainStatus === "none"
-            ? "Outside Second Brain"
-            : "Kept in Second Brain"
-          : `In ${queue}`;
+      const current = curation
+        ? kept
+          ? "Kept in Second Brain"
+          : "Outside Second Brain"
+        : `In ${queue}`;
       const prefix =
         result.error instanceof ApiClientError && result.error.status === 409
           ? "Document changed."
@@ -1131,13 +1134,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       setNotice({ revision, message: `${prefix} ${current}.` });
       return;
     }
-    if (decision && "brainStatus" in decision) {
+    if (curation) {
       setNotice({
         revision,
-        message:
-          updated.brainStatus === "none"
-            ? "Removed from Second Brain"
-            : "Kept in Second Brain",
+        message: kept ? "Kept in Second Brain" : "Removed from Second Brain",
       });
     } else {
       setNotice({
@@ -1161,13 +1161,9 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         "Document deleted. Your highlights and notes are still available.",
       );
       router.replace(backHref(backOrigin));
-    } catch (error) {
+    } catch {
       if (requestGuard.isActive()) {
-        setDeleteError(
-          error instanceof Error
-            ? error.message
-            : "Could not delete the document.",
-        );
+        setDeleteError("Could not delete the document.");
         setBusyTriage(false);
       }
     }

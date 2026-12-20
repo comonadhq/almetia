@@ -45,6 +45,7 @@ const receipt = () =>
 function mount(
   write: (index: number) => Response | Promise<Response>,
   read: (index: number) => typeof article,
+  deleteFailure?: Response,
 ) {
   testNavigation.params = { id };
   const effects: unknown[] = [];
@@ -69,6 +70,7 @@ function mount(
       }
       if (url.includes("/trpc/documents.delete")) {
         effects.push("delete");
+        if (deleteFailure) return deleteFailure;
         return trpcOk({
           documentId: id,
           deletedAt: article.updatedAt,
@@ -166,6 +168,41 @@ describe("Finish in place [control:reader-finish]", () => {
         .getAttribute("href"),
     ).toBe("/library");
   });
+  test("an unchanged queue after a failed archive keeps the same Retry and hides the proxy body", async () => {
+    const { user, effects } = mount(
+      (index) =>
+        index === 0
+          ? new Response("<html>Proxy failure</html>", { status: 500 })
+          : receipt(),
+      () => article,
+    );
+    await user.click(await finish());
+    const error = await screen.findByText("Could not update this document.");
+    expect(screen.queryByText(/Proxy failure/)).toBeNull();
+    if (!error.parentElement) throw new Error("Missing Retry");
+    await user.click(
+      within(error.parentElement).getByRole("button", { name: "Retry" }),
+    );
+    await screen.findByRole("button", { name: "Undo" });
+    expect(effects).toEqual(["read", archiveWrite, "read", archiveWrite]);
+  });
+
+  test("a failed delete keeps the confirmation open without the raw server body", async () => {
+    const { user, effects } = mount(
+      receipt,
+      () => article,
+      Response.json({ upstream: "Private data" }, { status: 502 }),
+    );
+    await openReaderAction("Delete document");
+    const dialog = within(await screen.findByRole("alertdialog"));
+    await user.click(dialog.getByRole("button", { name: "Delete document" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe(
+      "Could not delete the document.",
+    );
+    expect(effects).toEqual(["read", "delete"]);
+    expect(testNavigation.pushed).toEqual([]);
+  });
+
   test("a lost reply refreshes only the current choice once and never offers Undo", async () => {
     const { user, effects } = mount(
       () => {

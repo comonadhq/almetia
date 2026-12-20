@@ -112,6 +112,17 @@ export async function applyReader(
     ) {
       try {
         const document = await api.read();
+        if (document.id !== decision.documentId)
+          return { kind: "failed", error };
+        const confirmed =
+          "readingStatus" in decision
+            ? document.readingStatus === decision.readingStatus
+            : document.brainStatus === decision.brainStatus;
+        const changed =
+          (error instanceof ApiClientError && error.status === 409) ||
+          (document.syncSeq !== undefined &&
+            document.syncSeq > decision.baseSyncSeq);
+        if (!confirmed && !changed) return { kind: "failed", error };
         return {
           kind: "reconciled",
           document: {
