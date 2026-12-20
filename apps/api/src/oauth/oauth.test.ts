@@ -7,6 +7,7 @@ import {
   type ApiScope,
   AuthorizeOAuthClientInputSchema,
 } from "@almetia/schemas";
+import { sql } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../app";
@@ -393,7 +394,14 @@ describe("apps/api OAuth2 PKCE flow", () => {
     async function identity<T>(value: T) {
       return value;
     }
-    for (const failure of ["none", "before", "rollback", "lost"] as const) {
+    for (const failure of [
+      "none",
+      "before",
+      "access",
+      "renewal",
+      "rollback",
+      "lost",
+    ] as const) {
       for (const grouping of ["left", "right", "leftId", "rightId"] as const) {
         const { token, grant, refresh, access } = await connect();
         const command: RenewalRequest = {
@@ -419,8 +427,34 @@ describe("apps/api OAuth2 PKCE flow", () => {
               decision: ReturnType<typeof decideRenewal>,
             ) => {
               if (failure === "before") throw issue;
-              const result = await commitRenewal(tx, decision);
-              effects.push("rotate");
+              const writes = ["spend", "access", "renewal"];
+              const observed = new Proxy(tx, {
+                get(target, prop, receiver) {
+                  if (prop !== "execute")
+                    return Reflect.get(target, prop, receiver);
+                  return async (query: Parameters<typeof tx.execute>[0]) => {
+                    const step = writes.shift();
+                    if (!step) throw new Error("Unexpected renewal write");
+                    if (step === failure) throw issue;
+                    const result = await target.execute(query);
+                    const [stored] = await target.execute(sql`
+                      select count(*) filter (where consumed_at is not null)::int as spent,
+                        count(*)::int as renewals,
+                        (select count(*)::int from private.oauth_tokens
+                         where client_id = ${clientId} and revoked_at is null) as access
+                      from private.oauth_refresh_tokens where grant_id = ${grant.id}
+                    `);
+                    expect(stored).toEqual({
+                      spent: 1,
+                      access: step === "spend" ? 1 : 2,
+                      renewals: step === "renewal" ? 2 : 1,
+                    });
+                    effects.push(step);
+                    return result;
+                  };
+                },
+              });
+              const result = await commitRenewal(observed, decision);
               if (failure === "rollback") throw issue;
               return Renewable.parse(result);
             };
@@ -449,7 +483,14 @@ describe("apps/api OAuth2 PKCE flow", () => {
         expect(effects).toEqual([
           "lock and read",
           "decide",
-          ...(failure === "before" ? [] : ["rotate"]),
+          ...{
+            before: [],
+            access: ["spend"],
+            renewal: ["spend", "access"],
+            rollback: ["spend", "access", "renewal"],
+            none: ["spend", "access", "renewal"],
+            lost: ["spend", "access", "renewal"],
+          }[failure],
           ...(committed ? ["commit"] : []),
         ]);
         const rows =
@@ -457,6 +498,9 @@ describe("apps/api OAuth2 PKCE flow", () => {
         expect([...rows]).toEqual(
           committed ? [{ used: true }, { used: false }] : [{ used: false }],
         );
+        const active = await spaceDb.client`select id from private.oauth_tokens
+          where client_id = ${clientId} and revoked_at is null`;
+        expect(active).toHaveLength(committed ? 2 : 1);
         expect((await access(token.access_token)).ok).toBe(!committed);
         expect((await refresh(token.refresh_token)).status).toBe(
           committed ? 400 : 200,
