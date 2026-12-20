@@ -259,6 +259,7 @@ export const AgentCaptureReceiptSchema = CaptureEventSummarySchema.pick({
     .nullable(),
   webCopyStatus: z.enum(["pending", "ready", "failed"]).nullable(),
   citation: CitationSchema.nullable(),
+  appUrl: z.url().nullable(),
 });
 export type AgentCaptureReceipt = z.infer<typeof AgentCaptureReceiptSchema>;
 

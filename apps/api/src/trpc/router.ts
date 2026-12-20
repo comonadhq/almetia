@@ -2583,6 +2583,7 @@ export const appRouter = createTRPCRouter({
                 fallbackToInbox: false,
               },
             },
+            { portalBaseUrl: ctx.portalBaseUrl },
           );
           return unwrapAgentCaptureOutcome(outcome);
         }
@@ -4887,6 +4888,7 @@ export const appRouter = createTRPCRouter({
               idempotencyKey,
               payload: { kind: "standalone_highlight", ...standaloneInput },
             },
+            { portalBaseUrl: ctx.portalBaseUrl },
           );
           return unwrapAgentCaptureOutcome(outcome);
         }
@@ -5834,6 +5836,7 @@ export const appRouter = createTRPCRouter({
                   : {}),
               },
             },
+            { portalBaseUrl: ctx.portalBaseUrl },
           );
           return unwrapAgentCaptureOutcome(outcome);
         }
@@ -7854,6 +7857,7 @@ export const appRouter = createTRPCRouter({
             ctx.spaceDb,
             ctx.principal,
             input,
+            ctx.portalBaseUrl,
           );
           return { captures };
         } catch {
@@ -7891,6 +7895,7 @@ export const appRouter = createTRPCRouter({
             ctx.spaceDb,
             ctx.principal,
             input.id,
+            ctx.portalBaseUrl,
           );
         } catch {
           throw new TRPCError({

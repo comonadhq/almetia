@@ -954,9 +954,10 @@ export async function listSpaceCaptureEvents(
   spaceDb: SpaceDb,
   actor: SpacePrincipal,
   input: CaptureListInput,
+  portalBaseUrl?: string,
 ): Promise<readonly CaptureEventSummary[] | readonly AgentCaptureReceipt[]> {
   if (actor.grantId !== undefined) {
-    return agentCaptureReceipts(spaceDb, actor, input);
+    return agentCaptureReceipts(spaceDb, actor, input, portalBaseUrl);
   }
   return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
     listCaptureEvents(tx, actor.spaceId, input),
@@ -985,11 +986,15 @@ export async function getSpaceCaptureEvent(
   spaceDb: SpaceDb,
   actor: SpacePrincipal,
   eventId: string,
+  portalBaseUrl?: string,
 ): Promise<CaptureEventDetail | AgentCaptureReceipt | null> {
   if (actor.grantId !== undefined) {
-    const [receipt] = await agentCaptureReceipts(spaceDb, actor, {
-      id: eventId,
-    });
+    const [receipt] = await agentCaptureReceipts(
+      spaceDb,
+      actor,
+      { id: eventId },
+      portalBaseUrl,
+    );
     return receipt ?? null;
   }
   return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
@@ -1575,6 +1580,7 @@ async function agentCaptureReceipts(
   spaceDb: SpaceDb,
   actor: SpacePrincipal,
   input: CaptureListInput | { readonly id: string },
+  portalBaseUrl?: string,
 ): Promise<readonly AgentCaptureReceipt[]> {
   const allowedScopes = new Set(effectivePrincipalScopes(actor));
   return withSpaceTransaction(
@@ -1637,6 +1643,9 @@ async function agentCaptureReceipts(
               : row.resultNoteId !== null
                 ? citations.notes.get(row.resultNoteId)
                 : null;
+        const appUrl = citation
+          ? citations.appUrl(citation, portalBaseUrl)
+          : null;
         return AgentCaptureReceiptSchema.parse({
           ...row,
           createdAt: row.createdAt.toISOString(),
@@ -1644,7 +1653,8 @@ async function agentCaptureReceipts(
           completedAt: row.completedAt?.toISOString() ?? null,
           errorCode: agentCaptureError(row.state, row.errorCode, webCopyStatus),
           webCopyStatus,
-          citation: citation ?? null,
+          citation: appUrl === null ? null : citation,
+          appUrl,
         });
       });
     },
@@ -1686,6 +1696,7 @@ export async function submitAgentCapture(
   options?: {
     readonly leaseSeconds?: number;
     readonly claimToken?: string;
+    readonly portalBaseUrl?: string | undefined;
   },
 ): Promise<AgentCaptureOutcome> {
   const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
@@ -1865,7 +1876,12 @@ export async function submitAgentCapture(
     }
   }
 
-  const [event] = await agentCaptureReceipts(spaceDb, actor, { id: eventId });
+  const [event] = await agentCaptureReceipts(
+    spaceDb,
+    actor,
+    { id: eventId },
+    options?.portalBaseUrl,
+  );
   if (event === undefined) {
     return { kind: "forbidden", message: "Capture Event unavailable" };
   }

@@ -428,6 +428,14 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         })
         .parse(JSON.parse(docText));
       expect(docCall.structuredContent).toEqual(JSON.parse(docText));
+      expect(docCall.structuredContent).toMatchObject({
+        appUrl: `${baseUrl}/portal/documents/${docA1}`,
+        highlights: expect.arrayContaining([
+          expect.objectContaining({
+            appUrl: `${baseUrl}/portal/documents/${docA1}?highlight=${hlA1}`,
+          }),
+        ]),
+      });
       expect(docParsed.citation).toEqual({
         kind: "document",
         documentId: docA1,
@@ -826,6 +834,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         updatedAt: expect.any(String),
         completedAt: null,
         webCopyStatus: null,
+        appUrl: null,
         citation: null,
       };
       expect(failed.structuredContent).toEqual({
@@ -1098,6 +1107,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         deduplicated: false,
         state: "processing",
         citation: null,
+        appUrl: null,
         destinationProjectId: destination,
       });
       const job = jobTransport.runs.find(
@@ -1220,6 +1230,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
           state: "completed",
           resultDocumentId: link.resultDocumentId,
           webCopyStatus: "ready",
+          appUrl: `${baseUrl}/portal/documents/${link.resultDocumentId}`,
           citation: {
             kind: "document",
             documentId: link.resultDocumentId,
@@ -1232,6 +1243,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
           captures.find((event) => event.id === quoteJob.id),
         ).toMatchObject({
           resultHighlightId: passage.resultHighlightId,
+          appUrl: `${baseUrl}/portal/highlights/${passage.resultHighlightId}`,
           citation: {
             kind: "highlight",
             highlightId: passage.resultHighlightId,
@@ -1242,6 +1254,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         expect(captures.find((event) => event.id === noteJob.id)).toMatchObject(
           {
             resultNoteId: note.resultNoteId,
+            appUrl: `${baseUrl}/portal/notes/${note.resultNoteId}`,
             citation: {
               kind: "note",
               noteId: note.resultNoteId,
@@ -1369,6 +1382,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
                 state: "failed",
                 errorCode: "cannot_save_here",
                 citation: null,
+                appUrl: null,
                 webCopyStatus: null,
                 resultDocumentId: null,
                 resultHighlightId: null,
@@ -1383,6 +1397,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
               queued: false,
               errorCode: "cannot_save_here",
               citation: null,
+              appUrl: null,
             });
             const visible = JSON.stringify([status, repeated]);
             for (const secret of [
@@ -1418,6 +1433,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
             capture: {
               id: shared.id,
               resultNoteId,
+              appUrl: `${baseUrl}/portal/notes/${resultNoteId}`,
               state: "completed",
               citation: {
                 kind: "note",
