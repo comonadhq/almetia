@@ -100,6 +100,10 @@
       ]
     },
     {
+      "criterion": "CONFLICT-PAGE",
+      "controls": ["conflict-page-limit", "conflict-page-composition"]
+    },
+    {
       "criterion": "CLOCK-FIXTURE",
       "controls": [
         "reading-s3-ux1-journey",

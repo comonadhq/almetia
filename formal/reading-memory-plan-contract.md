@@ -25,6 +25,13 @@ In Chromium, the tests cover focus, selection, layout, saved position, archive, 
 The mounted tests also cover a changed Snapshot, an unavailable refresh, a delayed write and a change of daily plan.
 The API test compares Recall Card rows before and after archive through REST, tRPC and MCP.
 
+## Duplicate passages
+
+[criterion:CONFLICT-PAGE] A reader pastes an existing Standalone Highlight with 100 newer passages.
+The first list request returns 25 passages and a cursor. The heading shows "Saved passages (25+)".
+The reader selects "Edit existing Highlight". The next list request asks for the conflict ID with a limit of one.
+The editor shows the original passage without loading intervening pages.
+
 ## Fixture clocks
 
 - [criterion:CLOCK-FIXTURE] Use the date of each fixture throughout its test. Restore the clock afterwards. Preserve all assertions.

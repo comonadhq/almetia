@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { encodeLibrarySearchCursor } from "@almetia/schemas";
+import {
+  decodeHighlightListCursor,
+  encodeHighlightListCursor,
+  encodeLibrarySearchCursor,
+  type ListHighlightsInput,
+  ListHighlightsInputSchema,
+} from "@almetia/schemas";
+import { HighlightItemSchema, type HighlightListResponse } from "../lib/api";
 import {
   act,
   cleanup,
@@ -73,6 +80,44 @@ function makeStandaloneHighlight(
     isFavorite: false,
     createdAt: "2026-11-30T10:00:00.000Z",
   };
+}
+
+function makeConflictLibrary() {
+  const olderHighlight = makeStandaloneHighlight(
+    "40000000-0000-4000-8000-000000000101",
+    "Archived passage number 101",
+  );
+  const newerHighlights = Array.from({ length: 100 }, (_, idx) => ({
+    ...makeStandaloneHighlight(
+      `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+      `Recent passage ${String(idx + 1)}`,
+    ),
+    createdAt: new Date(
+      Date.parse(olderHighlight.createdAt) + (100 - idx) * 1000,
+    ).toISOString(),
+  }));
+  const savedHighlights = HighlightItemSchema.array().parse([
+    ...newerHighlights,
+    olderHighlight,
+  ]);
+
+  function conflictPage(input: ListHighlightsInput): HighlightListResponse {
+    const matches =
+      input.highlightId === undefined
+        ? savedHighlights
+        : savedHighlights.filter((item) => item.id === input.highlightId);
+    const highlights = matches.slice(0, input.limit);
+    const last = highlights.at(-1);
+    return {
+      highlights,
+      nextCursor:
+        last !== undefined && matches.length > input.limit
+          ? encodeHighlightListCursor(last)
+          : null,
+    };
+  }
+
+  return { olderHighlight, conflictPage };
 }
 
 function createDeferred<T>() {
@@ -1232,20 +1277,54 @@ describe("B07 portal M2 regression guards", () => {
     expect(reopenedPassage).toHaveProperty("value", "");
   });
 
-  test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows", async () => {
-    const user = userEvent.setup();
-    const olderHighlight = makeStandaloneHighlight(
-      "40000000-0000-4000-8000-000000000101",
-      "Archived passage number 101",
-    );
-    const newerHighlights = Array.from({ length: 100 }, (_, idx) =>
-      makeStandaloneHighlight(
-        `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
-        `Recent passage ${String(idx + 1)}`,
-      ),
-    );
+  test("Highlight pages keep their order and cursors across request compositions [control:conflict-page-composition]", async () => {
+    const { olderHighlight, conflictPage } = makeConflictLibrary();
+    const compose =
+      <A, B, C>(first: (value: A) => B, second: (value: B) => C) =>
+      (value: A) =>
+        second(first(value));
+    const identity = <T,>(value: T) => value;
+    const decode = ListHighlightsInputSchema.parse;
+    const left = compose(compose(decode, conflictPage), trpcOk);
+    const right = compose(decode, compose(conflictPage, trpcOk));
+    const lookup = { highlightId: olderHighlight.id, limit: 1 };
+    const requests = [1, 25, 50, 100].map((limit) => ({ limit }));
+    for (const input of [...requests, lookup]) {
+      const page = conflictPage(input);
+      const last = page.highlights.at(-1);
+      if (last === undefined)
+        throw new Error("Expected a nonempty Highlight page");
+      expect(page.highlights).toHaveLength(input.limit);
+      if ("highlightId" in input) {
+        expect(last.id).toBe(olderHighlight.id);
+        expect(page.nextCursor).toBeNull();
+      } else {
+        expect(
+          page.highlights.every(
+            (item) => item.createdAt > olderHighlight.createdAt,
+          ),
+        ).toBe(true);
+        expect(decodeHighlightListCursor(page.nextCursor ?? "")).toEqual({
+          id: last.id,
+          createdAt: last.createdAt,
+        });
+      }
+      const expected = await trpcOk(page).text();
+      for (const run of [
+        left,
+        right,
+        compose(identity, left),
+        compose(right, identity),
+      ]) {
+        expect(await run(input).text()).toBe(expected);
+      }
+    }
+  });
 
-    const requestedHighlightIds: unknown[] = [];
+  test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows [control:conflict-page-limit]", async () => {
+    const user = userEvent.setup();
+    const { olderHighlight, conflictPage } = makeConflictLibrary();
+    const listRequests: ListHighlightsInput[] = [];
     installFetchMock((url, init) => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -1257,20 +1336,9 @@ describe("B07 portal M2 regression guards", () => {
         );
       }
       if (url.includes("/trpc/highlights.list")) {
-        const parsed = readTrpcInput(url, init);
-        const targetId =
-          typeof parsed === "object" &&
-          parsed !== null &&
-          "highlightId" in parsed
-            ? parsed.highlightId
-            : undefined;
-        if (targetId !== undefined) {
-          requestedHighlightIds.push(targetId);
-        }
-        if (targetId === olderHighlight.id) {
-          return trpcOk({ highlights: [olderHighlight] });
-        }
-        return trpcOk({ highlights: newerHighlights });
+        const input = ListHighlightsInputSchema.parse(readTrpcInput(url, init));
+        listRequests.push(input);
+        return trpcOk(conflictPage(input));
       }
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -1280,8 +1348,12 @@ describe("B07 portal M2 regression guards", () => {
     render(<HighlightsPage />);
 
     await screen.findByText("Recent passage 1");
+    expect(screen.getByText(/^Saved passages \(/).textContent).toBe(
+      "Saved passages (25+)",
+    );
 
-    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    const toolbar = within(screen.getByRole("banner"));
+    await user.click(toolbar.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
       name: "Capture Standalone Highlight",
     });
@@ -1303,7 +1375,10 @@ describe("B07 portal M2 regression guards", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Edit Standalone Highlight",
     });
-    expect(requestedHighlightIds).toEqual([olderHighlight.id]);
+    expect(listRequests).toEqual([
+      { limit: 25 },
+      { highlightId: olderHighlight.id, limit: 1 },
+    ]);
     expect(
       within(dialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", "Archived passage number 101");
