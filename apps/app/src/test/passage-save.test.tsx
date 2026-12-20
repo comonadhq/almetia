@@ -79,11 +79,11 @@ function renderCapture(
         <Page />
       </ReaderReturnProvider>,
     );
-  function returnToList() {
+  async function returnToList() {
     testNavigation.pathname = `/highlights/${highlight.id}`;
     view.rerender(<ReaderReturnProvider>Saved Highlight</ReaderReturnProvider>);
     testNavigation.pathname = "/highlights";
-    rerender();
+    await act(async () => rerender());
   }
   return { user, writes, rerender, returnToList };
 }
@@ -304,7 +304,7 @@ describe("Link and passage saves [control:passage-save]", () => {
       expect(testNavigation.pushed).toEqual([destination]);
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(writes).toEqual(["/trpc/highlights.createStandalone"]);
-      returnToList();
+      await returnToList();
       await screen.findByText("No Highlights match this filter");
       expect(
         screen.getByRole("textbox", { name: "Search highlights" }),
