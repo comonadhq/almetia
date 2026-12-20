@@ -1,5 +1,6 @@
 "use client";
 
+import { captureErrorMessage } from "@/components/capture-error";
 import {
   useReaderReturn,
   useRestoreReaderRow,
@@ -41,14 +42,12 @@ import {
 import { PortalErrorCard } from "@/components/portal-error-card";
 import {
   addProjectItems,
-  ApiClientError,
   type CaptureListItem,
   createApiClient,
   type DocumentItem,
   discardCapture,
   dismissProjectSuggestion,
   fetchTriageQueue,
-  isOfflineNetworkFailure,
   type LinkReceipt,
   listCaptures,
   type ProjectRoutingSuggestion,
@@ -390,10 +389,7 @@ function SaveUrlCard({
         url,
         title,
         idempotencyKey,
-        message:
-          err instanceof ApiClientError && !isOfflineNetworkFailure(err)
-            ? err.message
-            : "Could not confirm the save. Try again.",
+        message: captureErrorMessage(err, "link"),
       });
       return;
     }

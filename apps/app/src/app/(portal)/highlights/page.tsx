@@ -1,5 +1,6 @@
 "use client";
 
+import { captureErrorMessage } from "@/components/capture-error";
 import {
   HighlightAttributionSchema,
   type HighlightProvenance,
@@ -78,12 +79,10 @@ import { AssignHighlightProjectDialog } from "@/components/projects/assign-highl
 import { passageHref, passagePath } from "@/lib/passage";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
-  ApiClientError,
   createApiClient,
   createStandaloneHighlight,
   deleteHighlight,
   type HighlightItem,
-  isOfflineNetworkFailure,
   listHighlights,
   listLearningEnrolmentsForSubjects,
   type ProjectSummary,
@@ -647,7 +646,7 @@ function TargetConflictAlert({
     >
       <div className="flex items-start gap-2">
         <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-        <span>{conflict.message}</span>
+        <span>You already saved this passage.</span>
       </div>
       <Link
         href={`/highlights?edit=${encodeURIComponent(conflict.existingHighlightId)}`}
@@ -1530,10 +1529,7 @@ function HighlightsPageContent() {
           kind: "error",
           payload,
           idempotencyKey,
-          message:
-            err instanceof ApiClientError && !isOfflineNetworkFailure(err)
-              ? err.message
-              : "Could not confirm the save. Try again.",
+          message: captureErrorMessage(err, "passage"),
         });
       }
     }

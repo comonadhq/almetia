@@ -96,6 +96,46 @@ afterEach(() => {
 });
 
 describe("Link and passage saves [control:passage-save]", () => {
+  test.each(["link", "passage"])(
+    "a %s save shows recovery steps without the response body",
+    async (kind) => {
+      const passage = kind === "passage";
+      if (passage)
+        window.history.replaceState(null, "", "/highlights?save=passage");
+      const value = passage ? highlight.text : "https://example.com/essay";
+      let status = 500;
+      const { user } = renderCapture(
+        passage ? HighlightsPage : TriageQueuePage,
+        () => new Response("<html>Internal service error</html>", { status }),
+      );
+      const field = passage
+        ? passageField()
+        : screen.getByRole("textbox", { name: "URL" });
+      const submit = passage
+        ? saveButton()
+        : screen.getByRole("button", { name: "Save Link" });
+      await user.type(field, value);
+      await user.click(submit);
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Could not confirm the save. Try again.",
+      );
+      status = 400;
+      await user.click(submit);
+      expect(screen.getByRole("alert").textContent).toBe(
+        passage
+          ? "Check the passage and source, then try again."
+          : "Check the URL and title, then try again.",
+      );
+      status = 403;
+      await user.click(submit);
+      expect(screen.getByRole("alert").textContent).toBe(
+        "You do not have permission to save this item.",
+      );
+      expect(field).toHaveProperty("value", value);
+      expect(testNavigation.pushed).toEqual([]);
+    },
+  );
+
   test("a lost link reply keeps the draft and key until the title changes or the save succeeds", async () => {
     const attempts: SaveUrlInput[] = [];
     const url = "https://example.com/paper";
@@ -297,6 +337,10 @@ describe("Link and passage saves [control:passage-save]", () => {
     expect(attempts[1]?.attributedUrl).toBe("https://example.com/lecture");
     expect(attempts[1]?.idempotencyKey).toEqual(expect.any(String));
     expect(attempts[1]?.idempotencyKey).not.toBe(attempts[0]?.idempotencyKey);
+    expect(screen.getByRole("alert").textContent).not.toContain(
+      "Different attribution",
+    );
+    expect(screen.getByText("You already saved this passage.")).toBeTruthy();
     expect(
       screen
         .getByRole("link", { name: "Edit existing Highlight" })
