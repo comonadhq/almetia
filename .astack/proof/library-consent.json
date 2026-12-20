@@ -48,6 +48,10 @@
       "obligation": "GRANT-SELECT"
     },
     {
+      "path": "apps/api/src/services/billing.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
       "path": "apps/api/src/services/brain.ts",
       "obligation": "GRANT-MASK"
     },
