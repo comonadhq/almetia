@@ -29,6 +29,7 @@ import {
 } from "@almetia/domain-recall";
 import { logWarn } from "@almetia/logger";
 import {
+  type ApiScope,
   contentHashMaterial,
   type HighlightAnchor,
   HighlightAnchorSchema,
@@ -57,6 +58,7 @@ import {
 } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
+import { resolveVisibleCitations } from "./citations";
 import {
   reserveReviewClientEventLock,
   resolveDocumentEligibilityStatuses,
@@ -804,6 +806,7 @@ export async function updateAgentHighlight(
   tx: AlmetiaDb,
   spaceId: string,
   input: HighlightUpdateInput,
+  allowedScopes: ReadonlySet<ApiScope>,
 ): Promise<StandaloneHighlightOutcome<{ readonly highlight: HighlightDto }>> {
   const { id, note, color, isFavorite, ...otherFields } = input;
   if (Object.keys(otherFields).length > 0) {
@@ -846,7 +849,24 @@ export async function updateAgentHighlight(
       );
     }
   }
-  return { kind: "ok", value: { highlight: serializeHighlightRow(updated) } };
+  const citations = await resolveVisibleCitations(
+    tx,
+    spaceId,
+    { highlightIds: [updated.id] },
+    { allowedScopes },
+  );
+  const visible = citations.highlights.get(updated.id);
+  return {
+    kind: "ok",
+    value: {
+      highlight: {
+        ...serializeHighlightRow(updated),
+        documentId: visible?.documentId ?? null,
+        convertedFromDocumentId: null,
+        anchor: visible?.anchor ?? null,
+      },
+    },
+  };
 }
 
 export async function updateHighlightById(

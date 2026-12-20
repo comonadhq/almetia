@@ -5167,7 +5167,12 @@ export const appRouter = createTRPCRouter({
             Effect.promise(() =>
               ctx.principal.grantId === undefined
                 ? updateHighlightById(tx, ctx.principal.spaceId, input)
-                : updateAgentHighlight(tx, ctx.principal.spaceId, input),
+                : updateAgentHighlight(
+                    tx,
+                    ctx.principal.spaceId,
+                    input,
+                    new Set(effectivePrincipalScopes(ctx.principal)),
+                  ),
             ),
           ),
           layer,

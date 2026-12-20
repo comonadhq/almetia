@@ -1268,6 +1268,75 @@ describe("B19 Agent Grant lifecycle", () => {
     }).toEqual({ status: 0, errors: "" });
   });
 
+  test("Highlight edits retain only visible source context before and after conversion [control:edit-source-mask]", async () => {
+    const document = randomUUID();
+    const passage = randomUUID();
+    const project = randomUUID();
+    const anchor = {
+      snapshotId: randomUUID(),
+      exact: "Shared excerpt",
+      prefix: "Nearby text",
+      suffix: "More source",
+      startOffset: 11,
+      endOffset: 25,
+    };
+    await db.client`insert into public.projects(id,space_id,name) values(${project},${space},'Editorial')`;
+    await db.client`insert into public.documents(id,space_id,kind,title) values(${document},${space},'web','Original')`;
+    await db.client`insert into public.highlights(id,space_id,document_id,text,content_hash,anchor)
+      values(${passage},${space},${document},${anchor.exact},${passage},${JSON.stringify(anchor)}::jsonb)`;
+    await db.client`insert into public.project_items(space_id,project_id,highlight_id) values(${space},${project},${passage})`;
+    const tokenId = randomUUID();
+    const token = `alm_pat_${tokenId}`;
+    const rights = ["documents:read", "highlights:read", "highlights:write"];
+    const operations = [...rights, "source:read"];
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values(${tokenId},${space},'Editor',${hash(token)},${operations})`;
+    const created = await rest("/grants", ownerJwt, {
+      scopeKind: "selected_projects",
+      projectIds: [project],
+      operations,
+      credential: { kind: "pat", apiTokenId: tokenId },
+      label: "Editorial",
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+    const edit = async (isFavorite: boolean) => {
+      const response = await rest(
+        "/highlights",
+        token,
+        { id: passage, isFavorite },
+        "PATCH",
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const hidden = {
+      highlight: {
+        id: passage,
+        documentId: null,
+        convertedFromDocumentId: null,
+        anchor: null,
+      },
+    };
+    expect(await edit(true)).toMatchObject(hidden);
+    await db.client`insert into public.project_items(space_id,project_id,document_id) values(${space},${project},${document})`;
+    expect(await edit(false)).toMatchObject({
+      highlight: { documentId: document, anchor },
+    });
+    await db.client`update private.api_tokens set scopes=${rights} where id=${tokenId}`;
+    expect(await edit(true)).toMatchObject({
+      highlight: {
+        documentId: document,
+        anchor: { ...anchor, prefix: "", suffix: "" },
+      },
+    });
+    expect(
+      (await rest("/documents", ownerJwt, { documentId: document }, "DELETE"))
+        .status,
+    ).toBe(200);
+    expect(await edit(false)).toMatchObject(hidden);
+  });
+
   test("converting a Document keeps direct membership and removes inherited access [control:grant-conversion]", async () => {
     const document = randomUUID();
     const direct = randomUUID();
