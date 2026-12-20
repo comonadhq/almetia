@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "library-consent",
-  "base": "6922efd7358bfa2c8bfa8f41ba77deb2716fe20f",
+  "base": "665118fe8568d256338f60bdaf12af6978e22c0a",
   "scope": [
     {
       "path": ".astack/proof/library-consent.json",
