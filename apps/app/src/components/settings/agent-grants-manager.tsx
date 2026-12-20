@@ -241,7 +241,7 @@ function EditAccess({
     <GrantChoiceForm
       credential={credential}
       credentialScopes={token ? tokenScopes(token) : grant.operations}
-      credentialExpiresAt={grant.credentialExpiresAt}
+      credentialExpiresAt={grant.renewableUntil ?? grant.credentialExpiresAt}
       existing={grant}
       label={grant.label}
       onSubmit={async (choice) => {
@@ -332,7 +332,7 @@ function grantSummary(grant: Grant, now: Date) {
       : tokenExpired && renewableUntil
         ? "Token expired"
         : "No access",
-    operations: live ? operations : [],
+    operations: live || renewableUntil ? operations : [],
   };
 }
 

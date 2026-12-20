@@ -242,6 +242,42 @@ describe("apps/api OAuth2 PKCE flow", () => {
     expect(await access(last.access_token)).toMatchObject({ ok: true });
   });
 
+  test("an owner can narrow renewable rights between access tokens [control:renewal-narrow]", async () => {
+    const { grant, token, refresh, access } = await connect();
+    await spaceDb.client`update private.oauth_tokens set expires_at = now() - interval '1 second' where client_id=${clientId}`;
+    expect((await access(token.access_token)).ok).toBe(false);
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      {
+        credentialStatus: "expired",
+        operations: grant.operations,
+        renewableUntil: grant.expiresAt,
+      },
+    ]);
+    const choice = {
+      scopeKind: "entire_library" as const,
+      operations: ["documents:read"] satisfies ApiScope[],
+      expiresAt: grant.expiresAt,
+    };
+    const { previewKey } = await previewAgentGrant(spaceDb, owner, {
+      ...choice,
+      replaceId: grant.id,
+    });
+    const narrowed = await updateAgentGrant(spaceDb, owner, {
+      ...choice,
+      id: grant.id,
+      label: "Reading only",
+      previewKey,
+    });
+    expect(narrowed).toMatchObject({
+      operations: choice.operations,
+      credentialStatus: null,
+      renewableUntil: null,
+    });
+    expect(await (await refresh(token.refresh_token)).json()).toEqual({
+      error: "invalid_grant",
+    });
+  });
+
   test("concurrent refresh spends once and replay stops only the original grant [control:renewal-replay]", async () => {
     const otherId = crypto.randomUUID();
     await spaceDb.client`insert into private.oauth_clients (client_id,name,redirect_uris) values (${otherId}, 'Second reader', ${[redirectUri]})`;

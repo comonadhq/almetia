@@ -224,6 +224,19 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
           },
           now,
         );
+  const renewableUntil =
+    status === "active" &&
+    credentialStatus !== "revoked" &&
+    row.renewable_until !== null &&
+    row.renewable_until > now &&
+    isSpaceEntitled(
+      { plan: row.plan, trialEndsAt: row.trial_ends_at },
+      now.getTime(),
+    )
+      ? new Date(
+          Math.min(row.expires_at.getTime(), row.renewable_until.getTime()),
+        ).toISOString()
+      : null;
   return {
     id: row.id,
     label: row.label,
@@ -239,7 +252,9 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
     projectNames: row.project_names,
     operations:
       status === "active" &&
-      (credentialStatus === null || credentialStatus === "active")
+      (credentialStatus === null ||
+        credentialStatus === "active" ||
+        renewableUntil !== null)
         ? liveGrantOperations(
             row.operations,
             row.credential_scopes ?? row.operations,
@@ -248,19 +263,7 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
         : [],
     expiresAt: row.expires_at.toISOString(),
     credentialExpiresAt: row.credential_expires_at?.toISOString() ?? null,
-    renewableUntil:
-      status === "active" &&
-      credentialStatus !== "revoked" &&
-      row.renewable_until !== null &&
-      row.renewable_until > now &&
-      isSpaceEntitled(
-        { plan: row.plan, trialEndsAt: row.trial_ends_at },
-        now.getTime(),
-      )
-        ? new Date(
-            Math.min(row.expires_at.getTime(), row.renewable_until.getTime()),
-          ).toISOString()
-        : null,
+    renewableUntil,
     lastUsedAt: row.last_used_at?.toISOString() ?? null,
     revokedAt: row.revoked_at?.toISOString() ?? null,
     createdAt: row.created_at.toISOString(),
@@ -515,10 +518,16 @@ async function inspectCredential(
   if (target === undefined)
     return { credential, previous, client, token: undefined };
   const [token] = await tx.execute(sql`
-    select scopes, expires_at, revoked_at from private.oauth_tokens where space_id = ${spaceId}
-      and user_id = ${userId} and client_id = ${credential.clientId}
-      and created_at >= (select created_at from public.agent_grants where space_id = ${spaceId} and id = ${target.id})
-    order by created_at desc, id desc limit 1 for update
+    select t.scopes, t.revoked_at,
+      case when r.expires_at is null then t.expires_at
+        else least(g.expires_at, r.expires_at) end as expires_at
+    from private.oauth_tokens t
+    join public.agent_grants g on g.space_id = t.space_id and g.oauth_client_id = t.client_id
+      and g.id = ${target.id} and t.created_at >= g.created_at
+    left join private.oauth_refresh_tokens r on r.access_token_id = t.id
+      and r.grant_id = g.id and r.consumed_at is null and ${client.allow_refresh}
+    where t.space_id = ${spaceId} and t.user_id = ${userId} and t.client_id = ${credential.clientId}
+    order by t.created_at desc, t.id desc limit 1 for update of t
   `);
   return {
     credential,

@@ -1120,9 +1120,10 @@ test("offline consent keeps automatic renewal separate from actions and previews
 });
 
 test("Settings separates an expired renewable token from a disconnected client [control:renewal-settings]", async () => {
-  const { writes } = mockDoors({
+  const { previews, writes } = mockDoors({
     grant: {
       ...grant,
+      operations: ["documents:read", "capture:read", "capture:write"],
       credential: { kind: "oauth_client", clientId: request.clientId },
       credentialStatus: "expired",
       credentialExpiresAt: token.createdAt,
@@ -1143,4 +1144,21 @@ test("Settings separates an expired renewable token from a disconnected client [
       .getAttribute("href"),
   ).toBe("https://docs.almetia.com/api-and-mcp#connect-an-assistant");
   expect(writes).toEqual([]);
+  const user = userEvent.setup();
+  await user.click(button("Inspect Field notes agent"));
+  expect(screen.queryByText("None")).toBeNull();
+  await user.click(button("Edit access for Field notes agent"));
+  await screen.findByText(snapshotPrivate);
+  await user.click(radio("Read only"));
+  await waitFor(() =>
+    expect(previews.at(-1)).toMatchObject({
+      operations: ["documents:read"],
+      replaceId: grant.id,
+    }),
+  );
+  await waitFor(() => expect(button("Save access").disabled).toBe(false));
+  await user.click(button("Save access"));
+  expect(writes).toMatchObject([
+    { id: grant.id, operations: ["documents:read"] },
+  ]);
 });

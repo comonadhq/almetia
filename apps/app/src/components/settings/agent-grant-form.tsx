@@ -407,7 +407,9 @@ export function GrantChoiceForm(props: GrantFormProps) {
             retry={retry}
             preview={preview}
             scopeKind={scopeKind}
-            credentialExpiresAt={credentialExpiresAt}
+            credentialExpiresAt={
+              credential.kind === "pat" ? credentialExpiresAt : null
+            }
           />
         </div>
       </section>
