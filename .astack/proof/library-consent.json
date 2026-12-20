@@ -254,6 +254,10 @@
     {
       "path": "tooling/e2e/ui-smoke-agent-grants.spec.ts",
       "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "READ-POSITION"
     }
   ],
   "domain": {
@@ -342,7 +346,8 @@
         "GRANT-CAPTURE",
         "GRANT-CHANGE",
         "GRANT-OWNER",
-        "GRANT-ROLLBACK"
+        "GRANT-ROLLBACK",
+        "READ-POSITION"
       ]
     }
   },

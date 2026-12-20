@@ -6,6 +6,7 @@
   ],
   "tests": [
     "formal/LibraryConsent.tla",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts",
     "packages/domain-retrieval/src/library-search.test.ts",
     "tooling/e2e/pilot-m6/library-search.test.ts",
     "tooling/storage/media.storage.test.ts",
@@ -151,9 +152,48 @@
         "consent-transaction",
         "consent-composition"
       ]
+    },
+    {
+      "criterion": "READ-POSITION",
+      "controls": ["reader-pinned-controls-e2e"]
     }
   ],
   "exemptions": [
+    {
+      "control": "reader-return",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-RETURN in B01."
+    },
+    {
+      "control": "reader-selection-space",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-CONTEXT in B01."
+    },
+    {
+      "control": "reader-focus",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-FINISH in B01."
+    },
+    {
+      "control": "reader-context",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-CONTEXT in B01."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-FOCUS in B01."
+    },
+    {
+      "control": "b09-reader-drag-no-shift",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-CONTEXT in B01."
+    },
+    {
+      "control": "suggestions-label-a11y-e2e",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-FOCUS in B01."
+    },
     {
       "control": "reader-archive",
       "kind": "regression",

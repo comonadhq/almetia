@@ -39,6 +39,9 @@ The OAuth transaction writes the grant and code together. Losing the response ca
 
 Run `astack check spec-drift formal/library-consent-links.json` and `astack check proof`.
 
+[criterion:READ-POSITION] The Reader restores the saved passage when the viewport changes from desktop to phone.
+The browser test checks the current and saved percentages before it simulates a scroll and a failed progress save.
+
 The model separates reading, queued work and replacement. Each case varies the Space and membership of one target.
 The model uses one active connection. A separate flag represents an unaffected second connection.
 Credential expiry and revocation can occur between submission and commit. A replacement can commit once or roll back.
