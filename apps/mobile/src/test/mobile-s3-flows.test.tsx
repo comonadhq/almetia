@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
   createLocalSpaceStore,
   flushOutbox,
@@ -168,6 +168,7 @@ describe("S3 UX-1 full journey, Kleisli laws, and formal property controls", () 
   test("[criterion:OPS-1] [criterion:OPS-8] [criterion:OPS-9] [criterion:ACT-1] [criterion:ACT-2] [criterion:ACT-3] [criterion:UX-2] [control:reading-s3-ux1-journey] [prop:reading-s3-outbox-deps] [prop:reading-s3-enrolment-tombstones] completes Capture, Read now, quiet Reader, Highlight edit, card share fallback, offline resume, Search, Review enrolment, and delete/Undo with 0 duplicates and 0 FSRS drift", async () => {
     const { store, markdown } = await createSeededS3Store();
     try {
+      setSystemTime(new Date(NOW_ISO));
       const projection = projectMarkdownToReaderText(markdown);
 
       expect(
@@ -538,6 +539,7 @@ describe("S3 UX-1 full journey, Kleisli laws, and formal property controls", () 
       expect(undoRes.ok).toBe(true);
       expect(store.listHighlights(DOC_ID)).toHaveLength(1);
     } finally {
+      setSystemTime();
       store.close();
     }
   });
