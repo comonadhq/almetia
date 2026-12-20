@@ -616,8 +616,13 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   >(() => new Set<string>());
   const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
   const router = useRouter();
-  const [notice, setNotice] = useState<{
+  const pendingProgress = useRef<Array<{
+    previous: number;
+    next: number;
+  }> | null>(null);
+  const [latestNotice, setNotice] = useState<{
     message: string;
+    revision?: number | undefined;
     action?: ArchiveUndo | { kind: "retry"; decision: ReaderDecision };
   } | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -668,6 +673,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     loadState.kind === "ready" && loadState.documentId === documentId
       ? loadState.detail
       : null;
+  const notice =
+    latestNotice?.revision !== undefined &&
+    latestNotice.revision < (detail?.document.syncSeq ?? 0)
+      ? null
+      : latestNotice;
   const originalUrl = detail?.document.canonicalUrl
     ? HttpUrlSchema.safeParse(detail.document.canonicalUrl).data
     : undefined;
@@ -965,6 +975,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
 
   const acknowledgeProgress = useCallback(
     (previous: number, next: number) => {
+      pendingProgress.current?.push({ previous, next });
       setLoadState((prev) => {
         if (
           prev.kind !== "ready" ||
@@ -980,11 +991,16 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
           },
         };
       });
-      setNotice((prev) =>
-        prev?.action?.kind === "undo" && prev.action.revision === previous
-          ? { ...prev, action: { ...prev.action, revision: next } }
-          : prev,
-      );
+      setNotice((prev) => {
+        if (prev?.revision !== previous) return prev;
+        return prev.action?.kind === "undo"
+          ? {
+              ...prev,
+              revision: next,
+              action: { ...prev.action, revision: next },
+            }
+          : { ...prev, revision: next };
+      });
     },
     [documentId],
   );
@@ -1054,11 +1070,14 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       intent.kind === "retry"
         ? intent.decision
         : resolveReader(detail.document, intent);
+    const progress: Array<{ previous: number; next: number }> = [];
+    pendingProgress.current = progress;
     setBusyTriage(true);
     const result = await applyReader(decision, {
       write: (change) => triageDocument(client, change),
       read: async () => (await getDocumentDetail(client, documentId)).document,
     });
+    pendingProgress.current = null;
     if (!requestGuard.isActive()) return;
     setBusyTriage(false);
     if (result.kind === "failed") {
@@ -1073,8 +1092,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       );
       return;
     }
-    const updated = result.document;
-    if (updated.id !== documentId) return;
+    if (result.document.id !== documentId) return;
+    let revision = result.document.syncSeq;
+    for (const { previous, next } of progress) {
+      if (previous === revision) revision = next;
+    }
+    const updated = { ...result.document, syncSeq: revision };
     setLoadState((prev) => {
       if (
         prev.kind !== "ready" ||
@@ -1105,11 +1128,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         result.error instanceof ApiClientError && result.error.status === 409
           ? "Document changed."
           : "Checked the saved copy.";
-      setNotice({ message: `${prefix} ${current}.` });
+      setNotice({ revision, message: `${prefix} ${current}.` });
       return;
     }
     if (decision && "brainStatus" in decision) {
       setNotice({
+        revision,
         message:
           updated.brainStatus === "none"
             ? "Removed from Second Brain"
@@ -1118,7 +1142,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     } else {
       setNotice({
         message: `Moved to ${queue}`,
-        ...(result.undo ? { action: result.undo } : {}),
+        revision,
+        ...(result.undo && revision !== undefined
+          ? { action: { ...result.undo, revision } }
+          : {}),
       });
     }
   }

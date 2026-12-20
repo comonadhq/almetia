@@ -4,9 +4,10 @@ EXTENDS Naturals
 Reading == "[control:read-and-practise]"
 Sharing == "[control:grant-and-revoke]"
 Approval == "[control:confirm-exact-change]"
+Delivery == "[control:reader-revision-model]"
 
-VARIABLES scenario, before, current, action
-vars == <<scenario, before, current, action>>
+VARIABLES scenario, before, current, action, receipt, prior
+vars == <<scenario, before, current, action, receipt, prior>>
 
 LibraryState == [
   queue : {"inbox", "later", "archived"},
@@ -23,7 +24,7 @@ LibraryState == [
 ]
 
 Init ==
-  /\ scenario \in {Reading, Sharing, Approval}
+  /\ scenario \in {Reading, Sharing, Approval, Delivery}
   /\ current \in LibraryState
   /\ current.queue # "archived"
   /\ current.learning # "ended"
@@ -32,6 +33,8 @@ Init ==
   /\ current.request = "none"
   /\ before = current
   /\ action = "start"
+  /\ receipt = [revision |-> 0, expected |-> 0, origin |-> current.queue]
+  /\ prior = receipt
 
 KeepState(s) == s
 Archive(s) == [s EXCEPT !.queue = "archived"]
@@ -120,17 +123,67 @@ Approve ==
      IN /\ RecordStep("approve")
         /\ current' = [result EXCEPT !.request = "applied"]
 
-Next ==
+ProgrammeStep ==
   \/ MarkRead \/ Memorise \/ Pause \/ Resume \/ Remove \/ Grade \/ Practise
   \/ Lookup \/ Unfile \/ Revoke
   \/ Propose \/ ChangeImpact \/ Decline \/ Approve
+
+ArchiveReply ==
+  /\ receipt.revision = 0
+  /\ \E acknowledged \in BOOLEAN :
+       /\ RecordStep(IF acknowledged THEN "received" ELSE "lost")
+       /\ current' = Archive(current)
+       /\ receipt' = [receipt EXCEPT !.revision = 1, !.expected = IF acknowledged THEN 1 ELSE 0]
+
+OtherDevice ==
+  /\ receipt.revision \in 1..2
+  /\ RecordStep("other")
+  /\ \E q \in {"inbox", "later", "archived"} : current' = [current EXCEPT !.queue = q]
+  /\ receipt' = [receipt EXCEPT !.revision = @ + 1]
+
+SavePosition ==
+  /\ receipt.revision \in 1..2
+  /\ RecordStep("progress")
+  /\ current' = current
+  /\ receipt' = [receipt EXCEPT !.revision = @ + 1,
+                               !.expected = IF @ = receipt.revision THEN @ + 1 ELSE @]
+
+Undo ==
+  /\ receipt.expected > 0
+  /\ receipt.revision = receipt.expected
+  /\ RecordStep("undo")
+  /\ current' = [current EXCEPT !.queue = receipt.origin]
+  /\ receipt' = [receipt EXCEPT !.expected = 0, !.revision = @ + 1]
+
+Conflict ==
+  /\ receipt.expected > 0 /\ receipt.revision # receipt.expected
+  /\ RecordStep("conflict")
+  /\ current' = current
+  /\ receipt' = [receipt EXCEPT !.expected = 0]
+
+Next ==
+  \/ (ProgrammeStep /\ UNCHANGED <<receipt, prior>>)
+  \/ (scenario = Delivery /\ prior' = receipt /\
+        (ArchiveReply \/ OtherDevice \/ SavePosition \/ Undo \/ Conflict))
   \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
-TypeOK == current \in LibraryState /\ before \in LibraryState
+TypeOK ==
+  /\ current \in LibraryState /\ before \in LibraryState
+  /\ receipt \in [revision: 0..4, expected: 0..3, origin: {"inbox", "later"}]
 ArchiveOnly ==
   action = "archive" => current = [before EXCEPT !.queue = "archived"]
+UndoReceipt ==
+  /\ (action = "received" => receipt.expected = receipt.revision /\ receipt.origin = before.queue)
+  /\ (action = "lost" => receipt.expected = 0 /\ current = Archive(before))
+  /\ (action = "conflict" => current = before /\ receipt.expected = 0)
+  /\ (action = "progress" =>
+        /\ current = before
+        /\ ((receipt.expected = receipt.revision) <=> (prior.expected = prior.revision)))
+  /\ (action = "undo" =>
+        /\ prior.expected = prior.revision /\ before.queue = "archived"
+        /\ current = [before EXCEPT !.queue = prior.origin] /\ receipt.expected = 0)
 LearningChoice ==
   /\ (current.grade # before.grade => action = "grade" /\ Eligible(before))
   /\ (action = "extra" => current = before)

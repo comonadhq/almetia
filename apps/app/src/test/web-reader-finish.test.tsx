@@ -226,6 +226,29 @@ describe("Finish in place [control:reader-finish]", () => {
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
     expect(effects).toEqual(["read", archiveWrite, "read"]);
   });
+  test("a newer Inbox copy takes precedence over a late archive receipt", async () => {
+    const gate = Promise.withResolvers<Response>();
+    const { user, effects } = mount(
+      () => gate.promise,
+      (index) =>
+        index === 0
+          ? article
+          : { ...article, readingStatus: "inbox", syncSeq: 10 },
+    );
+    await user.click(await finish());
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(effects).toEqual(["read", archiveWrite, "read"]),
+    );
+    await act(async () => {
+      gate.resolve(receipt());
+      await gate.promise;
+    });
+    expect(screen.queryByText("Moved to Archive")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    expect((await finish()).hasAttribute("disabled")).toBe(false);
+  });
+
   test("does not announce a late receipt on another Document", async () => {
     const gate = Promise.withResolvers<Response>();
     const { user, view, effects } = mount(

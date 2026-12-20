@@ -907,6 +907,118 @@ describe("Web Reader mounted behavior", () => {
     expect(savedNotes).toEqual(["Keep this reflection across retry"]);
   });
 
+  test.each([
+    { previous: 8, undo: 10 },
+    { previous: 9, undo: 8 },
+  ])(
+    "Undo follows only this Reader's progress when the archive response arrives last %#",
+    async ({ previous, undo }) => {
+      const user = userEvent.setup();
+      const gate = Promise.withResolvers<Response>();
+      const choices: unknown[] = [];
+      const writes: unknown[] = [];
+      const scrollCalls: number[] = [];
+      const article = {
+        id: DOC_A_ID,
+        spaceId: DOC_B_ID,
+        kind: "web",
+        title: "Read in place",
+        author: null,
+        canonicalUrl: null,
+        readingStatus: "later",
+        brainStatus: "none",
+        syncSeq: 7,
+        readingProgress: 0.2,
+        fetchStatus: "ready",
+        createdAt: "2026-11-30T10:00:00.000Z",
+        updatedAt: "2026-11-30T10:00:00.000Z",
+      };
+      Reflect.set(window, "scrollTo", (options: ScrollToOptions) =>
+        scrollCalls.push(options.top ?? 0),
+      );
+      setWindowScrollMetrics({
+        scrollY: 0,
+        scrollHeight: 2000,
+        innerHeight: 1000,
+      });
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url, init) => {
+        if (url.includes("/trpc/documents.get"))
+          return trpcOk({
+            document: article,
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: article.createdAt,
+            },
+            highlights: [],
+          });
+        if (url.includes("/trpc/documents.updateProgress")) {
+          writes.push(readTrpcInput(url, init));
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              previousSyncSeq: previous,
+              syncSeq: 10,
+              syncXid: 410,
+              updatedAt: article.updatedAt,
+              readingProgress: 0.5,
+            },
+          });
+        }
+        if (url.includes("/trpc/documents.triage")) {
+          choices.push(readTrpcInput(url, init));
+          if (choices.length === 1) return gate.promise;
+          return trpcOk({
+            document: { ...article, syncSeq: 11 },
+            previousReadingStatus: "archived",
+            recallCardsEnrolled: 0,
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        return trpcOk({});
+      });
+      render(<DocumentReaderPage />);
+      await waitFor(() => expect(scrollCalls).toEqual([200]));
+      await user.click(screen.getByRole("button", { name: "Mark as read" }));
+      setWindowScrollMetrics({
+        scrollY: 500,
+        scrollHeight: 2000,
+        innerHeight: 1000,
+      });
+      fireEvent.scroll(window);
+      await waitFor(
+        () =>
+          expect(writes).toEqual([
+            {
+              documentId: DOC_A_ID,
+              readingProgress: 0.5,
+              readingProgressUnit: "utf16",
+            },
+          ]),
+        { timeout: 1500 },
+      );
+      await act(async () => {
+        gate.resolve(
+          trpcOk({
+            document: { ...article, syncSeq: 8, readingStatus: "archived" },
+            previousReadingStatus: "later",
+            recallCardsEnrolled: 0,
+          }),
+        );
+        await gate.promise;
+      });
+      await user.click(await screen.findByRole("button", { name: "Undo" }));
+      expect(choices).toEqual([
+        { documentId: DOC_A_ID, readingStatus: "archived", baseSyncSeq: 7 },
+        { documentId: DOC_A_ID, readingStatus: "later", baseSyncSeq: undo },
+      ]);
+      expect(scrollCalls).toEqual([200]);
+    },
+  );
+
   test("does not re-restore scroll position or cancel pending scroll writes when loadDocument refreshes the same Document", async () => {
     let serverProgress = 0.2;
     let brainStatus: "none" | "evergreen" = "none";
