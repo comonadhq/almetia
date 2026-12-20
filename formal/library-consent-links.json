@@ -1,9 +1,6 @@
 {
   "version": 1,
-  "specs": [
-    "docs/plans/reading-memory/B02.md",
-    "formal/library-consent-contract.md"
-  ],
+  "specs": ["formal/library-consent-contract.md"],
   "tests": [
     "formal/LibraryConsent.tla",
     "tooling/e2e/m1.test.ts",

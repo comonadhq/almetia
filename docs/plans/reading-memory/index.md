@@ -15,16 +15,16 @@ terms: [Space, Document, Snapshot, Highlight, Standalone Highlight, Evergreen No
 # Readers choose what to keep, practise and share
 
 A reader finishes a Document. One sentence is worth remembering. Every journey below follows that sentence.
-Start with the [web Reader](B01.md). The [connection brief](B02.md) follows.
+The [assistant brief](B03.md) connects saved passages to practice.
 
 ## Context
 
-- The Reader opens an inspector 320 px wide beside the navigation. At 375 px the expanded controls take approximately 165 px.
+- The web Reader now opens in one column. Details appear on demand.
 - Search sends a Highlight to an edit form. Citations need the original passage.
 - The Reader reports a card count after promotion. The copy implies automatic practice. Promotion creates zero cards.
 - Web Review offers a session skip. The mobile switch pauses a subject. Neither action ends learning.
 - Mobile hides Delete on a Standalone Highlight. Its sync operation rejects a Highlight without a Document.
-- OAuth requires 1 to 50 Projects. The consent form omits capture and grade permissions. A client cannot select unfiled material.
+- Each connection has a separate content scope and set of actions. New library connections can save unfiled material.
 - Access tokens expire after 24 hours, even on longer grants.
 
 ## Goal
@@ -176,27 +176,24 @@ Test zero Projects, an unfiled Standalone Highlight, a new Project, deleted cont
 
 ### M1 Read without sidebars and finish in Archive
 
-State. now
+State. exited
 Demo. A reader highlights a sentence, returns to the saved position and reopens the archived Document with zero new cards.
-Proof. `bun run test:e2e:ui tooling/e2e/ui-smoke-web-reader.spec.ts`
-Depends on. None.
-Blocks.
-- B01 Read and finish on the web. Lane. web. Brief. B01.md.
 
 ### M2 Connect an entire library or selected Projects
 
-State. next
+State. now
 Demo. Connect two clients with different access, save an unfiled Standalone Highlight, open a cited result and revoke one client.
 Proof. `bun test tooling/e2e/pilot-m6/mcp-client.test.ts`
 Depends on. M1.
 Blocks.
-- B02 Choose and enforce content scope for each client. Lane. platform. Depends on. B01. Brief. B02.md.
-- B03 Complete capture, citations, graded practice, renewal and client setup. Lane. platform. Depends on. B02. Brief. stub.
+- B02 Choose and enforce content scope for each client. Lane. platform. Brief. done.
+- B03 Complete capture, citations, graded practice, renewal and client setup. Lane. platform. Depends on. B02. Brief. B03.md.
 
 ### M3 Capture and review without losing control of saved material
 
-State. later
+State. next
 Demo. Save two passages, practise one, end its learning, delete the source and find only the retained text.
+Proof. `bun test apps/api/src/services/learning.test.ts`
 Depends on. M2.
 Blocks.
 - B04 Link capture, search, Projects and Notes to a passage. Lane. web. Depends on. B03. Brief. stub.

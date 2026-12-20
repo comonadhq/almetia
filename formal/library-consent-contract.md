@@ -1,6 +1,6 @@
 # What a connection can see and change
 
-The [connection brief](../docs/plans/reading-memory/B02.md) specifies the consent choices.
+The reader chooses which content and actions an assistant can use.
 [ADR 0017](../docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md) sets the boundaries.
 
 ## Read a passage
@@ -63,3 +63,19 @@ They also interrupt rollback, allow a stale preview and retain the former creden
 The model does not simulate PostgreSQL locks, the browser or OAuth redirects. The integration tests exercise these boundaries.
 
 B03 covers setup and renewal with external clients. B06 covers Agent Requests and exact approval of destructive changes.
+
+## Acceptance criteria
+
+- [criterion:CAPTURE-1] Match a private URL and a private passage from a Project client. Return no private ID, title, link or membership.
+  In `mcp-client.test.ts`, repeat with the library client. Preserve the existing ID and position. Revoke before replay and create nothing.
+- [criterion:CONVERT-1] Convert two passages. Give one direct Project membership. In `grants.test.ts`, the Project client can still read only that passage.
+  The library client can read both. Repeat for citations. B06 covers pending requests.
+- [criterion:AUTHORITY-1] In `doors.test.ts`, test an OAuth client, a bound token and an unbound token through MCP.
+  A valid archive permission cannot authorise discard, curation, deletion or resolution of a request.
+- [criterion:GRANT-SCOPE] With zero Projects, grant library access and find an unfiled passage. Add a Project later. Find its passage too.
+- [criterion:GRANT-SELECT] Accept 1 and 50 selected Projects. Reject 0 and 51. Remove the last membership and return zero records.
+- [criterion:GRANT-MASK] Compare both clients across two Spaces. Hide source terms, counts and links until the matching rights exist.
+- [criterion:GRANT-CAPTURE] Save a link and a passage without a Project. Reject the same unfiled writes under Project consent.
+- [criterion:GRANT-CHANGE] Replace or revoke one grant. Reject stale credentials, stale previews and queued work. Keep the second client active.
+- [criterion:GRANT-OWNER] Reject destructive calls and approval from every MCP client. Allow archive alone. Deny discard.
+- [criterion:GRANT-ROLLBACK] Fail replacement between invalidation and insert. The first grant still works. Rolling back never broadens access.

@@ -1,9 +1,6 @@
 {
   "version": 1,
-  "specs": [
-    "formal/reading-memory-plan-contract.md",
-    "docs/plans/reading-memory/B01.md"
-  ],
+  "specs": ["formal/reading-memory-plan-contract.md"],
   "tests": [
     "formal/ReadingMemoryPlan.tla",
     "apps/app/src/components/reader/reader-triage.test.ts",
