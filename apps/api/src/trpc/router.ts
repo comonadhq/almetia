@@ -57,6 +57,7 @@ import {
   type LibrarySearchCursorStale,
   type RetrievalError,
   searchLibrary,
+  withLibraryReadTx,
 } from "@almetia/domain-retrieval";
 import {
   dispatchJob,
@@ -5265,6 +5266,10 @@ export const appRouter = createTRPCRouter({
             message: "Invalid Highlight list cursor",
           });
         }
+        if (input.documentId !== undefined && !scopeSet.has("documents:read")) {
+          return { highlights: [], nextCursor: null };
+        }
+        let ranked: { ids: string[]; nextCursor: string | null } | undefined;
         const trimmedQuery = input.query?.trim() ?? "";
         const dbLayer = makeSpaceDbLayer(ctx.spaceDb);
 
@@ -5313,45 +5318,11 @@ export const appRouter = createTRPCRouter({
               message: "Highlights lookup failed",
             });
           }
-          const matchedHits = searchResult.value.hits.filter(
-            (hit) => hit.kind === "highlight",
+          const ids = searchResult.value.hits.flatMap((hit) =>
+            hit.kind === "highlight" ? [hit.id] : [],
           );
-          if (matchedHits.length === 0) {
-            return { highlights: [], nextCursor: null };
-          }
-          const matchedIds = matchedHits.map((hit) => hit.id);
-          const hydrated = await runDomainEffect(
-            withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-              Effect.promise(async () => {
-                const rows = await tx
-                  .select(fields)
-                  .from(highlights)
-                  .where(
-                    and(
-                      eq(highlights.spaceId, ctx.principal.spaceId),
-                      inArray(highlights.id, matchedIds),
-                      isNull(highlights.deletedAt),
-                    ),
-                  );
-                return new Map(rows.map((row) => [row.id, row]));
-              }),
-            ),
-            dbLayer,
-          );
-          if (!hydrated.ok) {
-            throw new TRPCError({
-              code: "INTERNAL_SERVER_ERROR",
-              message: "Highlights lookup failed",
-            });
-          }
-          const rowsById = hydrated.value;
-          return {
-            highlights: matchedHits.flatMap((hit) => {
-              const row = rowsById.get(hit.id);
-              return row === undefined ? [] : [listItem(row, hit)];
-            }),
-            nextCursor: searchResult.value.nextCursor,
-          };
+          if (ids.length === 0) return { highlights: [], nextCursor: null };
+          ranked = { ids, nextCursor: searchResult.value.nextCursor };
         }
 
         const decodedCursor =
@@ -5359,17 +5330,22 @@ export const appRouter = createTRPCRouter({
             ? classifiedCursor
             : null;
         const result = await runDomainEffect(
-          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+          withLibraryReadTx(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(async () => {
               const conditions = [
                 eq(highlights.spaceId, ctx.principal.spaceId),
                 isNull(highlights.deletedAt),
               ];
+              if (ranked) conditions.push(inArray(highlights.id, ranked.ids));
               if (input.highlightId !== undefined) {
                 conditions.push(eq(highlights.id, input.highlightId));
               }
               if (input.documentId !== undefined) {
-                conditions.push(eq(highlights.documentId, input.documentId));
+                conditions.push(
+                  eq(highlights.documentId, input.documentId),
+                  sql`exists (select 1 from ${documents} d where d.space_id = ${ctx.principal.spaceId}::uuid
+                    and d.id = ${highlights.documentId} and d.deleted_at is null)`,
+                );
               }
               if (input.projectId !== undefined) {
                 const visibleProject = await tx
@@ -5453,12 +5429,23 @@ export const appRouter = createTRPCRouter({
             message: "Highlights lookup failed",
           });
         }
-        const { page: highlightListRows, hasMore, citations } = result.value;
-        const lastRow = highlightListRows.at(-1);
+        const { page, hasMore, citations } = result.value;
+        const items = page.map((row) =>
+          listItem(row, citeHighlight(citations, row.id, ctx.portalBaseUrl)),
+        );
+        if (ranked) {
+          const byId = new Map(items.map((item) => [item.id, item]));
+          return {
+            highlights: ranked.ids.flatMap((id) => {
+              const item = byId.get(id);
+              return item === undefined ? [] : [item];
+            }),
+            nextCursor: ranked.nextCursor,
+          };
+        }
+        const lastRow = page.at(-1);
         return {
-          highlights: highlightListRows.map((row) =>
-            listItem(row, citeHighlight(citations, row.id, ctx.portalBaseUrl)),
-          ),
+          highlights: items,
           nextCursor:
             hasMore && lastRow !== undefined
               ? encodeHighlightListCursor({

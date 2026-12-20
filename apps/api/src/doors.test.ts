@@ -2266,8 +2266,23 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       `cite-${userId}@almetia.test`,
     );
     const portal = "https://reader.almetia.test";
+    let afterRanking: (() => Promise<void>) | undefined;
+    const db = new Proxy(spaceDb.db, {
+      get(target, prop, receiver) {
+        if (prop !== "transaction") return Reflect.get(target, prop, receiver);
+        return async (...args: Parameters<typeof target.transaction>) => {
+          const result = await target.transaction(...args);
+          if (afterRanking && args[1]?.isolationLevel === "repeatable read") {
+            const remove = afterRanking;
+            afterRanking = undefined;
+            await remove();
+          }
+          return result;
+        };
+      },
+    });
     const app = createApiApp({
-      spaceDb,
+      spaceDb: { ...spaceDb, db },
       jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
       jobTransport: createInMemoryJobTransport(),
       portalBaseUrl: portal,
@@ -2477,6 +2492,13 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         ]),
       );
       for (const args of [{}, { query: "sundial" }]) {
+        const filter = { ...args, documentId: shared };
+        expect(await call("highlights_list", filter)).toMatchObject({
+          highlights: [{ id: linked, appUrl: linkedUrl }],
+        });
+        expect(await call("highlights_list", filter, narrow)).toMatchObject({
+          highlights: [],
+        });
         expect(
           await call(
             "highlights_list",
@@ -2522,6 +2544,34 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(
         await call("highlights_list", { highlightId: direct }),
       ).toMatchObject({ highlights: [] });
+      await spaceDb.client`insert into public.project_items (space_id, project_id, highlight_id)
+        values (${spaceId}, ${project}, ${linked})`;
+      afterRanking = async () => {
+        await spaceDb.client`update public.project_items set deleted_at = now()
+          where project_id = ${project} and document_id = ${shared}`;
+      };
+      const latest = await call("highlights_list", {
+        highlightId: linked,
+        query: "sundial",
+      });
+      expect(afterRanking).toBeUndefined();
+      expect(latest).toMatchObject({
+        highlights: [
+          {
+            id: linked,
+            documentId: null,
+            documentTitle: null,
+            anchor: null,
+            appUrl: `${portal}/highlights/${linked}`,
+          },
+        ],
+      });
+      expect(JSON.stringify(latest)).not.toContain(shared);
+      for (const args of [{}, { query: "sundial" }]) {
+        expect(
+          await call("highlights_list", { ...args, documentId: shared }),
+        ).toMatchObject({ highlights: [] });
+      }
       await spaceDb.client`update public.agent_grants set operations = array['recall:read'] where id = ${grant}`;
       const cardsOnly = await call("review_daily", {});
       expect(
