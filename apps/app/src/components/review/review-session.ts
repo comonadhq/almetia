@@ -46,7 +46,7 @@ export interface ReviewSessionState {
 export type ReviewResume = Pick<
   ReviewSessionState,
   "modeFilter" | "completedKeys" | "skippedKeys" | "revealed" | "completedCount"
-> & { readonly key: string };
+> & { readonly key: string; readonly seed: DailyReviewPlan["seed"] };
 
 export type ReviewSessionCommand =
   | {
@@ -254,15 +254,19 @@ export function applyReviewAction(
 ): ReviewSessionState {
   switch (action.type) {
     case "load": {
-      const { resume } = action;
+      const resume =
+        action.resume?.seed === action.plan.seed ? action.resume : undefined;
+      const sameDay = state.plan?.seed === action.plan.seed;
       const next: ReviewSessionState = {
         ...createInitialReviewSessionState(action.nowMs),
         plan: action.plan,
-        modeFilter: action.modeFilter ?? resume?.modeFilter ?? state.modeFilter,
+        modeFilter:
+          action.modeFilter ?? action.resume?.modeFilter ?? state.modeFilter,
         completedKeys: resume?.completedKeys ?? [],
         skippedKeys: resume?.skippedKeys ?? [],
         skipToken: state.skipToken + 1,
-        completedCount: resume?.completedCount ?? state.completedCount,
+        completedCount:
+          resume?.completedCount ?? (sameDay ? state.completedCount : 0),
         resumeKey: resume?.key,
       };
       const current = selectCurrentReviewItem(next);

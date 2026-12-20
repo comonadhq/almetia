@@ -2604,7 +2604,7 @@ function DailyReviewWorkspace() {
     <div
       className="flex flex-col gap-6"
       onClickCapture={(event) => {
-        if (!current || !spaceId || submitting) return;
+        if (!current || !spaceId || submitting || !scopedSession.plan) return;
         const {
           completedCount,
           completedKeys,
@@ -2618,6 +2618,7 @@ function DailyReviewWorkspace() {
           projectId: selectedProjectId,
           resume: {
             key: current.key,
+            seed: scopedSession.plan.seed,
             completedCount,
             completedKeys,
             skippedKeys,
