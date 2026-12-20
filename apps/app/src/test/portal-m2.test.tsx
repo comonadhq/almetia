@@ -1243,12 +1243,16 @@ describe("B07 portal M2 regression guards", () => {
       "40000000-0000-4000-8000-000000000101",
       "Archived passage number 101",
     );
-    const newerHighlights = Array.from({ length: 100 }, (_, idx) =>
-      makeStandaloneHighlight(
+    const newerHighlights = Array.from({ length: 100 }, (_, idx) => ({
+      ...makeStandaloneHighlight(
         `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
         `Recent passage ${String(idx + 1)}`,
       ),
-    );
+      createdAt: new Date(
+        Date.parse(olderHighlight.createdAt) + (100 - idx) * 1000,
+      ).toISOString(),
+    }));
+    const savedHighlights = [...newerHighlights, olderHighlight];
 
     const listRequests: ListHighlightsInput[] = [];
     installFetchMock((url, init) => {
@@ -1264,15 +1268,18 @@ describe("B07 portal M2 regression guards", () => {
       if (url.includes("/trpc/highlights.list")) {
         const input = ListHighlightsInputSchema.parse(readTrpcInput(url, init));
         listRequests.push(input);
-        if (input.highlightId === olderHighlight.id) {
-          return trpcOk({ highlights: [olderHighlight], nextCursor: null });
-        }
-        const highlights = newerHighlights.slice(0, input.limit);
+        const matches =
+          input.highlightId === undefined
+            ? savedHighlights
+            : savedHighlights.filter((item) => item.id === input.highlightId);
+        const highlights = matches.slice(0, input.limit);
         const last = highlights.at(-1);
         return trpcOk({
           highlights,
           nextCursor:
-            last === undefined ? null : encodeHighlightListCursor(last),
+            last !== undefined && matches.length > input.limit
+              ? encodeHighlightListCursor(last)
+              : null,
         });
       }
       throw new Error(`Unexpected request: ${url}`);
