@@ -5,6 +5,7 @@ import {
   type ListHighlightsInput,
   ListHighlightsInputSchema,
 } from "@almetia/schemas";
+import { HighlightItemSchema, type HighlightListResponse } from "../lib/api";
 import {
   act,
   cleanup,
@@ -78,6 +79,44 @@ function makeStandaloneHighlight(
     isFavorite: false,
     createdAt: "2026-11-30T10:00:00.000Z",
   };
+}
+
+function makeConflictLibrary() {
+  const olderHighlight = makeStandaloneHighlight(
+    "40000000-0000-4000-8000-000000000101",
+    "Archived passage number 101",
+  );
+  const newerHighlights = Array.from({ length: 100 }, (_, idx) => ({
+    ...makeStandaloneHighlight(
+      `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+      `Recent passage ${String(idx + 1)}`,
+    ),
+    createdAt: new Date(
+      Date.parse(olderHighlight.createdAt) + (100 - idx) * 1000,
+    ).toISOString(),
+  }));
+  const savedHighlights = HighlightItemSchema.array().parse([
+    ...newerHighlights,
+    olderHighlight,
+  ]);
+
+  function conflictPage(input: ListHighlightsInput): HighlightListResponse {
+    const matches =
+      input.highlightId === undefined
+        ? savedHighlights
+        : savedHighlights.filter((item) => item.id === input.highlightId);
+    const highlights = matches.slice(0, input.limit);
+    const last = highlights.at(-1);
+    return {
+      highlights,
+      nextCursor:
+        last !== undefined && matches.length > input.limit
+          ? encodeHighlightListCursor(last)
+          : null,
+    };
+  }
+
+  return { olderHighlight, conflictPage };
 }
 
 function createDeferred<T>() {
@@ -1239,21 +1278,7 @@ describe("B07 portal M2 regression guards", () => {
 
   test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows [control:conflict-page-limit]", async () => {
     const user = userEvent.setup();
-    const olderHighlight = makeStandaloneHighlight(
-      "40000000-0000-4000-8000-000000000101",
-      "Archived passage number 101",
-    );
-    const newerHighlights = Array.from({ length: 100 }, (_, idx) => ({
-      ...makeStandaloneHighlight(
-        `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
-        `Recent passage ${String(idx + 1)}`,
-      ),
-      createdAt: new Date(
-        Date.parse(olderHighlight.createdAt) + (100 - idx) * 1000,
-      ).toISOString(),
-    }));
-    const savedHighlights = [...newerHighlights, olderHighlight];
-
+    const { olderHighlight, conflictPage } = makeConflictLibrary();
     const listRequests: ListHighlightsInput[] = [];
     installFetchMock((url, init) => {
       if (url.includes("/trpc/projects.list")) {
@@ -1268,19 +1293,7 @@ describe("B07 portal M2 regression guards", () => {
       if (url.includes("/trpc/highlights.list")) {
         const input = ListHighlightsInputSchema.parse(readTrpcInput(url, init));
         listRequests.push(input);
-        const matches =
-          input.highlightId === undefined
-            ? savedHighlights
-            : savedHighlights.filter((item) => item.id === input.highlightId);
-        const highlights = matches.slice(0, input.limit);
-        const last = highlights.at(-1);
-        return trpcOk({
-          highlights,
-          nextCursor:
-            last !== undefined && matches.length > input.limit
-              ? encodeHighlightListCursor(last)
-              : null,
-        });
+        return trpcOk(conflictPage(input));
       }
       throw new Error(`Unexpected request: ${url}`);
     });

@@ -64,11 +64,11 @@
   "category": {
     "carrier": {
       "kind": "artifact",
-      "contract": "Two list requests in order. Decode the request and build a response for that request only."
+      "contract": "For each valid list payload, parse the requested limit and optional Highlight ID. Build a page from the same ordered fixture."
     },
     "objects": [
       {
-        "name": "Request",
+        "name": "RequestPayload",
         "link": {
           "path": "apps/app/src/test/setup.ts",
           "symbol": "readTrpcInput"
@@ -92,7 +92,7 @@
     "arrows": [
       {
         "name": "decode",
-        "from": "Request",
+        "from": "RequestPayload",
         "to": "ListInput",
         "link": {
           "path": "packages/schemas/src/highlights.ts",
@@ -106,7 +106,7 @@
         "to": "Page",
         "link": {
           "path": "apps/app/src/test/portal-m2.test.tsx",
-          "symbol": "installFetchMock"
+          "symbol": "conflictPage"
         },
         "effects": []
       }
