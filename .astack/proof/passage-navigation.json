@@ -12,6 +12,10 @@
       "obligation": "OPEN"
     },
     {
+      "path": ".github/workflows/check.yml",
+      "obligation": "OPEN"
+    },
+    {
       "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
       "obligation": "OPEN"
     },
@@ -205,6 +209,10 @@
     },
     {
       "path": "tooling/ci-affected.test.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
       "obligation": "OPEN"
     },
     {

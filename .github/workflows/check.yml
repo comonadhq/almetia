@@ -294,7 +294,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -359,12 +359,13 @@ jobs:
         run: |
           set -eo pipefail
           printf '%s' "$UI_FILES_B64" | base64 -d > /tmp/selected-ui.json
-          bun tooling/ci-shard.ts run-ui --shard ${{ matrix.shard }}/2 --files-json /tmp/selected-ui.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/ui-${{ matrix.shard }}.json
+          bun tooling/ci-shard.ts run-ui --shard ${{ matrix.shard }}/${{ strategy.job-total }} --files-json /tmp/selected-ui.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/ui-${{ matrix.shard }}.json
       - name: Upload UI shard report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: shard-report-ui-${{ matrix.shard }}
           path: /tmp/shard-reports/ui-${{ matrix.shard }}.json
+          if-no-files-found: error
           retention-days: 1
 
   test-ui:

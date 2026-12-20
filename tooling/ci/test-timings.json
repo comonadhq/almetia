@@ -201,7 +201,7 @@
     "tooling/e2e/ui-smoke-routes-notes.spec.ts": 17600,
     "tooling/e2e/ui-smoke-routes-projects.spec.ts": 10100,
     "tooling/e2e/ui-smoke-routes-tools.spec.ts": 28600,
-    "tooling/e2e/ui-smoke-web-reader.spec.ts": 45600,
+    "tooling/e2e/ui-smoke-web-reader.spec.ts": 70250,
     "tooling/e2e/ui-smoke.spec.ts": 15800,
     "tooling/experience-close.test.ts": 1,
     "tooling/gates.test.ts": 1,

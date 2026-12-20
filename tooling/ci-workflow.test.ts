@@ -224,9 +224,18 @@ describe("tooling/ci-workflow", () => {
         (step.if ?? "").includes("run_storage != 'true'"),
     );
     expect(storageFailStep?.run ?? "").toContain("exit 1");
-    expect(normalizeNeeds(parsed.jobs["test-ui-shard"]?.needs)).toEqual([
-      "select-tests",
-    ]);
+    const uiShard = parsed.jobs["test-ui-shard"];
+    expect(normalizeNeeds(uiShard?.needs)).toEqual(["select-tests"]);
+    expect(uiShard?.strategy?.matrix.shard).toEqual([1, 2, 3]);
+    const uiRun = uiShard?.steps.find((step) => step.run?.includes("run-ui"));
+    expect(uiRun?.run).toContain(
+      "run-ui --shard ${{ matrix.shard }}/${{ strategy.job-total }} --files-json /tmp/selected-ui.json",
+    );
+    const uiUpload = uiShard?.steps.find((step) =>
+      step.uses?.startsWith("actions/upload-artifact@"),
+    );
+    expect(uiUpload?.with?.name).toBe("shard-report-ui-${{ matrix.shard }}");
+    expect(uiUpload?.with?.["if-no-files-found"]).toBe("error");
     expect(normalizeNeeds(parsed.jobs.test?.needs)).toEqual([
       "select-tests",
       "test-db-shard",
