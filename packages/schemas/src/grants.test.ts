@@ -9,10 +9,13 @@ import {
   type AgentGrantCreateInput,
   AgentGrantCreateInputSchema,
   AgentGrantIdSchema,
+  AgentGrantPreviewInputSchema,
+  AgentGrantUpdateInputSchema,
   type AgentOperation,
   API_SCOPES,
   type ApiScope,
   ApiScopeSchema,
+  AuthorizeOAuthClientInputSchema,
   bindAgentSession,
   closeGrantOperations,
   decideConsent,
@@ -60,12 +63,11 @@ describe("Agent Grants", () => {
     ]) {
       expect(AgentConsentChoiceSchema.safeParse(invalid).success).toBe(false);
     }
-    expect(
-      AgentGrantCreateInputSchema.safeParse({
-        ...library,
-        credential: { kind: "pat", apiTokenId: id },
-      }).success,
-    ).toBe(false);
+    const creation = {
+      ...library,
+      credential: { kind: "pat", apiTokenId: id },
+    } satisfies AgentGrantCreateInput;
+    expect(AgentGrantCreateInputSchema.parse(creation)).toEqual(creation);
   });
 
   test("legacy and explicit selections require 1 to 50 distinct Projects", () => {
@@ -116,16 +118,78 @@ describe("Agent Grants", () => {
     }
   });
 
-  test("the Project API rejects duplicate UUIDs and operations that require the new storage", () => {
+  test("the portal accepts both scopes, keeps legacy Projects and separates replacement from a patch", () => {
     const input = {
       ...choice,
       credential: { kind: "pat", apiTokenId: id },
       projectIds: [ProjectIdSchema.parse(id)],
     } satisfies AgentGrantCreateInput;
     expect(AgentGrantCreateInputSchema.parse(input)).toEqual(input);
+    const legacy = {
+      projectIds: input.projectIds,
+      operations: input.operations,
+    };
+    expect(AgentGrantPreviewInputSchema.parse(legacy)).toEqual({
+      ...legacy,
+      scopeKind: "selected_projects",
+    });
+    const previewKey = "p".repeat(64);
+    const library = {
+      scopeKind: "entire_library",
+      operations: ["documents:archive"],
+    } satisfies AgentConsentPreview;
+    const edit = {
+      ...choice,
+      ...library,
+      id: AgentGrantIdSchema.parse(id),
+      previewKey,
+    };
+    expect(AgentGrantUpdateInputSchema.parse(edit)).toEqual(edit);
+    expect(AgentGrantUpdateInputSchema.parse({ id, label: "New" })).toEqual({
+      id: edit.id,
+      label: "New",
+    });
+    expect(
+      AgentGrantUpdateInputSchema.safeParse({ ...edit, previewKey: undefined })
+        .success,
+    ).toBe(false);
+    const oauth = {
+      ...choice,
+      ...library,
+      previewKey,
+      clientId: "client",
+      redirectUri: "https://example.org/callback",
+      codeChallengeMethod: "S256" as const,
+      codeChallenge: "A".repeat(43),
+      scopes: ["documents:archive"] satisfies AgentOperation[],
+    };
+    expect(AuthorizeOAuthClientInputSchema.parse(oauth)).toEqual(oauth);
+    const preview = {
+      ...library,
+      credential: input.credential,
+      expiresAt: edit.expiresAt,
+      replaceId: edit.id,
+    };
+    expect(AgentGrantPreviewInputSchema.parse(preview)).toEqual(preview);
+    for (const [schema, value] of [
+      [AgentGrantPreviewInputSchema, preview],
+      [AgentGrantUpdateInputSchema, edit],
+      [AuthorizeOAuthClientInputSchema, oauth],
+      [
+        AgentGrantCreateInputSchema,
+        { ...choice, ...library, credential: input.credential },
+      ],
+    ] as const) {
+      expect(schema.safeParse({ ...value, projectIds: [] }).success).toBe(
+        false,
+      );
+      expect(
+        schema.safeParse({ ...value, operations: ["space:write"] }).success,
+      ).toBe(false);
+    }
     for (const invalid of [
       { ...input, projectIds: [id, id.toUpperCase()] },
-      { ...input, operations: ["documents:archive"] },
+      { ...input, projectIds: [] },
     ]) {
       expect(AgentGrantCreateInputSchema.safeParse(invalid).success).toBe(
         false,

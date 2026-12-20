@@ -6,7 +6,9 @@ import {
   type ApiScope,
   ApiScopeSchema,
   bindAgentSession,
-  closeGrantOperations,
+  type GrantScopeKind,
+  GrantScopeKindSchema,
+  liveGrantOperations,
   type RequestClaimsBinding,
   type SpacePlan,
   SpacePlanSchema,
@@ -26,7 +28,7 @@ export interface SpacePrincipal {
   readonly tokenId?: string;
   readonly oauthClientId?: string;
   readonly grantId?: AgentGrantId;
-  readonly grantScopeKind?: "entire_library" | "selected_projects";
+  readonly grantScopeKind?: GrantScopeKind;
   readonly grantOperations?: readonly ApiScope[];
   readonly spaceId: string;
   readonly scopes: readonly ApiScope[];
@@ -48,6 +50,7 @@ export function sessionClaimsForPrincipal(
 }
 
 type CredentialGrant = {
+  readonly scopes: string[];
   readonly grant_id: string | null;
   readonly grant_scope_kind: string | null;
   readonly grant_operations: string[] | null;
@@ -55,16 +58,18 @@ type CredentialGrant = {
 };
 
 function grantBinding(row: CredentialGrant) {
-  return row.grant_id === null
-    ? {}
-    : {
-        grantId: AgentGrantIdSchema.parse(row.grant_id),
-        grantScopeKind:
-          row.grant_scope_kind === "entire_library"
-            ? ("entire_library" as const)
-            : ("selected_projects" as const),
-        grantOperations: filterScopes(row.grant_operations ?? []),
-      };
+  const scopes = filterScopes(row.scopes);
+  if (row.grant_id === null) return { scopes };
+  const grantOperations = liveGrantOperations(
+    filterScopes(row.grant_operations ?? []),
+    scopes,
+  );
+  return {
+    grantId: AgentGrantIdSchema.parse(row.grant_id),
+    grantScopeKind: GrantScopeKindSchema.parse(row.grant_scope_kind),
+    grantOperations,
+    scopes: grantOperations,
+  };
 }
 
 const inactiveGrant = {
@@ -315,7 +320,6 @@ export function createPrincipalResolver(
             token_id: string;
             space_id: string;
             owner_id: string;
-            scopes: string[];
             plan: string;
             trial_ends_at: Date | string | null;
           })[]
@@ -360,10 +364,6 @@ export function createPrincipalResolver(
             ...grantBinding(row),
             userId: row.owner_id,
             spaceId: row.space_id,
-            scopes:
-              row.grant_id === null
-                ? filterScopes(row.scopes)
-                : closeGrantOperations(filterScopes(row.scopes)),
             plan: SpacePlanSchema.parse(row.plan),
             trialEndsAt: toNullableDate(row.trial_ends_at),
           },
@@ -378,14 +378,13 @@ export function createPrincipalResolver(
             client_id: string;
             space_id: string;
             user_id: string;
-            scopes: string[];
             plan: string;
             trial_ends_at: Date | string | null;
           })[]
         >`
           select t.id as token_id, t.client_id, t.space_id, t.user_id, t.scopes, s.plan, s.trial_ends_at,
                  g.id as grant_id, g.operations as grant_operations, g.scope_kind as grant_scope_kind,
-                 (g.revoked_at is null and g.expires_at > now()) as grant_active
+                 (t.revoked_at is null and g.revoked_at is null and g.expires_at > now()) as grant_active
           from private.oauth_tokens t
           join public.spaces s on s.id = t.space_id and s.owner_id = t.user_id
           left join lateral (
@@ -394,7 +393,7 @@ export function createPrincipalResolver(
             order by (revoked_at is null) desc, created_at desc, id desc limit 1
           ) g on true
           where t.token_hash = ${hash}
-            and t.revoked_at is null
+            and (t.revoked_at is null or g.revoked_at is not null)
             and t.expires_at > now()
           limit 1
         `;
@@ -420,7 +419,6 @@ export function createPrincipalResolver(
             ...grantBinding(row),
             userId: row.user_id,
             spaceId: row.space_id,
-            scopes: closeGrantOperations(filterScopes(row.scopes)),
             plan: SpacePlanSchema.parse(row.plan),
             trialEndsAt: toNullableDate(row.trial_ends_at),
           },

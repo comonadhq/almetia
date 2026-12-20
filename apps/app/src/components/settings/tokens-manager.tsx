@@ -1,6 +1,10 @@
 "use client";
 
 import {
+  AGENT_FULL_OPERATIONS,
+  AGENT_READ_ONLY_OPERATIONS,
+} from "@almetia/schemas";
+import {
   AlertDialog,
   AlertDialogBackdrop,
   AlertDialogClose,
@@ -41,19 +45,8 @@ const SCOPE_PRESETS: readonly {
   readonly label: string;
   readonly scopes: readonly ApiScope[];
 }[] = [
-  { label: "Full access", scopes: API_SCOPES },
-  {
-    label: "Read-only MCP & Brain",
-    scopes: [
-      "space:read",
-      "documents:read",
-      "highlights:read",
-      "recall:read",
-      "brain:read",
-      "projects:read",
-      "capture:read",
-    ],
-  },
+  { label: "Read only", scopes: AGENT_READ_ONLY_OPERATIONS },
+  { label: "Full agent access", scopes: AGENT_FULL_OPERATIONS },
   {
     label: "Capture & Sync",
     scopes: [
@@ -68,6 +61,7 @@ const SCOPE_PRESETS: readonly {
       "capture:write",
     ],
   },
+  { label: "All API permissions", scopes: API_SCOPES },
 ];
 
 const EXPIRY_OPTIONS: readonly {
@@ -91,7 +85,7 @@ function formatDate(iso: string | null): string {
   return iso.slice(0, 10);
 }
 
-function CopyButton({
+export function CopyButton({
   value,
   label,
 }: {
@@ -185,16 +179,17 @@ function NewTokenRevealCard({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <p className="text-xs font-medium text-muted-foreground">
-              MCP configuration for a Project-scoped token
+              MCP configuration
             </p>
             <CopyButton value={mcpSnippet} label="Copy MCP JSON" />
           </div>
           <p className="text-xs text-muted-foreground">
-            Before using this configuration,{" "}
+            Until you add a grant, this token can use its permissions across
+            your library.{" "}
             <a className="underline" href="#agent-grants">
-              add an Agent Grant
+              Choose library or Project access
             </a>{" "}
-            to this token. MCP clients can also connect using OAuth.
+            before you connect an app.
           </p>
           <pre className="overflow-x-auto rounded-material-base bg-background p-3 font-mono text-xs text-foreground">
             {mcpSnippet}
@@ -230,7 +225,7 @@ function CreateTokenForm({
 }) {
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState<readonly ApiScope[]>(
-    SCOPE_PRESETS[0]?.scopes ?? API_SCOPES,
+    AGENT_READ_ONLY_OPERATIONS,
   );
   const [expiryId, setExpiryId] = useState("90");
 
@@ -274,7 +269,7 @@ function CreateTokenForm({
               maxLength={80}
               value={name}
               onValueChange={setName}
-              placeholder="Claude Desktop MCP or MacBook Companion"
+              placeholder="Reading assistant or MacBook Companion"
             />
           </Field>
 
@@ -300,6 +295,7 @@ function CreateTokenForm({
                   <Button
                     key={scope}
                     type="button"
+                    aria-pressed={selected}
                     size="sm"
                     variant={selected ? "default" : "ghost"}
                     className="h-7 px-2.5 font-mono text-xs"

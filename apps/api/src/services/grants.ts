@@ -1,14 +1,22 @@
+import { randomBytes } from "node:crypto";
 import {
-  type AgentGrantsRow,
   type AlmetiaDb,
   agentGrantEvents,
   agentGrantProjects,
   agentGrants,
+  documents,
+  highlights,
+  notes,
+  projectItems,
+  projects,
   type SpaceDb,
   withSpaceTransaction,
 } from "@almetia/db";
 import {
+  AGENT_FULL_OPERATIONS,
+  AGENT_READ_ONLY_OPERATIONS,
   type AgentGrantCreateInput,
+  AgentGrantCreateInputSchema,
   type AgentGrantEventsInput,
   type AgentGrantId,
   AgentGrantIdSchema,
@@ -17,16 +25,25 @@ import {
   type ApiScope,
   ApiScopeSchema,
   closeGrantOperations,
+  decideConsent,
   type GrantCallOutcome,
   type GrantCredential,
+  GrantCredentialSchema,
+  type GrantDecision,
+  type GrantFacts,
+  GrantScopeKindSchema,
   grantStatus,
   isSpaceEntitled,
+  liveGrantOperations,
+  SpacePlanSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
   principalHasScope,
   sessionClaimsForPrincipal,
+  sha256Hex,
   type SpacePrincipal,
 } from "../auth/jwks";
 
@@ -100,6 +117,25 @@ export async function enforceGrantBoundary(
     typeof input === "object" && input !== null
       ? Reflect.get(input, key)
       : undefined;
+  if (
+    value === undefined &&
+    policy.operation === "capture:write" &&
+    policy.projectTarget === "input_project_id" &&
+    input !== null &&
+    typeof input === "object" &&
+    !Array.isArray(input)
+  ) {
+    const [library] = await withSpaceTransaction(
+      db,
+      sessionClaimsForPrincipal(principal),
+      (tx) =>
+        tx.execute(sql`
+        select 1 from private.live_agent_scope('capture:write')
+        where space_id = ${principal.spaceId} and scope_kind = 'entire_library'
+      `),
+    );
+    if (library !== undefined) return;
+  }
   if (typeof value !== "string") {
     throw new TRPCError({
       code: "FORBIDDEN",
@@ -145,162 +181,574 @@ function requireOwner(principal: SpacePrincipal): void {
   }
 }
 
-function grantDto(row: AgentGrantsRow, projectIds: readonly string[]) {
-  const credential: GrantCredential =
-    row.apiTokenId !== null
-      ? { kind: "pat", apiTokenId: row.apiTokenId }
-      : { kind: "oauth_client", clientId: row.oauthClientId ?? "" };
+const TimestampSchema = z
+  .union([z.date(), z.string()])
+  .transform((value) => new Date(value));
+const GrantDetailsSchema = z.object({
+  id: AgentGrantIdSchema,
+  label: z.string(),
+  api_token_id: z.uuid().nullable(),
+  oauth_client_id: z.string().nullable(),
+  scope_kind: GrantScopeKindSchema,
+  operations: z.array(ApiScopeSchema),
+  expires_at: TimestampSchema,
+  created_at: TimestampSchema,
+  revoked_at: TimestampSchema.nullable(),
+  project_ids: z.array(z.uuid()),
+  project_names: z.array(z.string()),
+  last_used_at: TimestampSchema.nullable(),
+  credential_expires_at: TimestampSchema.nullable(),
+  credential_revoked_at: TimestampSchema.nullable(),
+  credential_scopes: z.array(ApiScopeSchema).nullable(),
+});
+
+function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
+  const now = new Date();
+  const status = grantStatus(
+    { expiresAt: row.expires_at, revokedAt: row.revoked_at },
+    now,
+  );
+  const credentialStatus =
+    row.credential_scopes === null
+      ? null
+      : grantStatus(
+          {
+            expiresAt: row.credential_expires_at,
+            revokedAt: row.credential_revoked_at,
+          },
+          now,
+        );
   return {
-    id: AgentGrantIdSchema.parse(row.id),
+    id: row.id,
     label: row.label,
-    credential,
-    status: grantStatus(row, new Date()),
-    projectIds,
-    operations: row.operations.map((value) => ApiScopeSchema.parse(value)),
-    expiresAt: row.expiresAt.toISOString(),
-    revokedAt: row.revokedAt?.toISOString() ?? null,
-    createdAt: row.createdAt.toISOString(),
+    credential: GrantCredentialSchema.parse(
+      row.api_token_id === null
+        ? { kind: "oauth_client", clientId: row.oauth_client_id }
+        : { kind: "pat", apiTokenId: row.api_token_id },
+    ),
+    status,
+    credentialStatus,
+    scopeKind: row.scope_kind,
+    projectIds: row.project_ids,
+    projectNames: row.project_names,
+    operations:
+      status === "active" &&
+      (credentialStatus === null || credentialStatus === "active")
+        ? liveGrantOperations(
+            row.operations,
+            row.credential_scopes ?? row.operations,
+          )
+        : [],
+    expiresAt: row.expires_at.toISOString(),
+    credentialExpiresAt: row.credential_expires_at?.toISOString() ?? null,
+    lastUsedAt: row.last_used_at?.toISOString() ?? null,
+    revokedAt: row.revoked_at?.toISOString() ?? null,
+    createdAt: row.created_at.toISOString(),
   };
+}
+
+export type GrantState = ReturnType<typeof grantDto>;
+
+async function readGrants(
+  tx: AlmetiaDb,
+  principal: SpacePrincipal,
+  id?: string,
+) {
+  const rows = await tx.execute(sql`
+    select g.id, g.label, g.api_token_id, g.oauth_client_id, g.scope_kind, g.operations,
+           g.expires_at, g.revoked_at, g.created_at,
+           coalesce(m.ids, '{}') as project_ids, coalesce(m.names, '{}') as project_names,
+           coalesce(t.scopes, o.scopes) as credential_scopes,
+           coalesce(t.expires_at, o.expires_at) as credential_expires_at,
+           coalesce(t.revoked_at, o.revoked_at) as credential_revoked_at,
+           greatest(case when t.last_used_at between g.created_at and coalesce(g.revoked_at, now()) then t.last_used_at end,
+             (select max(e.occurred_at) from public.agent_grant_events e
+              where e.space_id = g.space_id and e.grant_id = g.id and e.kind = 'call')) as last_used_at
+    from public.agent_grants g
+    join public.spaces s on s.id = g.space_id and s.owner_id = ${principal.userId}
+    left join private.api_tokens t on t.space_id = g.space_id and t.id = g.api_token_id
+    left join lateral (
+      select scopes, expires_at, revoked_at from private.oauth_tokens
+      where space_id = g.space_id and user_id = s.owner_id and client_id = g.oauth_client_id
+        and created_at >= g.created_at and (g.revoked_at is null or created_at < g.revoked_at)
+      order by created_at desc, id desc limit 1
+    ) o on true
+    left join lateral (
+      select array_agg(p.id order by p.id) as ids, array_agg(p.name order by p.id) as names
+      from public.agent_grant_projects gp join public.projects p
+        on p.space_id = gp.space_id and p.id = gp.project_id and p.deleted_at is null
+      where gp.space_id = g.space_id and gp.grant_id = g.id
+    ) m on true
+    where g.space_id = ${principal.spaceId} ${id === undefined ? sql`` : sql`and g.id = ${id}`}
+    order by g.created_at desc, g.id desc
+  `);
+  return GrantDetailsSchema.array().parse(rows).map(grantDto);
+}
+
+async function readGrant(tx: AlmetiaDb, principal: SpacePrincipal, id: string) {
+  const [grant] = await readGrants(tx, principal, id);
+  if (grant === undefined)
+    throw new TRPCError({
+      code: "NOT_FOUND",
+      message: "Agent Grant not found",
+    });
+  return grant;
 }
 
 export async function listAgentGrants(db: SpaceDb, principal: SpacePrincipal) {
   requireOwner(principal);
-  return withSpaceTransaction(
-    db,
-    sessionClaimsForPrincipal(principal),
-    async (tx) => {
-      const rows = await tx
-        .select()
-        .from(agentGrants)
-        .where(eq(agentGrants.spaceId, principal.spaceId))
-        .orderBy(desc(agentGrants.createdAt), desc(agentGrants.id));
-      const memberships = await tx
-        .select()
-        .from(agentGrantProjects)
-        .where(eq(agentGrantProjects.spaceId, principal.spaceId));
-      const byGrant = new Map<string, string[]>();
-      for (const row of memberships) {
-        const ids = byGrant.get(row.grantId) ?? [];
-        ids.push(row.projectId);
-        byGrant.set(row.grantId, ids);
-      }
-      return rows.map((row) => grantDto(row, byGrant.get(row.id) ?? []));
-    },
-    { isolationLevel: "repeatable read", accessMode: "read only" },
-  );
+  return readGrants(db.db, principal);
 }
+
+const CountsSchema = z.object({
+  projects: z.number(),
+  documents: z.number(),
+  highlights: z.number(),
+  notes: z.number(),
+  cards: z.number(),
+  revision: z.string(),
+});
+
+async function countContent(
+  tx: AlmetiaDb,
+  spaceId: string,
+  library: boolean,
+  projectIds: readonly string[],
+) {
+  const [counts] = await tx.execute(sql`
+    with selected_projects as (
+      select id, sync_seq from public.projects where space_id = ${spaceId}
+        and deleted_at is null and (${library} or id = any(${sql.param(projectIds)}::uuid[]))
+    ), members as (
+      select document_id, highlight_id, note_id from public.project_items
+      where not ${library} and space_id = ${spaceId} and deleted_at is null
+        and project_id in (select id from selected_projects)
+    ), shared_documents as (
+      select id, sync_seq from public.documents
+      where space_id = ${spaceId} and deleted_at is null and reading_status <> 'discarded'
+        and (${library} or id in (select document_id from members))
+    ), shared_highlights as (
+      select id, sync_seq from public.highlights
+      where space_id = ${spaceId} and deleted_at is null
+        and ((${library} and document_id is null) or id in (select highlight_id from members)
+          or document_id in (select id from shared_documents))
+    ), shared_notes as (
+      select id, sync_seq from public.notes
+      where space_id = ${spaceId} and deleted_at is null
+        and (${library} or id in (select note_id from members))
+    ), shared_cards as (
+      select sync_seq from public.recall_cards where space_id = ${spaceId} and deleted_at is null
+        and (highlight_id in (select id from shared_highlights) or note_id in (select id from shared_notes))
+    )
+    select
+      (select count(*)::int from selected_projects) as projects,
+      (select count(*)::int from shared_documents) as documents,
+      (select count(*)::int from shared_highlights) as highlights,
+      (select count(*)::int from shared_notes) as notes,
+      (select count(*)::int from shared_cards) as cards,
+      array[(select sum(sync_seq) from selected_projects), (select sum(sync_seq) from shared_documents),
+        (select sum(sync_seq) from shared_highlights), (select sum(sync_seq) from shared_notes),
+        (select sum(sync_seq) from shared_cards)]::text as revision
+  `);
+  return CountsSchema.parse(counts);
+}
+
+export type GrantCommand = AgentGrantPreviewInput;
+
+const TokenSchema = z.object({
+  scopes: z.array(ApiScopeSchema),
+  expires_at: TimestampSchema.nullable(),
+  revoked_at: TimestampSchema.nullable(),
+});
+
+const ClientSchema = z.object({
+  name: z.string(),
+  redirect_uris: z.array(z.string()),
+});
+
+export async function readOAuthClient(tx: AlmetiaDb, clientId: string) {
+  const [client] = await tx.execute(sql`
+    select name, redirect_uris from private.oauth_clients where client_id = ${clientId} for share
+  `);
+  if (client === undefined)
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Unknown OAuth client",
+    });
+  return ClientSchema.parse(client);
+}
+
+function binding(credential: GrantCredential) {
+  return credential.kind === "pat"
+    ? credential.apiTokenId.toLowerCase()
+    : credential.clientId;
+}
+
+async function lockGrant(
+  tx: AlmetiaDb,
+  spaceId: string,
+  credential: GrantCredential,
+) {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${spaceId + ":" + binding(credential)}, 0))`,
+  );
+  const [row] = await tx
+    .select()
+    .from(agentGrants)
+    .where(
+      and(
+        eq(agentGrants.spaceId, spaceId),
+        credential.kind === "pat"
+          ? eq(agentGrants.apiTokenId, credential.apiTokenId)
+          : eq(agentGrants.oauthClientId, credential.clientId),
+      ),
+    )
+    .orderBy(
+      desc(sql`${agentGrants.revokedAt} is null`),
+      desc(agentGrants.createdAt),
+      desc(agentGrants.id),
+    )
+    .limit(1)
+    .for("update");
+  return row;
+}
+
+async function inspectCredential(
+  tx: AlmetiaDb,
+  principal: SpacePrincipal,
+  input: GrantCommand,
+) {
+  const { spaceId, userId } = principal;
+  const target =
+    input.replaceId === undefined
+      ? undefined
+      : await readGrant(tx, principal, input.replaceId);
+  const credential = target?.credential ?? input.credential;
+  if (credential === undefined) {
+    return {
+      credential,
+      previous: undefined,
+      token: undefined,
+      client: undefined,
+    };
+  }
+  if (
+    input.credential !== undefined &&
+    (credential.kind !== input.credential.kind ||
+      binding(credential) !== binding(input.credential))
+  ) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "The credential belongs to a different grant",
+    });
+  }
+  const previous = await lockGrant(tx, spaceId, credential);
+  if (
+    target !== undefined &&
+    (previous?.id !== target.id || previous.revokedAt !== null)
+  ) {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "This Agent Grant has changed",
+    });
+  }
+  if (credential.kind === "pat") {
+    if (previous !== undefined && target === undefined) {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: "This token already has an Agent Grant",
+      });
+    }
+    const [row] = await tx.execute(sql`
+      select scopes, expires_at, revoked_at from private.api_tokens
+      where space_id = ${spaceId} and id = ${credential.apiTokenId} for update
+    `);
+    if (row === undefined)
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "Personal access token not found",
+      });
+    return {
+      credential,
+      previous,
+      token: TokenSchema.parse(row),
+      client: undefined,
+    };
+  }
+  const client = await readOAuthClient(tx, credential.clientId);
+  if (target === undefined)
+    return { credential, previous, client, token: undefined };
+  const [token] = await tx.execute(sql`
+    select scopes, expires_at, revoked_at from private.oauth_tokens where space_id = ${spaceId}
+      and user_id = ${userId} and client_id = ${credential.clientId}
+      and created_at >= (select created_at from public.agent_grants where space_id = ${spaceId} and id = ${target.id})
+    order by created_at desc, id desc limit 1 for update
+  `);
+  return {
+    credential,
+    previous,
+    client,
+    token: TokenSchema.optional().parse(token),
+  };
+}
+
+const SpaceSchema = z.object({
+  plan: SpacePlanSchema,
+  trial_ends_at: TimestampSchema.nullable(),
+});
+
+export async function inspectConsent(
+  tx: AlmetiaDb,
+  principal: SpacePrincipal,
+  input: GrantCommand,
+  nowMs: () => number = Date.now,
+) {
+  requireOwner(principal);
+  const { spaceId, userId } = principal;
+  const [row] = await tx.execute(sql`
+    select plan, trial_ends_at from public.spaces
+    where id = ${spaceId} and owner_id = ${userId} for share
+  `);
+  if (row === undefined)
+    throw new TRPCError({ code: "FORBIDDEN", message: "Space not found" });
+  const space = SpaceSchema.parse(row);
+  const { credential, previous, token, client } = await inspectCredential(
+    tx,
+    principal,
+    input,
+  );
+  const scopeKind = input.scopeKind ?? "selected_projects";
+  const library = scopeKind === "entire_library";
+  const projectIds =
+    input.projectIds?.map((id) => id.toLowerCase()).sort() ?? [];
+  if (library !== (input.projectIds === undefined)) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Invalid Project selection",
+    });
+  }
+  if (projectIds.length > 0) {
+    const available = await tx.execute(sql`
+      select id from public.projects where space_id = ${spaceId}
+        and id = any(${sql.param(projectIds)}::uuid[]) and deleted_at is null order by id for share
+    `);
+    if (available.length !== projectIds.length) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "One or more Projects are unavailable",
+      });
+    }
+  }
+  const counts = await countContent(tx, spaceId, library, projectIds);
+  const now = new Date(nowMs());
+  if (
+    token !== undefined &&
+    (token.revoked_at !== null ||
+      (token.expires_at !== null && token.expires_at <= now))
+  ) {
+    throw new TRPCError({
+      code: "NOT_FOUND",
+      message: "The credential has expired or was revoked",
+    });
+  }
+  const expiresAt = new Date(
+    input.expiresAt ?? now.getTime() + 90 * 86_400_000,
+  );
+  const requestedScopes =
+    credential?.kind === "oauth_client"
+      ? input.replaceId === undefined
+        ? (input.scopes ?? AGENT_READ_ONLY_OPERATIONS)
+        : ApiScopeSchema.array().parse(previous?.operations)
+      : (input.scopes ?? AGENT_FULL_OPERATIONS);
+  const facts: GrantFacts = {
+    operations:
+      !library && projectIds.length === 0
+        ? []
+        : closeGrantOperations(input.operations),
+    credentialScopes:
+      token === undefined
+        ? AGENT_FULL_OPERATIONS
+        : closeGrantOperations(token.scopes),
+    requestedScopes: closeGrantOperations(requestedScopes),
+    expiresAt,
+    revokedAt: null,
+    now,
+  };
+  const previewKey = sha256Hex(
+    JSON.stringify({
+      spaceId,
+      userId,
+      scopeKind,
+      projectIds,
+      credential:
+        credential === undefined
+          ? null
+          : [credential.kind, binding(credential)],
+      previous,
+      client,
+      token,
+      counts,
+      replaceId: input.replaceId,
+      operations: facts.operations,
+      requestedScopes: facts.requestedScopes,
+      expiresAt,
+    }),
+  );
+  return {
+    ...facts,
+    legacyPat:
+      credential?.kind === "pat" &&
+      input.scopeKind === undefined &&
+      input.replaceId === undefined,
+    previewKey,
+    counts,
+    scopeKind,
+    projectIds,
+    previous,
+    credential,
+    client,
+    entitled: isSpaceEntitled(
+      { plan: space.plan, trialEndsAt: space.trial_ends_at },
+      now.getTime(),
+    ),
+  };
+}
+
+type Consent = Awaited<ReturnType<typeof inspectConsent>>;
 
 export async function previewAgentGrant(
   db: SpaceDb,
   principal: SpacePrincipal,
   input: AgentGrantPreviewInput,
 ) {
-  requireOwner(principal);
-  const operations = closeGrantOperations(input.operations);
-  const includes = (operation: ApiScope) => operations.includes(operation);
-  const [counts] = await withSpaceTransaction(
-    db,
-    sessionClaimsForPrincipal(principal),
-    (tx) =>
-      tx.execute<{
-        project_count: number;
-        document_count: number;
-        highlight_count: number;
-        note_count: number;
-        recall_count: number;
-      }>(sql`
-      with selected_projects as (
-        select id from public.projects
-        where space_id = ${principal.spaceId} and id = any(${sql.param(input.projectIds)}::uuid[]) and deleted_at is null
-      ), members as (
-        select document_id, highlight_id, note_id from public.project_items
-        where space_id = ${principal.spaceId} and project_id in (select id from selected_projects) and deleted_at is null
-      ), shared_documents as (
-        select id from public.documents
-        where space_id = ${principal.spaceId} and id in (select document_id from members) and deleted_at is null
-      ), shared_highlights as (
-        select id from public.highlights
-        where space_id = ${principal.spaceId} and deleted_at is null
-          and (id in (select highlight_id from members) or document_id in (select id from shared_documents))
-      ), shared_notes as (
-        select id from public.notes
-        where space_id = ${principal.spaceId} and id in (select note_id from members) and deleted_at is null
-      )
-      select
-        (select count(*)::int from selected_projects) as project_count,
-        (select count(*)::int from shared_documents) as document_count,
-        (select count(*)::int from shared_highlights) as highlight_count,
-        (select count(*)::int from shared_notes) as note_count,
-        (select count(*)::int from public.recall_cards
-         where space_id = ${principal.spaceId} and deleted_at is null
-           and (highlight_id in (select id from shared_highlights) or note_id in (select id from shared_notes))) as recall_count
-    `),
+  const facts = await db.db.transaction((tx) =>
+    inspectConsent(tx, principal, input),
   );
+  const { counts, expiresAt, previewKey } = facts;
+  const decision = decideConsent(facts);
+  const operations: ApiScope[] = [...decision.operations];
   return {
-    projectCount: includes("projects:read") ? (counts?.project_count ?? 0) : 0,
-    documentCount: includes("documents:read")
-      ? (counts?.document_count ?? 0)
-      : 0,
+    previewKey,
+    operations,
+    preset: decision.preset,
+    expiresAt: expiresAt.toISOString(),
+    projectCount: operations.includes("projects:read") ? counts.projects : 0,
+    documentCount: operations.includes("documents:read") ? counts.documents : 0,
     highlightCount:
-      includes("highlights:read") || includes("brain:read")
-        ? (counts?.highlight_count ?? 0)
+      operations.includes("highlights:read") ||
+      operations.includes("brain:read")
+        ? counts.highlights
         : 0,
-    noteCount: includes("brain:read") ? (counts?.note_count ?? 0) : 0,
-    recallCardCount: includes("recall:read") ? (counts?.recall_count ?? 0) : 0,
-    snapshotsShared: includes("source:read"),
-    documentChunksShared:
-      includes("source:read") &&
-      (includes("brain:read") || includes("documents:read")),
+    noteCount: operations.includes("brain:read") ? counts.notes : 0,
+    recallCardCount: operations.includes("recall:read") ? counts.cards : 0,
+    snapshotsShared: decision.snapshotsShared,
+    documentChunksShared: decision.documentChunksShared,
   };
+}
+
+async function invalidateOAuth(
+  tx: AlmetiaDb,
+  spaceId: string,
+  clientId: string,
+) {
+  await tx.execute(sql`
+    update private.oauth_tokens set revoked_at = statement_timestamp()
+    where space_id = ${spaceId} and client_id = ${clientId} and revoked_at is null
+  `);
+  await tx.execute(sql`
+    update private.oauth_codes set consumed_at = statement_timestamp()
+    where space_id = ${spaceId} and client_id = ${clientId} and consumed_at is null
+  `);
 }
 
 export async function insertAgentGrant(
   tx: AlmetiaDb,
-  spaceId: string,
-  input: AgentGrantCreateInput,
+  principal: SpacePrincipal,
+  facts: Consent,
+  decision: GrantDecision,
+  input: { readonly label: string; readonly previewKey?: string | undefined },
 ) {
-  const projectIds = [...new Set(input.projectIds)];
-  const available = await tx.execute(sql`
-    select id from public.projects
-    where space_id = ${spaceId} and id = any(${sql.param(projectIds)}::uuid[]) and deleted_at is null
-    order by id for share
-  `);
-  if (available.length !== projectIds.length) {
+  const { spaceId } = principal;
+  const { credential, previous, projectIds, scopeKind, expiresAt } = facts;
+  if (!facts.entitled) {
     throw new TRPCError({
-      code: "NOT_FOUND",
-      message: "One or more Projects are unavailable",
+      code: "PAYMENT_REQUIRED",
+      message: "An active Space plan is required to share your library",
     });
+  }
+  if (input.previewKey !== undefined && input.previewKey !== facts.previewKey) {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "Access has changed. Check a new preview.",
+    });
+  }
+  const operations =
+    facts.legacyPat &&
+    facts.operations.every((operation) =>
+      facts.credentialScopes.includes(operation),
+    )
+      ? facts.operations
+      : decision.operations;
+  if (
+    credential === undefined ||
+    (scopeKind === "selected_projects" && projectIds.length === 0) ||
+    decision.status !== "active" ||
+    operations.length === 0
+  ) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Choose available content, actions and a future expiry",
+    });
+  }
+  if (previous?.revokedAt === null) {
+    await tx
+      .update(agentGrants)
+      .set({ revokedAt: facts.now })
+      .where(
+        and(eq(agentGrants.spaceId, spaceId), eq(agentGrants.id, previous.id)),
+      );
+  }
+  let rawToken: string | undefined;
+  if (credential.kind === "oauth_client") {
+    await invalidateOAuth(tx, spaceId, credential.clientId);
+  } else if (previous !== undefined) {
+    rawToken = `alm_pat_${randomBytes(24).toString("hex")}`;
+    await tx.execute(sql`
+      update private.api_tokens set token_hash = ${sha256Hex(rawToken)}, last_used_at = null
+      where space_id = ${spaceId} and id = ${credential.apiTokenId}
+    `);
   }
   const [row] = await tx
     .insert(agentGrants)
     .values({
       spaceId,
+      scopeKind,
       label: input.label,
-      apiTokenId:
-        input.credential.kind === "pat" ? input.credential.apiTokenId : null,
+      apiTokenId: credential.kind === "pat" ? credential.apiTokenId : null,
       oauthClientId:
-        input.credential.kind === "oauth_client"
-          ? input.credential.clientId
-          : null,
-      operations: closeGrantOperations(input.operations),
-      expiresAt: new Date(input.expiresAt),
+        credential.kind === "oauth_client" ? credential.clientId : null,
+      operations: [...operations],
+      expiresAt,
     })
     .onConflictDoNothing()
-    .returning();
+    .returning({ id: agentGrants.id });
   if (row === undefined) {
     throw new TRPCError({
       code: "CONFLICT",
       message: "This credential already has an Agent Grant",
     });
   }
-  await tx.insert(agentGrantProjects).values(
-    projectIds.map((projectId) => ({
-      spaceId,
-      grantId: row.id,
-      projectId,
-    })),
-  );
-  return grantDto(row, projectIds);
+  if (scopeKind === "selected_projects") {
+    await tx.insert(agentGrantProjects).values(
+      projectIds.map((projectId) => ({
+        spaceId,
+        grantId: row.id,
+        projectId,
+      })),
+    );
+  }
+  const grant = await readGrant(tx, principal, row.id);
+  return rawToken === undefined ? grant : { ...grant, rawToken };
 }
 
 export async function createAgentGrant(
@@ -309,159 +757,109 @@ export async function createAgentGrant(
   input: AgentGrantCreateInput,
 ) {
   requireOwner(principal);
-  if (input.credential.kind !== "pat") {
+  const choice = AgentGrantCreateInputSchema.parse(input);
+  if (choice.credential.kind !== "pat") {
     throw new TRPCError({
       code: "BAD_REQUEST",
       message: "OAuth clients create Agent Grants through consent",
     });
   }
-  const operations = closeGrantOperations(input.operations);
-  const [token] = await db.client<{ scopes: string[] }[]>`
-    select scopes from private.api_tokens
-    where space_id = ${principal.spaceId} and id = ${input.credential.apiTokenId}
-      and revoked_at is null and (expires_at is null or expires_at > now())
-  `;
-  if (token === undefined)
-    throw new TRPCError({
-      code: "NOT_FOUND",
-      message: "Personal access token not found",
-    });
-  if (operations.some((scope) => !token.scopes.includes(scope))) {
-    throw new TRPCError({
-      code: "BAD_REQUEST",
-      message:
-        "Operations must be included in the personal access token scopes",
-    });
-  }
-  return withSpaceTransaction(db, sessionClaimsForPrincipal(principal), (tx) =>
-    insertAgentGrant(tx, principal.spaceId, input),
-  );
+  return db.db.transaction(async (tx) => {
+    const facts = await inspectConsent(tx, principal, choice);
+    return insertAgentGrant(tx, principal, facts, decideConsent(facts), choice);
+  });
 }
 
-export async function assertGrantEntitlement(
-  tx: AlmetiaDb,
-  principal: SpacePrincipal,
-  now: number,
-) {
-  const [space] = await tx.execute<{
-    plan: SpacePrincipal["plan"];
-    trial_ends_at: string | null;
-  }>(sql`
-    select plan, trial_ends_at from public.spaces
-    where id = ${principal.spaceId} and owner_id = ${principal.userId} for share
-  `);
-  if (
-    space === undefined ||
-    !isSpaceEntitled(
-      {
-        plan: space.plan,
-        trialEndsAt:
-          space.trial_ends_at === null ? null : new Date(space.trial_ends_at),
-      },
-      now,
-    )
-  ) {
-    throw new TRPCError({
-      code: "PAYMENT_REQUIRED",
-      message: "An active Space plan is required to share Projects",
-    });
-  }
-}
-
-async function changeGrant(
+export async function updateAgentGrant(
   db: SpaceDb,
   principal: SpacePrincipal,
-  id: AgentGrantId,
-  change: (
-    row: AgentGrantsRow,
-  ) => Partial<Pick<AgentGrantsRow, "label" | "expiresAt" | "revokedAt">>,
-) {
+  input: AgentGrantUpdateInput,
+): Promise<GrantState & { readonly rawToken?: string }> {
   requireOwner(principal);
+  if ("operations" in input) {
+    return db.db.transaction(async (tx) => {
+      const facts = await inspectConsent(tx, principal, {
+        ...input,
+        replaceId: input.id,
+      });
+      return insertAgentGrant(
+        tx,
+        principal,
+        facts,
+        decideConsent(facts),
+        input,
+      );
+    });
+  }
   return withSpaceTransaction(
     db,
     sessionClaimsForPrincipal(principal),
     async (tx) => {
       const target = and(
         eq(agentGrants.spaceId, principal.spaceId),
-        eq(agentGrants.id, id),
+        eq(agentGrants.id, input.id),
       );
-      const [existing] = await tx
+      const [row] = await tx
         .select()
         .from(agentGrants)
         .where(target)
         .for("update");
-      if (existing === undefined) {
+      if (row === undefined)
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Agent Grant not found",
         });
-      }
-      const patch = change(existing);
-      const [row] =
-        Object.keys(patch).length === 0
-          ? [existing]
-          : await tx.update(agentGrants).set(patch).where(target).returning();
-      if (row === undefined) {
+      if (row.revokedAt !== null) {
         throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Agent Grant not found",
+          code: "CONFLICT",
+          message: "This Agent Grant has been revoked",
         });
       }
-      const memberships = await tx
-        .select()
-        .from(agentGrantProjects)
-        .where(
-          and(
-            eq(agentGrantProjects.spaceId, principal.spaceId),
-            eq(agentGrantProjects.grantId, id),
-          ),
-        );
-      return grantDto(
-        row,
-        memberships.map((membership) => membership.projectId),
-      );
+      const expiresAt =
+        input.expiresAt === undefined ? undefined : new Date(input.expiresAt);
+      if (
+        expiresAt !== undefined &&
+        expiresAt.getTime() > row.createdAt.getTime() + 365 * 86_400_000
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Expiry cannot exceed 365 days from grant creation",
+        });
+      }
+      if (input.label !== undefined || expiresAt !== undefined) {
+        await tx
+          .update(agentGrants)
+          .set({
+            ...(input.label === undefined ? {} : { label: input.label }),
+            ...(expiresAt === undefined ? {} : { expiresAt }),
+          })
+          .where(target);
+      }
     },
-  );
+  ).then(() => readGrant(db.db, principal, input.id));
 }
 
-export function updateAgentGrant(
-  db: SpaceDb,
-  principal: SpacePrincipal,
-  input: AgentGrantUpdateInput,
-) {
-  return changeGrant(db, principal, input.id, (row) => {
-    if (row.revokedAt !== null) {
-      throw new TRPCError({
-        code: "CONFLICT",
-        message: "This Agent Grant has been revoked",
-      });
-    }
-    const expiresAt =
-      input.expiresAt === undefined ? undefined : new Date(input.expiresAt);
-    if (
-      expiresAt !== undefined &&
-      expiresAt.getTime() > row.createdAt.getTime() + 365 * 86_400_000
-    ) {
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: "Expiry cannot exceed 365 days from grant creation",
-      });
-    }
-    return {
-      ...(input.label === undefined ? {} : { label: input.label }),
-      ...(expiresAt === undefined ? {} : { expiresAt }),
-    };
-  });
-}
-
-export function revokeAgentGrant(
+export async function revokeAgentGrant(
   db: SpaceDb,
   principal: SpacePrincipal,
   id: AgentGrantId,
 ) {
-  return changeGrant(db, principal, id, (row) =>
-    row.revokedAt === null ? { revokedAt: new Date() } : {},
-  );
+  requireOwner(principal);
+  return db.db.transaction(async (tx) => {
+    const { spaceId } = principal;
+    const target = await readGrant(tx, principal, id);
+    const { credential } = target;
+    const current = await lockGrant(tx, spaceId, credential);
+    if (current?.id === target.id && current.revokedAt === null) {
+      await tx
+        .update(agentGrants)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(agentGrants.spaceId, spaceId), eq(agentGrants.id, id)));
+      if (credential.kind === "oauth_client")
+        await invalidateOAuth(tx, spaceId, credential.clientId);
+    }
+    return readGrant(tx, principal, id);
+  });
 }
 
 export async function listAgentGrantEvents(
@@ -475,8 +873,62 @@ export async function listAgentGrantEvents(
     sessionClaimsForPrincipal(principal),
     (tx) =>
       tx
-        .select()
+        .select({
+          event: agentGrantEvents,
+          source: documents.title,
+          note: notes.title,
+          project: projects.name,
+        })
         .from(agentGrantEvents)
+        .leftJoin(
+          highlights,
+          and(
+            eq(agentGrantEvents.tableName, "highlights"),
+            eq(highlights.spaceId, agentGrantEvents.spaceId),
+            eq(highlights.id, agentGrantEvents.rowId),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .leftJoin(
+          documents,
+          and(
+            eq(documents.spaceId, agentGrantEvents.spaceId),
+            or(
+              and(
+                eq(agentGrantEvents.tableName, "documents"),
+                eq(documents.id, agentGrantEvents.rowId),
+              ),
+              eq(documents.id, highlights.documentId),
+            ),
+            isNull(documents.deletedAt),
+            ne(documents.readingStatus, "discarded"),
+          ),
+        )
+        .leftJoin(
+          notes,
+          and(
+            eq(agentGrantEvents.tableName, "notes"),
+            eq(notes.spaceId, agentGrantEvents.spaceId),
+            eq(notes.id, agentGrantEvents.rowId),
+            isNull(notes.deletedAt),
+          ),
+        )
+        .leftJoin(
+          projectItems,
+          and(
+            eq(agentGrantEvents.tableName, "project_items"),
+            eq(projectItems.spaceId, agentGrantEvents.spaceId),
+            eq(projectItems.id, agentGrantEvents.rowId),
+          ),
+        )
+        .leftJoin(
+          projects,
+          and(
+            eq(projects.spaceId, agentGrantEvents.spaceId),
+            eq(projects.id, projectItems.projectId),
+            isNull(projects.deletedAt),
+          ),
+        )
         .where(
           and(
             eq(agentGrantEvents.spaceId, principal.spaceId),
@@ -486,8 +938,9 @@ export async function listAgentGrantEvents(
         .orderBy(desc(agentGrantEvents.occurredAt), desc(agentGrantEvents.id))
         .limit(input.limit),
   );
-  return rows.map((row) => ({
-    ...row,
-    occurredAt: row.occurredAt.toISOString(),
+  return rows.map(({ event, source, note, project }) => ({
+    ...event,
+    targetTitle: source ?? note ?? project,
+    occurredAt: event.occurredAt.toISOString(),
   }));
 }

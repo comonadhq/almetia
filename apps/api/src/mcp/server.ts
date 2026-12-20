@@ -25,6 +25,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import {
   type ExposedDoorDescriptor,
+  doorObjectSchema,
   inspectDoorInventory,
   resolveDoorCaller,
 } from "../api/registry";
@@ -52,6 +53,24 @@ function toStructuredContent(
   const parsed: unknown = JSON.parse(serializedJson);
   const checked = StructuredRecordSchema.safeParse(parsed);
   return checked.success ? checked.data : undefined;
+}
+
+function mcpDoorAvailable(
+  door: ExposedDoorDescriptor,
+  principal: SpacePrincipal,
+) {
+  if (
+    !principalSatisfiesDoorScope(principal, door.scope) ||
+    !agentGrantAllows(principal, door.agentPolicy)
+  )
+    return false;
+  if (door.mcp.destructive || door.mcp.access === "hidden") return false;
+  if (door.mcp.access === "session") return principal.kind === "jwt";
+  return (
+    door.agentPolicy.access === "granted" ||
+    door.mcp.readOnly ||
+    door.mcp.access === "personal"
+  );
 }
 
 export async function invokeScopedMcpTool(
@@ -236,74 +255,6 @@ export function serveMcpPrompt(
   }
 }
 
-function unwrapZodDefault(field: z.ZodType): z.ZodType {
-  let current: z.ZodType = field;
-  while (current instanceof z.ZodDefault) {
-    const inner = current.unwrap();
-    if (!(inner instanceof z.ZodType)) break;
-    current = inner;
-  }
-  return current;
-}
-
-function buildMcpInputSchema(
-  schema: z.ZodType | undefined,
-): Record<string, z.ZodType> | z.ZodType {
-  if (schema === undefined) {
-    return z.strictObject({});
-  }
-  if (schema instanceof z.ZodDiscriminatedUnion) {
-    const objectOptions: z.ZodObject[] = [];
-    for (const option of schema.options) {
-      if (option instanceof z.ZodObject) {
-        objectOptions.push(option);
-      }
-    }
-    if (
-      objectOptions.length === schema.options.length &&
-      objectOptions.length > 0
-    ) {
-      const keySchemas = new Map<string, z.ZodType[]>();
-      for (const option of objectOptions) {
-        for (const [key, fieldSchema] of Object.entries(option.shape)) {
-          if (!(fieldSchema instanceof z.ZodType)) continue;
-          const list = keySchemas.get(key) ?? [];
-          list.push(fieldSchema);
-          keySchemas.set(key, list);
-        }
-      }
-      const mergedShape: Record<string, z.ZodType> = {};
-      for (const [key, list] of keySchemas) {
-        const presentInAll = list.length === objectOptions.length;
-        const normalized = presentInAll
-          ? list
-          : list.map((entry) => unwrapZodDefault(entry));
-        const distinct = normalized.filter(
-          (item, idx) => normalized.indexOf(item) === idx,
-        );
-        const [first, second, ...rest] = distinct;
-        if (first === undefined) continue;
-        const combined: z.ZodType =
-          second === undefined ? first : z.union([first, second, ...rest]);
-        mergedShape[key] = presentInAll ? combined : combined.optional();
-      }
-      return z.strictObject(mergedShape).superRefine((value, ctx) => {
-        const parsed = schema.safeParse(value);
-        if (!parsed.success) {
-          for (const issue of parsed.error.issues) {
-            ctx.addIssue({
-              code: "custom",
-              message: issue.message,
-              path: issue.path,
-            });
-          }
-        }
-      });
-    }
-  }
-  return schema;
-}
-
 export function createMcpApp(
   router: AppRouter,
   spaceDb: SpaceDb,
@@ -347,12 +298,27 @@ export function createMcpApp(
       );
     }
 
+    const doors = exposed.filter((door) =>
+      mcpDoorAvailable(door, auth.principal),
+    );
+    const tools = new Set(doors.map((door) => door.mcp.tool));
+    const startingPoints = [
+      "library_search",
+      "projects_list",
+      "review_daily",
+      "documents_list",
+    ].filter((name) => tools.has(name));
     const server = new McpServer(
       { name: "almetia", version: "0.1.0" },
       {
         capabilities: { prompts: {} },
-        instructions:
-          "Almetia MCP server. Tools and interactive recipe prompts are scope-filtered for the active Space or Agent Grant. Start with projects_list, review_daily, or documents_list.",
+        instructions: [
+          "Almetia shows only the tools and prompts available to this connection.",
+          ...(startingPoints.length
+            ? [`Start with ${startingPoints.join(", ")}.`]
+            : []),
+          "Use the owner app for deletion, access changes and approvals.",
+        ].join(" "),
       },
     );
 
@@ -373,23 +339,28 @@ export function createMcpApp(
       nowMs: billingDeps?.nowMs,
     });
 
-    for (const door of exposed) {
-      if (door.path.startsWith("grants.") && auth.principal.kind !== "jwt")
-        continue;
-      if (
-        !principalSatisfiesDoorScope(auth.principal, door.scope) ||
-        !agentGrantAllows(auth.principal, door.agentPolicy)
-      ) {
-        continue;
-      }
-
-      const inputShape = buildMcpInputSchema(door.inputSchema);
+    for (const door of doors) {
+      const schema = doorObjectSchema(door.mcp.inputSchema ?? door.inputSchema);
+      const capture =
+        auth.principal.grantId !== undefined &&
+        door.agentPolicy.access === "granted" &&
+        door.agentPolicy.operation === "capture:write" &&
+        door.agentPolicy.projectTarget === "input_project_id";
+      const needsProject =
+        capture && auth.principal.grantScopeKind !== "entire_library";
+      const inputShape =
+        needsProject && schema instanceof z.ZodObject
+          ? schema.required({ projectId: true })
+          : schema;
+      const destination = needsProject
+        ? " Supply projectId for a shared Project."
+        : " Omit projectId for an unfiled save. Unfiled links go to Inbox.";
 
       server.registerTool(
         door.mcp.tool,
         {
           title: door.mcp.title,
-          description: door.mcp.description,
+          description: door.mcp.description + (capture ? destination : ""),
           inputSchema: inputShape,
           annotations: {
             readOnlyHint: door.mcp.readOnly,

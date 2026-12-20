@@ -156,50 +156,73 @@ export const AgentConsentPreviewSchema = z.discriminatedUnion("scopeKind", [
 export type AgentConsentPreview = z.infer<typeof AgentConsentPreviewSchema>;
 
 const ConsentFields = { ...GrantFields, operations: OperationsSchema.min(1) };
+const LibraryChoiceSchema = LibraryPreviewSchema.extend(ConsentFields);
+const SelectedProjectsChoiceSchema = SelectedProjectsPreviewSchema.extend({
+  ...ConsentFields,
+  projectIds: ProjectIdsSchema.min(1),
+});
 export const AgentConsentChoiceSchema = z.discriminatedUnion("scopeKind", [
-  LibraryPreviewSchema.extend(ConsentFields),
-  SelectedProjectsPreviewSchema.extend({
-    ...ConsentFields,
-    projectIds: ProjectIdsSchema.min(1),
-  }),
+  LibraryChoiceSchema,
+  SelectedProjectsChoiceSchema,
 ]);
 export type AgentConsentChoice = z.infer<typeof AgentConsentChoiceSchema>;
 
-export const AgentGrantPreviewInputSchema = z.strictObject({
-  projectIds: ProjectIdsSchema,
-  operations: z
-    .array(ApiScopeSchema)
-    .max(API_SCOPES.length)
-    .refine(
-      (operations) => !operations.includes("documents:archive"),
-      "The Project API does not support archive",
-    ),
-});
-export type AgentGrantPreviewInput = z.infer<
+const PreviewKeySchema = z.string().min(1).max(128);
+const RequestedScopesSchema = OperationsSchema.min(1).optional();
+export const GrantScopeKindSchema = z.enum([
+  LibraryPreviewSchema.shape.scopeKind.value,
+  SelectedProjectsPreviewSchema.shape.scopeKind.unwrap().value,
+]);
+export type GrantScopeKind = z.infer<typeof GrantScopeKindSchema>;
+
+export const AgentGrantPreviewInputSchema =
+  SelectedProjectsPreviewSchema.extend({
+    scopeKind: GrantScopeKindSchema.default("selected_projects"),
+    projectIds: ProjectIdsSchema.optional(),
+    credential: GrantCredentialSchema.optional(),
+    scopes: RequestedScopesSchema,
+    expiresAt: AgentGrantExpirySchema.optional(),
+    replaceId: AgentGrantIdSchema.optional(),
+  }).refine(({ scopeKind, projectIds }) => {
+    return scopeKind === "entire_library"
+      ? projectIds === undefined
+      : projectIds !== undefined;
+  }, "Only a Project selection takes a Project list");
+export type AgentGrantPreviewInput = z.input<
   typeof AgentGrantPreviewInputSchema
 >;
 
-export const AgentGrantChoiceSchema = AgentGrantPreviewInputSchema.extend({
-  ...GrantFields,
-  projectIds: ProjectIdsSchema.min(1),
-  operations: AgentGrantPreviewInputSchema.shape.operations.min(1),
-});
+function consentSubmission<const Fields extends z.ZodRawShape>(fields: Fields) {
+  return z.discriminatedUnion("scopeKind", [
+    LibraryChoiceSchema.extend(fields),
+    SelectedProjectsChoiceSchema.extend({
+      ...fields,
+      scopeKind: SelectedProjectsChoiceSchema.shape.scopeKind
+        .unwrap()
+        .optional(),
+    }),
+  ]);
+}
 
-export const AgentGrantCreateInputSchema = AgentGrantChoiceSchema.extend({
+export const AgentGrantCreateInputSchema = consentSubmission({
   credential: GrantCredentialSchema,
+  previewKey: PreviewKeySchema.optional(),
 });
-export type AgentGrantCreateInput = z.infer<typeof AgentGrantCreateInputSchema>;
-
-export const AgentGrantUpdateInputSchema = z.strictObject({
-  id: AgentGrantIdSchema,
-  label: AgentGrantChoiceSchema.shape.label.optional(),
-  expiresAt: AgentGrantExpirySchema.optional(),
-});
-export type AgentGrantUpdateInput = z.infer<typeof AgentGrantUpdateInputSchema>;
+export type AgentGrantCreateInput = z.input<typeof AgentGrantCreateInputSchema>;
 
 export const AgentGrantIdInputSchema = z.strictObject({
   id: AgentGrantIdSchema,
 });
+
+export const AgentGrantUpdateInputSchema = z.union([
+  AgentGrantIdInputSchema.extend({
+    label: GrantFields.label.optional(),
+    expiresAt: AgentGrantExpirySchema.optional(),
+  }),
+  consentSubmission({ id: AgentGrantIdSchema, previewKey: PreviewKeySchema }),
+]);
+export type AgentGrantUpdateInput = z.infer<typeof AgentGrantUpdateInputSchema>;
+
 export const AgentGrantEventsInputSchema = AgentGrantIdInputSchema.extend({
   limit: z.number().int().min(1).max(100).default(50),
 });
@@ -226,11 +249,13 @@ export interface RequestClaimsBinding {
 }
 
 export function grantStatus(
-  grant: { readonly expiresAt: Date; readonly revokedAt: Date | null },
+  grant: { readonly expiresAt: Date | null; readonly revokedAt: Date | null },
   now: Date,
 ): GrantStatus {
   if (grant.revokedAt !== null) return "revoked";
-  return grant.expiresAt <= now ? "expired" : "active";
+  return grant.expiresAt !== null && grant.expiresAt <= now
+    ? "expired"
+    : "active";
 }
 
 const READ_OPERATIONS: Partial<Record<ApiScope, ApiScope>> = {
@@ -253,6 +278,25 @@ export function closeGrantOperations(
     if (read !== undefined) closed.add(read);
   }
   return [...closed].sort();
+}
+
+export function liveGrantOperations(
+  granted: readonly ApiScope[],
+  scopes: readonly ApiScope[],
+): AgentOperation[] {
+  const credential = closeGrantOperations(scopes);
+  const available = granted.filter((operation) =>
+    credential.includes(operation),
+  );
+  return AGENT_FULL_OPERATIONS.filter(
+    (operation) =>
+      available.includes(operation) &&
+      (READ_OPERATIONS[operation] === undefined ||
+        available.includes(READ_OPERATIONS[operation])) &&
+      (operation !== "source:read" ||
+        available.includes("documents:read") ||
+        available.includes("brain:read")),
+  );
 }
 
 export interface GrantFacts {
@@ -279,20 +323,16 @@ export function decideConsent(facts: GrantFacts): GrantDecision {
   const requested = closeGrantOperations(
     facts.requestedScopes ?? AGENT_READ_ONLY_OPERATIONS,
   );
-  const permitted = AGENT_FULL_OPERATIONS.filter(
-    (operation) =>
-      status === "active" &&
-      selected.includes(operation) &&
-      credential.includes(operation) &&
-      requested.includes(operation),
-  );
-  const canReadSource = permitted.includes("source:read");
-  const snapshotsShared = canReadSource && permitted.includes("documents:read");
-  const documentChunksShared =
-    snapshotsShared || (canReadSource && permitted.includes("brain:read"));
-  const operations = permitted.filter(
-    (operation) => operation !== "source:read" || documentChunksShared,
-  );
+  const operations =
+    status === "active"
+      ? liveGrantOperations(
+          selected,
+          credential.filter((operation) => requested.includes(operation)),
+        )
+      : [];
+  const documentChunksShared = operations.includes("source:read");
+  const snapshotsShared =
+    documentChunksShared && operations.includes("documents:read");
   const matchesPreset = (preset: readonly AgentOperation[]) =>
     operations.length === selected.length &&
     operations.length === preset.length &&
@@ -344,13 +384,17 @@ export type InspectOAuthClientInput = z.infer<
   typeof InspectOAuthClientInputSchema
 >;
 
-export const AuthorizeOAuthClientInputSchema = AgentGrantChoiceSchema.extend({
-  ...InspectOAuthClientInputSchema.shape,
+export const OAuthGrantRequestSchema = InspectOAuthClientInputSchema.extend({
   codeChallenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   codeChallengeMethod: z.literal("S256"),
-  scopes: z.array(ApiScopeSchema).max(API_SCOPES.length).optional(),
+  scopes: RequestedScopesSchema,
   resource: z.url().optional(),
   state: z.string().max(2048).optional(),
+});
+export type OAuthGrantRequest = z.infer<typeof OAuthGrantRequestSchema>;
+export const AuthorizeOAuthClientInputSchema = consentSubmission({
+  ...OAuthGrantRequestSchema.shape,
+  previewKey: PreviewKeySchema.optional(),
 });
 export type AuthorizeOAuthClientInput = z.infer<
   typeof AuthorizeOAuthClientInputSchema

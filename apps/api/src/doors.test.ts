@@ -181,7 +181,6 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     };
     expect(listBody.result.tools.map((t) => t.name).sort()).toEqual([
       "billing_status",
-      "export_create",
       "metrics_weekly_loop",
       "space_me",
       "sync_pull",
@@ -237,6 +236,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/digests/preview",
       "/digests/send-test",
       "/documents",
+      "/documents/archive",
       "/documents/attach-transcript",
       "/documents/detail",
       "/documents/progress",
@@ -549,6 +549,196 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       headers: { authorization: `Bearer ${jwt1}` },
     });
     expect(deleteResp.status).toBe(200);
+  });
+
+  test("MCP advertises only safe batch and Reader fields [control:consent-discovery]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const response = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt1}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const { result } = z
+      .object({
+        result: z.object({
+          tools: z.array(
+            z.object({
+              name: z.string(),
+              inputSchema: z.record(z.string(), z.unknown()),
+            }),
+          ),
+        }),
+      })
+      .parse(await response.json());
+    const byName = new Map(
+      result.tools.map((tool) => [tool.name, JSON.stringify(tool.inputSchema)]),
+    );
+    const sync = byName.get("sync_push");
+    expect(sync).toContain("highlight.standalone.create");
+    for (const kind of [
+      "highlight.delete",
+      "document.delete",
+      "project.delete",
+      "document.triage",
+      "learning.enrolment.set",
+      "discarded",
+    ])
+      expect(sync).not.toContain(kind);
+    expect(byName.get("documents_triage")).toContain("archived");
+    expect(byName.get("documents_triage")).not.toContain("brainStatus");
+    expect(byName.get("documents_triage")).not.toContain("discarded");
+    expect(byName.get("documents_save_url")).not.toContain("discarded");
+    for (const name of [
+      "space_delete",
+      "space_create_token",
+      "grants_list",
+      "grants_authorize_oauth_client",
+      "review_resolve_pending_agent_review",
+      "captures_discard",
+      "projects_delete",
+    ])
+      expect(byName.has(name)).toBe(false);
+  });
+
+  test("[control:agent-archive] OAuth, bound and personal tokens archive through each door without owner rights", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const clientId = randomUUID();
+    const boundId = randomUUID();
+    const oauth = `alm_oat_${randomUUID()}`;
+    const bound = `alm_pat_${boundId}`;
+    const personal = `alm_pat_${randomUUID()}`;
+    const scopes = [
+      "documents:read",
+      "documents:archive",
+      "documents:write",
+      "space:read",
+      "space:write",
+      "recall:write",
+    ];
+    await spaceDb.client`insert into private.oauth_clients (client_id, name, redirect_uris)
+        values (${clientId}, 'Assistant', array['https://client.example/cb'])`;
+    await spaceDb.client`insert into private.oauth_tokens (token_hash, client_id, space_id, user_id, scopes, expires_at)
+        values (${sha256Hex(oauth)}, ${clientId}, ${space1Id}, ${USER_1}, ${scopes}, now() + interval '1 day')`;
+    await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+        values (${boundId}, ${space1Id}, 'Shared', ${sha256Hex(bound)}, array['documents:archive']),
+        (gen_random_uuid(), ${space1Id}, 'Personal', ${sha256Hex(personal)}, ${scopes})`;
+    await spaceDb.client`insert into public.agent_grants (space_id, label, scope_kind, api_token_id, oauth_client_id, operations, expires_at)
+        values (${space1Id}, 'OAuth', 'entire_library', null, ${clientId}, ${scopes}, now() + interval '1 day'),
+        (${space1Id}, 'Bound', 'entire_library', ${boundId}, null, ${scopes}, now() + interval '1 day')`;
+    try {
+      for (const token of [oauth, bound, personal]) {
+        const headers = { ...MCP_HEADERS, authorization: `Bearer ${token}` };
+        const post = (path: string, body: object) =>
+          app.request(path, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+          });
+        const mcp = (name: string, args: object) =>
+          post("/mcp", {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          });
+        const list = await post("/mcp", {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+        });
+        const tools = z
+          .object({
+            result: z.object({
+              tools: z.array(z.object({ name: z.string() })),
+            }),
+          })
+          .parse(await list.json())
+          .result.tools.map((tool) => tool.name);
+        expect(tools).toContain("documents_archive");
+        expect(tools).toContain("documents_list");
+        if (token === bound) {
+          expect(tools).not.toContain("review_record_events");
+        }
+        for (const name of [
+          "documents_delete",
+          "documents_triage",
+          "space_delete",
+          "grants_create",
+          "space_create_token",
+          "space_list_tokens",
+          "space_revoke_token",
+          "review_resolve_pending_agent_review",
+          "learning_set_enrolment",
+        ]) {
+          expect(tools).not.toContain(name);
+        }
+        for (const door of ["rest", "trpc", "mcp"]) {
+          const documentId = randomUUID();
+          await spaceDb.client`insert into public.documents (id, space_id, kind, title, brain_status, reading_progress)
+            values (${documentId}, ${space1Id}, 'web', 'Keep this', 'reference', 0.41)`;
+          const payload = { documentId };
+          const receipt = {
+            document: {
+              id: documentId,
+              readingStatus: "archived",
+              brainStatus: "reference",
+            },
+            recallCardsEnrolled: 0,
+          };
+          const result =
+            door === "rest"
+              ? await post("/v1/documents/archive", payload)
+              : door === "trpc"
+                ? await post("/trpc/documents.archive", { json: payload })
+                : await mcp("documents_archive", payload);
+          expect(result.status).toBe(200);
+          expect(await result.json()).toMatchObject(
+            door === "rest"
+              ? receipt
+              : door === "trpc"
+                ? { result: { data: { json: receipt } } }
+                : { result: { structuredContent: receipt } },
+          );
+          for (const extra of [
+            { readingStatus: "discarded" },
+            { brainStatus: "evergreen" },
+          ]) {
+            expect(
+              (await post("/v1/documents/archive", { documentId, ...extra }))
+                .status,
+            ).toBe(400);
+            expect(
+              JSON.stringify(
+                await (
+                  await mcp("documents_archive", { documentId, ...extra })
+                ).json(),
+              ),
+            ).not.toContain("recallCardsEnrolled");
+          }
+          expect([
+            ...(await spaceDb.client`select reading_status, brain_status, reading_progress, deleted_at
+            from public.documents where id = ${documentId}`),
+          ]).toEqual([
+            {
+              reading_status: "archived",
+              brain_status: "reference",
+              reading_progress: 0.41,
+              deleted_at: null,
+            },
+          ]);
+        }
+      }
+    } finally {
+      await spaceDb.client`delete from private.oauth_clients where client_id = ${clientId}`;
+    }
   });
 
   test("archive and Undo preserve cards and progress, rejecting stale revisions across all doors [control:reader-archive]", async () => {
@@ -1176,7 +1366,6 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .parse(await mcpReadOnlyList.json());
     expect(roTools.result.tools.map((tool) => tool.name).sort()).toEqual([
       "billing_status",
-      "export_create",
       "metrics_weekly_loop",
       "space_me",
       "sync_pull",
@@ -1453,6 +1642,12 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
           arguments: {
             ops: [
               {
+                clientOpId: `door-mcp-hl-before-delete-${uniq}`,
+                kind: "highlight.create",
+                documentId: docId,
+                text: "Rejected with the rest of this batch",
+              },
+              {
                 clientOpId: `door-mcp-hl-del-${uniq}`,
                 kind: "highlight.delete",
                 id: hlId,
@@ -1463,16 +1658,29 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       }),
     });
     expect(mcpDelete.status).toBe(200);
-    const mcpBody = z
-      .object({
-        result: z.object({
-          structuredContent: z.object({
-            results: z.array(z.object({ status: z.string() })),
-          }),
-        }),
-      })
-      .parse(await mcpDelete.json());
-    expect(mcpBody.result.structuredContent.results[0]?.status).toBe("applied");
+    expect(await mcpDelete.json()).toMatchObject({ result: { isError: true } });
+    expect([
+      ...(await spaceDb.client`select id,deleted_at from public.highlights where document_id = ${docId}`),
+    ]).toEqual([{ id: hlId, deleted_at: null }]);
+    const remove = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `door-rest-hl-del-${uniq}`,
+            kind: "highlight.delete",
+            id: hlId,
+          },
+        ],
+      }),
+    });
+    expect(await remove.json()).toMatchObject({
+      results: [{ status: "applied" }],
+    });
   });
 
   test("prevents unscoped capture:write-only PATs from escalating into owner direct writes and rejects standalone projectId replay conflicts", async () => {

@@ -18,6 +18,7 @@ import {
   decodeLibrarySearchCursor,
   encodeLibrarySearchCursor,
   HighlightAnchorSchema,
+  visibleHighlightAnchor,
   type HighlightCitation,
   type HighlightProvenance,
   HighlightProvenanceSchema,
@@ -2457,6 +2458,11 @@ function scopeHighlightCitation(
       };
   return {
     ...metadata,
+    anchor: visibleHighlightAnchor(
+      metadata.anchor,
+      metadata.documentId,
+      scopes,
+    ),
     highlightId,
     projectIds: scopedProjectIds(base.projectIds, scopes),
   };

@@ -134,6 +134,7 @@ import {
   ListHighlightsInputSchema,
   ListPendingAgentReviewsInputSchema,
   MAX_CAPTURE_UPLOAD_BYTES,
+  McpSyncPushInputSchema,
   MediaCreateUploadInputSchema,
   MediaFinalizeInputSchema,
   MediaResolveInputSchema,
@@ -545,11 +546,7 @@ function toRetryDocumentView(document: CanonicalUrlDocumentRow) {
 
 const EmptyInputSchema = z.strictObject({});
 
-const GetDocumentInputSchema = z.strictObject({
-  documentId: z.uuid(),
-});
-
-const RetryCacheInputSchema = z.strictObject({
+const DocumentIdInputSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
@@ -566,6 +563,7 @@ async function lockReaderDocument(
   const [previous] = await tx
     .select({
       readingStatus: documents.readingStatus,
+      brainStatus: documents.brainStatus,
       syncSeq: documents.syncSeq,
     })
     .from(documents)
@@ -579,10 +577,6 @@ const TriageDocumentInputSchema = z.strictObject({
   documentId: z.uuid(),
   readingStatus: TriageStateSchema.optional(),
   brainStatus: BrainStateSchema.optional(),
-});
-
-const DeleteDocumentInputSchema = z.strictObject({
-  documentId: z.uuid(),
 });
 
 const ImportReadwiseInputSchema = z
@@ -1134,6 +1128,7 @@ const UpgradeActiveCardInputSchema = z.strictObject({
 const ListProjectsInputSchema = z.strictObject({
   status: ProjectStatusSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().nonnegative().optional(),
 });
 
 function unwrapProjectOutcome<T>(outcome: ProjectOutcome<T>): T {
@@ -1173,7 +1168,7 @@ function unwrapRoutingOutcome<T>(outcome: RoutingOutcome<T>): T {
 
 function unwrapAgentCaptureOutcome(
   outcome: AgentCaptureOutcome,
-  destinationProjectId: string,
+  destinationProjectId: string | null,
 ) {
   switch (outcome.kind) {
     case "queued":
@@ -1412,6 +1407,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/space/tokens" },
         mcp: {
           tool: "space_list_tokens",
+          access: "hidden",
           title: "List Personal Access Tokens",
           description:
             "Lists Personal Access Token metadata for the active Space.",
@@ -1624,6 +1620,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/export" },
         mcp: {
           tool: "export_create",
+          access: "session",
           title: "Export Space or Project",
           description:
             "Exports the active Space or a single Project as a formatVersion 1 manifest and deterministic Markdown files.",
@@ -1728,8 +1725,10 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/grants" },
         mcp: {
           tool: "grants_list",
+          access: "hidden",
           title: "List Agent Grants",
-          description: "List Agent Grants and their selected Projects.",
+          description:
+            "List connections, their library scope and effective permissions.",
           readOnly: true,
         },
         scope: "space:read",
@@ -1747,9 +1746,10 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/grants/preview" },
         mcp: {
           tool: "grants_preview",
+          access: "hidden",
           title: "Preview Agent Grant",
           description:
-            "Preview the counts and source-text access for the selected Projects and operations.",
+            "Preview content counts and source access for this connection.",
           readOnly: true,
         },
         scope: "space:read",
@@ -1767,9 +1767,10 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/grants" },
         mcp: {
           tool: "grants_create",
+          access: "hidden",
           title: "Create Agent Grant",
           description:
-            "Bind selected Projects and operations to a personal access token.",
+            "Bind library scope and permitted actions to a personal access token.",
           readOnly: false,
         },
         scope: "space:write",
@@ -1787,8 +1788,9 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/grants" },
         mcp: {
           tool: "grants_update",
+          access: "hidden",
           title: "Update Agent Grant",
-          description: "Update the label or expiry of an Agent Grant.",
+          description: "Update the label, expiry or rights of a connection.",
           readOnly: false,
         },
         scope: "space:write",
@@ -1806,6 +1808,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/grants/revoke" },
         mcp: {
           tool: "grants_revoke",
+          access: "hidden",
           title: "Revoke Agent Grant",
           description: "Revoke an Agent Grant immediately.",
           readOnly: false,
@@ -1825,6 +1828,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/grants/events" },
         mcp: {
           tool: "grants_events",
+          access: "hidden",
           title: "List Agent Grant events",
           description:
             "List the recent call and write audit events for an Agent Grant.",
@@ -1845,6 +1849,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/grants/oauth-client" },
         mcp: {
           tool: "grants_inspect_oauth_client",
+          access: "hidden",
           title: "Inspect OAuth client",
           description:
             "Verify the OAuth client and its registered callback before consent.",
@@ -1865,6 +1870,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/grants/oauth-client/authorize" },
         mcp: {
           tool: "grants_authorize_oauth_client",
+          access: "hidden",
           title: "Authorize OAuth client",
           description:
             "Create an Agent Grant and issue an OAuth authorization code.",
@@ -2227,9 +2233,9 @@ export const appRouter = createTRPCRouter({
         },
         scope: "documents:read",
         lapsedAccess: "allow",
-        inputSchema: GetDocumentInputSchema,
+        inputSchema: DocumentIdInputSchema,
       })
-      .input(GetDocumentInputSchema)
+      .input(DocumentIdInputSchema)
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -2282,7 +2288,6 @@ export const appRouter = createTRPCRouter({
                   note: highlights.note,
                   color: highlights.color,
                   locationStart: highlights.locationStart,
-                  anchor: highlights.anchor,
                   isFavorite: highlights.isFavorite,
                   createdAt: highlights.createdAt,
                 })
@@ -2296,10 +2301,10 @@ export const appRouter = createTRPCRouter({
                 )
                 .orderBy(desc(highlights.createdAt));
 
-              const canReadProjects = principalHasScope(
-                ctx.principal,
-                "projects:read",
+              const allowedScopes = new Set(
+                effectivePrincipalScopes(ctx.principal),
               );
+              const canReadProjects = allowedScopes.has("projects:read");
               let assignedProjects:
                 | {
                     readonly id: string;
@@ -2359,13 +2364,11 @@ export const appRouter = createTRPCRouter({
                   documentIds: [doc.id],
                   highlightIds: hlRows.map((h) => h.id),
                 },
+                { allowedScopes },
               );
               const sourceTextRedacted =
                 ctx.principal.grantId !== undefined &&
-                !(
-                  ctx.principal.grantOperations?.includes("source:read") ===
-                    true && principalHasScope(ctx.principal, "source:read")
-                );
+                !allowedScopes.has("source:read");
 
               const latestSnap = snapRows[0] ?? null;
               return {
@@ -2386,8 +2389,9 @@ export const appRouter = createTRPCRouter({
                   readingProgressUnit: readReadingProgressUnitFromMetadata(
                     doc.metadata,
                   ),
-                  aiSummary: doc.aiSummary,
+                  aiSummary: sourceTextRedacted ? null : doc.aiSummary,
                   metadata: (() => {
+                    if (ctx.principal.grantId !== undefined) return {};
                     const parsedMeta = z
                       .record(z.string(), z.unknown())
                       .safeParse(doc.metadata);
@@ -2423,16 +2427,14 @@ export const appRouter = createTRPCRouter({
                         capturedAt: latestSnap.capturedAt.toISOString(),
                       },
                 highlights: hlRows.map((h) => {
-                  const parsedAnchor = HighlightAnchorSchema.safeParse(
-                    h.anchor,
-                  );
+                  const anchor = citations.highlights.get(h.id)?.anchor ?? null;
                   return {
                     id: h.id,
                     text: h.text,
                     note: h.note,
                     color: h.color,
                     locationStart: h.locationStart,
-                    anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                    anchor,
                     isFavorite: h.isFavorite,
                     createdAt: h.createdAt.toISOString(),
                     citation:
@@ -2445,9 +2447,7 @@ export const appRouter = createTRPCRouter({
                           documentAuthor: doc.author,
                           canonicalUrl: doc.canonicalUrl,
                           locationStart: h.locationStart,
-                          anchor: parsedAnchor.success
-                            ? parsedAnchor.data
-                            : null,
+                          anchor,
                           projectIds: [],
                         },
                         citations.visibleProjectIds,
@@ -2566,9 +2566,12 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/documents/save-url" },
         mcp: {
           tool: "documents_save_url",
+          inputSchema: SaveUrlInputSchema.extend({
+            readingStatus: z.enum(["inbox", "later"]).default("inbox"),
+          }),
           title: "Save URL for background caching",
           description:
-            "Creates a pending Document in the active Space and enqueues background caching, or queues a Project-scoped agent Capture Event.",
+            "Creates a pending Document in the active Space and enqueues background caching, or queues an agent Capture Event within the approved scope.",
           readOnly: false,
         },
         scope: { anyOf: ["documents:write", "capture:write"] },
@@ -2586,23 +2589,26 @@ export const appRouter = createTRPCRouter({
         }
 
         if (ctx.principal.grantId !== undefined) {
-          if (input.projectId === undefined) {
+          if (
+            input.readingStatus !== "inbox" &&
+            (input.projectId === undefined || input.readingStatus !== "later")
+          ) {
             throw new TRPCError({
-              code: "FORBIDDEN",
-              message: "The Agent Grant requires a destination Project",
+              code: "BAD_REQUEST",
+              message:
+                "Save unfiled links to Inbox. Archive a saved link separately.",
             });
           }
           const outcome = await submitAgentCapture(
             ctx.spaceDb,
             ctx.jobTransport,
             {
-              userId: ctx.principal.userId,
-              spaceId: ctx.principal.spaceId,
+              ...ctx.principal,
               grantId: ctx.principal.grantId,
             },
             {
               provider: "web_clip",
-              destinationProjectId: input.projectId,
+              destinationProjectId: input.projectId ?? null,
               idempotencyKey: input.idempotencyKey,
               payload: {
                 kind: "web_clip",
@@ -2610,12 +2616,12 @@ export const appRouter = createTRPCRouter({
                 title: input.title ?? null,
                 readingStatus: input.readingStatus,
                 tags: input.tags,
-                requestedProjectId: input.projectId,
+                requestedProjectId: input.projectId ?? null,
                 fallbackToInbox: false,
               },
             },
           );
-          return unwrapAgentCaptureOutcome(outcome, input.projectId);
+          return unwrapAgentCaptureOutcome(outcome, input.projectId ?? null);
         }
 
         if (!principalHasScope(ctx.principal, "documents:write")) {
@@ -3100,6 +3106,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/documents/retry-cache" },
         mcp: {
           tool: "documents_retry_cache",
+          access: "personal",
           title: "Retry Document background cache",
           description:
             "Resets a failed Document to pending and dispatches a new cache job with a fresh idempotency key unless blocked.",
@@ -3107,9 +3114,9 @@ export const appRouter = createTRPCRouter({
         },
         scope: "documents:write",
         lapsedAccess: "block",
-        inputSchema: RetryCacheInputSchema,
+        inputSchema: DocumentIdInputSchema,
       })
-      .input(RetryCacheInputSchema)
+      .input(DocumentIdInputSchema)
       .mutation(async ({ ctx, input }) => {
         type RetryOutcome =
           | { readonly kind: "not_found" }
@@ -3256,15 +3263,83 @@ export const appRouter = createTRPCRouter({
         }
       }),
 
+    archive: scopedProcedure("documents:archive")
+      .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "documents:archive",
+          projectTarget: "rls",
+        },
+        rest: { method: "POST", path: "/documents/archive" },
+        mcp: {
+          tool: "documents_archive",
+          title: "Mark a Document as read",
+          description:
+            "Move a Document to Archive. Keep reading progress, Brain State and Recall Cards unchanged.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: "documents:archive",
+        lapsedAccess: "block",
+        inputSchema: DocumentIdInputSchema,
+      })
+      .input(DocumentIdInputSchema)
+      .mutation(({ ctx, input }) =>
+        withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          async (tx) => {
+            const { target, previous } = await lockReaderDocument(
+              tx,
+              ctx.principal.spaceId,
+              input.documentId,
+            );
+            if (
+              previous === undefined ||
+              previous.readingStatus === "discarded"
+            ) {
+              throw new TRPCError({
+                code: "NOT_FOUND",
+                message: "Document not found",
+              });
+            }
+            if (previous.readingStatus !== "archived") {
+              const [updated] = await tx
+                .update(documents)
+                .set({ readingStatus: "archived" })
+                .where(target)
+                .returning({ id: documents.id });
+              if (updated === undefined)
+                throw new TRPCError({
+                  code: "NOT_FOUND",
+                  message: "Document not found",
+                });
+            }
+            return {
+              document: {
+                id: input.documentId,
+                readingStatus: "archived",
+                brainStatus: previous.brainStatus,
+              },
+              recallCardsEnrolled: 0,
+            };
+          },
+        ),
+      ),
+
     triage: scopedProcedure("documents:write")
       .meta({
         agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/documents/triage" },
         mcp: {
           tool: "documents_triage",
-          title: "Change the reading queue or Second Brain status",
+          inputSchema: TriageDocumentInputSchema.omit({
+            brainStatus: true,
+          }).extend({ readingStatus: z.enum(["inbox", "later", "archived"]) }),
+          access: "session",
+          title: "Change the reading queue",
           description:
-            "Changes readingStatus or brainStatus independently. Neither action creates Recall Cards. Supply baseSyncSeq to reject a stale change.",
+            "Moves a Document between Inbox, Later and Archive. Supply baseSyncSeq to reject a stale change.",
           readOnly: false,
         },
         scope: "documents:write",
@@ -3362,6 +3437,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/documents/progress" },
         mcp: {
           tool: "documents_update_progress",
+          access: "personal",
           title: "Update Document reading progress",
           description:
             "Persists the reader scroll progress fraction between 0 and 1 for one Document in the active Space.",
@@ -3443,6 +3519,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/documents/attach-transcript" },
         mcp: {
           tool: "documents_attach_transcript",
+          access: "personal",
           title: "Attach transcript to a Document",
           description:
             "Sanitizes a user-supplied .vtt, .srt, or plain-text transcript up to 2 MB, appends a new Document Snapshot preserving existing Highlight anchors, and refreshes Document-level search chunks.",
@@ -3470,9 +3547,9 @@ export const appRouter = createTRPCRouter({
         },
         scope: "documents:write",
         lapsedAccess: "block",
-        inputSchema: DeleteDocumentInputSchema,
+        inputSchema: DocumentIdInputSchema,
       })
-      .input(DeleteDocumentInputSchema)
+      .input(DocumentIdInputSchema)
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -3508,6 +3585,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/documents/rehost-media" },
         mcp: {
           tool: "documents_rehost_media",
+          access: "personal",
           title: "Rehost remote images for a Document",
           description:
             "Claims and enqueues background server-side rehosting of remote images in a Document's latest active Snapshot into private Storage.",
@@ -3710,6 +3788,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/documents/refresh" },
         mcp: {
           tool: "documents_refresh",
+          access: "personal",
           title: "Refresh a web Document Snapshot",
           description:
             "Re-fetches a web Document from its canonical URL into a fresh Snapshot with cached images and diagrams.",
@@ -3881,6 +3960,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/readwise" },
         mcp: {
           tool: "ingestion_import_readwise",
+          access: "personal",
           title: "Import Readwise export archive",
           description:
             "Idempotently imports Readwise v2 JSON, Readwise CSV, or Reader v3 JSON into the active Space.",
@@ -3975,6 +4055,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/kindle-clippings" },
         mcp: {
           tool: "ingestion_import_kindle_clippings",
+          access: "personal",
           title: "Import Kindle My Clippings.txt",
           description:
             "Parses and idempotently imports Highlights and notes from a Kindle My Clippings.txt file.",
@@ -4035,6 +4116,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/kindle-cloud" },
         mcp: {
           tool: "ingestion_import_kindle_cloud",
+          access: "personal",
           title: "Import Kindle Cloud Notebook HTML",
           description:
             "Parses and idempotently imports Highlights from a local Kindle Cloud notebook HTML capture.",
@@ -4123,6 +4205,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/apple-books" },
         mcp: {
           tool: "ingestion_import_apple_books",
+          access: "personal",
           title: "Import Apple Books annotations",
           description:
             "Idempotently imports Apple Books highlights and notes extracted from macOS Books SQLite databases.",
@@ -4203,6 +4286,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/kobo" },
         mcp: {
           tool: "ingestion_import_kobo",
+          access: "personal",
           title: "Import Kobo bookmarks",
           description:
             "Idempotently imports Kobo Reader highlights and annotations extracted from KoboReader.sqlite.",
@@ -4279,6 +4363,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/google-play-books" },
         mcp: {
           tool: "ingestion_import_google_play_books",
+          access: "personal",
           title: "Import Google Play Books Notes",
           description:
             "Idempotently imports user-exported Google Play Books Notes (.html, .md, or base64 .docx).",
@@ -4370,6 +4455,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/pocket" },
         mcp: {
           tool: "ingestion_import_pocket",
+          access: "personal",
           title: "Import Pocket export",
           description:
             "Idempotently imports Pocket HTML or CSV exports while keeping unread items out of daily recall (ADR 0004).",
@@ -4443,6 +4529,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/instapaper" },
         mcp: {
           tool: "ingestion_import_instapaper",
+          access: "personal",
           title: "Import Instapaper export",
           description:
             "Idempotently imports Instapaper CSV or HTML exports while preserving folder status and ADR 0004 invariants.",
@@ -4516,6 +4603,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/ingestion/newsletter" },
         mcp: {
           tool: "ingestion_import_newsletter",
+          access: "personal",
           title: "Import newsletter issue",
           description:
             "Cleans and imports an HTML or plain-text newsletter into the Triage Inbox without auto-enrolling recall.",
@@ -4643,6 +4731,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/highlights" },
         mcp: {
           tool: "highlights_create",
+          access: "personal",
           title: "Create a Highlight on a Document",
           description:
             "Saves a Highlight, indexes it for hybrid search, and enrolls a Recall Card when the Document is evergreen.",
@@ -4811,7 +4900,7 @@ export const appRouter = createTRPCRouter({
           tool: "highlights_create_standalone",
           title: "Create a Standalone Highlight",
           description:
-            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document, or queues a Project-scoped agent Capture Event.",
+            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document, or queues an agent Capture Event within the approved scope.",
           readOnly: false,
         },
         scope: { anyOf: ["highlights:write", "capture:write"] },
@@ -4822,28 +4911,21 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const { idempotencyKey, projectId, ...standaloneInput } = input;
         if (ctx.principal.grantId !== undefined) {
-          if (projectId === undefined) {
-            throw new TRPCError({
-              code: "FORBIDDEN",
-              message: "The Agent Grant requires a destination Project",
-            });
-          }
           const outcome = await submitAgentCapture(
             ctx.spaceDb,
             ctx.jobTransport,
             {
-              userId: ctx.principal.userId,
-              spaceId: ctx.principal.spaceId,
+              ...ctx.principal,
               grantId: ctx.principal.grantId,
             },
             {
               provider: "standalone_highlight",
-              destinationProjectId: projectId,
+              destinationProjectId: projectId ?? null,
               idempotencyKey,
               payload: { kind: "standalone_highlight", ...standaloneInput },
             },
           );
-          return unwrapAgentCaptureOutcome(outcome, projectId);
+          return unwrapAgentCaptureOutcome(outcome, projectId ?? null);
         }
 
         if (!principalHasScope(ctx.principal, "highlights:write")) {
@@ -5028,6 +5110,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/highlights/standalone" },
         mcp: {
           tool: "highlights_update_standalone",
+          access: "personal",
           title: "Update a Standalone Highlight",
           description:
             "Updates a Standalone Highlight's text, note, color, provenance, or attribution.",
@@ -5256,7 +5339,6 @@ export const appRouter = createTRPCRouter({
                   attributedUrl: highlights.attributedUrl,
                   attributedLocator: highlights.attributedLocator,
                   convertedFromDocumentId: highlights.convertedFromDocumentId,
-                  anchor: highlights.anchor,
                   isFavorite: highlights.isFavorite,
                   createdAt: highlights.createdAt,
                 };
@@ -5308,7 +5390,8 @@ export const appRouter = createTRPCRouter({
               const parsedProvenance = HighlightProvenanceSchema.safeParse(
                 row.provenance,
               );
-              const parsedAnchor = HighlightAnchorSchema.safeParse(row.anchor);
+              const anchor =
+                hit.citation.kind === "highlight" ? hit.citation.anchor : null;
               return [
                 {
                   id: row.id,
@@ -5332,8 +5415,11 @@ export const appRouter = createTRPCRouter({
                   attributedWork: row.attributedWork,
                   attributedUrl: row.attributedUrl,
                   attributedLocator: row.attributedLocator,
-                  convertedFromDocumentId: row.convertedFromDocumentId,
-                  anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                  convertedFromDocumentId:
+                    ctx.principal.grantId === undefined
+                      ? row.convertedFromDocumentId
+                      : null,
+                  anchor,
                   isFavorite: row.isFavorite,
                   createdAt: row.createdAt.toISOString(),
                   citation: hit.citation,
@@ -5438,7 +5524,6 @@ export const appRouter = createTRPCRouter({
                 attributedUrl: highlights.attributedUrl,
                 attributedLocator: highlights.attributedLocator,
                 convertedFromDocumentId: highlights.convertedFromDocumentId,
-                anchor: highlights.anchor,
                 isFavorite: highlights.isFavorite,
                 createdAt: highlights.createdAt,
                 cursorCreatedAt: sql<string>`to_char(${highlights.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
@@ -5490,7 +5575,7 @@ export const appRouter = createTRPCRouter({
             const parsedProvenance = HighlightProvenanceSchema.safeParse(
               row.provenance,
             );
-            const parsedAnchor = HighlightAnchorSchema.safeParse(row.anchor);
+            const anchor = citations.highlights.get(row.id)?.anchor ?? null;
             return {
               id: row.id,
               documentId: canReadDocuments ? (row.parentDocId ?? null) : null,
@@ -5511,8 +5596,11 @@ export const appRouter = createTRPCRouter({
               attributedWork: row.attributedWork,
               attributedUrl: row.attributedUrl,
               attributedLocator: row.attributedLocator,
-              convertedFromDocumentId: row.convertedFromDocumentId,
-              anchor: parsedAnchor.success ? parsedAnchor.data : null,
+              convertedFromDocumentId:
+                ctx.principal.grantId === undefined
+                  ? row.convertedFromDocumentId
+                  : null,
+              anchor,
               isFavorite: row.isFavorite,
               createdAt: row.createdAt.toISOString(),
               citation:
@@ -5521,7 +5609,7 @@ export const appRouter = createTRPCRouter({
                   {
                     highlightId: row.id,
                     locationStart: row.locationStart,
-                    anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                    anchor,
                     provenance: parsedProvenance.success
                       ? parsedProvenance.data
                       : null,
@@ -5553,6 +5641,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/notes" },
         mcp: {
           tool: "notes_upsert",
+          access: "personal",
           title: "Create or update an Evergreen Note",
           description:
             "Upserts an Evergreen Note by noteId or slug, indexes its Markdown for hybrid search, and reconciles typed knowledge links.",
@@ -5878,7 +5967,7 @@ export const appRouter = createTRPCRouter({
           tool: "notes_create",
           title: "Create Evergreen Note",
           description:
-            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links, or queues a Project-scoped agent Capture Event.",
+            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links, or queues an agent Capture Event within the approved scope.",
           readOnly: false,
         },
         scope: { anyOf: ["brain:write", "capture:write"] },
@@ -5889,23 +5978,16 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const { idempotencyKey, projectId, ...noteInput } = input;
         if (ctx.principal.grantId !== undefined) {
-          if (projectId === undefined) {
-            throw new TRPCError({
-              code: "FORBIDDEN",
-              message: "The Agent Grant requires a destination Project",
-            });
-          }
           const outcome = await submitAgentCapture(
             ctx.spaceDb,
             ctx.jobTransport,
             {
-              userId: ctx.principal.userId,
-              spaceId: ctx.principal.spaceId,
+              ...ctx.principal,
               grantId: ctx.principal.grantId,
             },
             {
               provider: "note",
-              destinationProjectId: projectId,
+              destinationProjectId: projectId ?? null,
               idempotencyKey,
               payload: {
                 kind: "note",
@@ -5921,7 +6003,7 @@ export const appRouter = createTRPCRouter({
               },
             },
           );
-          return unwrapAgentCaptureOutcome(outcome, projectId);
+          return unwrapAgentCaptureOutcome(outcome, projectId ?? null);
         }
 
         if (!principalHasScope(ctx.principal, "brain:write")) {
@@ -6162,6 +6244,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/recall/cards" },
         mcp: {
           tool: "recall_create_card",
+          access: "personal",
           title: "Create Active Recall Card",
           description:
             "Creates a Cloze or Q&A Recall Card for a Highlight or Evergreen Note and activates its Learning Enrolment.",
@@ -6197,6 +6280,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/recall/review" },
         mcp: {
           tool: "recall_submit_review",
+          access: "personal",
           title: "Submit Recall Card Review",
           description:
             "Grades a Recall Card (1=Again, 2=Hard, 3=Good, 4=Easy), folds deterministic FSRS state, and appends an immutable Review Event.",
@@ -6254,6 +6338,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/recall/upgrade" },
         mcp: {
           tool: "recall_upgrade_to_active_card",
+          access: "personal",
           title: "Upgrade Highlight to Active Recall Card",
           description:
             "Creates an active Cloze or Q&A Recall Card from a Highlight, activates its Learning Enrolment, and drafts front and back with AI when omitted.",
@@ -6498,6 +6583,11 @@ export const appRouter = createTRPCRouter({
                   highlightIds,
                   noteIds,
                 },
+                {
+                  allowedScopes: new Set(
+                    effectivePrincipalScopes(ctx.principal),
+                  ),
+                },
               );
               const subjectCitation = (
                 subject:
@@ -6625,6 +6715,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/review/pending-agent-reviews" },
         mcp: {
           tool: "review_list_pending_agent_reviews",
+          access: "hidden",
           title: "List Pending Agent Reviews",
           description:
             "Lists unclear agent Recall grades waiting for owner confirmation in the Space.",
@@ -6810,6 +6901,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/today/quote" },
         mcp: {
           tool: "today_pin_quote",
+          access: "personal",
           title: "Pin Today Quote of the Day",
           description:
             "Pins a live Highlight or Evergreen Note as the Space's Quote of the Day for the current local calendar day without modifying FSRS state.",
@@ -6849,6 +6941,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "DELETE", path: "/today/quote" },
         mcp: {
           tool: "today_clear_quote",
+          access: "personal",
           title: "Clear Today Quote of the Day",
           description:
             "Clears the Space's active Quote of the Day without deleting or modifying the underlying Highlight or Evergreen Note.",
@@ -6893,7 +6986,7 @@ export const appRouter = createTRPCRouter({
           path: "/library/search",
           examples: {
             wholeScope: {
-              summary: "Search across all authorized Projects",
+              summary: "Search within this connection",
               value: {
                 query: "spaced repetition",
                 mode: "hybrid",
@@ -7128,9 +7221,18 @@ export const appRouter = createTRPCRouter({
         const citationResult = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              resolveVisibleCitations(tx, ctx.principal.spaceId, {
-                highlightIds: related.value.map((item) => item.highlightId),
-              }),
+              resolveVisibleCitations(
+                tx,
+                ctx.principal.spaceId,
+                {
+                  highlightIds: related.value.map((item) => item.highlightId),
+                },
+                {
+                  allowedScopes: new Set(
+                    effectivePrincipalScopes(ctx.principal),
+                  ),
+                },
+              ),
             ),
           ),
           layer,
@@ -7334,8 +7436,9 @@ export const appRouter = createTRPCRouter({
                 tx,
                 ctx.principal.spaceId,
                 {
-                  status: input.status,
-                  limit: input.limit,
+                  ...input,
+                  limit:
+                    input.offset === undefined ? input.limit : input.limit + 1,
                 },
                 { isAgent: ctx.principal.grantId !== undefined },
               ),
@@ -7349,7 +7452,14 @@ export const appRouter = createTRPCRouter({
             message: "Project list failed",
           });
         }
-        return { projects: result.value };
+        if (input.offset === undefined) return { projects: result.value };
+        return {
+          projects: result.value.slice(0, input.limit),
+          nextOffset:
+            result.value.length > input.limit
+              ? input.offset + input.limit
+              : null,
+        };
       }),
 
     get: scopedProcedure("projects:read")
@@ -7399,6 +7509,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/projects" },
         mcp: {
           tool: "projects_create",
+          access: "personal",
           title: "Create Project",
           description: "Creates a new Project inside the active Space.",
           readOnly: false,
@@ -7433,6 +7544,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/projects" },
         mcp: {
           tool: "projects_update",
+          access: "personal",
           title: "Update Project",
           description:
             "Updates a Project name, descriptionMarkdown, emailAlias, status, or learningPaused.",
@@ -7468,6 +7580,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/projects/learning-paused" },
         mcp: {
           tool: "projects_set_learning_paused",
+          access: "personal",
           title: "Pause or Resume Project Review Scope",
           description:
             "Sets learningPaused on a Project so its review scope is skipped without pausing shared Highlights in other Projects.",
@@ -7682,6 +7795,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/projects/suggestions/dismiss" },
         mcp: {
           tool: "projects_dismiss_suggestion",
+          access: "personal",
           title: "Dismiss Project Suggestion",
           description:
             "Idempotently records a routing suggestion dismissal for a Document or Highlight without modifying Project memberships, reading_status, brain_status, or recall cards.",
@@ -7710,6 +7824,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/captures/uploads" },
         mcp: {
           tool: "captures_upload",
+          access: "personal",
           title: "Upload an import file",
           description:
             "Stores a UTF-8 import file up to 20 MB in Space-scoped capture_uploads and returns its uploadId.",
@@ -7755,6 +7870,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/captures/page" },
         mcp: {
           tool: "captures_page",
+          access: "personal",
           title: "Capture browser page DOM and media",
           description:
             "Persists a web_clip Capture Event in page_as_seen DOM mode (up to 5 MB UTF-8 HTML plus pre-uploaded Document Media) or url_only mode and dispatches IDs-only background extraction.",
@@ -7813,6 +7929,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/captures/image" },
         mcp: {
           tool: "captures_image",
+          access: "personal",
           title: "Capture an uploaded image Document",
           description:
             "Persists an image Capture Event and creates one image Document and Snapshot linked to ready tenant Document Media in Inbox and an optional Project.",
@@ -7949,6 +8066,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/captures/retry" },
         mcp: {
           tool: "captures_retry",
+          access: "personal",
           title: "Retry a Failed Capture Event",
           description:
             "Atomically claims a failed or lease-expired Capture Event and enqueues an IDs-only replay job.",
@@ -8067,6 +8185,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/feeds" },
         mcp: {
           tool: "feeds_subscribe",
+          access: "personal",
           title: "Subscribe to RSS or Atom Feed",
           description:
             "Subscribes to an RSS or Atom feed with 1-hop HTML discovery, a 100-feed Space cap, and bounded initial backfill into Inbox.",
@@ -8133,6 +8252,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/feeds" },
         mcp: {
           tool: "feeds_update",
+          access: "personal",
           title: "Update Feed Subscription",
           description:
             "Renames a feed subscription or changes its default Project routing.",
@@ -8214,6 +8334,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/feeds/poll" },
         mcp: {
           tool: "feeds_poll",
+          access: "personal",
           title: "Poll Feed Subscription Now",
           description:
             "Polls one feed subscription immediately using conditional ETag and Last-Modified headers.",
@@ -8256,6 +8377,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/feeds/import-opml" },
         mcp: {
           tool: "feeds_import_opml",
+          access: "personal",
           title: "Import OPML Subscriptions",
           description:
             "Imports feeds from an OPML 2.0 document up to the 100-feed Space cap and dispatches async poll jobs.",
@@ -8404,6 +8526,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/digests/send-test" },
         mcp: {
           tool: "digests_send_test",
+          access: "personal",
           title: "Send Test Study Digest",
           description:
             "Sends an isolated test study digest over email or linked Telegram without touching scheduled delivery slots or review events.",
@@ -8468,6 +8591,8 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/sync/push" },
         mcp: {
           tool: "sync_push",
+          inputSchema: McpSyncPushInputSchema,
+          access: "personal",
           title: "Push op-idempotent sync mutations",
           description:
             "Applies up to 100 client-keyed mutations in per-op savepoints with per-op scope checks and conflict reporting.",
@@ -8490,6 +8615,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/media/uploads" },
         mcp: {
           tool: "media_create_upload",
+          access: "personal",
           title: "Reserve Document Media upload",
           description:
             "Reserves a private Space-scoped Document Media upload and returns a short-lived signed upload URL.",
@@ -8517,6 +8643,7 @@ export const appRouter = createTRPCRouter({
         rest: { method: "POST", path: "/media/finalize" },
         mcp: {
           tool: "media_finalize",
+          access: "personal",
           title: "Finalize Document Media upload",
           description:
             "Verifies uploaded image bytes, enforces byte and format limits, deduplicates within the Space, and publishes ready Document Media.",

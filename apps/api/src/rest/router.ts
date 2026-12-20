@@ -7,7 +7,11 @@ import { TRPCError } from "@trpc/server";
 import type { Layer } from "effect";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
-import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
+import {
+  doorObjectSchema,
+  inspectDoorInventory,
+  resolveDoorCaller,
+} from "../api/registry";
 import type { PrincipalResolver } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
 import type { DigestDeps } from "../services/digests";
@@ -123,14 +127,17 @@ function buildOpenApiOperationInput(
       ? { "x-almetia-examples": structuredClone(examples) }
       : {};
   }
+  const query = method === "GET" || method === "DELETE";
+  const schema = query ? doorObjectSchema(inputSchema) : inputSchema;
   const jsonSchema = stripJsonSchemaMeta(
-    z.toJSONSchema(inputSchema, {
+    z.toJSONSchema(schema, {
       io: "input",
       unrepresentable: "any",
     }),
   );
   const exampleEntries = examples !== undefined ? Object.values(examples) : [];
-  if (method === "GET" || method === "DELETE") {
+  if (query) {
+    const fields = queryFields(schema);
     const rawProps = Reflect.get(jsonSchema, "properties");
     const rawRequired = Reflect.get(jsonSchema, "required");
     const requiredSet = new Set(
@@ -142,7 +149,7 @@ function buildOpenApiOperationInput(
     if (rawProps !== null && typeof rawProps === "object") {
       for (const [name, propSchema] of Object.entries(rawProps)) {
         if (propSchema === null || typeof propSchema !== "object") continue;
-        const propType = Reflect.get(propSchema, "type");
+        const kind = fields.get(name);
         const firstExample = exampleEntries.find((entry) =>
           Object.hasOwn(entry.value, name),
         )?.value[name];
@@ -150,8 +157,10 @@ function buildOpenApiOperationInput(
           name,
           in: "query",
           required: requiredSet.has(name),
-          ...(propType === "array" ? { style: "form", explode: true } : {}),
-          schema: propSchema,
+          ...(kind === "array" ? { style: "form", explode: true } : {}),
+          ...(kind === "json"
+            ? { content: { "application/json": { schema: propSchema } } }
+            : { schema: propSchema }),
           ...(firstExample !== undefined
             ? { example: structuredClone(firstExample) }
             : {}),
@@ -224,23 +233,27 @@ export function buildOpenApiDocument(
   };
 }
 
-function isArrayZodField(schema: unknown): boolean {
-  let current: unknown = schema;
-  for (let depth = 0; depth < 6; depth += 1) {
-    if (current instanceof z.ZodArray) {
-      return true;
-    }
-    if (
+function queryFields(schema: z.ZodType) {
+  const fields = new Map<string, "array" | "json">();
+  if (!(schema instanceof z.ZodObject)) return fields;
+  for (const [name, field] of Object.entries(schema.shape)) {
+    let current: unknown = field;
+    while (
       current instanceof z.ZodOptional ||
       current instanceof z.ZodDefault ||
       current instanceof z.ZodNullable
     ) {
       current = current.unwrap();
-      continue;
     }
-    break;
+    if (current instanceof z.ZodArray) fields.set(name, "array");
+    if (
+      current instanceof z.ZodObject ||
+      current instanceof z.ZodDiscriminatedUnion
+    ) {
+      fields.set(name, "json");
+    }
   }
-  return false;
+  return fields;
 }
 
 export function createRestApp(
@@ -346,6 +359,10 @@ export function createRestApp(
   });
 
   for (const door of exposed) {
+    const fields =
+      door.rest.method === "GET" || door.rest.method === "DELETE"
+        ? queryFields(doorObjectSchema(door.inputSchema))
+        : new Map<string, never>();
     const handler = async (c: Context) => {
       const correlationId = currentRequestContext()?.correlationId ?? "unknown";
       const auth = await resolver.resolvePrincipal(
@@ -366,17 +383,27 @@ export function createRestApp(
       if (door.rest.method === "GET" || door.rest.method === "DELETE") {
         const query = c.req.query();
         const parsedQuery: Record<string, unknown> = { ...query };
-        if (door.inputSchema instanceof z.ZodObject) {
-          const shape = door.inputSchema.shape as Record<string, z.ZodType>;
-          for (const [key, fieldSchema] of Object.entries(shape)) {
-            if (!Object.hasOwn(query, key) || !isArrayZodField(fieldSchema)) {
-              continue;
+        for (const [key, kind] of fields) {
+          const value = query[key];
+          if (value === undefined) continue;
+          if (kind === "json") {
+            try {
+              parsedQuery[key] = JSON.parse(value);
+            } catch {
+              return c.json(
+                {
+                  error: "bad_request",
+                  message: "Malformed query parameter",
+                  correlationId,
+                },
+                400,
+              );
             }
-            const values = c.req.queries(key) ?? [];
-            parsedQuery[key] = values
-              .flatMap((value) => value.split(","))
-              .map((value) => value.trim())
-              .filter((value) => value.length > 0);
+          } else {
+            parsedQuery[key] = (c.req.queries(key) ?? [])
+              .flatMap((entry) => entry.split(","))
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0);
           }
         }
         if (door.rest.method === "DELETE") {

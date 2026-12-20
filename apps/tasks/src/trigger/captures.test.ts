@@ -2390,6 +2390,109 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
   });
 
+  test("an unfiled capture needs a live library grant at commit [control:capture-consent]", async () => {
+    const token = randomUUID();
+    const grant = randomUUID();
+    await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${token},${spaceId},'Personal',${token},array['capture:read','capture:write'])`;
+    await spaceDb.client`insert into public.agent_grants (id,space_id,api_token_id,label,operations,expires_at,scope_kind)
+      values (${grant},${spaceId},${token},'Personal',array['capture:read','capture:write'],now()+interval '1 day','entire_library')`;
+    async function queue(
+      text: string,
+      toId?: string,
+      toType: "document" | "highlight" = "document",
+    ) {
+      const captureEventId = randomUUID();
+      const claimToken = randomUUID();
+      const data =
+        toId === undefined
+          ? { kind: "standalone_highlight", text, provenance: "unverified" }
+          : {
+              kind: "note",
+              createOnly: true,
+              title: text,
+              bodyMarkdown: "Source",
+              links: [{ toType, toId, relation: "supports" }],
+            };
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "almetia_agent", grantId: grant },
+        async (tx) => {
+          await tx.execute(sql`insert into public.capture_events(space_id,grant_id,provider,idempotency_key,payload_digest,payload,fallback_to_inbox)
+        values (${spaceId},${grant},${data.kind},${captureEventId},'digest',${JSON.stringify(data)}::jsonb,false)`);
+        },
+      );
+      const [event] = await spaceDb.client<
+        { id: string }[]
+      >`select id from public.capture_events where space_id=${spaceId} and idempotency_key=${captureEventId}`;
+      if (event === undefined) throw new Error("Missing Capture Event");
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        (tx) =>
+          tx.execute(
+            sql`select id from public.begin_capture_processing(${spaceId},${event.id},${claimToken},300)`,
+          ),
+      );
+      return { spaceId, captureEventId: event.id, claimToken };
+    }
+    const first = await executeCaptureReplay(await queue("Keep the original"), {
+      spaceDb,
+    });
+    expect(first.outcome).toBe("completed");
+    const documentId = randomUUID();
+    await spaceDb.client`insert into public.documents(id,space_id,kind,title,reading_status)
+      values (${documentId},${spaceId},'web','Linked work','inbox')`;
+    const title = "Unfiled note " + documentId;
+    const live = await queue(title, documentId);
+    expect(await executeCaptureReplay(live, { spaceDb })).toMatchObject({
+      outcome: "completed",
+    });
+    const passageId = randomUUID();
+    await spaceDb.client`insert into public.highlights(id,document_id,space_id,text,content_hash)
+      values (${passageId},${documentId},${spaceId},'Before discard',${passageId})`;
+    const linked = await queue(title + " excerpt", passageId, "highlight");
+    expect(await executeCaptureReplay(linked, { spaceDb })).toMatchObject({
+      outcome: "completed",
+    });
+    const stalePassage = await queue(
+      title + " old excerpt",
+      passageId,
+      "highlight",
+    );
+    const stale = await queue(title + " stale", documentId);
+    await spaceDb.client`update public.documents set reading_status='discarded' where id=${documentId}`;
+    expect(await executeCaptureReplay(stalePassage, { spaceDb })).toMatchObject(
+      {
+        outcome: "failed",
+        errorCode: "target_not_found",
+      },
+    );
+    expect(await executeCaptureReplay(stale, { spaceDb })).toMatchObject({
+      outcome: "failed",
+      errorCode: "target_not_found",
+    });
+    expect(
+      await spaceDb.client`select id from public.notes where space_id=${spaceId} and title=${title + " stale"}`,
+    ).toHaveLength(0);
+    const blocked = await queue("Stop before writing");
+    const duplicate = await queue("Keep the original");
+    const replayed = await executeCaptureReplay(duplicate, { spaceDb });
+    expect(replayed).toMatchObject({
+      outcome: "completed",
+      resultHighlightId:
+        first.outcome === "completed" ? first.resultHighlightId : null,
+    });
+    await spaceDb.client`update public.agent_grants set revoked_at=now() where id=${grant}`;
+    expect(await executeCaptureReplay(blocked, { spaceDb })).toMatchObject({
+      outcome: "failed",
+      errorCode: "grant_inactive",
+    });
+    const passages =
+      await spaceDb.client`select text from public.highlights where space_id=${spaceId} and text in ('Keep the original','Stop before writing')`;
+    expect([...passages]).toEqual([{ text: "Keep the original" }]);
+  });
+
   test("replays +alias emails with attachments into the matching Project and sets resolvedToInbox for unknown aliases", async () => {
     const uniq = Date.now();
     const matchClaim = randomUUID();

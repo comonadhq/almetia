@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { bootSpaceDb } from "@almetia/db";
+import { AGENT_FULL_OPERATIONS } from "@almetia/schemas";
 import { expect } from "@playwright/test";
 import { z } from "zod";
 import {
@@ -32,6 +33,97 @@ smokeTest.describe(
   "Almetia UI axe smoke: Agent Grants and OAuth consent (B19)",
   () => {
     smokeTest(
+      "A reader can cancel or connect one library with no Projects [control:empty-library-consent]",
+      async ({ page, seeded }) => {
+        const db = bootSpaceDb({ connectionString: ACTIVE_DB_URL, max: 1 });
+        const callback = "http://127.0.0.1:4889/library";
+        const name = "Reading assistant";
+        const registration = await fetch(`${API_BASE_URL}/oauth/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: name,
+            redirect_uris: [callback],
+          }),
+        });
+        expect(registration.status).toBe(201);
+        const { client_id: clientId } = RegisterResponseSchema.parse(
+          await registration.json(),
+        );
+        try {
+          await db.client`update public.projects set deleted_at=now() where id=${seeded.projectId}`;
+          expect(
+            await db.client`select p.id from public.projects p join public.spaces s on s.id=p.space_id
+          where s.owner_id=${seeded.userId} and p.deleted_at is null`,
+          ).toHaveLength(0);
+          const query = new URLSearchParams({
+            client_id: clientId,
+            response_type: "code",
+            redirect_uri: callback,
+            code_challenge: createHash("sha256")
+              .update("L".repeat(48))
+              .digest("base64url"),
+            code_challenge_method: "S256",
+            state: "return-to-library",
+            scope: AGENT_FULL_OPERATIONS.join(" "),
+          });
+          const openConsent = async () => {
+            await page.goto("/oauth/authorize?" + query.toString());
+            await expect(
+              page.getByRole("radio", { name: "Entire library" }),
+            ).toBeChecked();
+            await expect(
+              page.getByRole("radio", { name: "Read only" }),
+            ).toBeChecked();
+            await expect(
+              page.getByText(/127\.0\.0\.1:4889/).first(),
+            ).toBeVisible();
+          };
+          const connections = () =>
+            db.client`select scope_kind, operations from public.agent_grants where oauth_client_id=${clientId}`;
+          await page.route(callback + "**", (route) =>
+            route.fulfill({ status: 200, body: "Return to your assistant" }),
+          );
+          await signInPortal(page, seeded.email);
+          await page.setViewportSize({ width: 375, height: 812 });
+          await openConsent();
+          await page.getByRole("button", { name: /cancel/i }).press("Enter");
+          await page.waitForURL(callback + "**");
+          const denied = new URL(page.url()).searchParams;
+          expect(denied.get("error")).toBe("access_denied");
+          expect(denied.get("state")).toBe("return-to-library");
+          expect(denied.has("code")).toBe(false);
+          expect(await connections()).toHaveLength(0);
+          await openConsent();
+          await page.getByRole("radio", { name: "Full access" }).press("Space");
+          await expect(
+            page.getByRole("region", { name: "Share Preview" }),
+          ).toContainText("Snapshots shared");
+          await expect(
+            page.getByText(/Without a Project, links go to Inbox/),
+          ).toBeVisible();
+          const allow = page.getByRole("button", {
+            name: "Allow Reading assistant",
+          });
+          await expect(allow).toBeEnabled();
+          await allow.press("Enter");
+          await page.waitForURL(callback + "**");
+          const approved = new URL(page.url()).searchParams;
+          expect(approved.get("state")).toBe("return-to-library");
+          expect(approved.get("code")).toBeTruthy();
+          expect([...(await connections())]).toEqual([
+            {
+              scope_kind: "entire_library",
+              operations: [...AGENT_FULL_OPERATIONS],
+            },
+          ]);
+        } finally {
+          await db.client`delete from private.oauth_clients where client_id=${clientId}`;
+          await db.close();
+        }
+      },
+    );
+    smokeTest(
       "Settings Agent Grants Share Preview, create, audit, revoke, and browser /oauth/authorize consent pass in light and dark with 0 axe errors and 0 /v1 calls [criterion:B19-UI-1] [control:b19-ui-smoke]",
       async ({ page, seeded }) => {
         const hash = await generateMagicLinkHash(seeded.email);
@@ -60,6 +152,13 @@ smokeTest.describe(
           }),
         });
         expect(projectRes.ok).toBe(true);
+        const db = bootSpaceDb({ connectionString: ACTIVE_DB_URL, max: 1 });
+        try {
+          await db.client`insert into public.projects(space_id,name)
+            select s.id,'Extra Project '||x from public.spaces s cross join generate_series(1,101) x where s.owner_id=${seeded.userId}`;
+        } finally {
+          await db.close();
+        }
 
         const tokenRes = await fetch(`${API_BASE_URL}/v1/space/tokens`, {
           method: "POST",
@@ -113,9 +212,16 @@ smokeTest.describe(
           await page
             .getByRole("textbox", { name: "Grant label" })
             .fill("Smoke PAT Grant");
+          await page.getByRole("radio", { name: "Selected Projects" }).click();
+          await expect(
+            page.getByRole("region", { name: "Share Preview" }),
+          ).toContainText("Select Projects to preview access.");
+          await page
+            .getByRole("searchbox", { name: "Search Projects" })
+            .fill("Agent Grant Smoke");
           await page
             .getByRole("button", { name: "Agent Grant Smoke Project" })
-            .click();
+            .press("Space");
           await expect(page.getByText(/Snapshots private/)).toBeVisible();
 
           for (const theme of ["light", "dark"] as const) {
@@ -155,6 +261,28 @@ smokeTest.describe(
           ).toBeVisible();
 
           await page
+            .getByRole("button", { name: "Edit access for Smoke PAT Grant" })
+            .click();
+          await expect(
+            page.getByRole("radio", { name: "Selected Projects" }),
+          ).toBeChecked();
+          await page.getByRole("radio", { name: "Entire library" }).click();
+          await expect(
+            page.getByRole("region", { name: "Share Preview" }),
+          ).toContainText("Entire library");
+          await page.getByRole("button", { name: "Save access" }).click();
+          await expect(
+            page.getByRole("button", { name: "Copy new token" }),
+          ).toBeVisible();
+          await page.getByRole("button", { name: "Hide new token" }).click();
+          await expect(
+            page.getByRole("button", { name: "Copy new token" }),
+          ).toHaveCount(0);
+          await expect(
+            page.locator("#agent-grants").getByText(/^Entire library · /),
+          ).toBeVisible();
+
+          await page
             .getByRole("button", { name: "Revoke Smoke PAT Grant" })
             .click();
           await page.getByRole("button", { name: /^Revoke grant$/ }).click();
@@ -179,10 +307,22 @@ smokeTest.describe(
           await expect(
             page.getByRole("heading", { name: "Authorize an MCP client" }),
           ).toBeVisible();
-          await expect(page.getByText("Smoke MCP Client")).toBeVisible();
+          await expect(
+            page.getByText("Smoke MCP Client", { exact: true }),
+          ).toBeVisible();
+          await expect(
+            page.getByRole("button", { name: "Allow Smoke MCP Client" }),
+          ).toBeVisible();
+          await page.getByRole("radio", { name: "Selected Projects" }).click();
+          await expect(
+            page.getByRole("region", { name: "Share Preview" }),
+          ).toContainText("Select Projects to preview access.");
+          await page
+            .getByRole("searchbox", { name: "Search Projects" })
+            .fill("Agent Grant Smoke");
           await page
             .getByRole("button", { name: "Agent Grant Smoke Project" })
-            .click();
+            .press("Space");
           await expect(page.getByText(/Snapshots private/)).toBeVisible();
 
           for (const theme of ["light", "dark"] as const) {
@@ -217,6 +357,9 @@ smokeTest.describe(
           ).toBe(true);
           expect(
             trpcRequests.some((p) => p.includes("/trpc/grants.create")),
+          ).toBe(true);
+          expect(
+            trpcRequests.some((p) => p.includes("/trpc/grants.update")),
           ).toBe(true);
           expect(
             trpcRequests.some((p) => p.includes("/trpc/grants.revoke")),

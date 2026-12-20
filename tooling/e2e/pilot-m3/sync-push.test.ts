@@ -494,6 +494,33 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
       reason: "forbidden_scope",
     });
 
+    const mcpDelete = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${projectsPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "sync_push",
+          arguments: {
+            ops: [
+              {
+                clientOpId: deleteOpId,
+                kind: "project.delete",
+                id: seed.projectId,
+              },
+            ],
+          },
+        },
+      }),
+    });
+    expect(mcpDelete.status).toBe(200);
+    expect(
+      McpCallResultSchema.parse(await parseMcpBody(mcpDelete)).result.isError,
+    ).toBe(true);
+
+    const updateOpId = `b11-scope-update-${Date.now()}`;
     const mcpMixedResp = await app.request("/mcp", {
       method: "POST",
       headers: {
@@ -515,9 +542,10 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
                 text: "MCP narrow write PAT highlight",
               },
               {
-                clientOpId: deleteOpId,
-                kind: "project.delete",
+                clientOpId: updateOpId,
+                kind: "project.update",
                 id: seed.projectId,
+                name: "Out of scope",
               },
             ],
           },
@@ -532,9 +560,11 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
     );
     expect(mcpMixed.results[0]?.status).toBe("applied");
     expect(mcpMixed.results[1]).toMatchObject({
-      clientOpId: deleteOpId,
+      clientOpId: updateOpId,
+      kind: "project.update",
       status: "rejected",
       reason: "forbidden_scope",
+      missingScopes: ["projects:write"],
     });
 
     const poisonedRows = await spaceDb.db
@@ -582,7 +612,6 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
     );
     expect(mcpTools.result.tools.map((tool) => tool.name).sort()).toEqual([
       "billing_status",
-      "export_create",
       "metrics_weekly_loop",
       "space_me",
       "sync_pull",

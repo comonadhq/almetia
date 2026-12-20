@@ -1,30 +1,227 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
+import {
+  API_SCOPES,
+  type ApiScope,
+  AuthorizeOAuthClientInputSchema,
+} from "@almetia/schemas";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
 import { createApiApp } from "../app";
+import {
+  createPrincipalResolver,
+  Es256JwksVerifier,
+  type SpacePrincipal,
+} from "../auth/jwks";
+import {
+  listAgentGrants,
+  previewAgentGrant,
+  revokeAgentGrant,
+  updateAgentGrant,
+} from "../services/grants";
+import { authorizeOAuthClient } from "./consent";
+import { createOAuthApps } from "./router";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
   "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
 const USER_OAUTH = "eeee5555-5555-4555-8555-555555555555";
+const redirectUri = "https://example.org/callback";
+const resource = "https://api.example.org/mcp";
 
 describe("apps/api OAuth2 PKCE flow", () => {
   let spaceDb: SpaceDb;
+  let owner: SpacePrincipal;
+  let clientId: string;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 2 });
     await spaceDb.client`
       insert into auth.users (id, email)
       values (${USER_OAUTH}, 'oauth-test@almetia.test')
       on conflict (id) do nothing
     `;
+    clientId = crypto.randomUUID();
+    const [space] =
+      await spaceDb.client`select id from public.spaces where owner_id = ${USER_OAUTH}`;
+    owner = {
+      kind: "jwt" as const,
+      userId: USER_OAUTH,
+      spaceId: z.uuid().parse(space?.id),
+      plan: "trial" as const,
+      trialEndsAt: new Date(Date.now() + 86400000),
+      scopes: API_SCOPES,
+    };
+    await spaceDb.client`insert into private.oauth_clients (client_id,name,redirect_uris)
+      values (${clientId}, 'Test assistant', ${[redirectUri]})`;
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
+    await spaceDb.client`delete from private.oauth_clients where client_id = ${clientId}`;
     await spaceDb.client`delete from auth.users where id = ${USER_OAUTH}`;
     await spaceDb.close();
+  });
+
+  test("library consent at zero Projects defaults to Read only and a repeated approval issues no second code [control:oauth-approval]", async () => {
+    const selection = {
+      scopeKind: "entire_library" as const,
+      operations: [
+        "documents:read",
+        "source:read",
+        "capture:write",
+      ] satisfies ApiScope[],
+      expiresAt: new Date(Date.now() + 86400000).toISOString(),
+    };
+    const preview = await previewAgentGrant(spaceDb, owner, {
+      ...selection,
+      credential: { kind: "oauth_client", clientId },
+    });
+    expect(preview).toMatchObject({
+      operations: ["documents:read"],
+      projectCount: 0,
+      snapshotsShared: false,
+    });
+    const input = AuthorizeOAuthClientInputSchema.parse({
+      ...selection,
+      previewKey: preview.previewKey,
+      clientId,
+      redirectUri,
+      label: "Test assistant",
+      codeChallengeMethod: "S256",
+      codeChallenge: "A".repeat(43),
+    });
+    const consent = await authorizeOAuthClient(spaceDb, owner, input, resource);
+    expect(consent.grant).toMatchObject({
+      scopeKind: "entire_library",
+      operations: ["documents:read"],
+      projectIds: [],
+      projectNames: [],
+    });
+    await expect(
+      authorizeOAuthClient(spaceDb, owner, input, resource),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect([
+      ...(await spaceDb.client`select scopes, consumed_at from private.oauth_codes where client_id = ${clientId}`),
+    ]).toEqual([{ scopes: ["documents:read"], consumed_at: null }]);
+    const { previewKey, ...legacy } = input;
+    expect(previewKey).toEqual(preview.previewKey);
+    await expect(
+      authorizeOAuthClient(spaceDb, owner, legacy, resource),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  test("OAuth replacement rolls back tokens, invalidates old access when narrowed and closes a pending code at revocation [control:oauth-replacement]", async () => {
+    const resolver = createPrincipalResolver(
+      spaceDb,
+      new Es256JwksVerifier({ jwksUrl: "https://unused.invalid" }),
+    );
+    const { oauthApp } = createOAuthApps(
+      spaceDb,
+      resolver,
+      "https://api.example.org",
+      "https://portal.example.org",
+    );
+    const expiresAt = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const verifier = "Z".repeat(48);
+    const selected = {
+      scopeKind: "entire_library" as const,
+      expiresAt,
+      operations: [
+        "documents:archive",
+        "source:read",
+        "capture:write",
+      ] satisfies ApiScope[],
+      scopes: ["documents:archive", "source:read"] satisfies ApiScope[],
+    };
+    const input = AuthorizeOAuthClientInputSchema.parse({
+      ...selected,
+      label: "Reader",
+      clientId,
+      redirectUri,
+      codeChallengeMethod: "S256",
+      codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+    });
+    const issued = await authorizeOAuthClient(spaceDb, owner, input, resource);
+    const exchange = (code: string, codeVerifier: string) =>
+      oauthApp.request("/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          code,
+          code_verifier: codeVerifier,
+          grant_type: "authorization_code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+        }),
+      });
+    const response = await exchange(issued.code, verifier);
+    const token = z
+      .object({ access_token: z.string(), scope: z.string() })
+      .parse(await response.json());
+    expect(token.scope).toBe("documents:archive documents:read source:read");
+    const access = () =>
+      resolver.resolvePrincipal(`Bearer ${token.access_token}`);
+    const [listed] = await listAgentGrants(spaceDb, owner);
+    expect(listed).toMatchObject({
+      id: issued.grant.id,
+      credentialExpiresAt: expect.any(String),
+      expiresAt,
+    });
+    const narrower = {
+      scopeKind: "entire_library" as const,
+      operations: ["documents:read"] satisfies ApiScope[],
+      expiresAt,
+    };
+    const { previewKey } = await previewAgentGrant(spaceDb, owner, {
+      ...narrower,
+      replaceId: issued.grant.id,
+    });
+    const edit = {
+      ...narrower,
+      id: issued.grant.id,
+      label: "Narrowed",
+      previewKey,
+    };
+    await expect(
+      updateAgentGrant(spaceDb, owner, { ...edit, label: "" }),
+    ).rejects.toMatchObject({ cause: { code: "23514" } });
+    expect(await access()).toMatchObject({
+      ok: true,
+      principal: { grantId: issued.grant.id },
+    });
+    const replacement = await updateAgentGrant(spaceDb, owner, edit);
+    expect(replacement).toMatchObject({
+      label: "Narrowed",
+      operations: ["documents:read"],
+      credentialExpiresAt: null,
+    });
+    expect(await access()).toMatchObject({
+      ok: false,
+      failure: { status: 401 },
+    });
+    await expect(updateAgentGrant(spaceDb, owner, edit)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    const nextVerifier = "X".repeat(48);
+    const pending = await authorizeOAuthClient(
+      spaceDb,
+      owner,
+      {
+        ...input,
+        ...narrower,
+        codeChallenge: createHash("sha256")
+          .update(nextVerifier)
+          .digest("base64url"),
+      },
+      resource,
+    );
+    await revokeAgentGrant(spaceDb, owner, pending.grant.id);
+    expect((await exchange(pending.code, nextVerifier)).status).toBe(400);
+    const [code] =
+      await spaceDb.client`select consumed_at is not null as consumed from private.oauth_codes
+      where client_id = ${clientId} order by created_at desc limit 1`;
+    expect(code?.consumed).toBe(true);
   });
 
   test("serves discovery metadata, exchanges a scoped PKCE S256 code once and revokes cleanly", async () => {
@@ -61,6 +258,12 @@ describe("apps/api OAuth2 PKCE flow", () => {
       resource: "http://localhost:3602/mcp",
       authorization_servers: ["http://localhost:3602"],
     });
+    expect(
+      (await app.request("/oauth/authorize?scope=space%3Awrite")).status,
+    ).toBe(400);
+    expect(
+      (await app.request("/oauth/authorize?scope=documents%3Aarchive")).status,
+    ).toBe(302);
 
     const regResp = await app.request("/oauth/register", {
       method: "POST",
@@ -71,7 +274,10 @@ describe("apps/api OAuth2 PKCE flow", () => {
       }),
     });
     expect(regResp.status).toBe(201);
-    const { clientId } = (await regResp.json()) as { clientId: string };
+    const registration = z
+      .object({ clientId: z.string() })
+      .parse(await regResp.json());
+    const clientId = registration.clientId;
 
     const codeVerifier = "almetia_pkce_verifier_secret_value_0123456789abcdef";
     const codeChallenge = createHash("sha256")
@@ -102,7 +308,22 @@ describe("apps/api OAuth2 PKCE flow", () => {
       }),
     });
     expect(authzResp.status).toBe(201);
-    const { code } = (await authzResp.json()) as { code: string };
+    const { code } = z
+      .object({ code: z.string() })
+      .parse(await authzResp.json());
+    await spaceDb.client`update private.oauth_clients set redirect_uris = '{}' where client_id = ${clientId}`;
+    const stale = await app.request("/oauth/token", {
+      method: "POST",
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        grant_type: "authorization_code",
+        redirect_uri: "http://127.0.0.1:4444/callback",
+        code_verifier: codeVerifier,
+      }),
+    });
+    expect(stale.status).toBe(400);
+    await spaceDb.client`update private.oauth_clients set redirect_uris = ${["http://127.0.0.1:4444/callback"]} where client_id = ${clientId}`;
 
     const tokenResp = await app.request("/oauth/token", {
       method: "POST",
@@ -116,10 +337,11 @@ describe("apps/api OAuth2 PKCE flow", () => {
       }),
     });
     expect(tokenResp.status).toBe(200);
-    const tokenBody = (await tokenResp.json()) as { access_token: string };
+    const tokenBody = z
+      .object({ access_token: z.string() })
+      .parse(await tokenResp.json());
     expect(tokenBody.access_token.startsWith("alm_oat_")).toBe(true);
 
-    // Replaying the consumed authorization code fails.
     const replayResp = await app.request("/oauth/token", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -133,7 +355,6 @@ describe("apps/api OAuth2 PKCE flow", () => {
     });
     expect(replayResp.status).toBe(400);
 
-    // The token sees its Project and cannot access owner-only or ungranted doors.
     const meResp = await app.request("/v1/space/me", {
       headers: { authorization: `Bearer ${tokenBody.access_token}` },
     });
@@ -149,17 +370,38 @@ describe("apps/api OAuth2 PKCE flow", () => {
     });
     expect(forbiddenDocs.status).toBe(403);
 
-    // Revocation invalidates token immediately.
     const revResp = await app.request("/oauth/revoke", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: tokenBody.access_token }),
+      body: new URLSearchParams({ token: tokenBody.access_token }),
     });
     expect(revResp.status).toBe(200);
+    expect(
+      (
+        await app.request("/oauth/revoke", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: tokenBody.access_token }),
+        })
+      ).status,
+    ).toBe(200);
 
     const afterRevoke = await app.request("/v1/space/me", {
       headers: { authorization: `Bearer ${tokenBody.access_token}` },
     });
     expect(afterRevoke.status).toBe(401);
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { status: "active", credentialStatus: "revoked", operations: [] },
+    ]);
+    const [active] = await listAgentGrants(spaceDb, owner);
+    if (active === undefined) throw new Error("Missing OAuth grant");
+    await revokeAgentGrant(spaceDb, owner, active.id);
+    const disconnected = await app.request("/v1/projects", {
+      headers: { authorization: `Bearer ${tokenBody.access_token}` },
+    });
+    expect(disconnected.status).toBe(403);
+    expect(await disconnected.json()).toMatchObject({
+      error: "grant_inactive",
+    });
+    await spaceDb.client`delete from private.oauth_clients where client_id = ${clientId}`;
   });
 });

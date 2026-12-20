@@ -732,7 +732,7 @@ describe("M5 B17 E2E: Lossless export, ID-preserving restore, Project export, an
     expect(deletedProjExport.status).toBe(404);
   });
 
-  test("space.delete blocks PAT/OAuth 403, wrong confirmation 400, aborts on Stripe error 503, runs Auth-first delete, and sets MCP destructiveHint [criterion:B17-DELETE-1] [control:b17-space-delete-guards]", async () => {
+  test("space.delete blocks PAT/OAuth 403, wrong confirmation 400, aborts on Stripe error 503, runs Auth-first delete, and keeps deletion outside MCP [criterion:B17-DELETE-1] [control:b17-space-delete-guards]", async () => {
     const space5Id = spaceByUser.get(USER_5) ?? "";
     const jwt5 = await signJwt(USER_5);
     const pat5 = "alm_pat_b17_e2e_guard_token_123456";
@@ -828,7 +828,6 @@ describe("M5 B17 E2E: Lossless export, ID-preserving restore, Project export, an
         .where(eq(spaces.id, space5Id)),
     ).toHaveLength(1);
 
-    // MCP destructiveHint === true
     const mcpResp = await app.request("/mcp", {
       method: "POST",
       headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt5}` },
@@ -845,10 +844,9 @@ describe("M5 B17 E2E: Lossless export, ID-preserving restore, Project export, an
         tools: { name: string; annotations?: { destructiveHint?: boolean } }[];
       };
     };
-    expect(
-      mcpJson.result.tools.find((t) => t.name === "space_delete")?.annotations
-        ?.destructiveHint,
-    ).toBe(true);
+    const tools = mcpJson.result.tools.map((t) => t.name);
+    expect(tools).toContain("export_create");
+    expect(tools).not.toContain("space_delete");
 
     // Auth-first delete succeeds after Stripe cancel
     events.length = 0;

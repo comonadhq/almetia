@@ -288,27 +288,45 @@ export const ReviewEventRecordSyncOpSchema = z.strictObject({
   event: ReviewEventInputSchema,
 });
 
-export const SyncPushOpSchema = z.discriminatedUnion("kind", [
+const sharedSyncOps = [
   ProjectCreateSyncOpSchema,
   ProjectUpdateSyncOpSchema,
-  ProjectDeleteSyncOpSchema,
   ProjectItemsAddSyncOpSchema,
   ProjectItemsRemoveSyncOpSchema,
   HighlightCreateSyncOpSchema,
   HighlightUpdateSyncOpSchema,
-  HighlightDeleteSyncOpSchema,
   StandaloneHighlightCreateSyncOpSchema,
   StandaloneHighlightUpdateSyncOpSchema,
-  DocumentTriageSyncOpSchema,
   DocumentUpdateProgressSyncOpSchema,
-  DocumentDeleteSyncOpSchema,
   NoteUpsertSyncOpSchema,
   RecallReviewSyncOpSchema,
+  ReviewEventRecordSyncOpSchema,
+] as const;
+
+export const McpSyncPushInputSchema = z.strictObject({
+  ops: z
+    .array(
+      z.discriminatedUnion("kind", [
+        ...sharedSyncOps,
+        CaptureCreateSyncOpSchema.extend({
+          readingStatus: z.enum(["inbox", "later"]).default("inbox"),
+        }),
+      ]),
+    )
+    .min(1)
+    .max(SYNC_PUSH_MAX_BATCH_SIZE),
+});
+
+export const SyncPushOpSchema = z.discriminatedUnion("kind", [
+  ...sharedSyncOps,
+  ProjectDeleteSyncOpSchema,
+  HighlightDeleteSyncOpSchema,
+  DocumentTriageSyncOpSchema,
+  DocumentDeleteSyncOpSchema,
   CaptureCreateSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentBulkPauseSyncOpSchema,
   ProjectLearningPauseSetSyncOpSchema,
-  ReviewEventRecordSyncOpSchema,
 ]);
 export type SyncPushOp = z.infer<typeof SyncPushOpSchema>;
 export type SyncPushOpInput = z.input<typeof SyncPushOpSchema>;
