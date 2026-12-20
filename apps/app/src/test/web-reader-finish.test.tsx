@@ -195,6 +195,27 @@ describe("Finish in place [control:reader-finish]", () => {
     expect(effects).toEqual(["read", archiveWrite, undoWrite, "read"]);
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
+  test.each([
+    { document: archived },
+    { document: article, previousReadingStatus: "later" },
+    {
+      document: { ...archived, syncSeq: undefined },
+      previousReadingStatus: "later",
+    },
+    { document: { ...archived, id: nextId }, previousReadingStatus: "later" },
+  ])(
+    "checks the saved queue when the receipt is incomplete or unrelated %#",
+    async (data) => {
+      const { user, effects } = mount(
+        () => trpcOk({ ...data, recallCardsEnrolled: 0 }),
+        (index) => (index === 0 ? article : archived),
+      );
+      await user.click(await finish());
+      await screen.findByRole("button", { name: "Read" });
+      expect(effects).toEqual(["read", archiveWrite, "read"]);
+      expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    },
+  );
   test("a truncated archive receipt checks the saved queue before offering any further write", async () => {
     const { user, effects } = mount(
       () => trpcOk({ document: { id } }),

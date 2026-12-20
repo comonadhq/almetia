@@ -508,10 +508,7 @@ export function syncReadingProgress({
         if (!isSessionLive()) {
           return;
         }
-        if (
-          document.id === targetDocId &&
-          document.previousSyncSeq !== undefined
-        ) {
+        if (document.previousSyncSeq !== undefined) {
           onProgressSaved?.(document.previousSyncSeq, document.syncSeq);
         }
         applyAction({ kind: "write_succeeded", target });

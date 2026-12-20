@@ -986,9 +986,11 @@ describe("Web Reader mounted behavior", () => {
         return trpcOk({
           document: {
             id: DOC_A_ID,
+            syncSeq: 26,
             readingStatus: "inbox",
             brainStatus: "evergreen",
           },
+          previousReadingStatus: "inbox",
           recallCardsEnrolled: 0,
         });
       }
