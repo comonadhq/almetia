@@ -47,7 +47,7 @@ export const AGENT_ACTIONS = [
     group: "source",
     operation: "source:read",
     description:
-      "Read source text and Snapshots with the matching read permission.",
+      "Read source text, Snapshots and linked media with the matching read permission.",
   },
   {
     group: "capture",
@@ -280,13 +280,21 @@ export function closeGrantOperations(
   return [...closed].sort();
 }
 
+function canReadText(operations: readonly ApiScope[]): boolean {
+  return (
+    operations.includes("documents:read") || operations.includes("brain:read")
+  );
+}
+
 export function hasAgentActionTarget(
   operation: AgentOperation,
   selected: readonly ApiScope[],
+  scopeKind: GrantScopeKind,
 ): boolean {
   if (operation === "source:read")
     return (
-      selected.includes("documents:read") || selected.includes("brain:read")
+      canReadText(selected) ||
+      (scopeKind === "selected_projects" && selected.includes("projects:read"))
     );
   if (operation === "projects:write")
     return (
@@ -300,6 +308,7 @@ export function hasAgentActionTarget(
 export function liveGrantOperations(
   granted: readonly ApiScope[],
   scopes: readonly ApiScope[],
+  scopeKind: GrantScopeKind,
 ): AgentOperation[] {
   const credential = closeGrantOperations(scopes);
   const available = granted.filter((operation) =>
@@ -310,11 +319,12 @@ export function liveGrantOperations(
       available.includes(operation) &&
       (READ_OPERATIONS[operation] === undefined ||
         available.includes(READ_OPERATIONS[operation])) &&
-      hasAgentActionTarget(operation, available),
+      hasAgentActionTarget(operation, available, scopeKind),
   );
 }
 
 export interface GrantFacts {
+  readonly scopeKind: GrantScopeKind;
   readonly operations: readonly ApiScope[];
   readonly credentialScopes: readonly ApiScope[];
   readonly requestedScopes?: readonly ApiScope[] | undefined;
@@ -343,9 +353,11 @@ export function decideConsent(facts: GrantFacts): GrantDecision {
       ? liveGrantOperations(
           selected,
           credential.filter((operation) => requested.includes(operation)),
+          facts.scopeKind,
         )
       : [];
-  const documentChunksShared = operations.includes("source:read");
+  const documentChunksShared =
+    operations.includes("source:read") && canReadText(operations);
   const snapshotsShared =
     documentChunksShared && operations.includes("documents:read");
   const matchesPreset = (preset: readonly AgentOperation[]) =>

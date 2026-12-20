@@ -358,7 +358,7 @@ test("[control:project-picker] creates a grant from the Share Preview, reads aud
   ]);
   await user.click(radio("Custom"));
   const sourceReadToggle = button(
-    "Read source text and Snapshots with the matching read permission.",
+    "Read source text, Snapshots and linked media with the matching read permission.",
   );
   const docReadToggle = button("Find and cite Documents by title and author.");
   await screen.findByText(snapshotPrivate);
@@ -771,6 +771,37 @@ test("Project search keeps hidden selections and caps consent at 50 distinct Pro
   });
 });
 
+test("Project media access never switches to library media without a matching read [control:project-media-preview]", async () => {
+  const { previews } = mockDoors();
+  const user = userEvent.setup();
+  render(
+    <OAuthGrantConsent
+      request={{ ...request, scopes: ["projects:read", "source:read"] }}
+    />,
+  );
+  await screen.findByText(snapshotPrivate);
+  await user.click(radio("Selected Projects"));
+  await user.click(await screen.findByRole("button", { name: "Field notes" }));
+  await screen.findByText(snapshotPrivate);
+  await user.click(screen.getByRole("button", { name: /Read .*linked media/ }));
+  await screen.findByText(
+    "The app can open media linked to Documents in the selected Projects.",
+  );
+  expect(screen.getByText(snapshotPrivate)).toBeTruthy();
+  expect(previews.at(-1)).toMatchObject({
+    scopeKind: "selected_projects",
+    projectIds: [projectId],
+    operations: ["projects:read", "source:read"],
+  });
+  await user.click(radio("Entire library"));
+  await screen.findByText(snapshotPrivate);
+  expect(screen.queryByText(/The app can open media/)).toBeNull();
+  expect(previews.at(-1)).toMatchObject({
+    scopeKind: "entire_library",
+    operations: ["projects:read"],
+  });
+});
+
 test("Custom keeps source access dependent on matching reads and removes implied writes with their reads [criterion:GRANT-MASK]", async () => {
   const { previews } = mockDoors();
   const user = userEvent.setup();
@@ -784,7 +815,7 @@ test("Custom keeps source access dependent on matching reads and removes implied
   );
   await screen.findByText(snapshotPrivate);
   const source = button(
-    "Read source text and Snapshots with the matching read permission.",
+    "Read source text, Snapshots and linked media with the matching read permission.",
   );
   const archive = button("Move Documents to Archive.");
   await user.click(source);

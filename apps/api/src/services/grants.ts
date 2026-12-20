@@ -240,6 +240,7 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
         ? liveGrantOperations(
             row.operations,
             row.credential_scopes ?? row.operations,
+            row.scope_kind,
           )
         : [],
     expiresAt: row.expires_at.toISOString(),
@@ -575,6 +576,7 @@ export async function inspectConsent(
         : ApiScopeSchema.array().parse(previous?.operations)
       : (input.scopes ?? AGENT_FULL_OPERATIONS);
   const facts: GrantFacts = {
+    scopeKind,
     operations:
       !library && projectIds.length === 0
         ? []
@@ -616,7 +618,6 @@ export async function inspectConsent(
       input.replaceId === undefined,
     previewKey,
     counts,
-    scopeKind,
     projectIds,
     previous,
     credential,

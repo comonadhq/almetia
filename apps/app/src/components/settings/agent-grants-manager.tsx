@@ -261,6 +261,7 @@ function EditAccess({
 
 function grantSummary(grant: Grant, now: Date) {
   const { operations, preset, status } = decideConsent({
+    scopeKind: grant.scopeKind,
     operations: grant.operations,
     credentialScopes: AGENT_FULL_OPERATIONS,
     requestedScopes: AGENT_FULL_OPERATIONS,

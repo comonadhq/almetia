@@ -168,6 +168,48 @@ test("a legacy Project PAT keeps its source-only binding without acquiring a mat
   });
 });
 
+test("Project media access agrees across preview, consent, listing and requests without exposing text", async () => {
+  const apiTokenId = crypto.randomUUID();
+  const secret = `alm_pat_${crypto.randomUUID()}`;
+  const operations = ["projects:read", "source:read"] satisfies ApiScope[];
+  await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+    values (${apiTokenId}, ${owner.spaceId}, 'Project media', ${sha256Hex(secret)}, ${operations})`;
+  const input = {
+    scopeKind: "selected_projects" as const,
+    projectIds: [projectId],
+    operations,
+    credential: { kind: "pat" as const, apiTokenId },
+    expiresAt: new Date(Date.now() + 86400000).toISOString(),
+  };
+  const preview = await previewAgentGrant(db, owner, input);
+  expect(preview).toMatchObject({
+    operations,
+    projectCount: 1,
+    documentCount: 0,
+    documentChunksShared: false,
+    snapshotsShared: false,
+  });
+  const grant = await createAgentGrant(db, owner, {
+    ...input,
+    label: "Project media",
+    previewKey: preview.previewKey,
+  });
+  expect(grant.operations).toEqual(operations);
+  expect(await listAgentGrants(db, owner)).toContainEqual(grant);
+  const resolver = createPrincipalResolver(
+    db,
+    new Es256JwksVerifier({ jwksUrl: "https://unused.invalid" }),
+  );
+  expect(await resolver.resolvePrincipal(`Bearer ${secret}`)).toMatchObject({
+    ok: true,
+    principal: {
+      grantId: grant.id,
+      grantOperations: operations,
+      scopes: operations,
+    },
+  });
+});
+
 test("a PAT preview includes capture receipts and refuses stale rights [control:credential-preview]", async () => {
   const tokenId = crypto.randomUUID();
   const credential = { kind: "pat", apiTokenId: tokenId } as const;

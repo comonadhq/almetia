@@ -246,7 +246,7 @@ const requiredOperations = new Map(
 
 const groupLabels = {
   search: "Search and citations",
-  source: "Source text",
+  source: "Source text and media",
   capture: "Saving",
   edit: "Editing",
   membership: "Project membership",
@@ -255,11 +255,13 @@ const groupLabels = {
 } satisfies Record<(typeof AGENT_ACTIONS)[number]["group"], string>;
 
 export function ActionControl({
+  scopeKind,
   value,
   available,
   onPreset,
   onChange,
 }: {
+  readonly scopeKind: AgentConsentPreview["scopeKind"];
   readonly value: Pick<GrantDecision, "preset" | "operations">;
   readonly available: GrantDecision;
   readonly onPreset: (preset: GrantDecision["preset"]) => void;
@@ -329,7 +331,9 @@ export function ActionControl({
                     key={operation}
                     className={optionStyle}
                     pressed={checked.has(operation)}
-                    disabled={!hasAgentActionTarget(operation, operations)}
+                    disabled={
+                      !hasAgentActionTarget(operation, operations, scopeKind)
+                    }
                     onPressedChange={(pressed) => toggle(operation, pressed)}
                   >
                     <Mark />

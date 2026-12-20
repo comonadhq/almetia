@@ -60,13 +60,15 @@ type CredentialGrant = {
 function grantBinding(row: CredentialGrant) {
   const scopes = filterScopes(row.scopes);
   if (row.grant_id === null) return { scopes };
+  const grantScopeKind = GrantScopeKindSchema.parse(row.grant_scope_kind);
   const grantOperations = liveGrantOperations(
     filterScopes(row.grant_operations ?? []),
     scopes,
+    grantScopeKind,
   );
   return {
     grantId: AgentGrantIdSchema.parse(row.grant_id),
-    grantScopeKind: GrantScopeKindSchema.parse(row.grant_scope_kind),
+    grantScopeKind,
     grantOperations,
     scopes: grantOperations,
   };

@@ -30,6 +30,7 @@ const choice = {
   expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
 } satisfies Pick<AgentConsentChoice, "label" | "operations" | "expiresAt">;
 const live = {
+  scopeKind: "entire_library" as const,
   now: new Date("2026-12-20T23:59:59.999Z"),
   expiresAt: new Date("2026-12-21T00:00:00.000Z"),
   revokedAt: null,
@@ -331,6 +332,31 @@ describe("Agent Grants", () => {
       ...expired,
       status: "revoked",
     });
+  });
+
+  test("[control:project-media] Project media access shares no source text and never expands to the library", () => {
+    const operations = [
+      "projects:read",
+      "source:read",
+    ] satisfies AgentOperation[];
+    const request = { ...fullAccess, operations };
+    expect(
+      decideConsent({ ...request, scopeKind: "selected_projects" }),
+    ).toEqual({
+      status: "active",
+      operations,
+      preset: "custom",
+      snapshotsShared: false,
+      documentChunksShared: false,
+    });
+    expect(decideConsent(request).operations).toEqual(["projects:read"]);
+    expect(
+      decideConsent({
+        ...request,
+        scopeKind: "selected_projects",
+        credentialScopes: ["source:read"],
+      }).operations,
+    ).toEqual([]);
   });
 
   test("source text needs a matching read after both limits apply", () => {

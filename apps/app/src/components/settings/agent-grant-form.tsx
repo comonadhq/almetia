@@ -98,6 +98,13 @@ function SharePreviewPanel({
         To see source text in search, the app also needs access to Documents or
         Evergreen Notes.
       </p>
+      {preview.operations.includes("source:read") ? (
+        <p>
+          {scopeKind === "selected_projects"
+            ? "The app can open media linked to Documents in the selected Projects."
+            : "The app can open media linked to Documents in your library."}
+        </p>
+      ) : null}
       {preview.operations.includes("capture:write") ? (
         <p>
           {scopeKind === "entire_library"
@@ -176,6 +183,7 @@ function useGrantRights(
     existing,
   }: GrantFormProps,
   now: Date,
+  scopeKind: GrantPreviewInput["scopeKind"],
 ) {
   const [selection, setSelection] = useState<{
     readonly credential: GrantCredential;
@@ -191,6 +199,7 @@ function useGrantRights(
       : new Date(now.getTime() + 365 * DAY_MS);
     return (operations: readonly ApiScope[]) =>
       decideConsent({
+        scopeKind,
         operations,
         credentialScopes,
         requestedScopes,
@@ -204,15 +213,18 @@ function useGrantRights(
     credentialExpiresAt,
     existing,
     now,
+    scopeKind,
     scopes,
   ]);
   const available = decide(AGENT_FULL_OPERATIONS);
-  const initial = useMemo(
-    () => decide(existing?.operations ?? AGENT_READ_ONLY_OPERATIONS),
-    [decide, existing],
-  );
-  const value =
-    selection?.credential === credential ? selection.rights : initial;
+  const value = useMemo(() => {
+    if (selection?.credential !== credential)
+      return decide(existing?.operations ?? AGENT_READ_ONLY_OPERATIONS);
+    return {
+      preset: selection.rights.preset,
+      operations: decide(selection.rights.operations).operations,
+    };
+  }, [credential, decide, existing, selection]);
   function onPreset(preset: Rights["preset"]) {
     let operations = value.operations;
     if (preset === "read_only")
@@ -226,7 +238,7 @@ function useGrantRights(
       rights: { preset: "custom", operations: decide(operations).operations },
     });
   }
-  return { value, available, onPreset, onChange };
+  return { scopeKind, value, available, onPreset, onChange };
 }
 
 function useGrantExpiry(now: Date, original: string | undefined) {
@@ -289,8 +301,6 @@ export function GrantChoiceForm(props: GrantFormProps) {
     onCancel,
   } = props;
   const [now] = useState(() => new Date());
-  const actions = useGrantRights(props, now);
-  const { operations } = actions.value;
   const { expiresAt, field: expiryField } = useGrantExpiry(
     now,
     existing?.expiresAt,
@@ -298,6 +308,8 @@ export function GrantChoiceForm(props: GrantFormProps) {
   const [scopeKind, setScopeKind] = useState<GrantPreviewInput["scopeKind"]>(
     existing?.scopeKind ?? "entire_library",
   );
+  const actions = useGrantRights(props, now, scopeKind);
+  const { operations } = actions.value;
   const [projectIds, setProjectIds] = useState<string[]>(
     existing?.projectIds ?? [],
   );

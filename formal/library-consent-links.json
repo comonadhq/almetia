@@ -6,6 +6,7 @@
   ],
   "tests": [
     "formal/LibraryConsent.tla",
+    "tooling/storage/media.storage.test.ts",
     "packages/supabase/supabase/tests/grant_scope.test.sql",
     "apps/api/src/doors.test.ts",
     "tooling/e2e/pilot-m3/sync-push.test.ts",
@@ -62,6 +63,10 @@
     {
       "criterion": "GRANT-MASK",
       "controls": [
+        "project-media",
+        "project-media-preview",
+        "b06-media-doors",
+        "b06-media-export-purge",
         "consent-parity",
         "edit-source-mask",
         "routing-source-mask",
