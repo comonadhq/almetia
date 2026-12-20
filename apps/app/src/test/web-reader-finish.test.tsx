@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   act,
   cleanup,
+  openReaderAction,
   readTrpcInput,
   render,
   screen,
@@ -10,6 +11,7 @@ import {
   trpcOk,
   userEvent,
   waitFor,
+  within,
 } from "./setup";
 const { default: DocumentReaderPage } =
   await import("../app/(portal)/documents/[id]/page");
@@ -99,6 +101,46 @@ const archiveWrite = {
 const undoWrite = { documentId: id, readingStatus: "later", baseSyncSeq: 8 };
 
 describe("Finish in place [control:reader-finish]", () => {
+  test("Retry keeps the original Keep decision after a lost reply and a newer read", async () => {
+    const kept = { ...article, brainStatus: "evergreen", syncSeq: 8 };
+    const { user, effects } = mount(
+      (index) => {
+        if (index === 0) throw new TypeError("Lost write reply");
+        return trpcConflict("Already updated", id);
+      },
+      (index) => {
+        if (index === 1) throw new TypeError("Lost read reply");
+        return index === 0 ? article : kept;
+      },
+    );
+    await finish();
+    const reload = screen.getByRole("button", { name: "Retry" });
+    await openReaderAction("Keep in Second Brain");
+    const message = (await screen.findByText("Lost write reply")).parentElement;
+    if (!message) throw new Error("Expected retry action");
+    await user.click(reload);
+    await user.click(
+      screen.getByRole("button", { name: "More document actions" }),
+    );
+    await screen.findByRole("menuitem", { name: "Remove from Second Brain" });
+    await user.keyboard("{Escape}");
+    await user.click(within(message).getByRole("button", { name: "Retry" }));
+    await screen.findByText("Document changed. Kept in Second Brain.");
+    const originalChoice = {
+      documentId: id,
+      baseSyncSeq: 7,
+      brainStatus: "evergreen",
+    };
+    expect(effects).toEqual([
+      "read",
+      originalChoice,
+      "read",
+      "read",
+      originalChoice,
+      "read",
+    ]);
+  });
+
   test("restores Later from the archive receipt without changing progress, Keep, or cards", async () => {
     const { user, effects } = mount(
       (index) =>

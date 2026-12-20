@@ -73,6 +73,8 @@ import { useReadingProgressSync } from "@/components/reader/reader-progress";
 import {
   applyReader,
   resolveReader,
+  type ArchiveUndo,
+  type ReaderDecision,
   type ReaderIntent,
 } from "@/components/reader/reader-triage";
 import { ReaderStickyDock } from "@/components/reader/reader-sticky-dock";
@@ -616,8 +618,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const router = useRouter();
   const [notice, setNotice] = useState<{
     message: string;
-    action?: ReaderIntent;
-    label?: string;
+    action?: ArchiveUndo | { kind: "retry"; decision: ReaderDecision };
   } | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -1044,11 +1045,17 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     );
   }, []);
 
-  async function changeReader(intent: ReaderIntent) {
+  async function changeReader(
+    intent: ReaderIntent | { kind: "retry"; decision: ReaderDecision },
+  ) {
     if (detail === null || busyTriage) return;
     const client = createApiClient();
+    const decision =
+      intent.kind === "retry"
+        ? intent.decision
+        : resolveReader(detail.document, intent);
     setBusyTriage(true);
-    const result = await applyReader(resolveReader(detail.document, intent), {
+    const result = await applyReader(decision, {
       write: (change) => triageDocument(client, change),
       read: async () => (await getDocumentDetail(client, documentId)).document,
     });
@@ -1059,7 +1066,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         result.error instanceof Error
           ? result.error.message
           : "Could not update this document.";
-      setNotice({ message, action: intent, label: "Retry" });
+      setNotice(
+        decision
+          ? { message, action: { kind: "retry", decision } }
+          : { message },
+      );
       return;
     }
     const updated = result.document;
@@ -1085,7 +1096,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         : formatReadingStatusLabel(updated.readingStatus);
     if (result.kind === "reconciled") {
       const current =
-        intent.kind === "toggleKeep"
+        decision && "brainStatus" in decision
           ? updated.brainStatus === "none"
             ? "Outside Second Brain"
             : "Kept in Second Brain"
@@ -1097,7 +1108,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       setNotice({ message: `${prefix} ${current}.` });
       return;
     }
-    if (intent.kind === "toggleKeep") {
+    if (decision && "brainStatus" in decision) {
       setNotice({
         message:
           updated.brainStatus === "none"
@@ -1107,7 +1118,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     } else {
       setNotice({
         message: `Moved to ${queue}`,
-        ...(result.undo ? { action: result.undo, label: "Undo" } : {}),
+        ...(result.undo ? { action: result.undo } : {}),
       });
     }
   }
@@ -1510,7 +1521,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 if (notice.action) void changeReader(notice.action);
               }}
             >
-              {notice.label}
+              {notice.action.kind === "undo" ? "Undo" : "Retry"}
             </Button>
           )}
           <Button
