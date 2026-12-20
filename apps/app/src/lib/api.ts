@@ -172,6 +172,7 @@ export class ApiClientError extends Error {
 }
 
 export const DocumentItemSchema = z.object({
+  syncSeq: z.number().int().nonnegative().optional(),
   id: z.string(),
   spaceId: z.string(),
   kind: DocumentKindSchema,
@@ -412,6 +413,7 @@ export type DocumentDetailResponse = z.infer<
 
 export const ReadingProgressResultSchema = z.object({
   document: z.object({
+    previousSyncSeq: z.number().int().nonnegative().optional(),
     id: z.string(),
     readingProgress: z.number().min(0).max(1),
     readingProgressUnit: ReadingProgressUnitSchema.optional(),
@@ -979,6 +981,7 @@ export function triageDocument(
   client: AlmetiaApiClient,
   input: {
     readonly documentId: string;
+    readonly baseSyncSeq?: number;
     readonly readingStatus?: TriageState;
     readonly brainStatus?: BrainState;
   },
@@ -988,9 +991,11 @@ export function triageDocument(
     z.object({
       document: z.object({
         id: z.string(),
+        syncSeq: z.number().int().nonnegative().optional(),
         readingStatus: TriageStateSchema,
         brainStatus: BrainStateSchema,
       }),
+      previousReadingStatus: TriageStateSchema.optional(),
       recallCardsEnrolled: z.number(),
     }),
   );

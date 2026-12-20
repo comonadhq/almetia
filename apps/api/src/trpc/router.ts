@@ -553,7 +553,29 @@ const RetryCacheInputSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
+async function lockReaderDocument(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+) {
+  const target = and(
+    eq(documents.spaceId, spaceId),
+    eq(documents.id, documentId),
+    isNull(documents.deletedAt),
+  );
+  const [previous] = await tx
+    .select({
+      readingStatus: documents.readingStatus,
+      syncSeq: documents.syncSeq,
+    })
+    .from(documents)
+    .where(target)
+    .for("update");
+  return { target, previous };
+}
+
 const TriageDocumentInputSchema = z.strictObject({
+  baseSyncSeq: z.number().int().nonnegative().optional(),
   documentId: z.uuid(),
   readingStatus: TriageStateSchema.optional(),
   brainStatus: BrainStateSchema.optional(),
@@ -2354,6 +2376,7 @@ export const appRouter = createTRPCRouter({
                   title: doc.title,
                   author: doc.author,
                   canonicalUrl: doc.canonicalUrl,
+                  syncSeq: doc.syncSeq,
                   readingStatus: doc.readingStatus,
                   brainStatus: doc.brainStatus,
                   fetchStatus: doc.fetchStatus,
@@ -3239,9 +3262,9 @@ export const appRouter = createTRPCRouter({
         rest: { method: "PATCH", path: "/documents/triage" },
         mcp: {
           tool: "documents_triage",
-          title: "Triage Document or promote to Second Brain",
+          title: "Change the reading queue or Second Brain status",
           description:
-            "Updates readingStatus and brainStatus independently, enrolling Highlights into recall when promoted to evergreen.",
+            "Changes readingStatus or brainStatus independently. Neither action creates Recall Cards. Supply baseSyncSeq to reject a stale change.",
           readOnly: false,
         },
         scope: "documents:write",
@@ -3263,34 +3286,49 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(async () => {
-              const updates: {
-                readingStatus?: string;
-                brainStatus?: string;
-              } = {};
-              if (input.readingStatus !== undefined)
-                updates.readingStatus = input.readingStatus;
-              if (input.brainStatus !== undefined)
-                updates.brainStatus = input.brainStatus;
-
-              const updatedRows = await tx
+              const { target, previous } = await lockReaderDocument(
+                tx,
+                ctx.principal.spaceId,
+                input.documentId,
+              );
+              if (previous === undefined) return null;
+              const [updated] = await tx
                 .update(documents)
-                .set(updates)
+                .set({
+                  readingStatus: input.readingStatus,
+                  brainStatus: input.brainStatus,
+                })
                 .where(
                   and(
-                    eq(documents.spaceId, ctx.principal.spaceId),
-                    eq(documents.id, input.documentId),
-                    isNull(documents.deletedAt),
+                    target,
+                    eq(
+                      documents.syncSeq,
+                      input.baseSyncSeq ?? previous.syncSeq,
+                    ),
                   ),
                 )
                 .returning({
                   id: documents.id,
+                  syncSeq: documents.syncSeq,
                   readingStatus: documents.readingStatus,
                   brainStatus: documents.brainStatus,
                 });
-              const updated = updatedRows[0];
-              if (updated === undefined) return null;
-
-              return { document: updated, recallCardsEnrolled: 0 };
+              if (updated === undefined) return "conflict";
+              if (input.baseSyncSeq === undefined) {
+                return {
+                  document: {
+                    id: updated.id,
+                    readingStatus: updated.readingStatus,
+                    brainStatus: updated.brainStatus,
+                  },
+                  recallCardsEnrolled: 0,
+                };
+              }
+              return {
+                document: updated,
+                previousReadingStatus: previous.readingStatus,
+                recallCardsEnrolled: 0,
+              };
             }),
           ),
           layer,
@@ -3306,6 +3344,13 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "NOT_FOUND",
             message: "Document not found",
+          });
+        }
+        if (result.value === "conflict") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "This Document changed. Check its current state and try again.",
           });
         }
         return result.value;
@@ -3334,6 +3379,12 @@ export const appRouter = createTRPCRouter({
             Effect.promise(async () => {
               const readingProgressUnit: ReadingProgressUnit =
                 input.readingProgressUnit ?? "scroll";
+              const { target, previous } = await lockReaderDocument(
+                tx,
+                ctx.principal.spaceId,
+                input.documentId,
+              );
+              if (previous === undefined) return null;
               const updatedRows = await tx
                 .update(documents)
                 .set({
@@ -3343,13 +3394,7 @@ export const appRouter = createTRPCRouter({
                     ? { lastReadAt: new Date() }
                     : {}),
                 })
-                .where(
-                  and(
-                    eq(documents.spaceId, ctx.principal.spaceId),
-                    eq(documents.id, input.documentId),
-                    isNull(documents.deletedAt),
-                  ),
-                )
+                .where(target)
                 .returning({
                   id: documents.id,
                   readingProgress: documents.readingProgress,
@@ -3367,6 +3412,7 @@ export const appRouter = createTRPCRouter({
                   readingProgressUnit: readReadingProgressUnitFromMetadata(
                     updated.metadata,
                   ),
+                  previousSyncSeq: previous.syncSeq,
                   syncSeq: updated.syncSeq,
                   syncXid: updated.syncXid,
                   updatedAt: updated.updatedAt.toISOString(),
