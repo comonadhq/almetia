@@ -229,6 +229,53 @@ function useGrantRights(
   return { value, available, onPreset, onChange };
 }
 
+function useGrantExpiry(now: Date, original: string | undefined) {
+  const dateAfter = (days: number) =>
+    new Date(now.getTime() + days * DAY_MS).toISOString().slice(0, 10);
+  const [date, setDate] = useState(
+    () => original?.slice(0, 10) ?? dateAfter(90),
+  );
+  return {
+    expiresAt:
+      original && date === original.slice(0, 10)
+        ? original
+        : date + "T00:00:00.000Z",
+    field: {
+      value: date,
+      onValueChange: setDate,
+      min: dateAfter(original && Date.parse(original) > now.getTime() ? 0 : 1),
+      max: dateAfter(365),
+    },
+  };
+}
+
+function buildGrantDraft(
+  scopeKind: GrantPreviewInput["scopeKind"],
+  projectIds: readonly string[],
+  operations: Rights["operations"],
+  expiresAt: string,
+  connection: Pick<GrantPreviewInput, "credential" | "scopes" | "replaceId">,
+) {
+  if (scopeKind === "selected_projects" && projectIds.length === 0)
+    return { issue: "Select Projects to preview access." };
+  if (operations.length === 0) return { issue: "Choose at least one action." };
+  if (!AgentGrantExpirySchema.safeParse(expiresAt).success)
+    return { issue: "Choose an expiry in the next 365 days." };
+  const selection = AgentConsentPreviewSchema.safeParse({
+    scopeKind,
+    ...(scopeKind === "selected_projects" ? { projectIds } : {}),
+    operations,
+  });
+  if (!selection.success)
+    return { issue: "Select up to 50 different Projects." };
+  const input: GrantPreviewInput = {
+    ...selection.data,
+    expiresAt,
+    ...connection,
+  };
+  return { issue: null, input, selection: selection.data };
+}
+
 export function GrantChoiceForm(props: GrantFormProps) {
   const {
     credential,
@@ -244,15 +291,10 @@ export function GrantChoiceForm(props: GrantFormProps) {
   const [now] = useState(() => new Date());
   const actions = useGrantRights(props, now);
   const { operations } = actions.value;
-  const dateAfter = (days: number) =>
-    new Date(now.getTime() + days * DAY_MS).toISOString().slice(0, 10);
-  const [expiry, setExpiry] = useState(
-    () => existing?.expiresAt.slice(0, 10) ?? dateAfter(90),
+  const { expiresAt, field: expiryField } = useGrantExpiry(
+    now,
+    existing?.expiresAt,
   );
-  const expiresAt =
-    existing && expiry === existing.expiresAt.slice(0, 10)
-      ? existing.expiresAt
-      : expiry + "T00:00:00.000Z";
   const [scopeKind, setScopeKind] = useState<GrantPreviewInput["scopeKind"]>(
     existing?.scopeKind ?? "entire_library",
   );
@@ -262,37 +304,23 @@ export function GrantChoiceForm(props: GrantFormProps) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const draft = useMemo(() => {
-    if (scopeKind === "selected_projects" && projectIds.length === 0)
-      return { issue: "Select Projects to preview access." };
-    if (operations.length === 0)
-      return { issue: "Choose at least one action." };
-    if (!AgentGrantExpirySchema.safeParse(expiresAt).success)
-      return { issue: "Choose an expiry in the next 365 days." };
-    const selection = AgentConsentPreviewSchema.safeParse({
-      scopeKind,
-      ...(scopeKind === "selected_projects" ? { projectIds } : {}),
-      operations,
-    });
-    if (!selection.success)
-      return { issue: "Select up to 50 different Projects." };
-    const input: GrantPreviewInput = {
-      ...selection.data,
-      expiresAt,
+  const draft = useMemo(
+    () =>
+      buildGrantDraft(scopeKind, projectIds, operations, expiresAt, {
+        credential,
+        ...(scopes === undefined ? {} : { scopes }),
+        ...(existing ? { replaceId: existing.id } : {}),
+      }),
+    [
       credential,
-      ...(scopes === undefined ? {} : { scopes }),
-      ...(existing ? { replaceId: existing.id } : {}),
-    };
-    return { issue: null, input, selection: selection.data };
-  }, [
-    credential,
-    existing,
-    expiresAt,
-    operations,
-    projectIds,
-    scopeKind,
-    scopes,
-  ]);
+      existing,
+      expiresAt,
+      operations,
+      projectIds,
+      scopeKind,
+      scopes,
+    ],
+  );
   const { preview, retry } = useGrantPreview(draft.input ?? null);
   const canSubmit =
     !saving &&
@@ -356,18 +384,7 @@ export function GrantChoiceForm(props: GrantFormProps) {
           ) : null}
           <Field>
             <FieldLabel>Expires on (UTC)</FieldLabel>
-            <Input
-              type="date"
-              required
-              value={expiry}
-              onValueChange={setExpiry}
-              min={
-                existing && Date.parse(existing.expiresAt) > now.getTime()
-                  ? dateAfter(0)
-                  : dateAfter(1)
-              }
-              max={dateAfter(365)}
-            />
+            <Input type="date" required {...expiryField} />
           </Field>
         </div>
       </fieldset>
