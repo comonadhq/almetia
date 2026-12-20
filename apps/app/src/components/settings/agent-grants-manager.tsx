@@ -317,7 +317,23 @@ function grantSummary(grant: Grant, now: Date) {
 }
 
 function GrantSummary({ grant }: { readonly grant: Grant }) {
-  const [now] = useState(() => new Date());
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const permission = Date.parse(grant.expiresAt);
+    if (grant.status !== "active" || permission <= now.getTime()) return;
+    const token = grant.credentialExpiresAt
+      ? Date.parse(grant.credentialExpiresAt)
+      : null;
+    const next =
+      token !== null && token > now.getTime()
+        ? Math.min(token, permission)
+        : permission;
+    const timer = window.setTimeout(
+      () => setNow(new Date()),
+      Math.min(2_147_483_647, Math.max(0, next - Date.now())),
+    );
+    return () => window.clearTimeout(timer);
+  }, [grant.status, grant.expiresAt, grant.credentialExpiresAt, now]);
   const { live, badge, scope, rights, operations, reconnect } = grantSummary(
     grant,
     now,

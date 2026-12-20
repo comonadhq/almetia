@@ -5,7 +5,7 @@ import {
 } from "@almetia/schemas";
 import { z } from "zod";
 import { DEFAULT_API_BASE_URL } from "../lib/api";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import {
   cleanup,
   fireEvent,
@@ -834,6 +834,38 @@ test("PAT replacement explains rotation and shows the new token only until dismi
   await screen.findByText(/documents.list/);
   expect(document.body.textContent).not.toContain(rawToken);
 });
+
+test.each(["pat", "oauth_client"] as const)(
+  "Settings updates %s access when the token and then permission expire [control:live-status]",
+  async (kind) => {
+    const now = Date.now();
+    setSystemTime(now);
+    try {
+      mockDoors({
+        grant: {
+          ...grant,
+          credential:
+            kind === "pat"
+              ? grant.credential
+              : { kind, clientId: request.clientId },
+          credentialExpiresAt: new Date(now + 30).toISOString(),
+          expiresAt: new Date(now + 60).toISOString(),
+        },
+      });
+      render(<AgentGrantsManager />);
+      await screen.findByText("Active");
+      setSystemTime(now + 30);
+      await screen.findByText(kind === "pat" ? "Token expired" : "Reconnect");
+      expect(screen.queryByText("Active")).toBeNull();
+      expect(screen.getByText(/No access/)).toBeTruthy();
+      setSystemTime(now + 60);
+      await screen.findByText("Expired");
+      expect(screen.queryByText("Reconnect")).toBeNull();
+    } finally {
+      setSystemTime();
+    }
+  },
+);
 
 test("OAuth changes explain reconnection and never label a missing token active [control:oauth-reconnect]", async () => {
   const oauth = {
