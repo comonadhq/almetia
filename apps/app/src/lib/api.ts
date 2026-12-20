@@ -245,7 +245,7 @@ export const HighlightListResponseSchema = z.object({
 export type HighlightListResponse = z.infer<typeof HighlightListResponseSchema>;
 
 export const StandaloneHighlightCreateResponseSchema = z.object({
-  highlight: HighlightItemSchema,
+  highlight: HighlightItemSchema.extend({ id: z.uuid() }),
   deduplicated: z.boolean(),
   recallCardCreated: z.boolean(),
 });

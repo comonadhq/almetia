@@ -211,52 +211,57 @@ describe("Link and passage saves [control:passage-save]", () => {
     },
   );
 
-  test("a lost reply keeps the draft and reuses its key only until the receipt arrives", async () => {
-    const attempts: StandaloneHighlightCreateInput[] = [];
-    window.history.replaceState(null, "", "/highlights?save=passage");
-    const { user } = renderCapture(HighlightsPage, (input) => {
-      attempts.push(StandaloneHighlightCreateInputSchema.parse(input));
-      if (attempts.length === 1) throw new TypeError("Reply lost");
-      return trpcOk({
-        highlight,
-        deduplicated: true,
-        recallCardCreated: false,
+  test.each(["lost", "malformed"])(
+    "a %s reply keeps the draft and reuses its key only until the receipt arrives",
+    async (failure) => {
+      const attempts: StandaloneHighlightCreateInput[] = [];
+      window.history.replaceState(null, "", "/highlights?save=passage");
+      const { user } = renderCapture(HighlightsPage, (input) => {
+        attempts.push(StandaloneHighlightCreateInputSchema.parse(input));
+        if (attempts.length === 1 && failure === "lost")
+          throw new TypeError("Reply lost");
+        return trpcOk({
+          highlight:
+            attempts.length === 1 ? { ...highlight, id: "invalid" } : highlight,
+          deduplicated: true,
+          recallCardCreated: false,
+        });
       });
-    });
-    await user.type(passageField(), highlight.text);
-    await user.click(saveButton());
-    expect(testNavigation.pushed).toEqual([]);
-    expect(passageField()).toHaveProperty("value", highlight.text);
-    expect(attempts[0]).toEqual({
-      text: highlight.text,
-      note: null,
-      provenance: "unverified",
-      attributedTo: null,
-      attributedWork: null,
-      attributedUrl: null,
-      attributedLocator: null,
-      idempotencyKey: expect.any(String),
-    });
-    expect(screen.getByRole("alert").textContent).toBe(
-      "Could not confirm the save. Try again.",
-    );
-    await user.type(passageField(), " ");
-    await user.click(saveButton());
-    expect(attempts[1]).toEqual(attempts[0]);
-    expect(testNavigation.pushed).toEqual([destination]);
+      await user.type(passageField(), highlight.text);
+      await user.click(saveButton());
+      expect(testNavigation.pushed).toEqual([]);
+      expect(passageField()).toHaveProperty("value", highlight.text);
+      expect(attempts[0]).toEqual({
+        text: highlight.text,
+        note: null,
+        provenance: "unverified",
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+        idempotencyKey: expect.any(String),
+      });
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Could not confirm the save. Try again.",
+      );
+      await user.type(passageField(), " ");
+      await user.click(saveButton());
+      expect(attempts[1]).toEqual(attempts[0]);
+      expect(testNavigation.pushed).toEqual([destination]);
 
-    await user.click(
-      within(screen.getByRole("banner")).getByRole("button", {
-        name: "New highlight",
-      }),
-    );
-    expect(passageField()).toHaveProperty("value", "");
-    await user.type(passageField(), highlight.text);
-    await user.click(saveButton());
-    expect(attempts[2]?.idempotencyKey).toEqual(expect.any(String));
-    expect(attempts[2]?.idempotencyKey).not.toBe(attempts[0]?.idempotencyKey);
-    expect(testNavigation.pushed).toEqual([destination, destination]);
-  });
+      await user.click(
+        within(screen.getByRole("banner")).getByRole("button", {
+          name: "New highlight",
+        }),
+      );
+      expect(passageField()).toHaveProperty("value", "");
+      await user.type(passageField(), highlight.text);
+      await user.click(saveButton());
+      expect(attempts[2]?.idempotencyKey).toEqual(expect.any(String));
+      expect(attempts[2]?.idempotencyKey).not.toBe(attempts[0]?.idempotencyKey);
+      expect(testNavigation.pushed).toEqual([destination, destination]);
+    },
+  );
 
   test("changed attribution uses a new key and a conflict keeps explicit Edit recovery", async () => {
     const attempts: StandaloneHighlightCreateInput[] = [];
