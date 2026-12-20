@@ -216,7 +216,7 @@ Blocks.
 
 ## Premises
 
-The [model and test notes](../../../formal/reading-memory-plan-contract.md) cover three decisions and two existing failures.
+The [model and test notes](../../../formal/reading-memory-plan-contract.md) cover the proposed decisions, the Reader tests and two clock fixes.
 B05 must test Recall at the due time. B07 must test offline edits when device clocks disagree.
 
 - A clean Reader still needs visible controls. Reject a layout if readers must scroll up to leave or finish.

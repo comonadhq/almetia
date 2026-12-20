@@ -1,27 +1,41 @@
 # Which actions change a saved passage?
 
-The model checks three parts of the [proposed journeys](../docs/plans/reading-memory/index.md).
-The [Reader brief](../docs/plans/reading-memory/B01.md) and [consent brief](../docs/plans/reading-memory/B02.md) specify future application tests.
+The web Reader has six [acceptance criteria](../docs/plans/reading-memory/B01.md).
+The [programme](../docs/plans/reading-memory/index.md) and [connection brief](../docs/plans/reading-memory/B02.md) describe the later changes.
+The model covers three rules. The team proposes library grants and new ways to practise.
 
 - [criterion:PLAN-READ] Archive changes only the queue. Ending practice keeps the passage. Extra Practice never grades a card.
 - [criterion:PLAN-SCOPE] A library grant includes unfiled material. A Project grant loses visibility on removal of the last membership.
   No client can read a different Space or use a revoked grant.
 - [criterion:PLAN-APPROVAL] An agent proposal changes no content. Only a current, exact owner approval can apply it once.
 
-## Existing tests that depend on the current date
+## Reader behaviour
+
+`resolveReader` uses one Document and one action to choose the fields and expected revision.
+A missing revision stops the operation. `applyReader` makes one conditional write.
+On conflict, loss of the reply, an invalid response or a server failure, it reads the Document once.
+
+If that read fails, the first error survives. Retry sends the original choice. Only a valid reply supplies Undo.
+
+The server locks the visible Document in its Space. It compares the revision and returns the original queue in one transaction.
+A progress reply advances the expected revision only when its previous revision matches. A gap protects the newer choice.
+The tests compare results, first errors and call order across regrouped changes and identity steps.
+
+In Chromium, the tests cover focus, selection, layout, saved position, archive, Undo and return to Search, Inbox or Review.
+The mounted tests also cover a changed Snapshot, an unavailable refresh, a delayed write and a change of daily plan.
+The API test compares Recall Card rows before and after archive through REST, tRPC and MCP.
+
+## Fixture clocks
+
+- [criterion:CLOCK-FIXTURE] Use the date of each fixture throughout its test. Restore the clock afterwards. Preserve all assertions.
 
 Run `bun test apps/mobile/src/test/mobile-s3-flows.test.tsx tooling/e2e/pilot-m7/index.test.ts`.
-The four tests passed with a process clock of `2026-12-18T14:00:00Z`.
-One failed at `2026-12-19T14:00:00Z`. Two failed at `2026-12-20T08:01:00Z`.
+Before the fix, all four tests passed on 18 December. One failed on 19 December and two failed on 20 December.
 
-- The mobile test uses the current time for creation and fixed earlier times for the edit and Project assignment.
-  The queue sorts by creation time. The test sees only the create in the first flush.
-  Use one test clock. Cover a clock change separately and require the dependent operations to follow their parent exactly once.
-- The digest test gives the card a fixed due time of `2026-12-20T08:00:00Z`.
-  Daily review uses the current time. Once the card becomes due, Recall takes precedence over Rediscover for the same subject.
-  Give the digest and daily review the same test clock. Exercise both sides of the due time and assert one appearance.
+The mobile test created a Highlight after its fixed edits. The digest card became due during a Rediscover test.
+The tests now use their existing dates for creation, edits, token signatures and daily review. All four pass.
 
-These failures predate implementation. A controlled clock helps diagnose them. It does not establish a passing full suite.
+B05 still needs a check at the due time. B07 still needs a check across devices with different clocks.
 
 ## Bounds
 
@@ -32,8 +46,13 @@ The model treats expiry as loss of access. It assumes that the app authenticates
 `MarkRead` applies `Archive` to one state. `Remove` applies `EndPractice`. Both functions preserve the other choice.
 `Lookup` tests a live grant. `Propose`, `ChangeImpact`, `Unfile`, `Revoke`, `Decline` and `Approve` test different orders of the same actions.
 
+`Delivery` starts with one archive. The reply can arrive or disappear.
+At most two progress or other device changes can precede Undo. A stale Undo leaves the current choice intact.
+The model treats a revision as a counter. The application compares actual previous and next revisions, which can skip numbers.
+
 ## Verification
 
 Run `astack check spec-drift formal/reading-memory-plan-links.json` and `astack check proof`.
 The negative controls change Archive, grade Extra Practice, widen a Project grant and accept a stale request.
+Two more allow stale Undo or advance a receipt across another device change.
 The model covers the proposed rules. It cannot establish UI usability, client interoperability, database isolation or implementation correctness.
