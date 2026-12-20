@@ -1,0 +1,318 @@
+{
+  "version": 1,
+  "change": "reading-memory-plan",
+  "base": "2b1673eaa769c2d7143094823dfe8f5f3aa5fed1",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "CONTEXT.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0001-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0006-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0007-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0008-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0009-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0010-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0014-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0015-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0016-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0017-*.md",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "docs/adr/0018-*.md",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "docs/adr/README.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/plans/reading-memory/B01.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/plans/reading-memory/B02.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "formal/ReadingMemoryPlan.tla",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "formal/ReadingMemoryPlan.cfg",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "formal/reading-memory-plan-contract.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "PLAN-SCOPE"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "formal/ReadingMemoryPlan.tla",
+      "symbol": "LibraryState"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Triage State",
+      "Brain State",
+      "Highlight",
+      "Learning Enrolment",
+      "Extra Practice",
+      "Agent Grant",
+      "Entire Library",
+      "Agent Request"
+    ],
+    "invariants": [
+      {
+        "name": "Archive leaves all other fields intact.",
+        "modelRef": "ArchiveOnly"
+      },
+      {
+        "name": "Only a grade on an eligible subject affects the schedule.",
+        "modelRef": "LearningChoice"
+      },
+      {
+        "name": "An unfiled passage reaches only a live library client in its Space.",
+        "modelRef": "VisibleScope"
+      },
+      {
+        "name": "An agent proposal cannot change a passage without exact and current owner consent.",
+        "modelRef": "ExactApproval"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/reading-memory-plan-links.json",
+      "criteria": ["PLAN-READ", "PLAN-SCOPE", "PLAN-APPROVAL"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "artifact",
+      "contract": "The plan models each choice as a change to one finite LibraryState. Archive preserves all independent choices."
+    },
+    "objects": [
+      {
+        "name": "LibraryState",
+        "link": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "LibraryState"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "Archive",
+        "from": "LibraryState",
+        "to": "LibraryState",
+        "link": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "Archive"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Equality of every field in LibraryState. The model produces no external effects.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:read-and-practise"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:read-and-practise"
+      }
+    ],
+    "typedWitness": "formal/ReadingMemoryPlan.tla"
+  },
+  "abstraction": {
+    "hides": "The queue, the learning decision and client rights change independently. Approval checks the current grant and impact.",
+    "callersKnow": [
+      "Mark as read only moves the Document to Archive.",
+      "A revoked grant has no visibility.",
+      "An owner decides each destructive proposal in Almetia."
+    ],
+    "deletionTest": "Without distinct queue and practice actions, archive could enrol a passage. Equating an empty Project list with the library would expose unfiled material.",
+    "alternatives": [
+      {
+        "name": "Implicit learning on archive",
+        "rejectedBecause": "The reader wants to finish without adding a card."
+      },
+      {
+        "name": "Grant all present Projects",
+        "rejectedBecause": "This misses future Projects and unfiled passages."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "Archive"
+        },
+        "modelAction": "MarkRead"
+      },
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "EndPractice"
+        },
+        "modelAction": "Remove"
+      },
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "CanRead"
+        },
+        "modelAction": "Lookup"
+      },
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "DeletePassage"
+        },
+        "modelAction": "Approve"
+      }
+    ],
+    "omitted": [
+      "Network and database effects, layout, client interoperability and real grading intervals need the implementation checks in the briefs."
+    ]
+  },
+  "model": {
+    "module": "formal/ReadingMemoryPlan.tla",
+    "config": "formal/ReadingMemoryPlan.cfg",
+    "dependencies": [],
+    "bounds": [
+      "One passage, two starting queues, two curation classes, four learning states, one grade and one possible change of impact.",
+      "One client per run with two content scopes, one membership, a live flag and a same-Space flag."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "ArchiveOnly",
+      "LearningChoice",
+      "VisibleScope",
+      "ExactApproval",
+      "Composition"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "MarkRead",
+      "original": "current' = Archive(current)",
+      "replacement": "current' = [Archive(current) EXCEPT !.kept = TRUE]",
+      "defect": "Archive silently promotes an uncurated Document.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ArchiveOnly"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Practise",
+      "original": "current' = KeepState(current)",
+      "replacement": "current' = [current EXCEPT !.grade = 1]",
+      "defect": "Extra Practice records an unsolicited grade.",
+      "expect": {
+        "kind": "invariant",
+        "name": "LearningChoice"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Lookup",
+      "original": "IF CanRead(current) THEN \"visible\" ELSE \"hidden\"",
+      "replacement": "IF current.live /\\ current.sameSpace THEN \"visible\" ELSE \"hidden\"",
+      "defect": "The lookup reveals an unfiled passage to a Project client.",
+      "expect": {
+        "kind": "invariant",
+        "name": "VisibleScope"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Approve",
+      "original": "/\\ CanRead(current) /\\ ~current.changed",
+      "replacement": "/\\ CanRead(current)",
+      "defect": "Approval ignores an intervening change to the target.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ExactApproval"
+      }
+    }
+  ],
+  "limits": [
+    "This proof covers the bounded plan model only. It does not prove runtime enforcement or the proposed interface.",
+    "ADR 0017 and ADR 0018 are proposals. Current accepted decisions govern the existing application."
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "specs": ["formal/reading-memory-plan-contract.md"],
+  "tests": ["formal/ReadingMemoryPlan.tla"],
+  "links": [
+    {
+      "criterion": "PLAN-READ",
+      "controls": ["read-and-practise"]
+    },
+    {
+      "criterion": "PLAN-SCOPE",
+      "controls": ["grant-and-revoke"]
+    },
+    {
+      "criterion": "PLAN-APPROVAL",
+      "controls": ["confirm-exact-change"]
+    }
+  ]
+}
