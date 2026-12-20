@@ -13,6 +13,7 @@ import {
   buildDocumentCitation,
   buildHighlightCitation,
   buildNoteCitation,
+  citationAppUrl,
   DEFAULT_LIBRARY_READING_STATUSES,
   type DocumentCitation,
   decodeLibrarySearchCursor,
@@ -344,10 +345,6 @@ export function prepareQuery(
       return yield* Effect.fail(stale("mode_mismatch"));
     }
 
-    const portalBase =
-      typeof request.portalBaseUrl === "string"
-        ? request.portalBaseUrl.replace(/\/+$/, "")
-        : "";
     const phraseClauses = extractQueryPhraseClauses(query);
     return {
       claims: request.claims ?? {
@@ -371,7 +368,7 @@ export function prepareQuery(
       plan,
       limit,
       cursor,
-      portalBase,
+      portalBase: request.portalBaseUrl ?? "",
       resolveCitations: request.resolveCitations ?? resolveLibraryCitations,
     };
   });
@@ -2695,17 +2692,8 @@ export function hydratePage(
     const highlightRows = readsHighlights
       ? yield* loadHighlights(tx, spaceId, highlightIds)
       : new Map<string, HighlightRow>();
-    const parentIds = readsDocuments
-      ? [...highlightRows.values()].flatMap((row) =>
-          row.document_id === null ? [] : [row.document_id],
-        )
-      : [];
     const documentRows = readsDocuments
-      ? yield* loadDocuments(
-          tx,
-          spaceId,
-          uniqueSorted([...documentIds, ...parentIds]),
-        )
+      ? yield* loadDocuments(tx, spaceId, documentIds)
       : new Map<string, z.output<typeof DocumentRowSchema>>();
     const noteRows = yield* loadNotes(tx, spaceId, noteIds);
     const chunkIds = entities.flatMap((entity) => {
@@ -2796,59 +2784,58 @@ export function hydratePage(
         score: entity.score,
       };
       switch (entity.kind) {
-        case "document":
+        case "document": {
+          const citation = scopeDocumentCitation(
+            resolved.documents.get(entity.id),
+            entity.id,
+            scopes,
+          );
+          const row = documentRows.get(entity.id);
           return {
             kind: "document",
             ...shared,
-            title: readsDocuments
-              ? (documentRows.get(entity.id)?.title ?? null)
-              : null,
+            title: row?.title ?? null,
             snippetMasked: !readsSource,
-            appUrl: readsDocuments ? `${base}/documents/${entity.id}` : null,
-            citation: scopeDocumentCitation(
-              resolved.documents.get(entity.id),
-              entity.id,
-              scopes,
-            ),
+            appUrl: row === undefined ? null : citationAppUrl(citation, base),
+            citation,
           };
+        }
         case "highlight": {
-          const row = highlightRows.get(entity.id);
-          const parent =
-            row?.document_id === null || row === undefined
-              ? undefined
-              : documentRows.get(row.document_id);
+          const citation = scopeHighlightCitation(
+            resolved.highlights.get(entity.id),
+            entity.id,
+            scopes,
+          );
           return {
             kind: "highlight",
             ...shared,
-            title: readsHighlights
-              ? (parent?.title ?? row?.attributed_work ?? null)
-              : null,
+            title: citation.documentTitle ?? citation.attributedWork,
             snippetMasked: false,
-            appUrl: readsHighlights
-              ? `${base}/highlights?edit=${encodeURIComponent(entity.id)}`
+            appUrl: highlightRows.has(entity.id)
+              ? citationAppUrl(citation, base)
               : null,
-            citation: scopeHighlightCitation(
-              resolved.highlights.get(entity.id),
-              entity.id,
-              scopes,
-            ),
+            citation,
           };
         }
-        case "note":
+        case "note": {
+          const citation = scopeNoteCitation(
+            resolved.notes.get(entity.id),
+            entity.id,
+            scopes,
+          );
+          const row = noteRows.get(entity.id);
           return {
             kind: "note",
             ...shared,
-            title: noteRows.get(entity.id)?.title ?? null,
+            title: row?.title ?? null,
             snippetMasked: false,
-            appUrl: scopes.has("brain:read")
-              ? `${base}/notes/${entity.id}`
-              : null,
-            citation: scopeNoteCitation(
-              resolved.notes.get(entity.id),
-              entity.id,
-              scopes,
-            ),
+            appUrl:
+              scopes.has("brain:read") && row !== undefined
+                ? citationAppUrl(citation, base)
+                : null,
+            citation,
           };
+        }
         default: {
           const unreachable: never = entity.kind;
           return unreachable;

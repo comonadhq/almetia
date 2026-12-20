@@ -53,6 +53,27 @@ export const CitationSchema = z.discriminatedUnion("kind", [
 ]);
 export type Citation = z.infer<typeof CitationSchema>;
 
+export function citationAppUrl(
+  citation: Citation,
+  portalBaseUrl: string,
+): string {
+  const base = portalBaseUrl.replace(/\/+$/, "");
+  switch (citation.kind) {
+    case "document":
+      return `${base}/documents/${citation.documentId}`;
+    case "highlight":
+      return citation.documentId === null
+        ? `${base}/highlights/${citation.highlightId}`
+        : `${base}/documents/${citation.documentId}?highlight=${citation.highlightId}`;
+    case "note":
+      return `${base}/notes/${citation.noteId}`;
+    default: {
+      const unreachable: never = citation;
+      return unreachable;
+    }
+  }
+}
+
 export function filterVisibleProjectIds(
   candidateProjectIds: readonly string[],
   visibleProjectIds: ReadonlySet<string>,
@@ -93,8 +114,9 @@ export function visibleHighlightAnchor(
   documentId: string | null,
   scopes: ReadonlySet<ApiScope> | undefined,
 ): HighlightAnchor | null {
-  if (anchor === null || scopes === undefined) return anchor;
-  if (documentId === null || !scopes.has("documents:read")) return null;
+  if (anchor === null || documentId === null) return null;
+  if (scopes === undefined) return anchor;
+  if (!scopes.has("documents:read")) return null;
   return scopes.has("source:read")
     ? anchor
     : { ...anchor, prefix: "", suffix: "" };

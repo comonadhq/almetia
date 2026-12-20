@@ -3,11 +3,13 @@ import {
   buildDocumentCitation,
   buildHighlightCitation,
   buildNoteCitation,
+  citationAppUrl,
   CitationSchema,
   filterVisibleProjectIds,
   NoteCreateInputSchema,
   scopeCitation,
   StandaloneHighlightCreateInputSchema,
+  visibleHighlightAnchor,
 } from "./index";
 
 const DOC_ID = "11111111-1111-4111-8111-111111111111";
@@ -78,6 +80,9 @@ describe("CitationSchema and agent capture input schemas", () => {
     if (docHighlightCitation.kind === "highlight") {
       expect(docHighlightCitation.anchor?.snapshotId).toBe(SNAP_ID);
       expect(docHighlightCitation.locationStart).toBe("loc 120");
+      expect(
+        visibleHighlightAnchor(docHighlightCitation.anchor, null, undefined),
+      ).toBeNull();
     }
 
     const standaloneCitation = CitationSchema.parse(
@@ -122,6 +127,17 @@ describe("CitationSchema and agent capture input schemas", () => {
       slug: "metis",
       projectIds: [PROJECT_A],
     });
+    const portal = "https://app.almetia.test";
+    expect(
+      [docCitation, docHighlightCitation, standaloneCitation, noteCitation].map(
+        (citation) => citationAppUrl(citation, `${portal}///`),
+      ),
+    ).toEqual([
+      `${portal}/documents/${DOC_ID}`,
+      `${portal}/documents/${DOC_ID}?highlight=${HL_ID}`,
+      `${portal}/highlights/${HL_ID}`,
+      `${portal}/notes/${NOTE_ID}`,
+    ]);
     expect(scopeCitation(docCitation, visible)).toEqual(docCitation);
     expect(scopeCitation(docHighlightCitation, new Set())).toMatchObject({
       kind: "highlight",

@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
 import { AiError, AiService } from "@almetia/domain-ai";
 import { createInMemoryJobTransport } from "@almetia/jobs";
-import { LibrarySearchOutputSchema } from "@almetia/schemas";
+import { CitationSchema, LibrarySearchOutputSchema } from "@almetia/schemas";
 import { eq } from "drizzle-orm";
 import { Effect, Layer } from "effect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -2258,6 +2258,281 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     if (row === undefined) throw new Error(`Expected Space for ${email}`);
     return row.id;
   }
+
+  test("[control:agent-citation] Daily review and search cite shared passages without exposing private parents or source context", async () => {
+    const userId = randomUUID();
+    const spaceId = await ensureUserSpace(
+      userId,
+      `cite-${userId}@almetia.test`,
+    );
+    const portal = "https://reader.almetia.test";
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      portalBaseUrl: portal,
+    });
+    const project = randomUUID();
+    const shared = randomUUID();
+    const hidden = randomUUID();
+    const linked = randomUUID();
+    const direct = randomUUID();
+    const standalone = randomUUID();
+    const note = randomUUID();
+    const tokenId = randomUUID();
+    const grant = randomUUID();
+    const token = `alm_pat_${tokenId}`;
+    const scopes = [
+      "projects:read",
+      "documents:read",
+      "highlights:read",
+      "brain:read",
+      "recall:read",
+    ];
+    const linkedUrl = `${portal}/documents/${shared}?highlight=${linked}`;
+    const directUrl = `${portal}/highlights/${direct}`;
+    const standaloneUrl = `${portal}/highlights/${standalone}`;
+    const noteUrl = `${portal}/notes/${note}`;
+    const call = async (name: string, args: object, bearer = token) => {
+      const response = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(response.status).toBe(200);
+      const { result } = z
+        .object({
+          result: z.object({
+            content: z.tuple([
+              z.object({ type: z.literal("text"), text: z.string() }),
+            ]),
+            structuredContent: z.record(z.string(), z.unknown()),
+          }),
+        })
+        .parse(await response.json());
+      const text = result.content[0].text;
+      expect(result.structuredContent).toEqual(JSON.parse(text));
+      expect(text).not.toContain(hidden);
+      expect(text).not.toContain("Private parent");
+      expect(text).not.toContain("Hidden context");
+      expect(text).not.toContain("?edit=");
+      return result.structuredContent;
+    };
+
+    try {
+      await spaceDb.client`insert into public.projects (id, space_id, name) values (${project}, ${spaceId}, 'Study')`;
+      await spaceDb.client`insert into public.documents (id, space_id, kind, title, brain_status) values
+        (${shared}, ${spaceId}, 'web', 'Shared source', 'evergreen'),
+        (${hidden}, ${spaceId}, 'web', 'Private parent', 'evergreen')`;
+      for (const [id, parent] of [
+        [linked, shared],
+        [direct, hidden],
+      ] as const) {
+        const snapshotId = randomUUID();
+        const exact = "Sundial passage";
+        const prefix = "Hidden context";
+        const anchor = {
+          snapshotId,
+          exact,
+          prefix,
+          suffix: "Hidden context",
+          startOffset: prefix.length,
+          endOffset: prefix.length + exact.length,
+        };
+        await spaceDb.client`insert into public.document_snapshots (id, space_id, document_id, markdown_content, extracted_with, content_hash)
+          values (${snapshotId}, ${spaceId}, ${parent}, ${anchor.prefix + exact + anchor.suffix}, 'test', ${snapshotId})`;
+        await spaceDb.client`insert into public.highlights (id, space_id, document_id, text, anchor, content_hash)
+          values (${id}, ${spaceId}, ${parent}, ${exact}, ${JSON.stringify(anchor)}::jsonb, ${id})`;
+        await spaceDb.client`insert into public.chunks (space_id, document_id, highlight_id, content)
+          values (${spaceId}, ${parent}, ${id}, ${exact})`;
+      }
+      await spaceDb.client`insert into public.highlights (id, space_id, text, content_hash, provenance, attributed_work, converted_from_document_id)
+        values (${standalone}, ${spaceId}, 'Sundial proverb', ${standalone}, 'verified', 'Field guide', gen_random_uuid())`;
+      await spaceDb.client`insert into public.notes (id, space_id, title, slug, body_markdown)
+        values (${note}, ${spaceId}, 'Sundial note', 'sundial', 'Study notes')`;
+      await spaceDb.client`insert into public.project_items (space_id, project_id, document_id, highlight_id, note_id) values
+        (${spaceId}, ${project}, ${shared}, null, null),
+        (${spaceId}, ${project}, null, ${direct}, null),
+        (${spaceId}, ${project}, null, ${standalone}, null),
+        (${spaceId}, ${project}, null, null, ${note})`;
+      await spaceDb.client`insert into public.learning_enrolments (space_id, highlight_id, note_id, status) values
+        (${spaceId}, ${linked}, null, 'active'), (${spaceId}, ${direct}, null, 'active'),
+        (${spaceId}, ${standalone}, null, 'active'), (${spaceId}, null, ${note}, 'active')`;
+      await spaceDb.client`insert into public.recall_cards (space_id, highlight_id, note_id, mode, front, back, due_at)
+        select space_id, highlight_id, note_id, 'qa', 'What measures time?', 'A sundial', now() - interval '1 hour'
+        from public.learning_enrolments where space_id = ${spaceId}`;
+      await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+        values (${tokenId}, ${spaceId}, 'Study', ${sha256Hex(token)}, ${[...scopes, "source:read"]})`;
+      await spaceDb.client`insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+        values (${grant}, ${spaceId}, ${tokenId}, 'Study', ${scopes}, now() + interval '1 day')`;
+      await spaceDb.client`insert into public.agent_grant_projects (space_id, grant_id, project_id)
+        values (${spaceId}, ${grant}, ${project})`;
+
+      const links = [linkedUrl, directUrl, standaloneUrl, noteUrl].sort();
+      for (const list of ["recall", "rediscover", "reflect"]) {
+        const plan = await call("review_daily", {
+          recallLimit: 0,
+          rediscoverLimit: 0,
+          reflectLimit: 0,
+          [`${list}Limit`]: 10,
+        });
+        const items = z
+          .array(
+            z.object({
+              documentId: z.uuid().nullable(),
+              citation: CitationSchema,
+              appUrl: z.string(),
+            }),
+          )
+          .parse(plan[list]);
+        expect(items.map((item) => item.appUrl).sort()).toEqual(links);
+        expect(items.find((item) => item.appUrl === directUrl)).toMatchObject({
+          documentId: null,
+          citation: {
+            highlightId: direct,
+            documentId: null,
+            anchor: null,
+            projectIds: [project],
+          },
+        });
+        expect(items.find((item) => item.appUrl === linkedUrl)).toMatchObject({
+          documentId: shared,
+          citation: {
+            highlightId: linked,
+            documentId: shared,
+            anchor: { prefix: "", suffix: "" },
+          },
+        });
+      }
+      const query = { query: "sundial", mode: "lexical" };
+      const page = LibrarySearchOutputSchema.parse(
+        await call("library_search", query),
+      );
+      expect(page.hits.map((hit) => hit.appUrl).sort()).toEqual(links);
+      expect(await call("documents_get", { documentId: shared })).toMatchObject(
+        {
+          appUrl: `${portal}/documents/${shared}`,
+          sourceTextRedacted: true,
+          snapshot: null,
+          highlights: [
+            {
+              id: linked,
+              appUrl: linkedUrl,
+              anchor: { prefix: "", suffix: "" },
+            },
+          ],
+        },
+      );
+      for (const args of [{}, { query: "sundial" }]) {
+        const result = await call("highlights_list", args);
+        const highlights = z
+          .array(z.object({ appUrl: z.string(), citation: CitationSchema }))
+          .parse(result.highlights);
+        expect(highlights.map((hit) => hit.appUrl).sort()).toEqual(
+          [linkedUrl, directUrl, standaloneUrl].sort(),
+        );
+      }
+      expect(await call("notes_get", { id: note })).toMatchObject({
+        appUrl: noteUrl,
+      });
+      const related = await call("brain_related_highlights", {
+        documentId: shared,
+        query: "sundial",
+      });
+      expect(related).toMatchObject({
+        related: [{ highlightId: direct, documentId: null, appUrl: directUrl }],
+      });
+      expect(related).not.toHaveProperty("related.0.content");
+      expect(await call("library_search", query, jwt2)).toMatchObject({
+        hits: [],
+      });
+      expect(await call("review_daily", {}, jwt2)).toMatchObject({
+        recall: [],
+        rediscover: [],
+        reflect: [],
+      });
+
+      const narrow = `alm_pat_${randomUUID()}`;
+      await spaceDb.client`insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${spaceId}, 'Passages only', ${sha256Hex(narrow)}, array['recall:read','highlights:read'])`;
+      const passages = await call("review_daily", {}, narrow);
+      expect(JSON.stringify(passages)).not.toContain(shared);
+      expect(JSON.stringify(passages)).not.toContain("Shared source");
+      expect(passages.recall).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            documentTitle: "Field guide",
+            appUrl: standaloneUrl,
+          }),
+          expect.objectContaining({
+            documentTitle: null,
+            appUrl: `${portal}/highlights/${linked}`,
+          }),
+          expect.objectContaining({ noteTitle: null, appUrl: null }),
+        ]),
+      );
+      for (const args of [{}, { query: "sundial" }]) {
+        expect(
+          await call(
+            "highlights_list",
+            { ...args, highlightId: standalone },
+            narrow,
+          ),
+        ).toMatchObject({
+          highlights: [
+            {
+              id: standalone,
+              convertedFromDocumentId: null,
+              appUrl: standaloneUrl,
+            },
+          ],
+        });
+      }
+
+      await spaceDb.client`update public.agent_grants set operations = array_append(operations, 'source:read') where id = ${grant}`;
+      const source = await app.request(
+        `/v1/documents/detail?documentId=${shared}`,
+        {
+          headers: { authorization: `Bearer ${token}` },
+        },
+      );
+      expect(await source.json()).toMatchObject({
+        sourceTextRedacted: false,
+        highlights: [
+          {
+            id: linked,
+            appUrl: linkedUrl,
+            anchor: { prefix: "Hidden context", suffix: "Hidden context" },
+          },
+        ],
+      });
+      expect(
+        await call("highlights_list", { highlightId: direct }),
+      ).toMatchObject({
+        highlights: [
+          { id: direct, documentId: null, appUrl: directUrl, anchor: null },
+        ],
+      });
+      await spaceDb.client`update public.project_items set deleted_at = now() where project_id = ${project} and highlight_id = ${direct}`;
+      expect(
+        await call("highlights_list", { highlightId: direct }),
+      ).toMatchObject({ highlights: [] });
+      await spaceDb.client`update public.agent_grants set operations = array['recall:read'] where id = ${grant}`;
+      const cardsOnly = await call("review_daily", {});
+      expect(
+        z.array(z.object({ appUrl: z.null() })).parse(cardsOnly.recall),
+      ).toHaveLength(3);
+      expect(JSON.stringify(cardsOnly)).not.toContain(shared);
+      expect(JSON.stringify(cardsOnly)).not.toContain(direct);
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${userId}`;
+    }
+  });
 
   test("today.summary Review counts equal review.daily 10/5/3 with totalDueRecall and stay readable for a lapsed trial [control:b02-today-review-parity]", async () => {
     const todaySpaceId = await ensureUserSpace(
@@ -4983,6 +5258,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(mcpStructured.hits.map((hit) => hit.id).sort()).toEqual(
         [docAId, hlAId, noteAId].sort(),
       );
+      expect(mcpStructured.hits.find((hit) => hit.id === hlAId)?.appUrl).toBe(
+        `${portalBaseUrl}/documents/${docAId}?highlight=${hlAId}`,
+      );
 
       const patDocsOnly = `alm_pat_docs_only_${randomUUID().replaceAll("-", "")}`;
       const patHlSource = `alm_pat_hl_src_${randomUUID().replaceAll("-", "")}`;
@@ -5021,6 +5299,16 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(docsOnlyBody.hits.map((hit) => hit.id)).toEqual([docAId]);
       expect(docsOnlyBody.hits[0]?.snippetMasked).toBe(true);
       expect(docsOnlyBody.hits[0]?.citation.projectIds).toEqual([]);
+      const docsOnlyDetail = await app.request(
+        `/v1/documents/detail?documentId=${docAId}`,
+        { headers: { authorization: `Bearer ${patDocsOnly}` } },
+      );
+      expect(await docsOnlyDetail.json()).toMatchObject({
+        appUrl: `${portalBaseUrl}/documents/${docAId}`,
+        sourceTextRedacted: true,
+        snapshot: null,
+        highlights: [],
+      });
 
       const missingProjectsScope = await app.request(
         `/v1/library/search?query=astrolabe&projectIds=${projectA}`,
@@ -5045,9 +5333,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         expect(hlOnlyHit.citation.documentId).toBeNull();
         expect(hlOnlyHit.citation.documentTitle).toBeNull();
         expect(hlOnlyHit.citation.projectIds).toEqual([]);
-        expect(hlOnlyHit.appUrl).toBe(
-          `${portalBaseUrl}/highlights?edit=${encodeURIComponent(hlAId)}`,
-        );
+        expect(hlOnlyHit.appUrl).toBe(`${portalBaseUrl}/highlights/${hlAId}`);
       }
 
       const sourceOnlyRest = await app.request(

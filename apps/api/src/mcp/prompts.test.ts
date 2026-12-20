@@ -143,6 +143,7 @@ describe("B22 MCP recipe prompt builders and scope-gated transport", () => {
       spaceDb: db,
       jwks: { jwksUrl: "https://jwks.local/b22-prompts", fetchFn: jwksFetch },
       jobTransport: createInMemoryJobTransport(),
+      portalBaseUrl: "https://reader.almetia.test/",
     });
     server = Bun.serve({
       hostname: "127.0.0.1",
@@ -169,6 +170,9 @@ describe("B22 MCP recipe prompt builders and scope-gated transport", () => {
       ["highlights:read", "projects:read"],
     );
     const minimalText = minimalPodcast.messages[0]?.content.text ?? "";
+    expect(minimalText).toContain("library_search");
+    expect(minimalText).toContain(`projectIds: ["${projectA}"]`);
+    expect(minimalText).toContain("appUrl");
     expect(minimalText).toContain("projects_get");
     expect(minimalText).toContain("highlights_list");
     expect(minimalText).toContain("12-minute");
@@ -212,6 +216,7 @@ describe("B22 MCP recipe prompt builders and scope-gated transport", () => {
     const game = buildRecipePrompt(
       { name: "almetia_spaced_retrieval_game", args: { rounds: 7 } },
       ["recall:read", "highlights:read", "recall:write", "brain:write"],
+      { grantScopeKind: "selected_projects" },
     );
     const gameText = game.messages[0]?.content.text ?? "";
     expect(gameText).toContain("7-round");
@@ -236,13 +241,21 @@ describe("B22 MCP recipe prompt builders and scope-gated transport", () => {
         "projects:read",
         "capture:write",
       ],
+      { grantScopeKind: "selected_projects" },
     );
     expect(gameWithCapture.messages[0]?.content.text ?? "").toContain(
       "notes_create",
     );
+    const personal = buildRecipePrompt(
+      { name: "almetia_spaced_retrieval_game", args: {} },
+      ["recall:read", "highlights:read", "recall:write"],
+    );
+    const personalText = personal.messages[0]?.content.text ?? "";
+    expect(personalText).toContain("/review");
+    expect(personalText).not.toContain("pending_confirmation");
   });
 
-  test("serves scope-gated listPrompts and strictly validated getPrompt over Streamable HTTP [criterion:B22-PROMPTS-1] [prop:b22-mcp-prompt-transport] [control:b22-mcp-prompt-transport]", async () => {
+  test("serves scope-gated listPrompts and strictly validated getPrompt over Streamable HTTP [criterion:B22-PROMPTS-1] [prop:b22-mcp-prompt-transport] [control:b22-mcp-prompt-transport] [control:agent-practice]", async () => {
     const docsOnlyToken = await createGrantedToken("Docs Only", [
       "documents:read",
     ]);
@@ -250,6 +263,11 @@ describe("B22 MCP recipe prompt builders and scope-gated transport", () => {
     try {
       const listed = await docsClient.client.listPrompts();
       expect(listed.prompts).toEqual([]);
+      const instructions = docsClient.client.getInstructions() ?? "";
+      expect(instructions).toContain("library_search");
+      expect(instructions).toContain("appUrl");
+      expect(instructions).not.toContain("review_daily");
+      expect(instructions).not.toContain("review_record_events");
       let blockedErr = "";
       try {
         await docsClient.client.getPrompt({
@@ -280,6 +298,33 @@ describe("B22 MCP recipe prompt builders and scope-gated transport", () => {
       expect(defaultRendered.messages[0]?.content.type).toBe("text");
       if (defaultRendered.messages[0]?.content.type === "text") {
         expect(defaultRendered.messages[0].content.text).toContain("5-round");
+        const { tools } = await gameClient.client.listTools();
+        const names = tools.map(({ name }) => name);
+        for (const text of [
+          gameClient.client.getInstructions() ?? "",
+          defaultRendered.messages[0].content.text,
+        ]) {
+          for (const tool of [
+            "library_search",
+            "review_daily",
+            "review_record_events",
+          ]) {
+            expect(names).toContain(tool);
+            expect(text).toContain(tool);
+          }
+          expect(text).toContain("appUrl");
+          expect(text).toContain("one question at a time");
+          expect(text).toContain("observed answer once");
+          expect(text).toContain("same `clientEventId`");
+          expect(text).toContain("unclear");
+          expect(text).toContain("https://reader.almetia.test/review");
+          expect(text).toContain("pending_confirmation");
+          expect(text).toContain("reviewedAt");
+          expect(text).not.toContain("projects_list");
+          expect(text).not.toContain("notes_create");
+          expect(text).not.toContain("documents_get");
+          expect(text).not.toContain("review_resolve_pending_agent_review");
+        }
       }
 
       const customRounds = await gameClient.client.getPrompt({
