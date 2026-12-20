@@ -78,6 +78,22 @@ On approval, recheck the owner, grant, target, impact and expiry in the transact
 Reject a stale or broader request. Decline, expiry, revocation and replay cause zero further content changes.
 The client sees a pending result until resolution. Audit the proposal and its outcome without copying passage text.
 
+## Release order
+
+The production preflight checks all migration versions before deploying workers, the API and the portal.
+Use a maintenance window for agent traffic. An old API omits the OAuth token ID from database claims.
+
+1. Apply the expansion and validation migrations. Existing grants keep their Project restrictions.
+2. Pause agent requests, consent and capture submissions. Let the old workers finish pending OAuth captures.
+3. Stop old workers before the policy change. The last migration checks for unfinished OAuth captures without a token ID.
+4. If that check fails, finish the pending jobs with the old deployment. Keep new submissions paused.
+5. Apply the policy migration. Keep agent traffic paused through the worker and API deployments.
+6. Check both scopes with a disposable client. Enable the portal and reopen agent traffic after the checks pass.
+
+Never assign a token to an old event by client name. A failed legacy event needs a new authorised submission.
+For rollback, pause agent traffic and disable library grants first. Keep credential bindings and audit history.
+Restore compatible policies and readers together. Keep traffic paused until Project grants pass the isolation checks.
+
 ## Alternatives considered
 
 - Select all Projects. This misses unfiled and future material and exceeds the selection limit in larger libraries.

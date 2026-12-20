@@ -1,5 +1,19 @@
 set local lock_timeout = '5s';
 
+lock table public.capture_events in share row exclusive mode;
+do $$
+begin
+  if exists (
+    select 1 from public.capture_events ce
+    join public.agent_grants g on g.space_id = ce.space_id and g.id = ce.grant_id
+    where ce.state in ('received', 'processing') and ce.grant_token_id is null
+      and g.oauth_client_id is not null
+  ) then
+    raise exception 'Drain pending OAuth captures before enforcing credential checks' using errcode = '55000';
+  end if;
+end;
+$$;
+
 alter table public.agent_grants drop constraint agent_grants_operations_check;
 alter table public.agent_grants rename constraint agent_grants_operations_check_next to agent_grants_operations_check;
 
