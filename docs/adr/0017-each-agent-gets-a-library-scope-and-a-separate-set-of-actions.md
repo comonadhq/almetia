@@ -1,6 +1,6 @@
 # 0017. Each agent gets a library scope and a separate set of actions
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-20
 Supersedes: none
 Amends: 0010 D1, 0010 D2, 0010 D3
@@ -10,9 +10,8 @@ Amends: 0010 D1, 0010 D2, 0010 D3
 A reader wants a personal assistant to find a passage in Archive and save a new link to Inbox.
 The reader may have no Projects. Even a selection of every current Project excludes unfiled content and future Projects.
 
-Both OAuth consent and Settings use `GrantChoiceForm`. The form and `AgentGrantChoiceSchema` require at least one Project.
-The form offers neither capture nor grading. The registry supports both.
-The database derives access from `private.granted_project_ids` and Project Membership.
+The original OAuth and Settings forms required a Project. Neither form offered capture or grading.
+The database used `private.granted_project_ids` and Project Membership for every content read.
 Grant scope must stay explicit when the owner deletes the last shared Project.
 
 ## Decisions
@@ -24,19 +23,29 @@ Existing grants stay in Project mode. An empty list never selects the Entire Lib
 
 ### D2. A separate choice determines the actions on that content
 
-Read only starts with search and citations. Full access adds source text, capture, edits, Project assignment, archive, observed grades and Agent Requests.
+Read only starts with search and citations. Full access adds source text, capture, edits, Project assignment, archive and observed grades.
 Custom exposes individual actions. The preview shows the effective rights after the intersection with client and credential limits.
 
 ### D3. A destructive request needs a separate owner decision
 
-An agent can propose a deletion or an end to learning. Only the owner in Almetia can approve each exact request.
+Only the owner in Almetia can approve a deletion or an end to learning.
+B06 adds Agent Requests. Until then, MCP offers no tool to propose or apply these changes.
 Account administration, credential management, grant changes and permanent erasure stay with the owner.
 
 ## Domain and effects
 
 Terms. Space, Agent Grant, Agent Request, Entire Library, Project, Project Membership, Document, Highlight, Standalone Highlight, Evergreen Note, Capture Event, Recall Card
 
-None. This proposal changes no executable path. The implementation must add controls for the new scope, effective rights and owner decisions.
+```domain
+context Platform
+agg AgentGrant @ packages/schemas/src/grants.ts: GrantFacts -> GrantDecision
+inv G1 AgentGrant: loss of a Project never expands access
+inv G2 AgentGrant: the client and credential limit the actions and source text
+step decideConsent : GrantFacts -> GrantDecision
+law L1 G1 revoked and expired credentials cannot read   check: tla LibraryConsent.VisibleScope
+law L2 G2 a narrower credential cannot add an operation   check: prop consent-parity
+rung R4
+```
 
 ## Consequences
 
@@ -46,6 +55,7 @@ Keep each Project filter inside the permitted set. Scope direct reads, related r
 
 Derive the picker, preview, discovery, instructions, prompts and calls from the same capability definitions.
 Full text requires `source:read` and the applicable read operation. Never label a partial selection as full access.
+When the client omits its requested actions, limit the choice to Read only.
 Show both the requesting app and the destination host. Explain future access, expiry and the exact changes before consent.
 
 For a library grant with capture permission, accept a link into Inbox or an unfiled Standalone Highlight or Evergreen Note.
@@ -62,7 +72,7 @@ Do not expose approval over MCP. Require an interactive owner session inside Alm
 Grant archive separately from general triage. Exclude discard, curation and changes to deletion fields from the archive action.
 Do not expose a private duplicate or attach it to a shared Project during capture.
 
-Show the requesting client, target, action, affected records and expiry in the approval view.
+In B06, show the requesting client, target, action, affected records and expiry in the approval view.
 Bind each request to the grant, target version and exact impact. Duplicates return the same decision.
 On approval, recheck the owner, grant, target, impact and expiry in the transaction that applies the change.
 Reject a stale or broader request. Decline, expiry, revocation and replay cause zero further content changes.

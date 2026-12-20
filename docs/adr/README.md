@@ -18,5 +18,5 @@
 | [0014](./0014-private-document-media-zero-drift-projection-and-extension-auth.md)          | Private Document Media, zero-drift images, extension PKCE auth, mobile Geist codegen, and WYSIWYG Markdown | Accepted |
 | [0015](./0015-unified-hybrid-library-search-replaces-brain-search-and-scopes-by-rls.md)    | Unified hybrid library search replaces brain.search and scopes by RLS                                      | Accepted |
 | [0016](./0016-mobile-reading-preserves-offline-identity-search-scope-and-utf16-anchors.md) | Mobile reading preserves offline identity, search scope, and UTF-16 anchors                                | Accepted |
-| [0017](./0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md)            | Each agent gets a library scope and a separate set of actions                                              | Proposed |
+| [0017](./0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md)            | Each agent gets a library scope and a separate set of actions                                              | Accepted |
 | [0018](./0018-readers-can-end-practice-and-delete-content-independently.md)                | Readers can end practice and delete content independently                                                  | Proposed |

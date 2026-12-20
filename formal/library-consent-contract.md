@@ -1,0 +1,45 @@
+# What a connection can see and change
+
+The [connection brief](../docs/plans/reading-memory/B02.md) specifies the consent choices.
+[ADR 0017](../docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md) sets the boundaries.
+
+## Read a passage
+
+The owner can start with no Projects. Entire library follows new saves in one Space.
+Selected Projects follows current membership. Removing the last Project closes access.
+An explicit Highlight membership can survive conversion of the parent Document. Inherited access ends when the parent disappears.
+
+An app needs the relevant read permission and source access to see full text.
+The grant, the credential and the actions the app requests limit the effective rights.
+The database examines the grant and the credential on each read.
+The SDK tests compare results from two clients and two Spaces.
+
+## Save and archive
+
+A library connection can save a link to Inbox or leave a passage or Note unfiled.
+A Project connection must name a permitted destination. A failed save cannot fall back to Inbox.
+The worker locks the live grant and the submitting credential before it writes.
+A revoked token stops its queued save even if the client has a second token.
+
+Archive changes only the reading queue. A client cannot use that command to discard a Document or change its Brain State.
+The MCP registry excludes deletion, approval and changes to consent. The owner handles those actions in Almetia.
+
+## Change access
+
+A preview describes one set of rights. When that choice changes, the reader needs a new preview.
+Before replacement, the server examines the previous grant and the live credential. A failure leaves the original consent intact.
+The client cannot reuse an old approval to restore wider access.
+
+## Bounds and verification
+
+Run `astack check spec-drift formal/library-consent-links.json` and `astack check proof`.
+
+The model separates reading, queued work and replacement. Each case varies the Space and membership of one target.
+The model uses one active connection. A separate flag represents an unaffected second connection.
+Credential expiry and revocation can occur between submission and commit. A replacement can commit once or roll back.
+
+The fault tests widen a Project grant, expose source text, change curation during archive and ignore revocation before a save.
+They also interrupt rollback, allow a stale preview and retain the former credential after replacement.
+The model does not simulate PostgreSQL locks, the browser or OAuth redirects. The integration tests exercise these boundaries.
+
+B03 covers setup and renewal with external clients. B06 covers Agent Requests and exact approval of destructive changes.

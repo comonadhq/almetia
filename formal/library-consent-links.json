@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "specs": [
+    "docs/plans/reading-memory/B02.md",
+    "formal/library-consent-contract.md"
+  ],
+  "tests": [
+    "formal/LibraryConsent.tla",
+    "packages/supabase/supabase/tests/grant_scope.test.sql",
+    "apps/api/src/doors.test.ts",
+    "tooling/e2e/pilot-m3/sync-push.test.ts",
+    "apps/tasks/src/trigger/captures.test.ts",
+    "packages/schemas/src/grants.test.ts",
+    "tooling/e2e/pilot-m6/grants.test.ts",
+    "tooling/e2e/pilot-m6/mcp-client.test.ts",
+    "tooling/e2e/ui-smoke-agent-grants.spec.ts",
+    "apps/api/src/services/grants.test.ts",
+    "apps/api/src/oauth/oauth.test.ts",
+    "apps/app/src/test/agent-grants.test.tsx",
+    "apps/api/src/services/consent-flow.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "CAPTURE-1",
+      "controls": ["private-duplicate", "capture-consent"]
+    },
+    {
+      "criterion": "CONVERT-1",
+      "controls": ["grant-conversion"]
+    },
+    {
+      "criterion": "AUTHORITY-1",
+      "controls": ["agent-archive", "consent-discovery"]
+    },
+    {
+      "criterion": "GRANT-SCOPE",
+      "controls": [
+        "library-scope",
+        "oauth-approval",
+        "consent-visibility",
+        "library-client",
+        "b19-grant-sql",
+        "b20-mcp-sdk-client",
+        "empty-library-consent",
+        "b19-ui-smoke",
+        "b19-portal-grants",
+        "read-only-consent"
+      ]
+    },
+    {
+      "criterion": "GRANT-SELECT",
+      "controls": [
+        "grant-boundaries",
+        "rest-consent",
+        "b19-source-gate",
+        "project-picker",
+        "empty-selection"
+      ]
+    },
+    {
+      "criterion": "GRANT-MASK",
+      "controls": [
+        "consent-parity",
+        "b19-source-gate",
+        "b20-cited-scoped-reads",
+        "b20-source-read-redaction",
+        "library-search-list-subset",
+        "consent-visibility",
+        "rest-consent"
+      ]
+    },
+    {
+      "criterion": "GRANT-CAPTURE",
+      "controls": [
+        "capture-consent",
+        "b20-agent-capture-routing",
+        "library-client",
+        "capture-replay",
+        "private-duplicate"
+      ]
+    },
+    {
+      "criterion": "GRANT-CHANGE",
+      "controls": [
+        "consent-replay",
+        "token-rotation",
+        "oauth-reconnect",
+        "oauth-replacement",
+        "credential-preview",
+        "consent-transaction",
+        "b19-audit-revoke",
+        "b19-oauth-parity",
+        "library-client",
+        "b19-ui-smoke",
+        "empty-library-consent",
+        "consent-composition",
+        "outdated-preview",
+        "retry-replacement"
+      ]
+    },
+    {
+      "criterion": "GRANT-OWNER",
+      "controls": [
+        "sync-push-scopes",
+        "live-archive",
+        "agent-token-presets",
+        "agent-archive",
+        "consent-discovery",
+        "door-auth-parity",
+        "explicit-consent"
+      ]
+    },
+    {
+      "criterion": "GRANT-ROLLBACK",
+      "controls": [
+        "oauth-replacement",
+        "consent-replay",
+        "consent-transaction",
+        "consent-composition"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "reader-archive",
+      "kind": "regression",
+      "reason": "Preserves existing reader-archive behaviour on the same surface."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves existing b02-today-review-parity behaviour on the same surface."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves existing b02-today-doors-rls behaviour on the same surface."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves existing b02-library-filters behaviour on the same surface."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "Preserves existing b05-highlights-paging behaviour on the same surface."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "Preserves existing b09-captures-page-doors behaviour on the same surface."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "Preserves existing b10-documents-url-lookup behaviour on the same surface."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "regression",
+      "reason": "Preserves existing daily-quote-rls-and-doors behaviour on the same surface."
+    },
+    {
+      "control": "sync-push-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing sync-push-idempotent behaviour on the same surface."
+    },
+    {
+      "control": "sync-push-conflicts",
+      "kind": "regression",
+      "reason": "Preserves existing sync-push-conflicts behaviour on the same surface."
+    },
+    {
+      "control": "sync-pull-captures",
+      "kind": "regression",
+      "reason": "Preserves existing sync-pull-captures behaviour on the same surface."
+    },
+    {
+      "control": "sqlite-push-outbox",
+      "kind": "regression",
+      "reason": "Preserves existing sqlite-push-outbox behaviour on the same surface."
+    },
+    {
+      "control": "captures-purge-30d",
+      "kind": "regression",
+      "reason": "Preserves existing captures-purge-30d behaviour on the same surface."
+    },
+    {
+      "control": "b09-page-replay",
+      "kind": "regression",
+      "reason": "Preserves existing b09-page-replay behaviour on the same surface."
+    },
+    {
+      "control": "snapshot-chunks-replace",
+      "kind": "regression",
+      "reason": "Preserves existing snapshot-chunks-replace behaviour on the same surface."
+    }
+  ]
+}
