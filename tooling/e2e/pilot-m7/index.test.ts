@@ -1,4 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  setSystemTime,
+  test,
+} from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -50,6 +57,7 @@ const USER_LAPSED = "d2790002-2222-4222-8222-222222222222";
 const USER_NULL_EMAIL = "d2790003-3333-4333-8333-333333333333";
 
 describe("M7 B27 Study Digests, Exposure Isolation, and Milestone Exit E2E", () => {
+  const nowIso = "2026-12-03T13:05:00.000Z";
   let spaceDb: SpaceDb;
   let privateKey: CryptoKey;
   let jwksFetch: typeof fetch;
@@ -70,6 +78,7 @@ describe("M7 B27 Study Digests, Exposure Isolation, and Milestone Exit E2E", () 
   }
 
   beforeAll(async () => {
+    setSystemTime(new Date(nowIso));
     resetMobileSpaceVerificationState();
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
     const kp = await generateKeyPair("ES256");
@@ -133,6 +142,7 @@ describe("M7 B27 Study Digests, Exposure Isolation, and Milestone Exit E2E", () 
   });
 
   afterAll(async () => {
+    setSystemTime();
     resetMobileSpaceVerificationState();
     for (const userId of [USER_MAIN, USER_LAPSED, USER_NULL_EMAIL]) {
       await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
@@ -287,7 +297,6 @@ describe("M7 B27 Study Digests, Exposure Isolation, and Milestone Exit E2E", () 
 
     const testEmails: string[] = [];
     const testTelegrams: string[] = [];
-    const nowIso = "2026-12-03T13:05:00.000Z";
     const nowMs = () => Date.parse(nowIso);
 
     const app = createApiApp({

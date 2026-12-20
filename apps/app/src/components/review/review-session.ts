@@ -31,6 +31,7 @@ export type ReviewSessionItem =
 
 export interface ReviewSessionState {
   readonly plan: DailyReviewPlan | null;
+  readonly resumeKey?: string | undefined;
   readonly modeFilter: ReviewModeFilter;
   readonly completedKeys: readonly string[];
   readonly skippedKeys: readonly string[];
@@ -42,9 +43,15 @@ export interface ReviewSessionState {
   readonly itemStartedAtMs: number;
 }
 
+export type ReviewResume = Pick<
+  ReviewSessionState,
+  "modeFilter" | "completedKeys" | "skippedKeys" | "revealed" | "completedCount"
+> & { readonly key: string; readonly seed: DailyReviewPlan["seed"] };
+
 export type ReviewSessionCommand =
   | {
       readonly type: "load";
+      readonly resume?: ReviewResume | undefined;
       readonly plan: DailyReviewPlan;
       readonly modeFilter?: ReviewModeFilter | undefined;
       readonly nowMs?: number | undefined;
@@ -191,7 +198,8 @@ export function selectVisibleSessionItems(
 export function selectCurrentReviewItem(
   state: ReviewSessionState,
 ): ReviewSessionItem | null {
-  return selectVisibleSessionItems(state)[0] ?? null;
+  const items = selectVisibleSessionItems(state);
+  return items.find((item) => item.key === state.resumeKey) ?? items[0] ?? null;
 }
 
 export function countRemainingByMode(state: ReviewSessionState): {
@@ -245,19 +253,32 @@ export function applyReviewAction(
   action: ReviewSessionCommand,
 ): ReviewSessionState {
   switch (action.type) {
-    case "load":
-      return {
+    case "load": {
+      const resume =
+        action.resume?.seed === action.plan.seed ? action.resume : undefined;
+      const sameDay = state.plan?.seed === action.plan.seed;
+      const next: ReviewSessionState = {
+        ...createInitialReviewSessionState(action.nowMs),
         plan: action.plan,
-        modeFilter: action.modeFilter ?? state.modeFilter,
-        completedKeys: [],
-        skippedKeys: [],
-        lastSkippedKey: null,
+        modeFilter:
+          action.modeFilter ?? action.resume?.modeFilter ?? state.modeFilter,
+        completedKeys: resume?.completedKeys ?? [],
+        skippedKeys: resume?.skippedKeys ?? [],
         skipToken: state.skipToken + 1,
-        revealed: false,
-        revealedKeys: [],
-        completedCount: state.completedCount,
-        itemStartedAtMs: action.nowMs ?? Date.now(),
+        completedCount:
+          resume?.completedCount ?? (sameDay ? state.completedCount : 0),
+        resumeKey: resume?.key,
       };
+      const current = selectCurrentReviewItem(next);
+      if (
+        resume?.revealed &&
+        current?.kind === "recall" &&
+        current.key === resume.key
+      ) {
+        return { ...next, revealed: true, revealedKeys: [current.key] };
+      }
+      return next;
+    }
     case "set_mode":
       if (action.mode === state.modeFilter) {
         return state;
@@ -265,6 +286,7 @@ export function applyReviewAction(
       return {
         ...state,
         modeFilter: action.mode,
+        resumeKey: undefined,
         revealed: false,
         itemStartedAtMs: action.nowMs ?? Date.now(),
       };

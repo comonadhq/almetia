@@ -165,6 +165,68 @@ afterEach(() => {
 });
 
 describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection [control:b01-sidebar-ssr-collapse]", () => {
+  test("Document detail keeps keyboard tools and restores the saved sidebar on return [criterion:READ-FOCUS]", async () => {
+    const user = userEvent.setup();
+    const { AppShell } = await import("../components/app-shell");
+    const shell = () => (
+      <AppShell userEmail="reader@example.com">
+        <a href="/library">Back to Library</a>
+      </AppShell>
+    );
+    testNavigation.pathname = "/library";
+    const view = render(shell());
+    await user.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(document.cookie).toContain(`${SIDEBAR_COOKIE}=collapsed`);
+
+    testNavigation.pathname = `/documents/${DOCUMENT_ID}`;
+    view.rerender(shell());
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Open navigation" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Expand sidebar" })).toBeNull();
+    expect(
+      view.container.querySelectorAll('[data-slot="toast-region"]'),
+    ).toHaveLength(1);
+
+    const back = screen.getByRole("link", { name: "Back to Library" });
+    await user.tab();
+    expect(document.activeElement).toBe(back);
+    fireEvent.keyDown(back, { key: "b", code: "KeyB", ctrlKey: true });
+    expect(document.cookie).toContain(`${SIDEBAR_COOKIE}=collapsed`);
+    await openPaletteFrom(back);
+    expect(screen.getByRole("option", { name: /^Library$/ }).textContent).toBe(
+      "Library",
+    );
+    expect(screen.queryByRole("option", { name: /sidebar/i })).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(back));
+
+    fireEvent.keyDown(back, { key: "?", code: "Slash", shiftKey: true });
+    const help = await screen.findByRole("dialog", {
+      name: "Keyboard shortcuts",
+    });
+    expect(help.textContent).toContain("Open command palette");
+    expect(help.textContent).not.toContain("Toggle sidebar");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(back));
+
+    for (const path of [
+      "/documents",
+      `/documents/${DOCUMENT_ID}/edit`,
+      "/library",
+    ]) {
+      testNavigation.pathname = path;
+      view.rerender(shell());
+      expect(
+        screen
+          .getByRole("button", { name: "Expand sidebar" })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
+    }
+    expect(document.cookie).toContain(`${SIDEBAR_COOKIE}=collapsed`);
+  });
+
   test("honors SSR initialSidebarState collapsed, toggles via Cmd+B and button, writes cookie, and ignores Cmd+B inside inputs", async () => {
     const user = userEvent.setup();
     const { AppShell } = await import("../components/app-shell");

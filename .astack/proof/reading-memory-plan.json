@@ -1,0 +1,618 @@
+{
+  "version": 1,
+  "change": "reading-memory-plan",
+  "base": "2b1673eaa769c2d7143094823dfe8f5f3aa5fed1",
+  "scope": [
+    {
+      "path": ".astack/actions/proof/action.yml",
+      "obligation": "READ-RACE"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "CONTEXT.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0001-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0006-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0007-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0008-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0009-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0010-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0014-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0015-*.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "docs/adr/0016-*.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/adr/0017-*.md",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "docs/adr/0018-*.md",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "docs/adr/README.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/plans/reading-memory/B01.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "docs/plans/reading-memory/B02.md",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "formal/ReadingMemoryPlan.tla",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "formal/ReadingMemoryPlan.cfg",
+      "obligation": "PLAN-APPROVAL"
+    },
+    {
+      "path": "formal/reading-memory-plan-contract.md",
+      "obligation": "PLAN-READ"
+    },
+    {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "PLAN-SCOPE"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "READ-RACE"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "READ-RACE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/*/page.tsx",
+      "obligation": "READ-FINISH"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/library/page.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/review/page.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/search/page.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/components/document-list-card.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-preferences.ts",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress-rail.tsx",
+      "obligation": "READ-POSITION"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress.test.tsx",
+      "obligation": "READ-POSITION"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress.ts",
+      "obligation": "READ-POSITION"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-return.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-sticky-dock.test.tsx",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-sticky-dock.tsx",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-toolbar.tsx",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-triage.test.ts",
+      "obligation": "READ-RACE"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-triage.ts",
+      "obligation": "READ-RACE"
+    },
+    {
+      "path": "apps/app/src/components/review/recall-card.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/components/review/rediscover-card.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/components/review/review-session.ts",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/components/review/review-source.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "READ-RACE"
+    },
+    {
+      "path": "apps/app/src/test/app-shell.test.tsx",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/test/learning-controls.test.tsx",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "apps/app/src/test/portal-m2.test.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/test/review-session.test.tsx",
+      "obligation": "READ-RETURN"
+    },
+    {
+      "path": "apps/app/src/test/routing-suggestions.test.tsx",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "apps/app/src/test/setup.ts",
+      "obligation": "READ-FOCUS"
+    },
+    {
+      "path": "apps/app/src/test/web-reader-finish.test.tsx",
+      "obligation": "READ-FINISH"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "apps/docs/content/docs/quickstart.mdx",
+      "obligation": "READ-FINISH"
+    },
+    {
+      "path": "apps/mobile/src/test/mobile-s3-flows.test.tsx",
+      "obligation": "CLOCK-FIXTURE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m7/index.test.ts",
+      "obligation": "CLOCK-FIXTURE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-experience-m1.spec.ts",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "READ-CONTEXT"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "READ-CONTEXT"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/reader/reader-triage.ts",
+      "symbol": "ReaderState"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Triage State",
+      "Brain State",
+      "Highlight",
+      "Learning Enrolment",
+      "Extra Practice",
+      "Agent Grant",
+      "Entire Library",
+      "Agent Request"
+    ],
+    "invariants": [
+      {
+        "name": "Archive leaves all other fields intact.",
+        "modelRef": "ArchiveOnly"
+      },
+      {
+        "name": "Only a grade on an eligible subject affects the schedule.",
+        "modelRef": "LearningChoice"
+      },
+      {
+        "name": "An unfiled passage reaches only a live library client in its Space.",
+        "modelRef": "VisibleScope"
+      },
+      {
+        "name": "An agent proposal cannot change a passage without exact and current owner consent.",
+        "modelRef": "ExactApproval"
+      },
+      {
+        "name": "Only an acknowledged archive and a continuous chain of local progress replies can restore the original queue.",
+        "modelRef": "UndoReceipt"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0016-mobile-reading-preserves-offline-identity-search-scope-and-utf16-anchors.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/reading-memory-plan-links.json",
+      "criteria": [
+        "PLAN-READ",
+        "PLAN-SCOPE",
+        "PLAN-APPROVAL",
+        "READ-FOCUS",
+        "READ-CONTEXT",
+        "READ-POSITION",
+        "READ-FINISH",
+        "READ-RACE",
+        "READ-RETURN",
+        "CLOCK-FIXTURE"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "The original error from the write, or a missing revision before any call.",
+      "observation": "Compare the chosen fields and revision, the returned queue, curation, Undo and first error, and the exact order of writes and reads.",
+      "rejection": "Catch a write failure. A failed reconciliation returns the original error. Only a saved result continues the sequence."
+    },
+    "objects": [
+      {
+        "name": "ReaderState",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "ReaderState"
+        }
+      },
+      {
+        "name": "ReaderDecision",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "ReaderDecision"
+        }
+      },
+      {
+        "name": "ReaderResult",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "ReaderResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "resolveReader",
+        "from": "ReaderState",
+        "to": "ReaderDecision",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "resolveReader"
+        },
+        "effects": []
+      },
+      {
+        "name": "applyReader",
+        "from": "ReaderDecision",
+        "to": "ReaderResult",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "applyReader"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["resolveReader", "applyReader"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Compare the chosen fields and revision, the returned queue, curation, Undo and first error, and the exact order of writes and reads.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:reader-composition"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:reader-composition"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:reader-composition"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:reader-composition"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:reader-composition"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:reader-composition"
+      }
+    ],
+    "typedWitness": "apps/app/src/components/reader/reader-triage.test.ts"
+  },
+  "abstraction": {
+    "hides": "The Reader binds one intent to a revision. It reconciles an uncertain write once. A separate plan models later practice and consent choices.",
+    "callersKnow": [
+      "Mark as read only moves the Document to Archive.",
+      "Only a valid archive receipt offers Undo. Retry repeats the original decision.",
+      "A revoked grant has no visibility.",
+      "An owner decides each destructive proposal in Almetia."
+    ],
+    "deletionTest": "Without distinct queue and practice actions, archive could enrol a passage. Equating an empty Project list with the library would expose unfiled material.",
+    "alternatives": [
+      {
+        "name": "Implicit learning on archive",
+        "rejectedBecause": "The reader wants to finish without adding a card."
+      },
+      {
+        "name": "Grant all present Projects",
+        "rejectedBecause": "This misses future Projects and unfiled passages."
+      },
+      {
+        "name": "Read before unconditional Undo",
+        "rejectedBecause": "Another device can write between the read and the unconditional change."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "Archive"
+        },
+        "modelAction": "MarkRead"
+      },
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "EndPractice"
+        },
+        "modelAction": "Remove"
+      },
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "CanRead"
+        },
+        "modelAction": "Lookup"
+      },
+      {
+        "concrete": {
+          "path": "formal/ReadingMemoryPlan.tla",
+          "symbol": "DeletePassage"
+        },
+        "modelAction": "Approve"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "resolveReader"
+        },
+        "modelAction": "MarkRead"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-triage.ts",
+          "symbol": "applyReader"
+        },
+        "modelAction": "ArchiveReply"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/trpc/router.ts",
+          "symbol": "lockReaderDocument"
+        },
+        "modelAction": "Conflict"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+          "symbol": "acknowledgeProgress"
+        },
+        "modelAction": "SavePosition"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+          "symbol": "changeReader"
+        },
+        "modelAction": "Undo"
+      }
+    ],
+    "omitted": [
+      "The model omits layout, focus, timing, network delivery and database locking. The browser, mounted and API tests cover those behaviours.",
+      "The model uses a single flag for a schedule change. It does not calculate review intervals."
+    ]
+  },
+  "model": {
+    "module": "formal/ReadingMemoryPlan.tla",
+    "config": "formal/ReadingMemoryPlan.cfg",
+    "dependencies": [],
+    "bounds": [
+      "One passage, two starting queues, two curation classes, four learning states, one grade and one possible change of impact.",
+      "One client per run with two content scopes, one membership, a live flag and a same-Space flag.",
+      "One archive starting in Inbox or Later, one received or lost reply and up to two progress or other device writes before Undo."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "ArchiveOnly",
+      "UndoReceipt",
+      "LearningChoice",
+      "VisibleScope",
+      "ExactApproval",
+      "Composition"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "MarkRead",
+      "original": "current' = Archive(current)",
+      "replacement": "current' = [Archive(current) EXCEPT !.kept = TRUE]",
+      "defect": "Archive silently promotes an uncurated Document.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ArchiveOnly"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Practise",
+      "original": "current' = KeepState(current)",
+      "replacement": "current' = [current EXCEPT !.grade = 1]",
+      "defect": "Extra Practice records an unsolicited grade.",
+      "expect": {
+        "kind": "invariant",
+        "name": "LearningChoice"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Lookup",
+      "original": "IF CanRead(current) THEN \"visible\" ELSE \"hidden\"",
+      "replacement": "IF current.live /\\ current.sameSpace THEN \"visible\" ELSE \"hidden\"",
+      "defect": "The lookup reveals an unfiled passage to a Project client.",
+      "expect": {
+        "kind": "invariant",
+        "name": "VisibleScope"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Approve",
+      "original": "/\\ CanRead(current) /\\ ~current.changed",
+      "replacement": "/\\ CanRead(current)",
+      "defect": "Approval ignores an intervening change to the target.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ExactApproval"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "Undo",
+      "original": "/\\ receipt.revision = receipt.expected",
+      "replacement": "",
+      "defect": "Undo overwrites a more recent choice on another device.",
+      "expect": {
+        "kind": "invariant",
+        "name": "UndoReceipt"
+      }
+    },
+    {
+      "file": "formal/ReadingMemoryPlan.tla",
+      "action": "SavePosition",
+      "original": "IF @ = receipt.revision THEN @ + 1 ELSE @",
+      "replacement": "receipt.revision + 1",
+      "defect": "A local progress save bridges a missing revision or a lost archive reply.",
+      "expect": {
+        "kind": "invariant",
+        "name": "UndoReceipt"
+      }
+    }
+  ],
+  "limits": [
+    "TLC checks a finite model. Runtime tests separately exercise the web Reader and registry. No live external MCP client or mobile interface is part of this change.",
+    "ADR 0017 and ADR 0018 are proposals. Current accepted decisions govern the existing application.",
+    "The return context lives in memory in one tab. The tests cover one additional results page and daily review plan changes."
+  ]
+}

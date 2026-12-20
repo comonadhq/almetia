@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { toProgressPercent } from "@almetia/schemas";
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
   applyTheme,
   applyViewportAndCheck,
@@ -11,7 +11,276 @@ import {
   smokeTest,
 } from "./ui-smoke-helpers";
 
+async function openReaderAction(page: Page, name: string) {
+  await page.getByRole("button", { name: "More document actions" }).click();
+  await page.getByRole("menuitem", { name }).click();
+}
+
 smokeTest.describe("Almetia UI axe smoke: web reader", () => {
+  smokeTest(
+    "Reader returns to the filtered result, the revealed card and the previous queue [criterion:READ-RETURN] [control:reader-return]",
+    async ({ page, seeded }) => {
+      await signInPortal(page, seeded.email);
+      await page.setViewportSize({ width: 375, height: 685 });
+      await page.goto("/search?q=Commonplace", { waitUntil: "networkidle" });
+      const type = page.getByRole("button", { name: "Documents", exact: true });
+      await type.click();
+      const source = page.locator(`a[data-reader-row="${seeded.documentId}"]`);
+      await expect(source).toBeVisible();
+      await source.scrollIntoViewIfNeeded();
+      const y = await source.evaluate(
+        (link) => link.getBoundingClientRect().top,
+      );
+      await source.click();
+      await page.getByRole("link", { name: "Back to results" }).click();
+      await expect(
+        page.getByRole("textbox", { name: "Search query" }),
+      ).toHaveValue("Commonplace");
+      await expect(type).toHaveAttribute("aria-pressed", "true");
+      await expect(source).toBeFocused();
+      await expect
+        .poll(async () =>
+          Math.abs(
+            (await source.evaluate(
+              (link) => link.getBoundingClientRect().top,
+            )) - y,
+          ),
+        )
+        .toBeLessThanOrEqual(1);
+
+      await page.goto("/review", { waitUntil: "networkidle" });
+      const recall = page.getByRole("tab", { name: /Recall/i });
+      await recall.click();
+      await page.getByRole("button", { name: "Reveal Answer" }).click();
+      const grade = page.getByRole("button", { name: /Good/i });
+      await expect(grade).toBeVisible();
+      await source.click();
+      await page.getByRole("link", { name: "Back to Review" }).click();
+      await expect(recall).toHaveAttribute("aria-selected", "true");
+      await expect(source).toBeFocused();
+      await expect(grade).toBeVisible();
+      await grade.click();
+      await expect(grade).toBeHidden();
+
+      await page.goto("/inbox", { waitUntil: "networkidle" });
+      await page.getByRole("button", { name: "Later", exact: true }).click();
+      await expect(source).toHaveCount(0);
+      const later = page.getByRole("tab", { name: "Later" });
+      await later.click();
+      await source.click();
+      await page.getByRole("button", { name: "Mark as read" }).click();
+      await expect(page.getByText("Moved to Archive")).toBeVisible();
+      await page.getByRole("link", { name: "Back to Inbox" }).click();
+      await expect(later).toHaveAttribute("aria-selected", "true");
+      await expect(page.getByText("No Documents in Later")).toBeVisible();
+      await expect(later).toBeFocused();
+      await expect(source).toHaveCount(0);
+    },
+  );
+
+  smokeTest(
+    "a selection near the bottom remains visible across details and Escape [control:reader-selection-space] [criterion:READ-CONTEXT]",
+    async ({ page, seeded }) => {
+      const { documentId } = await seedLongReaderDocument(seeded.documentId);
+      await signInPortal(page, seeded.email);
+      await page.setViewportSize({ width: 375, height: 685 });
+      await page.goto(`/documents/${documentId}`, { waitUntil: "networkidle" });
+      const block = page.locator('[data-reader-block-id="block-12"]');
+      await block.evaluate((node) => node.scrollIntoView({ block: "end" }));
+      const selected = await block.evaluate((node) => {
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        const text = walker.nextNode();
+        if (!(text instanceof Text))
+          throw new Error("Expected selectable text");
+        const range = new Range();
+        range.setStart(text, Math.max(0, text.length - 20));
+        range.setEnd(text, text.length);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        return {
+          text: range.toString(),
+          top: range.getBoundingClientRect().top,
+          blockTop: node.getBoundingClientRect().top,
+        };
+      });
+      const popover = page.locator('[data-slot="selection-highlight-popover"]');
+      await expect(popover.locator("blockquote")).toHaveText(selected.text);
+      expect(
+        await popover.evaluate((el) => el.getBoundingClientRect().bottom),
+      ).toBeLessThan(selected.top);
+      const note = page.getByRole("textbox", { name: "Selection note" });
+      await note.fill("For tomorrow");
+      await openReaderAction(page, "Highlights and details");
+      await expect(
+        page.getByRole("dialog", { name: "Document inspector" }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(note).toHaveValue("For tomorrow");
+      await expect(popover.locator("blockquote")).toHaveText(selected.text);
+      expect(
+        Math.abs(
+          (await block.evaluate((node) => node.getBoundingClientRect().top)) -
+            selected.blockTop,
+        ),
+      ).toBeLessThanOrEqual(1);
+      await note.focus();
+      await page.keyboard.press("Escape");
+      await expect(popover).toBeHidden();
+      await expect(block).toBeFocused();
+    },
+  );
+
+  smokeTest(
+    "one centred column, no sidebars, one row and safe archive [control:reader-focus] [control:reader-context] [criterion:READ-FOCUS] [criterion:READ-CONTEXT]",
+    async ({ page, seeded }) => {
+      const dir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+      const { documentId } = await seedLongReaderDocument(seeded.documentId);
+      await signInPortal(page, seeded.email);
+      await page.goto(`/documents/${documentId}`, { waitUntil: "networkidle" });
+      const dock = page.locator('[data-slot="reader-sticky-dock"]');
+      const prose = page.locator('[data-slot="reader-prose"]');
+      const finish = page.getByRole("button", { name: "Mark as read" });
+      await expect(finish).toBeVisible();
+      await expect(
+        page.getByRole("heading", {
+          name: "Deep Reading Systems and Dual Progress Craft",
+          exact: true,
+        }),
+      ).toHaveCount(1);
+      await expect(page.getByRole("navigation")).toHaveCount(0);
+      await expect(
+        page.getByRole("link", { name: "Back to Library" }),
+      ).toHaveAttribute("href", "/library");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(page.locator('[data-reader-marker="saved"]')).toHaveCount(0);
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(page, theme);
+        for (const width of [375, 768, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          await expect(
+            page.getByRole("button", { name: "Reading appearance" }),
+          ).toBeVisible();
+          await expect(
+            page.getByRole("button", { name: "Find in Document" }),
+          ).toBeVisible();
+          expect(
+            await dock.evaluate((el) => el.getBoundingClientRect().height),
+          ).toBeLessThanOrEqual(56);
+          expect(
+            await dock
+              .locator('[data-slot="progress-track"]')
+              .evaluate((el) => el.getBoundingClientRect().height),
+          ).toBe(2);
+          const geometry = await prose.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            return {
+              offset: Math.abs(
+                rect.left +
+                  rect.width / 2 -
+                  document.documentElement.clientWidth / 2,
+              ),
+              overflow:
+                document.documentElement.scrollWidth -
+                document.documentElement.clientWidth,
+            };
+          });
+          expect(geometry.offset).toBeLessThanOrEqual(1);
+          expect(geometry.overflow).toBe(0);
+          const bounds = await dock.evaluate((el) =>
+            Array.from(el.querySelectorAll("a,button"), (node) => {
+              const { top, bottom, left, right, width, height } =
+                node.getBoundingClientRect();
+              return { top, bottom, left, right, width, height };
+            }).filter((box) => box.width > 0),
+          );
+          expect(bounds).toHaveLength(6);
+          for (const [index, box] of bounds.entries()) {
+            expect(box.height).toBeGreaterThanOrEqual(44);
+            expect(box.width).toBeGreaterThanOrEqual(44);
+            expect(box.left).toBeGreaterThanOrEqual(
+              bounds[index - 1]?.right ?? 0,
+            );
+            expect(box.right).toBeLessThanOrEqual(width);
+            expect(box.bottom).toBeLessThanOrEqual(56);
+          }
+          if (dir) {
+            mkdirSync(dir, { recursive: true });
+            await page.screenshot({
+              path: join(dir, `reader-${theme}-${width}.png`),
+            });
+          }
+          expect(await runSeriousAxeCheck(page)).toEqual([]);
+        }
+      }
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.setViewportSize({ width: 320, height: 720 });
+      expect(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth -
+            document.documentElement.clientWidth,
+        ),
+      ).toBe(0);
+      await expect(
+        page.getByRole("button", { name: "Find in Document" }),
+      ).toBeHidden();
+      await openReaderAction(page, "Reading appearance");
+      await expect(page.getByRole("button", { name: "Done" })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(
+        page.getByRole("button", { name: "More document actions" }),
+      ).toBeFocused();
+      await openReaderAction(page, "Find in Document");
+      await expect(
+        page.getByRole("textbox", { name: "Search passage text" }),
+      ).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(
+        page.getByRole("button", { name: "More document actions" }),
+      ).toBeFocused();
+      await page.setViewportSize({ width: 375, height: 812 });
+      await openReaderAction(page, "Move to Later");
+      await expect(page.getByText("Moved to Later")).toBeVisible();
+      await finish.click();
+      await expect(page.getByText("Moved to Archive")).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Read", exact: true }),
+      ).toBeVisible();
+      const firstBlock = prose.locator("[data-reader-block-id]").first();
+      await firstBlock.evaluate((node) => {
+        const range = new Range();
+        range.selectNodeContents(node);
+        window.getSelection()?.removeAllRanges();
+        window.getSelection()?.addRange(range);
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+      const editor = page.locator('[data-slot="selection-highlight-popover"]');
+      await expect(editor).toBeVisible();
+      const overlap = await page
+        .getByRole("button", { name: "Undo" })
+        .evaluate((button) => {
+          const draft = document.querySelector(
+            '[data-slot="selection-highlight-popover"]',
+          );
+          if (!draft) throw new Error("Missing selection editor");
+          const a = button.getBoundingClientRect();
+          const b = draft.getBoundingClientRect();
+          return Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        });
+      expect(overlap).toBeLessThanOrEqual(0);
+      await page.getByRole("button", { name: "Dismiss selection" }).click();
+      await page.getByRole("button", { name: "Undo" }).click();
+      await expect(page.getByText("Moved to Later")).toBeVisible();
+      await openReaderAction(page, "Keep in Second Brain");
+      await expect(page.getByText("Kept in Second Brain")).toBeVisible();
+      await openReaderAction(page, "Remove from Second Brain");
+      await expect(page.getByText("Removed from Second Brain")).toBeVisible();
+      await expect(finish).toBeVisible();
+    },
+  );
+
   smokeTest(
     "seeded user uses Web Reader preferences, Find bar, selection-to-Highlight popover, and re-anchor badges with 0 axe errors and 0 /v1 calls [criterion:B09-AXE-1] [control:b09-ui-smoke]",
     async ({ page, seeded }) => {
@@ -35,17 +304,19 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         waitUntil: "networkidle",
       });
 
+      await openReaderAction(page, "Highlights and details");
       await expect(
         page.getByText("Re-anchored", { exact: true }),
       ).toBeVisible();
       await expect(page.getByText("Unanchored", { exact: true })).toBeVisible();
 
       const leftBorderWidth = await page.evaluate(() => {
-        const quote = document.querySelector("aside blockquote");
+        const quote = document.querySelector('[role="dialog"] blockquote');
         if (quote === null) return "missing";
         return window.getComputedStyle(quote).borderLeftWidth;
       });
       expect(leftBorderWidth).toBe("0px");
+      await page.keyboard.press("Escape");
 
       await page.getByRole("button", { name: "Reading appearance" }).click();
       await expect(
@@ -149,6 +420,8 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.getByRole("button", { name: "Highlight selection" }).click();
       await expect(selectionPopover).toBeHidden();
+      await page.getByRole("button", { name: "Close find" }).click();
+      await openReaderAction(page, "Highlights and details");
       await expect(page.getByText("Highlights (3)")).toBeVisible();
 
       expect(trpcRequests.length).toBeGreaterThan(0);
@@ -290,6 +563,19 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         targetPhrase,
       );
 
+      await page.keyboard.press("Escape");
+      await expect(selectionPopover).toBeHidden();
+      expect(
+        await page.evaluate(() => window.getSelection()?.isCollapsed),
+      ).toBe(true);
+      await page.mouse.move(geometry.startPt.x, geometry.startPt.y);
+      await page.mouse.down();
+      await page.mouse.move(geometry.endPt.x, geometry.endPt.y, { steps: 8 });
+      await page.mouse.up();
+      await expect(selectionPopover.locator("blockquote")).toHaveText(
+        targetPhrase,
+      );
+
       const createResponsePromise = page.waitForResponse(
         (response) =>
           response.url().includes("/trpc/highlights.create") &&
@@ -300,7 +586,12 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       const createResponse = await createResponsePromise;
       expect(createResponse.ok()).toBe(true);
       await expect(selectionPopover).toBeHidden();
+      await openReaderAction(page, "Highlights and details");
       await expect(page.getByText("Highlights (3)")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(
+        page.getByRole("dialog", { name: "Document inspector" }),
+      ).toBeHidden();
       const savedPayload: unknown = createResponse.request().postDataJSON();
       expect(JSON.stringify(savedPayload)).toContain(
         `"exact":"${targetPhrase}"`,
@@ -416,7 +707,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       const savedMarker = page.locator('[data-reader-marker="saved"]');
 
       await expect(returnButton).toBeVisible();
-      await expect(setHereButton).toBeVisible();
+      await expect(setHereButton).toBeHidden();
       await expect(currentMarker).toBeVisible();
       await expect(savedMarker).toBeVisible();
 
@@ -447,7 +738,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
             );
           });
 
-          await expect(returnButton).toBeVisible();
+          await expect(savedMarker).toBeVisible();
           const metrics = await page.evaluate(() => {
             const dockEl = document.querySelector(
               '[data-slot="reader-sticky-dock"]',
@@ -517,8 +808,9 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
 
       await applyTheme(page, "light");
       await page.setViewportSize({ width: 1440, height: 900 });
-      await expect(returnButton).toBeVisible();
-      await returnButton.click();
+      const position = page.getByRole("button", { name: /Reading position/ });
+      await position.click();
+      await page.getByRole("button", { name: /^Return to \d+%$/ }).click();
       await expect(returnButton).toBeHidden();
       const scrollAfterReturn = await page.evaluate(() => window.scrollY);
       expect(scrollAfterReturn).toBeGreaterThan(1500);
@@ -620,42 +912,33 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       expect(progressWrites.length).toBe(writesBeforeFind);
       await page.getByRole("button", { name: "Close find" }).click();
 
-      const controlsToggle = page.getByRole("button", { name: "Controls" });
-      await expect(controlsToggle).toHaveAttribute("aria-expanded", "true");
-      const expandedHeight1440 = await dock.evaluate(
-        (el) => el.getBoundingClientRect().height,
+      const writesBeforeDetails = progressWrites.length;
+      const prose = page.locator('[data-slot="reader-prose"]');
+      const top = await prose.evaluate(
+        (node) => node.getBoundingClientRect().top,
       );
-      const writesBeforeCollapse = progressWrites.length;
-      await controlsToggle.click();
-      await expect(controlsToggle).toHaveAttribute("aria-expanded", "false");
-      const collapsedHeight1440 = await dock.evaluate(
-        (el) => el.getBoundingClientRect().height,
-      );
-      expect(expandedHeight1440 - collapsedHeight1440).toBeGreaterThanOrEqual(
-        28,
-      );
+      await openReaderAction(page, "Highlights and details");
+      const details = page.getByRole("dialog", { name: "Document inspector" });
+      await expect(details).toBeVisible();
       expect(await runSeriousAxeCheck(page)).toEqual([]);
-      if (screenshotDir !== undefined) {
-        await page.screenshot({
-          path: join(screenshotDir, "reader-182-collapsed-light-1440.png"),
-          fullPage: false,
-        });
-      }
-
-      await page.setViewportSize({ width: 375, height: 812 });
-      expect(await runSeriousAxeCheck(page)).toEqual([]);
-      if (screenshotDir !== undefined) {
-        await page.screenshot({
-          path: join(screenshotDir, "reader-182-collapsed-light-375.png"),
-          fullPage: false,
-        });
-      }
-      await page.waitForTimeout(550);
-      expect(progressWrites.length).toBe(writesBeforeCollapse);
-
-      await page.setViewportSize({ width: 1440, height: 900 });
-      await controlsToggle.click();
-      await expect(controlsToggle).toHaveAttribute("aria-expanded", "true");
+      expect(
+        Math.abs(
+          (await prose.evaluate((node) => node.getBoundingClientRect().top)) -
+            top,
+        ),
+      ).toBeLessThanOrEqual(1);
+      await page.keyboard.press("Escape");
+      await expect(details).toBeHidden();
+      await expect(
+        page.getByRole("button", { name: "More document actions" }),
+      ).toBeFocused();
+      expect(
+        Math.abs(
+          (await prose.evaluate((node) => node.getBoundingClientRect().top)) -
+            top,
+        ),
+      ).toBeLessThanOrEqual(1);
+      expect(progressWrites.length).toBe(writesBeforeDetails);
 
       await page.evaluate(() => {
         const prose = document.querySelector('[data-slot="reader-prose"]');
@@ -665,6 +948,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         const top = Math.round(rect.top + window.scrollY + scrollable * 0.2);
         window.scrollTo({ top, behavior: "auto" });
       });
+      await position.click();
       await expect(setHereButton).toBeVisible();
       const topBlockIndexBeforeReload = await page.evaluate(() => {
         const dockEl = document.querySelector(
@@ -765,6 +1049,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await page.goto(`/documents/${unattachedDoc.documentId}`, {
         waitUntil: "networkidle",
       });
+      await openReaderAction(page, "Projects");
       await expect(page.getByText("Suggested Projects")).toBeVisible();
       expect(await runSeriousAxeCheck(page)).toEqual([]);
       await expect(

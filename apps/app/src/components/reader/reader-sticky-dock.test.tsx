@@ -15,7 +15,6 @@ const { ReaderStickyDock } = await import("./reader-sticky-dock");
 
 afterEach(() => {
   cleanup();
-  READER_PREFERENCES.toolbar.set("expanded");
   window.localStorage.clear();
 });
 
@@ -52,7 +51,8 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             busyTriage={false}
             busyRefresh={false}
             canRefreshCopy={canRefreshCopy}
-            inspectorOpen={true}
+            onOpenDetails={() => {}}
+            onDelete={() => {}}
             preferences={READER_PREFERENCES}
             currentProgress={currentProgress}
             savedProgress={savedProgress}
@@ -65,7 +65,7 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             activeMatchIndex={0}
             findFocusSeq={0}
             onTriageChange={() => {}}
-            onPromoteEvergreen={() => {}}
+            onToggleKeep={() => {}}
             onRefreshCopy={() => {
               refreshCalls += 1;
             }}
@@ -114,17 +114,31 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     expect(findButton.getAttribute("aria-keyshortcuts")).toBeTruthy();
 
     expect(
-      screen.getByRole("group", { name: "Document triage actions" }),
-    ).toBeDefined();
+      screen
+        .getByRole("button", { name: "Mark as read" })
+        .hasAttribute("disabled"),
+    ).toBe(false);
+    expect(screen.queryByRole("button", { name: "Controls" })).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Keep in Second Brain" }),
-    ).toBeDefined();
-    expect(
-      screen.getByRole("button", { name: "Hide inspector" }),
-    ).toBeDefined();
-    expect(
-      screen.getByRole("toolbar", { name: "Reader controls" }),
-    ).toBeDefined();
+      screen
+        .getByRole("toolbar", { name: "Reader controls" })
+        .contains(findButton),
+    ).toBe(true);
+    const more = screen.getByRole("button", { name: "More document actions" });
+    await user.click(more);
+    for (const name of [
+      "Highlights and details",
+      "Projects",
+      "Keep in Second Brain",
+      "Move to Later",
+      "Delete document",
+    ]) {
+      expect(
+        screen.getByRole("menuitem", { name }).getAttribute("aria-disabled"),
+      ).not.toBe("true");
+    }
+    await user.click(screen.getByRole("menuitem", { name: "Refresh copy" }));
+    expect(refreshCalls).toBe(1);
 
     const progress = screen.getByRole("progressbar", {
       name: "Reading progress",
@@ -143,14 +157,15 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     });
     await user.click(returnButton);
     expect(jumped).toBe(1);
-    expect(document.activeElement).toBe(findButton);
-
+    const position = screen.getByRole("button", { name: /Reading position/ });
+    expect(document.activeElement).toBe(position);
+    await user.click(position);
     const setHereButton = screen.getByRole("button", {
       name: "Set here (15% saved reading position)",
     });
     await user.click(setHereButton);
     expect(setHere).toBe(1);
-    expect(document.activeElement).toBe(findButton);
+    await waitFor(() => expect(document.activeElement).toBe(position));
 
     await user.click(
       screen.getByRole("button", { name: "Reading appearance" }),
@@ -159,31 +174,8 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     expect(beforeTypoCalls).toBe(1);
     await user.keyboard("{Escape}");
 
-    await user.click(screen.getByRole("button", { name: "Refresh copy" }));
-    expect(refreshCalls).toBe(1);
-
     fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true });
     expect(findRequested).toBe(1);
-
-    const controlsToggle = screen.getByRole("button", { name: "Controls" });
-    expect(controlsToggle.getAttribute("aria-expanded")).toBe("true");
-    const controlsPanel = view.container.querySelector(
-      '[data-slot="reader-controls-panel"]',
-    );
-    expect(controlsPanel?.hasAttribute("hidden")).toBe(false);
-
-    await user.click(controlsToggle);
-    expect(controlsToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(controlsPanel?.hasAttribute("hidden")).toBe(true);
-
-    await user.click(returnButton);
-    expect(jumped).toBe(2);
-    expect(document.activeElement).toBe(controlsToggle);
-
-    await user.click(controlsToggle);
-    expect(controlsToggle.getAttribute("aria-expanded")).toBe("true");
-    expect(controlsPanel?.hasAttribute("hidden")).toBe(false);
-
     view.rerender(
       <DockHarness
         currentProgress={0.15}
@@ -205,9 +197,10 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
       }),
     ).toBeNull();
     expect(
-      screen.queryByRole("button", { name: "More document actions" }),
+      view.container.querySelector('[data-reader-marker="saved"]'),
     ).toBeNull();
-    expect(screen.queryByRole("button", { name: "Refresh copy" })).toBeNull();
+    await user.click(more);
+    expect(screen.queryByRole("menuitem", { name: "Refresh copy" })).toBeNull();
   });
 
   test("ReaderFindBar focuses input with preventScroll true", async () => {
@@ -268,7 +261,8 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             busyTriage={false}
             busyRefresh={false}
             canRefreshCopy
-            inspectorOpen
+            onOpenDetails={() => {}}
+            onDelete={() => {}}
             preferences={READER_PREFERENCES}
             currentProgress={0.15}
             savedProgress={0.62}
@@ -281,7 +275,7 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             activeMatchIndex={0}
             findFocusSeq={0}
             onTriageChange={() => {}}
-            onPromoteEvergreen={() => {}}
+            onToggleKeep={() => {}}
             onRefreshCopy={() => {}}
             onJumpToSaved={() => {}}
             onSetSavedHere={() => {}}
@@ -295,20 +289,19 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
         </Collapsible>,
       );
 
-      expect(
-        screen.queryByRole("button", { name: "More document actions" }),
-      ).toBeNull();
       const findBtn = screen.getByRole("button", { name: "Find in Document" });
       const appearanceBtn = screen.getByRole("button", {
         name: "Reading appearance",
       });
-      const refreshBtn = screen.getByRole("button", { name: "Refresh copy" });
+      const more = screen.getByRole("button", {
+        name: "More document actions",
+      });
 
       findBtn.focus();
       await user.keyboard("{ArrowRight}");
       expect(document.activeElement).toBe(appearanceBtn);
       await user.keyboard("{ArrowRight}");
-      expect(document.activeElement).toBe(refreshBtn);
+      expect(document.activeElement).toBe(more);
       await user.keyboard("{ArrowRight}");
       expect(document.activeElement).toBe(findBtn);
       desktopView.unmount();
@@ -324,7 +317,8 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             busyTriage={false}
             busyRefresh={false}
             canRefreshCopy
-            inspectorOpen
+            onOpenDetails={() => {}}
+            onDelete={() => {}}
             preferences={READER_PREFERENCES}
             currentProgress={0.15}
             savedProgress={0.62}
@@ -337,7 +331,7 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             activeMatchIndex={0}
             findFocusSeq={0}
             onTriageChange={() => {}}
-            onPromoteEvergreen={() => {}}
+            onToggleKeep={() => {}}
             onRefreshCopy={() => {
               mobileRefreshCalls += 1;
             }}
@@ -406,7 +400,8 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             busyTriage={false}
             busyRefresh={false}
             canRefreshCopy={false}
-            inspectorOpen
+            onOpenDetails={() => {}}
+            onDelete={() => {}}
             preferences={READER_PREFERENCES}
             currentProgress={currentProgress}
             savedProgress={0.6}
@@ -419,7 +414,7 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             activeMatchIndex={0}
             findFocusSeq={0}
             onTriageChange={() => {}}
-            onPromoteEvergreen={() => {}}
+            onToggleKeep={() => {}}
             onRefreshCopy={() => {}}
             onJumpToSaved={() => {}}
             onSetSavedHere={() => {}}
@@ -437,42 +432,32 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     const view = render(
       <ConvergenceHarness currentProgress={0.54} isDiverged />,
     );
-    const findBtn = screen.getByRole("button", { name: "Find in Document" });
+    const position = screen.getByRole("button", { name: /Reading position/ });
+    const hint = screen.getByRole("button", { name: /Return to 60%/ });
+    hint.focus();
+    view.rerender(
+      <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
+    );
+    expect(document.activeElement).toBe(position);
+    view.rerender(<ConvergenceHarness currentProgress={0.54} isDiverged />);
+    await user.click(position);
     const setHereBtn = screen.getByRole("button", {
       name: "Set here (54% saved reading position)",
     });
     setHereBtn.focus();
     expect(document.activeElement).toBe(setHereBtn);
-
     view.rerender(
       <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
     );
-    expect(document.activeElement).toBe(findBtn);
-
-    const controlsToggle = screen.getByRole("button", { name: "Controls" });
-    await user.click(controlsToggle);
-    expect(controlsToggle.getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => expect(document.activeElement).toBe(position));
 
     view.rerender(<ConvergenceHarness currentProgress={0.54} isDiverged />);
-    const setHereCollapsed = screen.getByRole("button", {
-      name: "Set here (54% saved reading position)",
-    });
-    setHereCollapsed.focus();
-    expect(document.activeElement).toBe(setHereCollapsed);
-
+    const finish = screen.getByRole("button", { name: "Mark as read" });
+    finish.focus();
     view.rerender(
       <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
     );
-    expect(document.activeElement).toBe(controlsToggle);
-
-    await user.click(controlsToggle);
-    view.rerender(<ConvergenceHarness currentProgress={0.54} isDiverged />);
-    const laterBtn = screen.getByRole("button", { name: "Later" });
-    laterBtn.focus();
-    view.rerender(
-      <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
-    );
-    expect(document.activeElement).toBe(laterBtn);
+    expect(document.activeElement).toBe(finish);
   });
 
   test("arms programmatic scroll guard when divergence chips change dock height without firing when height stays constant", () => {
@@ -492,7 +477,8 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             busyTriage={false}
             busyRefresh={false}
             canRefreshCopy={false}
-            inspectorOpen
+            onOpenDetails={() => {}}
+            onDelete={() => {}}
             preferences={READER_PREFERENCES}
             currentProgress={isDiverged ? 1 : 0.6}
             savedProgress={0.6}
@@ -505,7 +491,7 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
             activeMatchIndex={0}
             findFocusSeq={0}
             onTriageChange={() => {}}
-            onPromoteEvergreen={() => {}}
+            onToggleKeep={() => {}}
             onRefreshCopy={() => {}}
             onJumpToSaved={() => {}}
             onSetSavedHere={() => {}}

@@ -3,22 +3,33 @@
 import {
   findReaderMatches,
   type HighlightAnchor,
+  HttpUrlSchema,
   MAX_MEDIA_RESOLVE_IDS,
   projectMarkdownToReaderText,
   readReadingProgressUnitFromMetadata,
   type ResolvedHighlightAnchor,
-  type TriageState,
 } from "@almetia/schemas";
 import {
   Badge,
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
   Button,
   buttonVariants,
   Card,
   CardContent,
   CardHeader,
   CardTitle,
-  Collapsible,
-  CollapsiblePanel,
+  cn,
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
   EmptyState,
   Field,
   FieldLabel,
@@ -29,10 +40,11 @@ import {
   SelectValue,
   Skeleton,
   toast,
+  usePreference,
 } from "@almetia/ui";
-import { ArrowLeft, FolderKanban, Plus, X } from "lucide-react";
+import { ArrowLeft, ExternalLink, FolderKanban, Plus, X } from "lucide-react";
 import Link from "next/link";
-import { useParams, useSearchParams } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
   useCallback,
@@ -51,16 +63,32 @@ import {
   type VisibleBlockAnchor,
 } from "@/components/reader/reader-anchors";
 import type { ResolvedReaderMediaItem } from "@/components/reader/reader-media-figure";
-import { READER_PREFERENCES } from "@/components/reader/reader-preferences";
+import {
+  READER_PREFERENCES,
+  readerFontClass,
+  readerFontSizeClass,
+  readerMeasureClass,
+} from "@/components/reader/reader-preferences";
 import { useReadingProgressSync } from "@/components/reader/reader-progress";
+import {
+  applyReader,
+  resolveReader,
+  type ArchiveUndo,
+  type ReaderDecision,
+  type ReaderIntent,
+} from "@/components/reader/reader-triage";
 import { ReaderStickyDock } from "@/components/reader/reader-sticky-dock";
-import { ReaderSurface } from "@/components/reader/reader-surface";
+import {
+  ReaderSurface,
+  READER_TITLE_CLASS,
+} from "@/components/reader/reader-surface";
 import { YouTubeTranscriptCard } from "@/components/reader/youtube-transcript-card";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import {
   ApiClientError,
   addProjectItems,
   createApiClient,
+  deleteDocument,
   createHighlight,
   type DocumentAssignedProject,
   type DocumentDetailResponse,
@@ -77,13 +105,9 @@ import {
   suggestProjectsForItem,
   triageDocument,
 } from "@/lib/api";
+import { formatReadingStatusLabel } from "@/lib/portal-m2";
 import { internalPath } from "@/lib/auth/internal-path";
 import { createLatestRequestGuard } from "@/lib/latest-request";
-import {
-  formatBrainStatusLabel,
-  formatReadingStatusLabel,
-  formatSourceLabel,
-} from "@/lib/portal-m2";
 
 type DocumentReaderLoadState =
   | { readonly kind: "loading"; readonly documentId: string }
@@ -133,8 +157,8 @@ type ReaderBackOrigin =
 
 const DEFAULT_BACK_ORIGIN: ReaderBackOrigin = {
   kind: "static",
-  href: "/inbox",
-  label: "Back to Inbox",
+  href: "/library",
+  label: "Back to Library",
 };
 
 function withOptionalQuery(
@@ -218,7 +242,7 @@ function resolveReaderBackOrigin(rawFrom: string | null): ReaderBackOrigin {
     return {
       kind: "static",
       href: withOptionalQuery("/search", search),
-      label: "Back to Search",
+      label: "Back to results",
     };
   }
   if (pathname === "/projects") {
@@ -260,6 +284,21 @@ function resolveReaderBackOrigin(rawFrom: string | null): ReaderBackOrigin {
   return DEFAULT_BACK_ORIGIN;
 }
 
+function backHref(origin: ReaderBackOrigin) {
+  switch (origin.kind) {
+    case "static":
+      return origin.href;
+    case "project":
+      return `/projects/${origin.id}${origin.search}` as const;
+    case "note":
+      return `/notes/${origin.id}${origin.search}` as const;
+    default: {
+      const unhandled: never = origin;
+      return unhandled;
+    }
+  }
+}
+
 function ReaderBackLink({
   origin,
   className,
@@ -269,81 +308,40 @@ function ReaderBackLink({
   readonly className: string;
   readonly children: React.ReactNode;
 }) {
-  switch (origin.kind) {
-    case "static":
-      return (
-        <Link href={origin.href} className={className}>
-          {children}
-        </Link>
-      );
-    case "project": {
-      const href =
-        origin.search.length > 1
-          ? (`/projects/${origin.id}?${origin.search.slice(1)}` as const)
-          : (`/projects/${origin.id}` as const);
-      return (
-        <Link href={href} className={className}>
-          {children}
-        </Link>
-      );
-    }
-    case "note": {
-      const href =
-        origin.search.length > 1
-          ? (`/notes/${origin.id}?${origin.search.slice(1)}` as const)
-          : (`/notes/${origin.id}` as const);
-      return (
-        <Link href={href} className={className}>
-          {children}
-        </Link>
-      );
-    }
-    default: {
-      const unhandled: never = origin;
-      return unhandled;
-    }
-  }
+  return (
+    <Link href={backHref(origin)} className={className}>
+      {children}
+    </Link>
+  );
+}
+
+function useReaderColumnClassName() {
+  const { value: fontFamily } = usePreference(READER_PREFERENCES.fontFamily);
+  const { value: fontSize } = usePreference(READER_PREFERENCES.fontSize);
+  const { value: measure } = usePreference(READER_PREFERENCES.measure);
+  return cn(
+    "mx-auto flex w-full min-w-0 flex-col pt-3 [overflow-wrap:anywhere]",
+    readerFontClass(fontFamily),
+    readerFontSizeClass(fontSize),
+    readerMeasureClass(measure),
+  );
 }
 
 function ReaderLoadingSkeleton() {
+  const columnClassName = useReaderColumnClassName();
   return (
     <div
-      className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]"
+      className={cn(columnClassName, "gap-3")}
       aria-busy="true"
       aria-label="Loading Document"
     >
-      <div className="flex flex-col gap-5">
-        <div className="flex flex-col gap-3 border-b border-gray-alpha-100 pb-5">
-          <div className="flex gap-2">
-            <Skeleton className="h-5 w-16" />
-            <Skeleton className="h-5 w-14" />
-          </div>
-          <Skeleton className="h-9 w-3/4 max-w-lg" />
-          <Skeleton className="h-4 w-40" />
-        </div>
-        <Skeleton className="h-12 w-full" />
-        <div className="flex flex-col gap-3">
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-11/12" />
-          <Skeleton className="h-4 w-5/6" />
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-4/5" />
-        </div>
-      </div>
-      <div className="flex flex-col gap-4">
-        <Card>
-          <CardContent className="flex flex-col gap-3 pt-5">
-            <Skeleton className="h-5 w-24" />
-            <Skeleton className="h-10 w-full" />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="flex flex-col gap-3 pt-5">
-            <Skeleton className="h-5 w-32" />
-            <Skeleton className="h-16 w-full" />
-          </CardContent>
-        </Card>
-      </div>
+      <Skeleton className="h-9 w-3/4" />
+      <Skeleton className="mb-4 h-4 w-40" />
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-11/12" />
+      <Skeleton className="h-4 w-5/6" />
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-4/5" />
     </div>
   );
 }
@@ -617,14 +615,40 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     ReadonlySet<string>
   >(() => new Set<string>());
   const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
+  const router = useRouter();
+  const pendingProgress = useRef<Array<{
+    previous: number;
+    next: number;
+  }> | null>(null);
+  const [latestNotice, setNotice] = useState<{
+    message: string;
+    revision?: number | undefined;
+    action?: ArchiveUndo | { kind: "retry"; decision: ReaderDecision };
+  } | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busyTriage, setBusyTriage] = useState(false);
   const [busyRefresh, setBusyRefresh] = useState(false);
   const [mediaById, setMediaById] = useState<
     ReadonlyMap<string, ResolvedReaderMediaItem>
   >(() => new Map<string, ResolvedReaderMediaItem>());
   const [mediaLoading, setMediaLoading] = useState(false);
+  const [draftSnapshot, setDraftSnapshot] =
+    useState<DocumentDetailResponse["snapshot"]>(null);
   const [savingSelection, setSavingSelection] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const columnClassName = useReaderColumnClassName();
+  const [section, setSection] = useState<"projects" | "highlights">(
+    "highlights",
+  );
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const projectsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const panel = detailsRef.current;
+    if (!inspectorOpen || !panel) return;
+    panel.scrollTop =
+      section === "projects" ? (projectsRef.current?.offsetTop ?? 0) : 0;
+  }, [inspectorOpen, section]);
   const [findOpen, setFindOpen] = useState(false);
   const [findFocusSeq, setFindFocusSeq] = useState(0);
   const [findQuery, setFindQuery] = useState("");
@@ -651,6 +675,19 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     loadState.kind === "ready" && loadState.documentId === documentId
       ? loadState.detail
       : null;
+  const notice =
+    latestNotice?.revision !== undefined &&
+    latestNotice.revision < (detail?.document.syncSeq ?? 0)
+      ? null
+      : latestNotice;
+  const originalUrl = detail?.document.canonicalUrl
+    ? HttpUrlSchema.safeParse(detail.document.canonicalUrl).data
+    : undefined;
+  const canRetryFailedCopy =
+    detail?.document.kind === "web" &&
+    originalUrl !== undefined &&
+    detail.document.fetchStatus === "failed" &&
+    detail.document.fetchError !== "blocked_target";
 
   const loadDocument = useCallback(
     async (options?: { readonly background?: boolean }) => {
@@ -671,7 +708,20 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         if (!requestGuard.isCurrent(token, documentId)) {
           return;
         }
-        setLoadState({ kind: "ready", documentId, detail: data });
+        setLoadState((prev) => {
+          if (
+            prev.kind === "ready" &&
+            prev.documentId === documentId &&
+            (prev.detail.document.syncSeq ?? 0) > (data.document.syncSeq ?? 0)
+          ) {
+            return {
+              kind: "ready",
+              documentId,
+              detail: { ...data, document: prev.detail.document },
+            };
+          }
+          return { kind: "ready", documentId, detail: data };
+        });
         const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
           status: "active",
           highlightIds: data.highlights.map((hl) => hl.id),
@@ -785,12 +835,18 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     };
   }, [documentId, loadDocument, loadProjects, projectsGuard, requestGuard]);
 
-  const projection = useMemo(() => {
-    if (detail?.snapshot === null || detail?.snapshot === undefined) {
-      return null;
-    }
-    return projectMarkdownToReaderText(detail.snapshot.markdownContent);
-  }, [detail?.snapshot]);
+  const snapshot = draftSnapshot ?? detail?.snapshot ?? null;
+  const handleDraftChange = useCallback(
+    (active: boolean) => {
+      setDraftSnapshot(active ? snapshot : null);
+    },
+    [snapshot],
+  );
+  const projection = useMemo(
+    () =>
+      snapshot ? projectMarkdownToReaderText(snapshot.markdownContent) : null,
+    [snapshot],
+  );
 
   const mediaIdsKey = useMemo(() => {
     if (projection === null || projection.media.length === 0) {
@@ -911,9 +967,9 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     return resolveHighlightsAgainstProjection(
       projection.plainText,
       detail.highlights,
-      detail.snapshot?.id ?? null,
+      snapshot?.id ?? null,
     );
-  }, [detail, projection]);
+  }, [detail, projection, snapshot]);
 
   const findMatches = useMemo(() => {
     if (!findOpen || projection === null) {
@@ -925,9 +981,41 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const safeActiveMatchIndex =
     findMatches.length === 0 ? 0 : activeMatchIndex % findMatches.length;
 
+  const acknowledgeProgress = useCallback(
+    (previous: number, next: number) => {
+      pendingProgress.current?.push({ previous, next });
+      setLoadState((prev) => {
+        if (
+          prev.kind !== "ready" ||
+          prev.documentId !== documentId ||
+          prev.detail.document.syncSeq !== previous
+        )
+          return prev;
+        return {
+          ...prev,
+          detail: {
+            ...prev.detail,
+            document: { ...prev.detail.document, syncSeq: next },
+          },
+        };
+      });
+      setNotice((prev) => {
+        if (prev?.revision !== previous) return prev;
+        return prev.action?.kind === "undo"
+          ? {
+              ...prev,
+              revision: next,
+              action: { ...prev.action, revision: next },
+            }
+          : { ...prev, revision: next };
+      });
+    },
+    [documentId],
+  );
+
   const readerRootRef = useRef<HTMLDivElement | null>(null);
   const readerProseRef = useRef<HTMLDivElement | null>(null);
-  const dockHeightRef = useRef<number>(128);
+  const dockHeightRef = useRef<number>(54);
   const pendingTypographyAnchorRef = useRef<VisibleBlockAnchor | null>(null);
   const getReaderAnchorTopY = useCallback(() => dockHeightRef.current + 12, []);
   const {
@@ -946,10 +1034,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     initialProgressUnit:
       detail?.document.readingProgressUnit ??
       readReadingProgressUnitFromMetadata(detail?.document.metadata),
-    ready: detail !== null && detail.snapshot !== null,
+    ready: detail !== null && snapshot !== null,
     contentRef: readerProseRef,
     projection,
     getAnchorTopY: getReaderAnchorTopY,
+    onProgressSaved: acknowledgeProgress,
   });
 
   useEffect(() => {
@@ -980,69 +1069,111 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     );
   }, []);
 
-  async function handleTriageChange(nextStatus: TriageState) {
-    if (
-      detail === null ||
-      busyTriage ||
-      detail.document.readingStatus === nextStatus
-    ) {
+  async function changeReader(
+    intent: ReaderIntent | { kind: "retry"; decision: ReaderDecision },
+  ) {
+    if (detail === null || busyTriage) return;
+    const client = createApiClient();
+    const decision =
+      intent.kind === "retry"
+        ? intent.decision
+        : resolveReader(detail.document, intent);
+    const progress: Array<{ previous: number; next: number }> = [];
+    pendingProgress.current = progress;
+    setBusyTriage(true);
+    const result = await applyReader(decision, {
+      write: (change) => triageDocument(client, change),
+      read: async () => (await getDocumentDetail(client, documentId)).document,
+    });
+    pendingProgress.current = null;
+    if (!requestGuard.isActive()) return;
+    setBusyTriage(false);
+    if (result.kind === "failed") {
+      const message =
+        result.error instanceof Error &&
+        (decision === null ||
+          (result.error instanceof ApiClientError && result.error.status === 0))
+          ? result.error.message
+          : "Could not update this document.";
+      setNotice(
+        decision
+          ? { message, action: { kind: "retry", decision } }
+          : { message },
+      );
       return;
     }
-    setBusyTriage(true);
-    try {
-      const client = createApiClient();
-      await triageDocument(client, {
-        documentId: detail.document.id,
-        readingStatus: nextStatus,
+    if (result.document.id !== documentId) return;
+    let revision = result.document.syncSeq;
+    for (const { previous, next } of progress) {
+      if (previous === revision) revision = next;
+    }
+    const updated = { ...result.document, syncSeq: revision };
+    setLoadState((prev) => {
+      if (
+        prev.kind !== "ready" ||
+        prev.documentId !== documentId ||
+        (prev.detail.document.syncSeq ?? 0) > (updated.syncSeq ?? 0)
+      )
+        return prev;
+      return {
+        ...prev,
+        detail: {
+          ...prev.detail,
+          document: { ...prev.detail.document, ...updated },
+        },
+      };
+    });
+    const queue =
+      updated.readingStatus === "archived"
+        ? "Archive"
+        : formatReadingStatusLabel(updated.readingStatus);
+    const curation = decision && "brainStatus" in decision;
+    const kept = updated.brainStatus !== "none";
+    if (result.kind === "reconciled") {
+      const current = curation
+        ? kept
+          ? "Kept in Second Brain"
+          : "Outside Second Brain"
+        : `In ${queue}`;
+      const prefix =
+        result.error instanceof ApiClientError && result.error.status === 409
+          ? "Document changed."
+          : "Checked the saved copy.";
+      setNotice({ revision, message: `${prefix} ${current}.` });
+      return;
+    }
+    if (curation) {
+      setNotice({
+        revision,
+        message: kept ? "Kept in Second Brain" : "Removed from Second Brain",
       });
-      setLoadState((prev) =>
-        prev.kind === "ready" && prev.documentId === documentId
-          ? {
-              ...prev,
-              detail: {
-                ...prev.detail,
-                document: {
-                  ...prev.detail.document,
-                  readingStatus: nextStatus,
-                },
-              },
-            }
-          : prev,
-      );
-      toast.success(
-        nextStatus === "inbox"
-          ? "Moved back to Inbox."
-          : nextStatus === "later"
-            ? "Moved to Later."
-            : "Document archived.",
-      );
-      await reloadInBackground();
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not update Triage State.",
-      );
-    } finally {
-      setBusyTriage(false);
+    } else {
+      setNotice({
+        message: `Moved to ${queue}`,
+        revision,
+        ...(result.undo && revision !== undefined
+          ? { action: { ...result.undo, revision } }
+          : {}),
+      });
     }
   }
 
-  async function handlePromoteEvergreen() {
-    if (!detail || busyTriage) return;
+  async function confirmDelete() {
+    if (busyTriage || !detail) return;
     setBusyTriage(true);
     try {
-      const client = createApiClient();
-      const res = await triageDocument(client, {
-        documentId: detail.document.id,
-        brainStatus: "evergreen",
-      });
+      await deleteDocument(createApiClient(), documentId);
+      if (!requestGuard.isActive()) return;
+      setConfirmingDelete(false);
       toast.success(
-        `Promoted to Evergreen (${res.recallCardsEnrolled} Recall Cards enrolled).`,
+        "Document deleted. Your highlights and notes are still available.",
       );
-      await reloadInBackground();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Promotion failed.");
-    } finally {
-      setBusyTriage(false);
+      router.replace(backHref(backOrigin));
+    } catch {
+      if (requestGuard.isActive()) {
+        setDeleteError("Could not delete the document.");
+        setBusyTriage(false);
+      }
     }
   }
 
@@ -1061,20 +1192,31 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         ...(input.note !== undefined ? { note: input.note } : {}),
         color: "amber",
       });
+      if (!requestGuard.isActive()) return false;
+      setLoadState((prev) => {
+        if (prev.kind !== "ready" || prev.documentId !== documentId)
+          return prev;
+        const others = prev.detail.highlights.filter(
+          (highlight) => highlight.id !== res.highlight.id,
+        );
+        return {
+          ...prev,
+          detail: { ...prev.detail, highlights: [res.highlight, ...others] },
+        };
+      });
       toast.success(
         res.recallCardCreated
           ? "Highlight anchored and enrolled in Review."
           : "Highlight anchored.",
       );
       await reloadInBackground();
-      return true;
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to save Highlight.",
-      );
+      return requestGuard.isActive();
+    } catch {
+      if (requestGuard.isActive())
+        toast.error("Could not save this highlight. Your note is still here.");
       return false;
     } finally {
-      setSavingSelection(false);
+      if (requestGuard.isActive()) setSavingSelection(false);
     }
   }
 
@@ -1120,10 +1262,33 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     setFindFocusSeq((prev) => prev + 1);
   }, [runProgrammaticScroll]);
 
+  const firstBlock = projection?.blocks[0];
+  const usesSourceTitle =
+    firstBlock?.kind === "heading" &&
+    firstBlock.text.trim() === detail?.document.title.trim();
+  const byline =
+    detail?.document.author || originalUrl ? (
+      <p className="flex flex-wrap items-center gap-x-4 gap-y-1 font-sans text-sm text-muted-foreground">
+        {detail?.document.author ? (
+          <span>By {detail?.document.author}</span>
+        ) : null}
+        {originalUrl ? (
+          <a
+            href={originalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="-my-2 inline-flex min-h-11 items-center gap-1 text-muted-foreground underline underline-offset-4 hover:text-foreground"
+          >
+            Open original
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+        ) : null}
+      </p>
+    ) : null;
   const backLink = (
     <ReaderBackLink
       origin={backOrigin}
-      className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground hover:underline"
+      className="inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-material-base text-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 sm:px-2"
     >
       <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
       <span className="sr-only sm:not-sr-only">{backOrigin.label}</span>
@@ -1131,12 +1296,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   );
 
   return (
-    <div ref={readerRootRef} data-slot="reader-root">
-      <Collapsible
-        open={inspectorOpen}
-        onOpenChange={setInspectorOpen}
-        className="flex flex-col gap-6"
-      >
+    <div ref={readerRootRef} data-slot="reader-root" className="group/reader">
+      <div className="flex flex-col gap-6">
         {detail !== null ? (
           <ReaderStickyDock
             backLink={backLink}
@@ -1148,7 +1309,14 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               detail.document.kind === "web" &&
               detail.document.canonicalUrl !== null
             }
-            inspectorOpen={inspectorOpen}
+            onOpenDetails={(section) => {
+              setInspectorOpen(true);
+              setSection(section);
+            }}
+            onDelete={() => {
+              setDeleteError(null);
+              setConfirmingDelete(true);
+            }}
             preferences={READER_PREFERENCES}
             currentProgress={currentProgress}
             savedProgress={savedProgress}
@@ -1160,8 +1328,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
             findMatchCount={findMatches.length}
             activeMatchIndex={safeActiveMatchIndex}
             findFocusSeq={findFocusSeq}
-            onTriageChange={(target) => void handleTriageChange(target)}
-            onPromoteEvergreen={() => void handlePromoteEvergreen()}
+            onTriageChange={(queue) =>
+              void changeReader({ kind: "move", queue })
+            }
+            onToggleKeep={() => void changeReader({ kind: "toggleKeep" })}
             onRefreshCopy={() => void handleRefreshCopy()}
             onJumpToSaved={jumpToSaved}
             onSetSavedHere={setSavedHere}
@@ -1230,51 +1400,22 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
             }}
           />
         ) : (
-          <div
-            data-inspector-open={inspectorOpen ? "true" : "false"}
-            className="grid gap-8 data-[inspector-open=true]:lg:grid-cols-[minmax(0,1fr)_320px]"
-          >
-            <article className="flex min-w-0 flex-col gap-5">
-              <header className="border-b border-gray-alpha-100 pb-5">
-                <div className="flex flex-wrap items-center gap-2">
-                  {formatBrainStatusLabel(
-                    loadState.detail.document.brainStatus,
-                  ) !== null ? (
-                    <Badge
-                      variant={
-                        loadState.detail.document.brainStatus === "evergreen"
-                          ? "evergreen"
-                          : "primary"
-                      }
-                    >
-                      {formatBrainStatusLabel(
-                        loadState.detail.document.brainStatus,
-                      )}
-                    </Badge>
-                  ) : null}
-                  <Badge variant="outline">
-                    {formatReadingStatusLabel(
-                      loadState.detail.document.readingStatus,
-                    )}
-                  </Badge>
-                  <Badge variant="outline">
-                    {formatSourceLabel(loadState.detail.document.kind)}
-                  </Badge>
-                </div>
-                <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">
-                  {loadState.detail.document.title}
-                </h1>
-                {loadState.detail.document.author ? (
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    By {loadState.detail.document.author}
-                  </p>
-                ) : null}
-              </header>
+          <>
+            <article className={cn(columnClassName, "gap-6")}>
+              {!usesSourceTitle ? (
+                <header className="flex flex-col gap-3">
+                  <h1 className={READER_TITLE_CLASS}>
+                    {loadState.detail.document.title}
+                  </h1>
+                  {byline}
+                </header>
+              ) : null}
 
-              {loadState.detail.snapshot !== null && projection !== null ? (
+              {snapshot !== null && projection !== null ? (
                 <ReaderSurface
-                  key={loadState.detail.snapshot.id}
-                  snapshotId={loadState.detail.snapshot.id}
+                  key={snapshot.id}
+                  sourceTitle={usesSourceTitle ? { byline } : null}
+                  snapshotId={snapshot.id}
                   projection={projection}
                   preferences={READER_PREFERENCES}
                   highlightSpans={highlightSpans}
@@ -1290,13 +1431,39 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                   mediaById={mediaById}
                   mediaLoading={mediaLoading}
                   onRefreshMediaUrl={handleRefreshMediaUrl}
+                  onDraftChange={handleDraftChange}
+                  newerCopy={
+                    draftSnapshot !== null &&
+                    detail?.snapshot != null &&
+                    draftSnapshot.id !== detail.snapshot.id
+                  }
                   savingSelection={savingSelection}
                   onSaveSelectionHighlight={handleSaveSelectionHighlight}
                 />
               ) : (
                 <EmptyState
                   title="Snapshot pending"
-                  description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
+                  description={
+                    originalUrl
+                      ? "The saved text is not available yet. Open the original or try again."
+                      : "The saved text is not available yet. Try again."
+                  }
+                  className="font-sans"
+                  action={
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="min-h-11"
+                      disabled={busyRefresh}
+                      onClick={
+                        canRetryFailedCopy
+                          ? handleRefreshCopy
+                          : reloadInBackground
+                      }
+                    >
+                      Retry
+                    </Button>
+                  }
                 />
               )}
 
@@ -1312,58 +1479,141 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               ) : null}
             </article>
 
-            <CollapsiblePanel keepMounted>
-              <aside
-                aria-label="Document inspector"
-                className="flex flex-col gap-4"
+            <Dialog open={inspectorOpen} onOpenChange={setInspectorOpen}>
+              <DialogBackdrop className="transition-opacity duration-[120ms] motion-reduce:transition-none" />
+              <DialogContent
+                keepMounted
+                finalFocus='[aria-label="More document actions"]'
+                className="top-[var(--visual-viewport-top,0px)] right-0 bottom-auto left-auto m-0 h-dvh max-h-[var(--visual-viewport-height,100dvh)] w-full max-w-md gap-0 overflow-hidden rounded-none p-0 transition-[translate] duration-[180ms] data-starting-style:opacity-100 data-ending-style:opacity-100 ease-out data-starting-style:translate-x-full data-starting-style:scale-100 data-ending-style:translate-x-full data-ending-style:scale-100 motion-reduce:transition-none"
               >
-                <DocumentProjectsCard
-                  documentId={loadState.detail.document.id}
-                  assignedProjectIds={loadState.detail.projectIds}
-                  assignedProjectSummaries={loadState.detail.projects}
-                  projects={activeProjects}
-                  suggestions={projectSuggestions}
-                  loading={projectsLoading}
-                  onRemoveSuggestion={removeProjectSuggestion}
-                  onMembershipChanged={reloadInBackground}
-                />
+                <div className="flex shrink-0 items-center justify-between gap-3 px-4 pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2">
+                  <DialogTitle>Document inspector</DialogTitle>
+                  <DialogClose
+                    aria-label="Close inspector"
+                    className={buttonVariants({
+                      variant: "ghost",
+                      size: "icon",
+                      className: "size-11 shrink-0",
+                    })}
+                  >
+                    <X aria-hidden="true" />
+                  </DialogClose>
+                </div>
+                <DialogDescription className="sr-only">
+                  Manage Highlights and Projects and use reader tools.
+                </DialogDescription>
+                <div
+                  ref={detailsRef}
+                  className="relative min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 pb-[calc(1rem+env(safe-area-inset-bottom))]"
+                >
+                  <DocumentHighlightsSidebar
+                    documentId={loadState.detail.document.id}
+                    highlights={loadState.detail.highlights}
+                    resolvedByHighlightId={byHighlightId}
+                    enrolledHighlightIds={enrolledHighlightIds}
+                    busyEnrolmentId={busyEnrolmentId}
+                    onToggleEnrolment={(highlightId, nextEnrolled) =>
+                      void handleToggleHighlightEnrolment(
+                        highlightId,
+                        nextEnrolled,
+                      )
+                    }
+                    onHighlightEnrolled={(highlightId) =>
+                      setEnrolledHighlightIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(highlightId);
+                        return next;
+                      })
+                    }
+                    onLocateHighlight={(highlightId) => {
+                      setInspectorOpen(false);
+                      setLocateRequest((prev) => ({
+                        highlightId,
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                    }}
+                    onHighlightsChanged={reloadInBackground}
+                  />
 
-                <DocumentHighlightsSidebar
-                  documentId={loadState.detail.document.id}
-                  highlights={loadState.detail.highlights}
-                  resolvedByHighlightId={byHighlightId}
-                  enrolledHighlightIds={enrolledHighlightIds}
-                  busyEnrolmentId={busyEnrolmentId}
-                  onToggleEnrolment={(highlightId, nextEnrolled) =>
-                    void handleToggleHighlightEnrolment(
-                      highlightId,
-                      nextEnrolled,
-                    )
-                  }
-                  onHighlightEnrolled={(highlightId) =>
-                    setEnrolledHighlightIds((prev) => {
-                      const next = new Set(prev);
-                      next.add(highlightId);
-                      return next;
-                    })
-                  }
-                  onLocateHighlight={(highlightId) =>
-                    setLocateRequest((prev) => ({
-                      highlightId,
-                      seq: (prev?.seq ?? 0) + 1,
-                    }))
-                  }
-                  onHighlightsChanged={reloadInBackground}
-                />
-
-                <ReaderMarginIntelligence
-                  documentId={loadState.detail.document.id}
-                />
-              </aside>
-            </CollapsiblePanel>
-          </div>
+                  <div ref={projectsRef}>
+                    <DocumentProjectsCard
+                      documentId={loadState.detail.document.id}
+                      assignedProjectIds={loadState.detail.projectIds}
+                      assignedProjectSummaries={loadState.detail.projects}
+                      projects={activeProjects}
+                      suggestions={projectSuggestions}
+                      loading={projectsLoading}
+                      onRemoveSuggestion={removeProjectSuggestion}
+                      onMembershipChanged={reloadInBackground}
+                    />
+                  </div>
+                  <ReaderMarginIntelligence
+                    documentId={loadState.detail.document.id}
+                  />
+                </div>
+              </DialogContent>
+            </Dialog>
+          </>
         )}
-      </Collapsible>
+      </div>
+      {notice ? (
+        <div className="fixed inset-x-3 bottom-6 z-30 mx-auto group-has-[[data-selection-edge=bottom]]/reader:bottom-auto group-has-[[data-selection-edge=bottom]]/reader:top-[var(--reader-dock-clearance,4.5rem)] flex w-fit max-w-[calc(100vw-1.5rem)] items-center gap-2 rounded-material-menu bg-background py-1 pr-1 pl-4 text-sm shadow-menu transition-opacity duration-[120ms] starting:opacity-0 motion-reduce:transition-none">
+          <span role="status">{notice.message}</span>
+          {notice.action && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-11 text-evergreen"
+              disabled={busyTriage}
+              onClick={() => {
+                if (notice.action) void changeReader(notice.action);
+              }}
+            >
+              {notice.action.kind === "undo" ? "Undo" : "Retry"}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Dismiss message"
+            className="size-11"
+            onClick={() => setNotice(null)}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </div>
+      ) : null}
+      <AlertDialog open={confirmingDelete} onOpenChange={setConfirmingDelete}>
+        <AlertDialogBackdrop />
+        <AlertDialogContent
+          finalFocus="[aria-label='More document actions']"
+          className="motion-reduce:transition-none"
+        >
+          <AlertDialogTitle>
+            Delete “{detail?.document.title}”?
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            This removes the document from your library. Your highlights become
+            standalone highlights. Your notes and review cards stay available.
+          </AlertDialogDescription>
+          {deleteError && (
+            <p role="alert" className="text-sm text-destructive">
+              {deleteError}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <AlertDialogClose disabled={busyTriage}>Cancel</AlertDialogClose>
+            <Button
+              variant="destructive"
+              disabled={busyTriage}
+              onClick={() => void confirmDelete()}
+            >
+              Delete document
+            </Button>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

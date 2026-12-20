@@ -14,6 +14,7 @@ import {
 import { Eye, SkipForward, Sparkles } from "lucide-react";
 import type { DailyReviewRecallItem } from "@/lib/api";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+import { ReviewSource } from "./review-source";
 import { ReviewPinQuoteButton } from "./pin-quote-button";
 
 const RATINGS: readonly {
@@ -86,7 +87,11 @@ export function RecallCard({
           level={2}
           className="mt-2 text-sm font-medium text-muted-foreground"
         >
-          {sourceTitle}
+          <ReviewSource
+            documentId={card.documentId}
+            label={sourceTitle}
+            submitting={submitting}
+          />
         </CardTitle>
       </CardHeader>
 

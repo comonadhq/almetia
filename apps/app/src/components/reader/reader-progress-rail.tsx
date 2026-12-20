@@ -1,21 +1,69 @@
 "use client";
 
+import { toProgressPercent } from "@almetia/schemas";
 import {
   Button,
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
   Progress,
   ProgressIndicator,
   ProgressTrack,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
 } from "@almetia/ui";
 import { BookmarkCheck, Pin } from "lucide-react";
-import type * as React from "react";
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { toProgressPercent } from "@almetia/schemas";
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
-const useIsomorphicLayoutEffect =
-  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+function ReturnHint({
+  percent,
+  onReturn,
+  trigger,
+}: {
+  readonly percent: number;
+  readonly onReturn: () => void;
+  readonly trigger: RefObject<HTMLButtonElement | null>;
+}) {
+  const [visible, setVisible] = useState(true);
+  const button = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const hint = button.current;
+    const position = trigger.current;
+    return () => {
+      if (hint && document.activeElement === hint)
+        position?.focus({ preventScroll: true });
+    };
+  }, [trigger]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!button.current?.matches(":focus, :hover")) setVisible(false);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+  return (
+    <Button
+      ref={button}
+      type="button"
+      variant="ghost"
+      className="absolute top-full left-1/2 mt-3 h-11 -translate-x-1/2 rounded-full bg-background px-4 text-sm text-evergreen shadow-menu transition-opacity duration-[120ms] hover:bg-evergreen-surface motion-reduce:transition-none"
+      onClick={onReturn}
+      onBlur={() => setVisible(false)}
+    >
+      <BookmarkCheck aria-hidden="true" />
+      <span>
+        Return to {percent}%{" "}
+        <span className="sr-only">saved reading position</span>
+      </span>
+    </Button>
+  );
+}
 
 export function ReaderDualProgress({
   currentProgress,
@@ -25,8 +73,6 @@ export function ReaderDualProgress({
   canMoveResumeHere,
   onJumpToSaved,
   onSetSavedHere,
-  onReturnFocus,
-  trailingAction,
 }: {
   readonly currentProgress: number;
   readonly savedProgress: number;
@@ -35,190 +81,102 @@ export function ReaderDualProgress({
   readonly canMoveResumeHere: boolean;
   readonly onJumpToSaved: () => void;
   readonly onSetSavedHere: () => void;
-  readonly onReturnFocus?: () => void;
-  readonly trailingAction?: React.ReactNode;
 }) {
-  const currentPercent = toProgressPercent(currentProgress);
-  const savedPercent = toProgressPercent(savedProgress);
-  const showSavedMarker = scrollable && savedPercent > 0;
-  const focusedDivergenceNodeRef = useRef<HTMLElement | null>(null);
-
-  const handleDivergenceFocus = (event: React.FocusEvent<HTMLElement>) => {
-    focusedDivergenceNodeRef.current = event.currentTarget;
-  };
-
-  const handleDivergenceBlur = (event: React.FocusEvent<HTMLElement>) => {
-    if (
-      focusedDivergenceNodeRef.current === event.currentTarget &&
-      event.currentTarget.isConnected
-    ) {
-      focusedDivergenceNodeRef.current = null;
+  const current = toProgressPercent(currentProgress);
+  const saved = toProgressPercent(savedProgress);
+  const showSaved = scrollable && isDiverged;
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const wasDiverged = useRef(showSaved);
+  useEffect(() => {
+    if (wasDiverged.current && !showSaved && open) {
+      setOpen(false);
+      trigger.current?.focus({ preventScroll: true });
     }
-  };
-
-  useIsomorphicLayoutEffect(() => {
-    const focused = focusedDivergenceNodeRef.current;
-    if (focused !== null && !focused.isConnected) {
-      focusedDivergenceNodeRef.current = null;
-      if (
-        document.activeElement === document.body ||
-        document.activeElement === null
-      ) {
-        onReturnFocus?.();
-      }
-    }
-  }, [canMoveResumeHere, isDiverged, onReturnFocus, showSavedMarker]);
+    wasDiverged.current = showSaved;
+  }, [showSaved, open]);
+  const label = `${current}% current, ${saved}% saved`;
 
   return (
-    <div
-      data-slot="reader-dual-progress"
-      className="flex w-full min-w-0 flex-col gap-1"
-    >
-      <div className="flex min-h-6 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="text-xs font-medium text-muted-foreground">
-            Reading progress
-          </span>
-          <span className="font-mono text-xs font-medium tabular-nums text-foreground">
-            {currentPercent}%
-          </span>
-          {isDiverged ? (
-            <span
-              data-slot="reader-saved-readout"
-              className="font-mono text-xs font-medium tabular-nums text-evergreen"
-            >
-              · Saved {savedPercent}%
-            </span>
-          ) : null}
-        </div>
-
-        {isDiverged || trailingAction !== undefined ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {isDiverged ? (
-              <>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 gap-1 rounded-full bg-evergreen-surface px-2 text-xs font-medium text-evergreen hover:bg-evergreen/15"
-                  onFocus={handleDivergenceFocus}
-                  onBlur={handleDivergenceBlur}
-                  onClick={() => {
-                    onJumpToSaved();
-                    onReturnFocus?.();
-                  }}
-                >
-                  <BookmarkCheck
-                    className="size-3 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span className="tabular-nums">
-                    Return to {savedPercent}%{" "}
-                    <span className="sr-only">saved reading position</span>
-                  </span>
-                </Button>
-
-                {canMoveResumeHere ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 gap-1 rounded-full bg-gray-alpha-100 px-2 text-xs font-medium text-foreground hover:bg-gray-alpha-200"
-                    onFocus={handleDivergenceFocus}
-                    onBlur={handleDivergenceBlur}
-                    onClick={() => {
-                      onSetSavedHere();
-                      onReturnFocus?.();
-                    }}
-                  >
-                    <Pin className="size-3 shrink-0" aria-hidden="true" />
-                    <span>
-                      Set here{" "}
-                      <span className="sr-only">
-                        ({currentPercent}% saved reading position)
-                      </span>
-                    </span>
-                  </Button>
-                ) : null}
-              </>
-            ) : null}
-            {trailingAction}
-          </div>
-        ) : null}
-      </div>
-
-      <div className="relative flex items-center py-1">
-        <Progress
-          aria-label="Reading progress"
-          value={currentPercent}
-          max={100}
-          getValueLabel={(_value, details) =>
-            isDiverged
-              ? `${details.formatted} current, ${savedPercent}% saved`
-              : details.formatted
-          }
-          className="relative w-full gap-0"
+    <>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger
+          ref={trigger}
+          variant="ghost"
+          className="h-11 min-w-11 px-1 text-xs font-normal text-muted-foreground tabular-nums"
+          aria-label={`Reading position, ${label}`}
         >
-          <ProgressTrack className="h-1.5 w-full">
-            {showSavedMarker ? (
-              <span
-                aria-hidden="true"
-                data-slot="reader-saved-span"
-                style={{ width: `${savedPercent}%` }}
-                className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-evergreen/30 transition-[width] duration-150"
-              />
-            ) : null}
-            <ProgressIndicator className="relative z-10" />
-          </ProgressTrack>
-
-          {scrollable ? (
-            <span
-              aria-hidden="true"
-              data-reader-marker="current"
-              className="pointer-events-none absolute top-1/2 left-[clamp(5px,var(--progress-value,0%),calc(100%-5px))] z-10 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground ring-2 ring-background transition-[left] duration-150"
-            />
-          ) : null}
-        </Progress>
-
-        {showSavedMarker ? (
-          isDiverged ? (
-            <Tooltip>
-              <TooltipTrigger
-                type="button"
-                data-reader-marker="saved"
-                aria-label={`Jump to saved reading position (${savedPercent}%)`}
-                style={{
-                  left: `clamp(10px, ${savedPercent}%, calc(100% - 10px))`,
-                }}
-                className="group absolute top-1/2 z-20 flex size-5 min-w-0 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onFocus={handleDivergenceFocus}
-                onBlur={handleDivergenceBlur}
-                onClick={() => {
-                  onJumpToSaved();
-                  onReturnFocus?.();
-                }}
+          {current}%
+        </PopoverTrigger>
+        <PopoverContent
+          align="start"
+          className="w-fit max-w-[calc(100vw-1rem)] gap-2 p-3 motion-reduce:transition-none"
+        >
+          <PopoverTitle>Reading position</PopoverTitle>
+          <span className="text-sm text-muted-foreground tabular-nums">
+            {label}
+          </span>
+          {showSaved ? (
+            <div className="flex flex-wrap gap-1">
+              <PopoverClose
+                className="min-h-11"
+                variant="secondary"
+                onClick={onJumpToSaved}
               >
-                <span
-                  aria-hidden="true"
-                  className="h-3.5 w-1.5 rounded-full bg-evergreen ring-2 ring-background transition-transform group-hover:scale-125"
-                />
-              </TooltipTrigger>
-              <TooltipContent side="bottom">
-                Saved reading position ({savedPercent}%)
-              </TooltipContent>
-            </Tooltip>
-          ) : (
-            <span
-              aria-hidden="true"
-              data-reader-marker="saved"
-              style={{
-                left: `clamp(6px, ${savedPercent}%, calc(100% - 6px))`,
-              }}
-              className="pointer-events-none absolute top-1/2 z-10 h-3 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-evergreen ring-2 ring-background transition-[left] duration-150"
-            />
-          )
+                <BookmarkCheck aria-hidden="true" />
+                Return to {saved}%
+              </PopoverClose>
+              {canMoveResumeHere ? (
+                <PopoverClose
+                  className="min-h-11"
+                  variant="ghost"
+                  onClick={onSetSavedHere}
+                >
+                  <Pin aria-hidden="true" />
+                  <span>
+                    Set here{" "}
+                    <span className="sr-only">
+                      ({current}% saved reading position)
+                    </span>
+                  </span>
+                </PopoverClose>
+              ) : null}
+            </div>
+          ) : null}
+        </PopoverContent>
+      </Popover>
+      <Progress
+        aria-label="Reading progress"
+        value={current}
+        max={100}
+        getValueLabel={() => label}
+        className="absolute inset-x-0 bottom-0 gap-0"
+      >
+        <ProgressTrack className="h-0.5 rounded-none bg-gray-alpha-100">
+          <ProgressIndicator
+            data-reader-marker="current"
+            className="rounded-none bg-evergreen duration-[120ms] motion-reduce:transition-none"
+          />
+        </ProgressTrack>
+        {showSaved ? (
+          <span
+            aria-hidden="true"
+            data-reader-marker="saved"
+            style={{ left: `clamp(3px, ${saved}%, calc(100% - 3px))` }}
+            className="pointer-events-none absolute top-1/2 h-2.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-evergreen ring-2 ring-background"
+          />
         ) : null}
-      </div>
-    </div>
+      </Progress>
+      {showSaved && !open ? (
+        <ReturnHint
+          trigger={trigger}
+          percent={saved}
+          onReturn={() => {
+            onJumpToSaved();
+            trigger.current?.focus({ preventScroll: true });
+          }}
+        />
+      ) : null}
+    </>
   );
 }

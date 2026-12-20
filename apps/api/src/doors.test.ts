@@ -551,6 +551,155 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(deleteResp.status).toBe(200);
   });
 
+  test("archive and Undo preserve cards and progress, rejecting stale revisions across all doors [control:reader-archive]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const headers = { ...MCP_HEADERS, authorization: `Bearer ${jwt1}` };
+    const receipt = z.object({
+      previousReadingStatus: z.string(),
+      document: z.object({
+        id: z.uuid(),
+        syncSeq: z.number(),
+        readingStatus: z.string(),
+        brainStatus: z.string(),
+      }),
+      recallCardsEnrolled: z.literal(0),
+    });
+    for (const queue of ["inbox", "later"]) {
+      const documentId = randomUUID();
+      const highlightId = randomUUID();
+      await spaceDb.client`
+        insert into public.documents (id, space_id, kind, title, reading_status, brain_status, reading_progress)
+        values (${documentId}, ${space1Id}, 'web', 'Finish reading', ${queue}, 'none', 0.33)
+      `;
+      await spaceDb.client`
+        insert into public.highlights (id, space_id, document_id, text, content_hash)
+        values (${highlightId}, ${space1Id}, ${documentId}, 'Preserve this', ${randomUUID()})
+      `;
+      if (queue === "later") {
+        await spaceDb.client`insert into public.learning_enrolments (space_id, highlight_id, status)
+          values (${space1Id}, ${highlightId}, 'active')`;
+        await spaceDb.client`insert into public.recall_cards (space_id, highlight_id, mode, front, back)
+          values (${space1Id}, ${highlightId}, 'qa', 'What?', 'Preserve this')`;
+      }
+      const cards = () =>
+        spaceDb.client`select * from public.recall_cards where highlight_id = ${highlightId}`;
+      const before = await cards();
+      expect(before.length).toBe(queue === "later" ? 1 : 0);
+      const detail = async () => {
+        const response = await app.request(
+          `/v1/documents/detail?documentId=${documentId}`,
+          { headers },
+        );
+        return z
+          .object({
+            document: z.object({
+              syncSeq: z.number(),
+              readingProgress: z.number(),
+              readingStatus: z.string(),
+              brainStatus: z.string(),
+            }),
+          })
+          .parse(await response.json()).document;
+      };
+      const rest = (change: object, token = jwt1) =>
+        app.request("/v1/documents/triage", {
+          method: "PATCH",
+          headers: { ...headers, authorization: `Bearer ${token}` },
+          body: JSON.stringify({ documentId, ...change }),
+        });
+      const trpc = (change: object) =>
+        app.request("/trpc/documents.triage", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ json: { documentId, ...change } }),
+        });
+      const mcp = async (change: object) => {
+        const response = await app.request("/mcp", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 37,
+            method: "tools/call",
+            params: {
+              name: "documents_triage",
+              arguments: { documentId, ...change },
+            },
+          }),
+        });
+        return z
+          .object({
+            result: z.object({
+              isError: z.boolean().optional(),
+              structuredContent: receipt.optional(),
+            }),
+          })
+          .parse(await response.json()).result;
+      };
+      const initial = await detail();
+      const save = await app.request("/v1/documents/progress", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ documentId, readingProgress: 0.41 }),
+      });
+      const progress = z
+        .object({
+          document: z.object({
+            previousSyncSeq: z.number(),
+            syncSeq: z.number(),
+          }),
+        })
+        .parse(await save.json()).document;
+      expect(progress.previousSyncSeq).toBe(initial.syncSeq);
+      const archive = {
+        readingStatus: "archived",
+        baseSyncSeq: progress.syncSeq,
+      };
+      expect((await rest(archive, jwt2)).status).toBe(404);
+      const archived = receipt.parse(await (await rest(archive)).json());
+      expect(archived.previousReadingStatus).toBe(queue);
+      expect(archived.document).toMatchObject({
+        id: documentId,
+        readingStatus: "archived",
+        brainStatus: "none",
+      });
+      expect(archived.document.syncSeq).toBeGreaterThan(progress.syncSeq);
+      expect(await cards()).toEqual(before);
+      const undo = {
+        readingStatus: queue,
+        baseSyncSeq: archived.document.syncSeq,
+      };
+      const undone = z
+        .object({ result: z.object({ data: z.object({ json: receipt }) }) })
+        .parse(await (await trpc(undo)).json()).result.data.json;
+      expect(undone.previousReadingStatus).toBe("archived");
+      expect(undone.document.readingStatus).toBe(queue);
+      const again = await mcp({
+        ...archive,
+        baseSyncSeq: undone.document.syncSeq,
+      });
+      expect(again.structuredContent?.document.readingStatus).toBe("archived");
+      expect((await rest({ brainStatus: "evergreen" })).status).toBe(200);
+      const stale = {
+        ...undo,
+        baseSyncSeq: again.structuredContent?.document.syncSeq,
+      };
+      expect((await rest(stale)).status).toBe(409);
+      expect((await trpc(stale)).status).toBe(409);
+      expect((await mcp(stale)).isError).toBe(true);
+      expect(await detail()).toMatchObject({
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+        readingProgress: 0.41,
+      });
+      expect(await cards()).toEqual(before);
+    }
+  });
+
   test("round-trips documents.updateProgress across 3 doors, exposes Snapshot sync metadata, and separates repeated anchored Highlights", async () => {
     const app = createApiApp({
       spaceDb,

@@ -1,0 +1,303 @@
+{
+  "version": 1,
+  "specs": [
+    "formal/reading-memory-plan-contract.md",
+    "docs/plans/reading-memory/B01.md"
+  ],
+  "tests": [
+    "formal/ReadingMemoryPlan.tla",
+    "apps/app/src/components/reader/reader-triage.test.ts",
+    "apps/app/src/components/reader/reader-progress.test.tsx",
+    "apps/app/src/components/reader/reader-sticky-dock.test.tsx",
+    "apps/app/src/test/web-reader-finish.test.tsx",
+    "apps/app/src/test/web-reader.test.tsx",
+    "apps/app/src/test/portal-m2.test.tsx",
+    "apps/app/src/test/review-session.test.tsx",
+    "apps/api/src/doors.test.ts",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts",
+    "apps/mobile/src/test/mobile-s3-flows.test.tsx",
+    "tooling/e2e/pilot-m7/index.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "PLAN-READ",
+      "controls": ["read-and-practise"]
+    },
+    {
+      "criterion": "PLAN-SCOPE",
+      "controls": ["grant-and-revoke"]
+    },
+    {
+      "criterion": "PLAN-APPROVAL",
+      "controls": ["confirm-exact-change"]
+    },
+    {
+      "criterion": "READ-FOCUS",
+      "controls": [
+        "reader-focus",
+        "reader-sticky-dock-parts",
+        "b03-reader-polish",
+        "b09-ui-smoke",
+        "suggestions-label-a11y-e2e"
+      ]
+    },
+    {
+      "criterion": "READ-CONTEXT",
+      "controls": [
+        "reader-context",
+        "reader-draft",
+        "reader-selection-space",
+        "b09-reader-drag-no-shift",
+        "reader-drag-no-shift",
+        "b09-reader-selection-marks",
+        "b04-reader-offset-parity",
+        "b08-web-reader-render",
+        "reader-project-26-membership",
+        "reader-retry-reloads-projects",
+        "reader-retry-clears-stale-suggestions",
+        "reader-projects-parallel-load"
+      ]
+    },
+    {
+      "criterion": "READ-POSITION",
+      "controls": [
+        "reader-dual-progress-hook",
+        "reader-pinned-controls-ui",
+        "reader-pinned-controls-e2e"
+      ]
+    },
+    {
+      "criterion": "READ-FINISH",
+      "controls": [
+        "reader-finish",
+        "reader-archive",
+        "reader-composition",
+        "b09-trpc-reader",
+        "reader-focus"
+      ]
+    },
+    {
+      "criterion": "READ-RACE",
+      "controls": [
+        "reader-revision-model",
+        "reader-replay",
+        "reader-composition",
+        "reader-finish",
+        "reader-archive",
+        "reader-dual-progress-hook"
+      ]
+    },
+    {
+      "criterion": "READ-RETURN",
+      "controls": [
+        "reader-return",
+        "reader-return-review",
+        "reader-paged-return",
+        "reader-finish",
+        "search-url-history",
+        "search-filters-paging",
+        "search-stale-filter"
+      ]
+    },
+    {
+      "criterion": "CLOCK-FIXTURE",
+      "controls": [
+        "reading-s3-ux1-journey",
+        "b27-digest-isolation",
+        "b27-digest-delivery"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b14-web-review",
+      "kind": "regression",
+      "reason": "This test covers the existing Review session. The return control checks the source round trip."
+    },
+    {
+      "control": "reflect-sequential-mentions",
+      "kind": "regression",
+      "reason": "This test covers the existing Review session. The return control checks the source round trip."
+    },
+    {
+      "control": "b03-skip-undo-counts",
+      "kind": "regression",
+      "reason": "This test covers the existing Review session. The return control checks the source round trip."
+    },
+    {
+      "control": "b03-reflect-autolink",
+      "kind": "regression",
+      "reason": "This test covers the existing Review session. The return control checks the source round trip."
+    },
+    {
+      "control": "daily-quote-review-session",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-refresh-race",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-submit-race",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-offline-refresh-error",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-failed-write-read-race",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-refresh-continue-error",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-space-recovery-write",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-late-offline-error",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-browser-offline",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-failed-refresh-during-pin",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-stale-clear",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-midnight",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-recheck-overlap",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-skew-rearm",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-newer-pin-refresh",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-pin-superseded-toast",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-newer-clear",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-stale-mismatch-reload",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-stale-toast",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-focus-refresh-order",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-midnight-pin-toast",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-second-write-error",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "daily-quote-review-pin-button-enter-focus",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "regression",
+      "reason": "The existing daily quote test covers pinning or refresh outside the Reader return path."
+    },
+    {
+      "control": "library-search-list-subset",
+      "kind": "regression",
+      "reason": "This registry test covers a separate operation or request policy. The Reader uses the archive control."
+    },
+    {
+      "control": "reading-s3-flow-laws",
+      "kind": "regression",
+      "reason": "The offline composition laws do not use the corrected creation time."
+    },
+    {
+      "control": "b27-m7-e2e",
+      "kind": "regression",
+      "reason": "This test covers digest configuration outside the dated card selection."
+    }
+  ]
+}

@@ -14,8 +14,10 @@ import {
   screen,
   testNavigation,
   trpcOk,
+  openReaderAction,
   userEvent,
   waitFor,
+  within,
 } from "./setup";
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -197,10 +199,15 @@ describe("Web Reader mounted behavior", () => {
 
     render(<DocumentReaderPage />);
 
-    await waitFor(() => {
-      expect(screen.getByText("Re-anchored")).toBeTruthy();
-      expect(screen.getByText("Unanchored")).toBeTruthy();
-    });
+    await openReaderAction("Highlights and details");
+    const inspector = within(
+      await screen.findByRole("dialog", { name: "Document inspector" }),
+    );
+    expect(inspector.getAllByText("Re-anchored")).toHaveLength(1);
+    expect(inspector.getAllByText("Unanchored")).toHaveLength(1);
+    await user.click(
+      inspector.getByRole("button", { name: "Close inspector" }),
+    );
 
     await user.click(screen.getByRole("button", { name: "Find in Document" }));
     const findInput = screen.getByRole("textbox", {
@@ -218,9 +225,9 @@ describe("Web Reader mounted behavior", () => {
     expect(proseEl).toBeTruthy();
     if (!(proseEl instanceof HTMLElement)) return;
 
-    const headerHeading = screen.getByRole("heading", { level: 1 });
+    const outsideLink = screen.getByRole("link", { name: "Back to Library" });
     const outsideRange = document.createRange();
-    outsideRange.selectNodeContents(headerHeading);
+    outsideRange.selectNodeContents(outsideLink);
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(outsideRange);
@@ -540,28 +547,27 @@ describe("Web Reader mounted behavior", () => {
       });
 
       render(<DocumentReaderPage />);
-      await waitFor(() => {
-        expect(screen.getAllByRole("button", { name: "Locate" })).toHaveLength(
-          2,
-        );
+      const trigger = await screen.findByRole("button", {
+        name: "More document actions",
       });
-
-      const locateButtons = screen.getAllByRole("button", { name: "Locate" });
-      const innerLocate = locateButtons[1];
-      expect(innerLocate).toBeDefined();
-      if (innerLocate === undefined) return;
-      await user.click(innerLocate);
-
-      await waitFor(() => {
-        expect(scrolledTexts).toContain("daily recall");
-      });
-
-      await user.click(innerLocate);
-      await waitFor(() => {
-        expect(
-          scrolledTexts.filter((text) => text === "daily recall"),
-        ).toHaveLength(2);
-      });
+      for (const count of [1, 2]) {
+        await openReaderAction("Highlights and details");
+        const locateButtons = screen.getAllByRole("button", { name: "Locate" });
+        expect(locateButtons).toHaveLength(2);
+        const innerLocate = locateButtons[1];
+        if (innerLocate === undefined)
+          throw new Error("Missing inner Highlight");
+        await user.click(innerLocate);
+        await waitFor(() => {
+          expect(
+            scrolledTexts.filter((text) => text === "daily recall"),
+          ).toHaveLength(count);
+          expect(
+            screen.queryByRole("dialog", { name: "Document inspector" }),
+          ).toBeNull();
+          expect(document.activeElement).toBe(trigger);
+        });
+      }
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
@@ -768,6 +774,121 @@ describe("Web Reader mounted behavior", () => {
     }
   });
 
+  test.each(["refresh", "navigate"])(
+    "keeps a draft in its own Document during %s [control:reader-draft]",
+    async (scenario) => {
+      const user = userEvent.setup();
+      const gate = Promise.withResolvers<Response>();
+      const writes: unknown[] = [];
+      let refreshed = false;
+      const createdAt = "2026-11-30T10:00:00.000Z";
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url, init) => {
+        if (url.includes("/trpc/documents.get")) {
+          const other = testNavigation.params.id === DOC_B_ID;
+          return trpcOk({
+            document: {
+              id: other ? DOC_B_ID : DOC_A_ID,
+              spaceId: DOC_B_ID,
+              kind: "web",
+              title: other ? "Second Document" : "Systems Memory",
+              author: null,
+              canonicalUrl: "https://example.org/reading",
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              createdAt,
+              updatedAt: createdAt,
+            },
+            snapshot: {
+              id: other ? SNAP_B : refreshed ? SNAP_A_V2 : SNAP_A_V1,
+              markdownContent: other || refreshed ? MARKDOWN_B : MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: createdAt,
+            },
+            highlights: [],
+          });
+        }
+        if (url.includes("/trpc/documents.refresh")) {
+          refreshed = true;
+          return trpcOk({
+            queued: true,
+            reason: "queued",
+            documentId: DOC_A_ID,
+          });
+        }
+        if (url.includes("/trpc/highlights.create")) {
+          writes.push(readTrpcInput(url, init));
+          return gate.promise;
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        return trpcOk({});
+      });
+      const view = render(<DocumentReaderPage />);
+      const select = async (text: RegExp) => {
+        const node = await screen.findByText(text, { selector: "span" });
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const selected = window.getSelection();
+        selected?.removeAllRanges();
+        selected?.addRange(range);
+        fireEvent.mouseUp(node);
+        return screen.findByLabelText("Selection note");
+      };
+      const note = await select(/^Alpha memory/);
+      await user.type(note, "Save this thought");
+      if (scenario === "refresh") {
+        await openReaderAction("Refresh copy");
+        await waitFor(() => expect(refreshed).toBe(true));
+        await screen.findByText(/A newer copy is ready/);
+        expect(screen.getByLabelText("Selection note")).toBe(note);
+        expect(note instanceof HTMLInputElement ? note.value : null).toBe(
+          "Save this thought",
+        );
+        expect(document.querySelector("blockquote")?.textContent).toBe(
+          "Alpha memory shapes daily recall across memory links.",
+        );
+        await user.click(
+          screen.getByRole("button", { name: "Dismiss selection" }),
+        );
+        await screen.findByText(/^Fresh essay/);
+        expect(writes).toEqual([]);
+        return;
+      }
+      await user.click(
+        screen.getByRole("button", { name: "Highlight selection" }),
+      );
+      await waitFor(() => expect(writes).toHaveLength(1));
+      testNavigation.params = { id: DOC_B_ID };
+      view.rerender(<DocumentReaderPage />);
+      await select(/^Fresh essay/);
+      await act(async () => {
+        gate.resolve(
+          trpcOk({
+            highlight: {
+              id: SNAP_A_V2,
+              documentId: DOC_A_ID,
+              text: "Alpha memory shapes daily recall across memory links.",
+              note: "Save this thought",
+              color: "amber",
+              anchor: null,
+              createdAt,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+        );
+        await gate.promise;
+      });
+      expect(window.getSelection()?.toString()).toBe(
+        "Fresh essay content for route switch check.",
+      );
+      expect(screen.getByLabelText("Selection note") === note).toBe(false);
+    },
+  );
+
   test("preserves pending selection anchor and reflection note when highlights.create fails so the user can retry", async () => {
     const user = userEvent.setup();
     let createAttempts = 0;
@@ -776,6 +897,7 @@ describe("Web Reader mounted behavior", () => {
     testNavigation.params = { id: DOC_A_ID };
     installFetchMock((url, init) => {
       if (url.includes("/trpc/documents.get")) {
+        if (createAttempts === 2) throw new TypeError("Lost refresh");
         return trpcOk({
           document: {
             id: DOC_A_ID,
@@ -805,7 +927,7 @@ describe("Web Reader mounted behavior", () => {
       if (url.includes("/trpc/highlights.create")) {
         createAttempts += 1;
         const input = z
-          .object({ note: z.string().optional() })
+          .object({ note: z.string().optional(), anchor: z.unknown() })
           .parse(readTrpcInput(url, init));
         if (createAttempts === 1) {
           return new Response(
@@ -830,7 +952,7 @@ describe("Web Reader mounted behavior", () => {
             note: input.note ?? null,
             color: "amber",
             locationStart: "offset:16",
-            anchor: null,
+            anchor: input.anchor,
             createdAt: "2026-11-30T10:06:00.000Z",
           },
           deduplicated: false,
@@ -889,9 +1011,7 @@ describe("Web Reader mounted behavior", () => {
       preservedNote instanceof HTMLInputElement ? preservedNote.value : null,
     ).toBe("Keep this reflection across retry");
 
-    await user.click(
-      screen.getByRole("button", { name: "Highlight selection" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Retry highlight" }));
     await waitFor(() => {
       expect(createAttempts).toBe(2);
       expect(
@@ -899,10 +1019,126 @@ describe("Web Reader mounted behavior", () => {
       ).toBeNull();
     });
     expect(savedNotes).toEqual(["Keep this reflection across retry"]);
+    expect(
+      document.querySelector(
+        'mark[data-highlight-id="55555555-5555-4555-8555-555555555701"]',
+      )?.textContent,
+    ).toBe("Alpha memory shapes");
   });
 
+  test.each([
+    { previous: 8, undo: 10 },
+    { previous: 9, undo: 8 },
+  ])(
+    "Undo follows only this Reader's progress when the archive response arrives last %#",
+    async ({ previous, undo }) => {
+      const user = userEvent.setup();
+      const gate = Promise.withResolvers<Response>();
+      const choices: unknown[] = [];
+      const writes: unknown[] = [];
+      const scrollCalls: number[] = [];
+      const article = {
+        id: DOC_A_ID,
+        spaceId: DOC_B_ID,
+        kind: "web",
+        title: "Read in place",
+        author: null,
+        canonicalUrl: null,
+        readingStatus: "later",
+        brainStatus: "none",
+        syncSeq: 7,
+        readingProgress: 0.2,
+        fetchStatus: "ready",
+        createdAt: "2026-11-30T10:00:00.000Z",
+        updatedAt: "2026-11-30T10:00:00.000Z",
+      };
+      Reflect.set(window, "scrollTo", (options: ScrollToOptions) =>
+        scrollCalls.push(options.top ?? 0),
+      );
+      setWindowScrollMetrics({
+        scrollY: 0,
+        scrollHeight: 2000,
+        innerHeight: 1000,
+      });
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url, init) => {
+        if (url.includes("/trpc/documents.get"))
+          return trpcOk({
+            document: article,
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: article.createdAt,
+            },
+            highlights: [],
+          });
+        if (url.includes("/trpc/documents.updateProgress")) {
+          writes.push(readTrpcInput(url, init));
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              previousSyncSeq: previous,
+              syncSeq: 10,
+              syncXid: 410,
+              updatedAt: article.updatedAt,
+              readingProgress: 0.5,
+            },
+          });
+        }
+        if (url.includes("/trpc/documents.triage")) {
+          choices.push(readTrpcInput(url, init));
+          if (choices.length === 1) return gate.promise;
+          return trpcOk({
+            document: { ...article, syncSeq: 11 },
+            previousReadingStatus: "archived",
+            recallCardsEnrolled: 0,
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        return trpcOk({});
+      });
+      render(<DocumentReaderPage />);
+      await waitFor(() => expect(scrollCalls).toEqual([200]));
+      await user.click(screen.getByRole("button", { name: "Mark as read" }));
+      setWindowScrollMetrics({
+        scrollY: 500,
+        scrollHeight: 2000,
+        innerHeight: 1000,
+      });
+      fireEvent.scroll(window);
+      await waitFor(
+        () =>
+          expect(writes).toEqual([
+            {
+              documentId: DOC_A_ID,
+              readingProgress: 0.5,
+              readingProgressUnit: "utf16",
+            },
+          ]),
+        { timeout: 1500 },
+      );
+      await act(async () => {
+        gate.resolve(
+          trpcOk({
+            document: { ...article, syncSeq: 8, readingStatus: "archived" },
+            previousReadingStatus: "later",
+            recallCardsEnrolled: 0,
+          }),
+        );
+        await gate.promise;
+      });
+      await user.click(await screen.findByRole("button", { name: "Undo" }));
+      expect(choices).toEqual([
+        { documentId: DOC_A_ID, readingStatus: "archived", baseSyncSeq: 7 },
+        { documentId: DOC_A_ID, readingStatus: "later", baseSyncSeq: undo },
+      ]);
+      expect(scrollCalls).toEqual([200]);
+    },
+  );
+
   test("does not re-restore scroll position or cancel pending scroll writes when loadDocument refreshes the same Document", async () => {
-    const user = userEvent.setup();
     let serverProgress = 0.2;
     let brainStatus: "none" | "evergreen" = "none";
     const progressWrites: number[] = [];
@@ -933,6 +1169,7 @@ describe("Web Reader mounted behavior", () => {
             spaceId: "99999999-9999-4999-8999-999999999999",
             kind: "web",
             title: "Refresh Stable Reader",
+            syncSeq: 20,
             author: null,
             canonicalUrl: null,
             readingStatus: "inbox",
@@ -963,6 +1200,7 @@ describe("Web Reader mounted behavior", () => {
           document: {
             id: DOC_A_ID,
             readingProgress: parsed.readingProgress,
+            previousSyncSeq: 20,
             syncSeq: 25,
             syncXid: 410,
             updatedAt: "2026-11-30T10:06:00.000Z",
@@ -970,13 +1208,20 @@ describe("Web Reader mounted behavior", () => {
         });
       }
       if (url.includes("/trpc/documents.triage")) {
+        expect(readTrpcInput(url, init)).toEqual({
+          documentId: DOC_A_ID,
+          brainStatus: "evergreen",
+          baseSyncSeq: 25,
+        });
         brainStatus = "evergreen";
         return trpcOk({
           document: {
             id: DOC_A_ID,
+            syncSeq: 26,
             readingStatus: "inbox",
             brainStatus: "evergreen",
           },
+          previousReadingStatus: "inbox",
           recallCardsEnrolled: 0,
         });
       }
@@ -1012,9 +1257,8 @@ describe("Web Reader mounted behavior", () => {
     });
     fireEvent.scroll(window);
 
-    await user.click(
-      screen.getByRole("button", { name: "Keep in Second Brain" }),
-    );
+    await openReaderAction("Keep in Second Brain");
+    await screen.findByText("Kept in Second Brain");
 
     await waitFor(
       () => {
@@ -1434,7 +1678,7 @@ describe("Web Reader mounted behavior", () => {
   });
 });
 
-describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link, triage, collapsible inspector, and mod+f [control:b03-reader-polish]", () => {
+describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link, triage, temporary inspector, and mod+f [control:b03-reader-polish]", () => {
   test("renders Document-scoped Skeleton while loading, distinct 404 without Retry, and retryable error with recovery", async () => {
     const user = userEvent.setup();
     let resolvePendingDoc: ((res: Response) => void) | null = null;
@@ -1554,9 +1798,9 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
 
     await screen.findByText("Could not load Document");
     const fallbackBackLink = screen.getByRole("link", {
-      name: "Back to Inbox",
+      name: "Back to Library",
     });
-    expect(fallbackBackLink.getAttribute("href")).toBe("/inbox");
+    expect(fallbackBackLink.getAttribute("href")).toBe("/library");
 
     mode = "ready";
     await user.click(screen.getByRole("button", { name: /Retry Document/i }));
@@ -1567,7 +1811,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     });
   });
 
-  test("supports Triage State actions, collapsible inspector toggle, and mod+f Find bar autofocus", async () => {
+  test("supports Triage State actions, restores inspector drafts and focus on Escape, and focuses Find with mod+f [criterion:READ-CONTEXT]", async () => {
     const user = userEvent.setup();
     let readingStatus: "inbox" | "later" | "archived" = "inbox";
     const triagePayloads: {
@@ -1589,6 +1833,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
             spaceId: "99999999-9999-4999-8999-999999999999",
             kind: "web",
             title: "Polished Reader Article",
+            syncSeq: 3,
             author: "Ada Lovelace",
             canonicalUrl: "https://example.com/polished",
             readingStatus,
@@ -1626,6 +1871,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
             id: DOC_A_ID,
             readingStatus,
             brainStatus: parsed.brainStatus ?? "none",
+            syncSeq: 3 + triagePayloads.length,
           },
           recallCardsEnrolled: 0,
         });
@@ -1651,14 +1897,14 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       "/projects/55555555-5555-4555-8555-555555555501",
     );
 
-    await user.click(screen.getByRole("button", { name: "Later" }));
+    await openReaderAction("Move to Later");
     await waitFor(() => {
       expect(triagePayloads).toEqual([
         { documentId: DOC_A_ID, readingStatus: "later" },
       ]);
     });
 
-    await user.click(screen.getByRole("button", { name: "Archive" }));
+    await user.click(screen.getByRole("button", { name: "Mark as read" }));
     await waitFor(() => {
       expect(triagePayloads).toHaveLength(2);
       expect(triagePayloads[1]).toEqual({
@@ -1667,27 +1913,47 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       });
     });
 
-    const hideInspectorBtn = screen.getByRole("button", {
-      name: /Hide inspector/i,
+    const showInspectorBtn = screen.getByRole("button", {
+      name: "More document actions",
     });
-    expect(hideInspectorBtn.getAttribute("aria-expanded")).toBe("true");
-    const highlightDraftInput = screen.getByRole("textbox", {
+    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      screen.queryByRole("textbox", { name: "Highlight passage" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Open original" }).getAttribute("href"),
+    ).toBe("https://example.com/polished");
+    showInspectorBtn.focus();
+    await user.keyboard("{Enter}");
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Highlights and details" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Document inspector",
+    });
+    expect(inspector.getAttribute("aria-modal")).toBe("true");
+    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(
+      within(inspector).getByRole("button", { name: "Close inspector" }),
+    );
+    expect(
+      within(inspector).getByRole("heading", { name: "Projects" }).textContent,
+    ).toBe("Projects");
+    const highlightDraftInput = within(inspector).getByRole("textbox", {
       name: "Highlight passage",
     });
     await user.type(highlightDraftInput, "Unsaved highlight draft text");
 
-    await user.click(hideInspectorBtn);
-    const showInspectorBtn = await screen.findByRole("button", {
-      name: /Show inspector/i,
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Document inspector" }),
+      ).toBeNull();
+      expect(document.activeElement).toBe(showInspectorBtn);
     });
     expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
-    const panel = document.querySelector('[data-slot="collapsible-panel"]');
-    expect(panel?.hasAttribute("hidden")).toBe(true);
 
-    await user.click(showInspectorBtn);
-    await waitFor(() => {
-      expect(panel?.hasAttribute("hidden")).toBe(false);
-    });
+    await openReaderAction("Highlights and details");
     const restoredDraftInput = screen.getByRole("textbox", {
       name: "Highlight passage",
     });
@@ -1696,6 +1962,8 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
         ? restoredDraftInput.value
         : "",
     ).toBe("Unsaved highlight draft text");
+    await user.click(screen.getByRole("button", { name: "Close inspector" }));
+    await waitFor(() => expect(document.activeElement).toBe(showInspectorBtn));
 
     const findToggle = screen.getByRole("button", { name: "Find in Document" });
     expect(findToggle.getAttribute("aria-label")).toBeNull();
@@ -2206,7 +2474,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       }
     }
 
-    await user.click(screen.getByRole("button", { name: "Refresh copy" }));
+    await openReaderAction("Refresh copy");
     await waitFor(() => {
       expect(refreshCalled).toBe(1);
     });
@@ -2325,7 +2593,11 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       ).toHaveLength(2);
     });
 
-    expect(screen.queryByRole("button", { name: "Refresh copy" })).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "More document actions" }),
+    );
+    expect(screen.queryByRole("menuitem", { name: "Refresh copy" })).toBeNull();
+    await user.keyboard("{Escape}");
 
     await user.click(screen.getByRole("button", { name: "Find in Document" }));
     const findInput = screen.getByRole("textbox", {
@@ -2733,6 +3005,8 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       innerHeight: 1000,
     });
     fireEvent.scroll(window);
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: /Reading position/ }));
     await user.click(
       screen.getByRole("button", {
         name: "Set here (20% saved reading position)",

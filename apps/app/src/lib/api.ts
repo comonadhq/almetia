@@ -172,6 +172,7 @@ export class ApiClientError extends Error {
 }
 
 export const DocumentItemSchema = z.object({
+  syncSeq: z.number().int().nonnegative().optional(),
   id: z.string(),
   spaceId: z.string(),
   kind: DocumentKindSchema,
@@ -412,6 +413,7 @@ export type DocumentDetailResponse = z.infer<
 
 export const ReadingProgressResultSchema = z.object({
   document: z.object({
+    previousSyncSeq: z.number().int().nonnegative().optional(),
     id: z.string(),
     readingProgress: z.number().min(0).max(1),
     readingProgressUnit: ReadingProgressUnitSchema.optional(),
@@ -979,20 +981,36 @@ export function triageDocument(
   client: AlmetiaApiClient,
   input: {
     readonly documentId: string;
+    readonly baseSyncSeq?: number;
     readonly readingStatus?: TriageState;
     readonly brainStatus?: BrainState;
   },
 ) {
   return runTrpc(
     () => client.trpc.documents.triage.mutate(input),
-    z.object({
-      document: z.object({
-        id: z.string(),
-        readingStatus: TriageStateSchema,
-        brainStatus: BrainStateSchema,
-      }),
-      recallCardsEnrolled: z.number(),
-    }),
+    z
+      .object({
+        document: z.object({
+          id: z.string(),
+          syncSeq: z.number().int().nonnegative().optional(),
+          readingStatus: TriageStateSchema,
+          brainStatus: BrainStateSchema,
+        }),
+        previousReadingStatus: TriageStateSchema.optional(),
+        recallCardsEnrolled: z.number(),
+      })
+      .refine(
+        ({ document, previousReadingStatus }) =>
+          input.baseSyncSeq === undefined ||
+          (document.id === input.documentId &&
+            previousReadingStatus !== undefined &&
+            document.syncSeq !== undefined &&
+            document.syncSeq > input.baseSyncSeq &&
+            (input.readingStatus === undefined ||
+              document.readingStatus === input.readingStatus) &&
+            (input.brainStatus === undefined ||
+              document.brainStatus === input.brainStatus)),
+      ),
   );
 }
 
@@ -1002,7 +1020,9 @@ export function updateDocumentProgress(
 ): Promise<ReadingProgressResult> {
   return runTrpc(
     () => client.trpc.documents.updateProgress.mutate(input),
-    ReadingProgressResultSchema,
+    ReadingProgressResultSchema.refine(
+      ({ document }) => document.id === input.documentId,
+    ),
   );
 }
 

@@ -161,6 +161,7 @@ export function DocumentListCard({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <Link
+                data-reader-row={doc.id}
                 href={buildDocumentReaderHref(doc.id, fromPath)}
                 className="truncate text-base font-medium text-foreground hover:underline"
               >

@@ -150,6 +150,58 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     resetDefaultOfflineStoreForTests(null);
   });
 
+  test("return from a source restores the same question and reveal state only while eligible [control:reader-return-review]", () => {
+    const plan = makePlan();
+    const state = applyReviewAction(createInitialReviewSessionState(1), {
+      type: "load",
+      plan,
+      modeFilter: "recall",
+    });
+    const revealed = applyReviewAction(state, { type: "reveal_recall" });
+    const resume = {
+      seed: plan.seed,
+      key: `recall:${CARD_1}`,
+      modeFilter: revealed.modeFilter,
+      completedKeys: [],
+      skippedKeys: [],
+      revealed: true,
+      completedCount: 3,
+    };
+    const returned = applyReviewAction(createInitialReviewSessionState(2), {
+      type: "load",
+      plan,
+      resume,
+    });
+    expect(selectCurrentReviewItem(returned)).toEqual(
+      selectCurrentReviewItem(revealed),
+    );
+    expect(returned.revealed).toBe(true);
+    expect(returned.completedCount).toBe(3);
+    const tomorrow = applyReviewAction(returned, {
+      type: "load",
+      plan: { ...plan, seed: plan.seed + 1 },
+      resume: {
+        ...resume,
+        completedKeys: ["recall:yesterday"],
+        skippedKeys: ["reflect:yesterday"],
+      },
+    });
+    expect(tomorrow.modeFilter).toBe("recall");
+    expect(tomorrow.revealed).toBe(false);
+    expect(tomorrow.revealedKeys).toEqual([]);
+    expect(tomorrow.resumeKey).toBeUndefined();
+    expect(tomorrow.completedCount).toBe(0);
+    expect(tomorrow.completedKeys).toEqual([]);
+    expect(tomorrow.skippedKeys).toEqual([]);
+    const changed = applyReviewAction(createInitialReviewSessionState(2), {
+      type: "load",
+      plan: { ...plan, recall: [] },
+      resume,
+    });
+    expect(changed.revealed).toBe(false);
+    expect(changed.revealedKeys).toEqual([]);
+  });
+
   test("advanceReviewSession blocks rating unrevealed Recall cards and orders Rediscover -> Recall -> Reflect", () => {
     const reflectArrow: (
       input: ReflectDraftInput,

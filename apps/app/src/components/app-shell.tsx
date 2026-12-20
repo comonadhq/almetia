@@ -18,6 +18,7 @@ import {
   CommandSeparator,
   CommandShortcut,
   CommandStatus,
+  cn,
   colorScheme,
   Dialog,
   DialogBackdrop,
@@ -88,6 +89,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ReaderReturnProvider } from "./reader/reader-return";
 import { createApiClient, searchLibrary } from "@/lib/api";
 import {
   signOutAccount,
@@ -903,8 +905,7 @@ export function matchesPaletteQuery(
 }
 
 function buildPaletteSections(
-  isCollapsed: boolean,
-  sidebarShortcutText: string,
+  sidebarCommand: PaletteCommand | null,
 ): readonly PaletteSection[] {
   return [
     {
@@ -919,13 +920,7 @@ function buildPaletteSections(
     {
       label: "Actions",
       commands: [
-        {
-          value: "toggle-sidebar",
-          label: isCollapsed ? "Expand sidebar" : "Collapse sidebar",
-          keywords: ["sidebar", "rail", "collapse", "expand", "menu"],
-          icon: isCollapsed ? PanelLeftOpen : PanelLeftClose,
-          shortcut: sidebarShortcutText,
-        },
+        ...(sidebarCommand === null ? [] : [sidebarCommand]),
         {
           value: "show-shortcuts",
           label: "Keyboard shortcuts",
@@ -991,13 +986,11 @@ function describeLibraryStatus(
 }
 
 function CommandPaletteBody({
-  isCollapsed,
-  sidebarShortcutText,
+  sidebarCommand,
   onAction,
   onClose,
 }: {
-  readonly isCollapsed: boolean;
-  readonly sidebarShortcutText: string;
+  readonly sidebarCommand: PaletteCommand | null;
   readonly onAction: (value: string) => void;
   readonly onClose: () => void;
 }) {
@@ -1015,7 +1008,7 @@ function CommandPaletteBody({
           .filter((result) => result.query === needle)
           .map((result) => result.hit)
       : [];
-  const sections = buildPaletteSections(isCollapsed, sidebarShortcutText)
+  const sections = buildPaletteSections(sidebarCommand)
     .map((section) => ({
       ...section,
       commands: section.commands.filter((command) =>
@@ -1143,15 +1136,13 @@ function CommandPaletteBody({
 
 function CommandPaletteDialog({
   open,
-  isCollapsed,
-  sidebarShortcutText,
+  sidebarCommand,
   contentRef,
   onOpenChange,
   onAction,
 }: {
   readonly open: boolean;
-  readonly isCollapsed: boolean;
-  readonly sidebarShortcutText: string;
+  readonly sidebarCommand: PaletteCommand | null;
   readonly contentRef: RefObject<HTMLDivElement | null>;
   readonly onOpenChange: (open: boolean) => void;
   readonly onAction: (value: string) => void;
@@ -1169,8 +1160,7 @@ function CommandPaletteDialog({
           library.
         </DialogDescription>
         <CommandPaletteBody
-          isCollapsed={isCollapsed}
-          sidebarShortcutText={sidebarShortcutText}
+          sidebarCommand={sidebarCommand}
           onAction={onAction}
           onClose={() => onOpenChange(false)}
         />
@@ -1191,6 +1181,7 @@ export function AppShell({
   readonly children: React.ReactNode;
 }) {
   const pathname = usePathname();
+  const isDocumentDetail = /^\/documents\/[^/]+\/?$/.test(pathname);
   const router = useRouter();
   const [signingOut, setSigningOut] = useState(false);
   const [sidebarState, setSidebarState] =
@@ -1213,6 +1204,15 @@ export function AppShell({
   const isCollapsed = sidebarState === "collapsed";
   const paletteShortcut = useShortcutHint("mod+k");
   const sidebarShortcut = useShortcutHint("mod+b");
+  const sidebarCommand = isDocumentDetail
+    ? null
+    : {
+        value: "toggle-sidebar",
+        label: isCollapsed ? "Expand sidebar" : "Collapse sidebar",
+        keywords: ["sidebar", "rail", "collapse", "expand", "menu"],
+        icon: isCollapsed ? PanelLeftOpen : PanelLeftClose,
+        shortcut: sidebarShortcut.text,
+      };
 
   useEffect(() => {
     drawerOpenRef.current = drawerOpen;
@@ -1264,7 +1264,7 @@ export function AppShell({
 
   useHotkeys(SHELL_HOTKEYS, {
     palette: paletteOpen ? false : openPalette,
-    sidebar: handleToggleSidebar,
+    sidebar: isDocumentDetail ? false : handleToggleSidebar,
   });
 
   useHotkeys(
@@ -1346,46 +1346,59 @@ export function AppShell({
 
   return (
     <div className="flex min-h-screen flex-col overflow-x-clip bg-background text-foreground md:flex-row">
-      <MobileHeader
-        pathname={pathname}
-        userEmail={userEmail}
-        signingOut={signingOut}
-        drawerOpen={drawerOpen}
-        badgeCounts={badgeCounts}
-        paletteAriaKeyshortcuts={paletteShortcut.ariaKeyshortcuts}
-        mobileTriggerRef={mobileTriggerRef}
-        resolveDrawerFinalFocus={resolveDrawerFinalFocus}
-        onDrawerOpenChange={handleDrawerOpenChange}
-        onOpenPalette={openPalette}
-        onOpenShortcuts={() => openShortcutsHelp("drawer")}
-        onSignOut={() => void handleSignOut()}
-      />
+      {isDocumentDetail ? null : (
+        <>
+          <MobileHeader
+            pathname={pathname}
+            userEmail={userEmail}
+            signingOut={signingOut}
+            drawerOpen={drawerOpen}
+            badgeCounts={badgeCounts}
+            paletteAriaKeyshortcuts={paletteShortcut.ariaKeyshortcuts}
+            mobileTriggerRef={mobileTriggerRef}
+            resolveDrawerFinalFocus={resolveDrawerFinalFocus}
+            onDrawerOpenChange={handleDrawerOpenChange}
+            onOpenPalette={openPalette}
+            onOpenShortcuts={() => openShortcutsHelp("drawer")}
+            onSignOut={() => void handleSignOut()}
+          />
 
-      <DesktopSidebar
-        pathname={pathname}
-        userEmail={userEmail}
-        signingOut={signingOut}
-        sidebarState={sidebarState}
-        badgeCounts={badgeCounts}
-        desktopToggleRef={desktopToggleRef}
-        paletteShortcut={paletteShortcut}
-        sidebarShortcut={sidebarShortcut}
-        onToggleSidebar={handleToggleSidebar}
-        onOpenPalette={openPalette}
-        onOpenShortcuts={() => openShortcutsHelp("page")}
-        onSignOut={() => void handleSignOut()}
-      />
-
-      <main className="min-w-0 flex-1 px-4 pt-6 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6 md:px-10 md:py-8">
+          <DesktopSidebar
+            pathname={pathname}
+            userEmail={userEmail}
+            signingOut={signingOut}
+            sidebarState={sidebarState}
+            badgeCounts={badgeCounts}
+            desktopToggleRef={desktopToggleRef}
+            paletteShortcut={paletteShortcut}
+            sidebarShortcut={sidebarShortcut}
+            onToggleSidebar={handleToggleSidebar}
+            onOpenPalette={openPalette}
+            onOpenShortcuts={() => openShortcutsHelp("page")}
+            onSignOut={() => void handleSignOut()}
+          />
+        </>
+      )}
+      <main
+        className={cn(
+          "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
+          !isDocumentDetail && "pt-6 md:px-10 md:py-8",
+        )}
+      >
         <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
-          <div className="mx-auto max-w-5xl">{children}</div>
+          <ReaderReturnProvider key={userEmail}>
+            {isDocumentDetail ? (
+              children
+            ) : (
+              <div className="mx-auto max-w-5xl">{children}</div>
+            )}
+          </ReaderReturnProvider>
         </ShortcutHelpTriggerContext.Provider>
       </main>
 
       <CommandPaletteDialog
         open={paletteOpen}
-        isCollapsed={isCollapsed}
-        sidebarShortcutText={sidebarShortcut.text}
+        sidebarCommand={sidebarCommand}
         contentRef={paletteContentRef}
         onOpenChange={setPaletteOpen}
         onAction={handleCommandAction}

@@ -14,6 +14,7 @@ import {
 import { ArrowRight, BookOpen, SkipForward } from "lucide-react";
 import type { DailyReviewRediscoverItem } from "@/lib/api";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+import { ReviewSource } from "./review-source";
 import { ReviewPinQuoteButton } from "./pin-quote-button";
 
 export function RediscoverCard({
@@ -73,7 +74,11 @@ export function RediscoverCard({
           level={2}
           className="mt-2 text-sm font-medium text-muted-foreground"
         >
-          {sourceLabel}
+          <ReviewSource
+            documentId={item.documentId}
+            label={sourceLabel}
+            submitting={submitting}
+          />
         </CardTitle>
       </CardHeader>
 

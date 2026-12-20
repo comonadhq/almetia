@@ -62,9 +62,14 @@ _Avoid_: Capture job, inbox entry
 _Code_: `capture_events`
 
 **Learning Enrolment**:
-The opt-in that puts one Highlight or Evergreen Note into daily review, apart from Brain State and Project Membership.
+The choice to include one Highlight or Evergreen Note in daily review, independent of Brain State and Project Membership.
+A pause keeps the schedule for later. Ending the enrolment retires the cards and keeps the text.
 _Avoid_: Subscription, deck membership
 _Code_: `learning_enrolments`
+
+**Extra Practice**:
+An optional round of questions that leaves due dates and the daily review count unchanged.
+_Avoid_: Early review, bonus grade
 
 **Review Event**:
 An immutable record of one review in the Rediscover, Recall, Reflect, or exposure mode. Only a Recall event carries a rating that moves FSRS.
@@ -72,9 +77,20 @@ _Avoid_: Review attempt, review record
 _Code_: `review_events`
 
 **Agent Grant**:
-A revocable permission with an end date that lets one external agent use only named Projects and operations of a Space.
+A revocable permission with an end date for one external client in one Space.
+It specifies which content the client can access and which actions it can take.
 _Avoid_: Agent permission, token scope
 _Code_: `agent_grants`
+
+**Entire Library**:
+The scope of an Agent Grant that covers current and future library content in one Space, including content outside Projects.
+The grant still limits each operation.
+_Avoid_: All Projects, owner access
+
+**Agent Request**:
+A proposal from an agent to delete content or end learning for a specific target.
+Only the owner can approve the exact change in Almetia.
+_Avoid_: Background deletion, automatic approval
 
 **Recall Card**:
 A schedulable Cloze or Q&A unit. Its FSRS state comes only from its Recall events.
@@ -97,7 +113,8 @@ _Avoid_: Folder, bucket, queue status
 _Code_: `reading_status`
 
 **Brain State**:
-The second-brain curation tier of a Document (`none`, `reference`, or `evergreen`) that controls recall inclusion and default AI retrieval scope.
+The curation tier of a Document (`none`, `reference`, or `evergreen`).
+It affects eligibility for daily review. It neither enrols a Highlight nor limits default library search to curated Documents.
 _Avoid_: Library tier, retention tier
 _Code_: `brain_status`
 

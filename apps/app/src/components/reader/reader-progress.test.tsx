@@ -17,7 +17,7 @@ import {
   waitFor,
 } from "../../test/setup";
 
-const { Button, Input, Toaster } = await import("@almetia/ui");
+const { Button, Input, toast, Toaster } = await import("@almetia/ui");
 const { useReadingProgressSync } = await import("./reader-progress");
 const { READER_PREFERENCES } = await import("./reader-preferences");
 const { ReaderSurface } = await import("./reader-surface");
@@ -143,11 +143,55 @@ function ProgressHarness({
 
 afterEach(() => {
   cleanup();
+  toast.dismiss();
   globalThis.fetch = ORIGINAL_FETCH;
   Reflect.set(window, "scrollTo", ORIGINAL_SCROLL_TO);
 });
 
 describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1] [criterion:PROG-FAIL-2] [criterion:PROG-RACE-1] [criterion:PROG-NAV-1] [criterion:PROG-JUMP-1] [criterion:PROG-SHORT-1] [control:reader-dual-progress-hook]", () => {
+  test("a progress reply for another Document rolls back Set here", async () => {
+    const user = userEvent.setup();
+    setScrollMetrics({ scrollY: 0, scrollHeight: 2000, innerHeight: 1000 });
+    const writes: unknown[] = [];
+    installFetchMock((url, init) => {
+      writes.push(readTrpcInput(url, init));
+      return trpcOk({
+        document: {
+          id: DOC_B,
+          readingProgress: 0.15,
+          previousSyncSeq: 1,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-13T10:00:00.000Z",
+        },
+      });
+    });
+    const scrollCalls: number[] = [];
+    Reflect.set(window, "scrollTo", (options: ScrollToOptions) =>
+      scrollCalls.push(options.top ?? 0),
+    );
+    render(<ProgressHarness documentId={DOC_A} initialProgress={0.6} />);
+    await waitFor(() => expect(scrollCalls).toEqual([600]));
+    setScrollMetrics({ scrollY: 150, scrollHeight: 2000, innerHeight: 1000 });
+    fireEvent.scroll(window);
+    await waitFor(() =>
+      expect(screen.getByTestId("current").textContent).toBe("0.15"),
+    );
+    await user.click(screen.getByRole("button", { name: "Set here" }));
+    await waitFor(() =>
+      expect(writes).toEqual([
+        {
+          documentId: DOC_A,
+          readingProgress: 0.15,
+          readingProgressUnit: "utf16",
+        },
+      ]),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("saved").textContent).toBe("0.6"),
+    );
+  });
+
   test("preserves savedProgress on passive upward scroll, jumps back, and flushes explicit setSavedHere immediately with rollback on error", async () => {
     const user = userEvent.setup();
     const writes: number[] = [];
