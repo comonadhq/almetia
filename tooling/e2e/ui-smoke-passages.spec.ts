@@ -225,6 +225,8 @@ smokeTest(
     await page.getByRole("menuitem", { name: "Save link" }).press("Enter");
     const url = page.getByRole("textbox", { name: "URL", exact: true });
     await expect(url).toBeFocused();
+    const later = page.getByRole("tab", { name: "Later" });
+    await later.click();
     await url.fill(seeded.documentUrl);
     await page.getByRole("button", { name: "Save Link", exact: true }).click();
     const result = page.getByRole("status", { name: "Link save result" });
@@ -234,9 +236,11 @@ smokeTest(
     await expect(page).toHaveURL(
       `/documents/${seeded.documentId}?from=%2Finbox`,
     );
+    await page.getByRole("link", { name: "Back to Inbox" }).click();
+    await expect(later).toHaveAttribute("aria-selected", "true");
     await expect(
-      page.getByRole("link", { name: "Back to Inbox" }),
-    ).toBeVisible();
+      result.getByRole("link", { name: "Open Document" }),
+    ).toBeFocused();
     expect(writes).toEqual(["documents.saveUrl"]);
   },
 );

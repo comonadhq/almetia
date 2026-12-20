@@ -989,6 +989,8 @@ export function saveUrl(
   );
 }
 
+export type LinkReceipt = Awaited<ReturnType<typeof saveUrl>>;
+
 export function retryDocumentCache(
   client: AlmetiaApiClient,
   documentId: string,

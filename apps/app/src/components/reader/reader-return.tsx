@@ -15,6 +15,7 @@ import {
 import type { HighlightViewFilter } from "@/app/(portal)/highlights/page";
 import type { LibraryFilter } from "@/app/(portal)/library/page";
 import type { SearchFilters } from "@/app/(portal)/search/page";
+import type { LinkReceipt } from "@/lib/api";
 import { type PassageHref, requestedOrigin } from "@/lib/passage";
 import type { ReviewResume } from "../review/review-session";
 
@@ -23,7 +24,11 @@ type Origin =
   | { readonly page: "highlights"; readonly filters: HighlightViewFilter }
   | { readonly page: "project"; readonly projectId: string }
   | { readonly page: "library"; readonly filter: LibraryFilter }
-  | { readonly page: "inbox"; readonly tab: "inbox" | "later" }
+  | {
+      readonly page: "inbox";
+      readonly tab: "inbox" | "later";
+      readonly receipt?: LinkReceipt;
+    }
   | {
       readonly page: "search";
       readonly query: string;

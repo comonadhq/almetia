@@ -49,6 +49,7 @@ import {
   dismissProjectSuggestion,
   fetchTriageQueue,
   isOfflineNetworkFailure,
+  type LinkReceipt,
   listCaptures,
   type ProjectRoutingSuggestion,
   retryCapture,
@@ -280,8 +281,6 @@ function FailedCapturesCard({
   );
 }
 
-type LinkReceipt = Awaited<ReturnType<typeof saveUrl>>;
-
 type LinkSave =
   | { readonly kind: "idle" | "saving" }
   | { readonly kind: "saved"; readonly receipt: LinkReceipt }
@@ -317,6 +316,7 @@ function SavedLink({ document, deduplicated, jobQueued }: LinkReceipt) {
         </p>
       </div>
       <Link
+        data-reader-row="saved-link"
         href={buildDocumentReaderHref(document.id, "/inbox")}
         className="inline-flex min-h-11 items-center font-medium underline underline-offset-4 focus-visible:ring-2"
       >
@@ -336,12 +336,23 @@ function SavedLink({ document, deduplicated, jobQueued }: LinkReceipt) {
   );
 }
 
-function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
+function SaveUrlCard({
+  activeTab,
+  onSaved,
+}: {
+  readonly activeTab: InboxTab;
+  readonly onSaved: () => Promise<void>;
+}) {
+  const { entry, capture } = useReaderReturn();
+  const receipt =
+    entry?.origin.page === "inbox" ? entry.origin.receipt : undefined;
   const saveParam = useSearchParams().get("save");
   const urlField = useRef<HTMLInputElement>(null);
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
-  const [save, setSave] = useState<LinkSave>({ kind: "idle" });
+  const [save, setSave] = useState<LinkSave>(
+    receipt ? { kind: "saved", receipt } : { kind: "idle" },
+  );
   const saving = save.kind === "saving";
   const url = urlInput.trim();
   const title = titleInput.trim();
@@ -433,7 +444,18 @@ function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
             {retry.message}
           </p>
         ) : null}
-        <div role="status" aria-label="Link save result">
+        <div
+          role="status"
+          aria-label="Link save result"
+          onClickCapture={(event) => {
+            if (save.kind === "saved")
+              capture(event, {
+                page: "inbox",
+                tab: activeTab,
+                receipt: save.receipt,
+              });
+          }}
+        >
           {save.kind === "saved" ? <SavedLink {...save.receipt} /> : null}
         </div>
       </CardContent>
@@ -473,9 +495,13 @@ function InboxQueueTabs({
   readonly onConfirmSuggestion: (documentId: string, projectId: string) => void;
   readonly onDismissSuggestion: (documentId: string, projectId: string) => void;
 }) {
+  const { capture } = useReaderReturn();
   return (
     <Tabs
       value={activeTab}
+      onClickCapture={(event) =>
+        capture(event, { page: "inbox", tab: activeTab })
+      }
       onValueChange={(value) => {
         if (value === "inbox" || value === "later") {
           onSelectTab(value);
@@ -633,7 +659,7 @@ function useInboxSuggestions() {
 
 export default function TriageQueuePage() {
   const router = useRouter();
-  const { entry, capture, remember } = useReaderReturn();
+  const { entry, remember } = useReaderReturn();
   const saved = entry?.origin.page === "inbox" ? entry : null;
   const [activeTab, setActiveTab] = useState<InboxTab>(
     entry?.origin.page === "inbox" ? entry.origin.tab : "inbox",
@@ -835,12 +861,7 @@ export default function TriageQueuePage() {
     { select: setSelectedIndex },
   );
   return (
-    <div
-      className="flex flex-col gap-6"
-      onClickCapture={(event) =>
-        capture(event, { page: "inbox", tab: activeTab })
-      }
-    >
+    <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -872,7 +893,10 @@ export default function TriageQueuePage() {
       />
 
       <Suspense fallback={null}>
-        <SaveUrlCard onSaved={() => loadQueue(activeTab)} />
+        <SaveUrlCard
+          activeTab={activeTab}
+          onSaved={() => loadQueue(activeTab)}
+        />
       </Suspense>
 
       <InboxQueueTabs
