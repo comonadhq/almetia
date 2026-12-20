@@ -246,6 +246,10 @@
     {
       "path": "tooling/e2e/ui-smoke-review.spec.ts",
       "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "OPEN"
     }
   ],
   "domain": {
