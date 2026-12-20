@@ -42,6 +42,10 @@ Run `astack check spec-drift formal/library-consent-links.json` and `astack chec
 [criterion:READ-POSITION] The Reader restores the saved passage when the viewport changes from desktop to phone.
 The browser test checks the current and saved percentages before it simulates a scroll and a failed progress save.
 
+[criterion:GRANT-DB-SETUP] Each database shard downloads the PostgreSQL, Storage and Auth images during workspace setup.
+Start the grant migrations only after all three downloads succeed. Keep the isolated ports and the 140-second job limit.
+GitHub measures the job duration. The consent model excludes runner timing.
+
 The model separates reading, queued work and replacement. Each case varies the Space and membership of one target.
 The model uses one active connection. A separate flag represents an unaffected second connection.
 Credential expiry and revocation can occur between submission and commit. A replacement can commit once or roll back.

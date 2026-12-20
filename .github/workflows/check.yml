@@ -148,9 +148,26 @@ jobs:
           fetch-depth: 0
           filter: blob:none
       - uses: ./.github/actions/setup-supabase-cli
+      - name: Pull database and migration images during workspace setup
+        shell: bash
+        run: |
+          images=$(supabase services --workdir packages/supabase -o json |
+            jq -er '.[] | select(.name == ("supabase/postgres", "supabase/storage-api", "supabase/gotrue"))
+              | "public.ecr.aws/\(.name):\(.local)"')
+          exec 9>"$RUNNER_TEMP/db-images.log"
+          flock 9
+          (
+            xargs -n 1 -P 3 docker pull --quiet <<<"$images" &&
+              touch "$RUNNER_TEMP/db-images.ok"
+          ) </dev/null >&9 2>&1 &
       - uses: ./.github/actions/setup-workspace
       - name: Start throwaway Postgres-only Supabase
-        run: bun tooling/ci-supabase.ts start-db --port-offset -30000
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/db-images.log"
+          flock "$log" cat "$log"
+          test -f "$RUNNER_TEMP/db-images.ok"
+          bun tooling/ci-supabase.ts start-db --port-offset -30000
       - name: DB integration shard
         timeout-minutes: 12
         env:

@@ -12,6 +12,10 @@
       "obligation": "GRANT-SCOPE"
     },
     {
+      "path": ".github/workflows/check.yml",
+      "obligation": "GRANT-DB-SETUP"
+    },
+    {
       "path": "apps/api/src/api/registry.ts",
       "obligation": "GRANT-SCOPE"
     },
@@ -240,6 +244,10 @@
       "obligation": "GRANT-SCOPE"
     },
     {
+      "path": "tooling/ci-supabase.test.ts",
+      "obligation": "GRANT-DB-SETUP"
+    },
+    {
       "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
       "obligation": "GRANT-OWNER"
     },
@@ -351,7 +359,8 @@
         "GRANT-CHANGE",
         "GRANT-OWNER",
         "GRANT-ROLLBACK",
-        "READ-POSITION"
+        "READ-POSITION",
+        "GRANT-DB-SETUP"
       ]
     }
   },

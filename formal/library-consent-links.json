@@ -23,7 +23,8 @@
     "apps/api/src/services/billing.test.ts",
     "apps/api/src/oauth/oauth.test.ts",
     "apps/app/src/test/agent-grants.test.tsx",
-    "apps/api/src/services/consent-flow.test.ts"
+    "apps/api/src/services/consent-flow.test.ts",
+    "tooling/ci-supabase.test.ts"
   ],
   "links": [
     {
@@ -156,6 +157,10 @@
     {
       "criterion": "READ-POSITION",
       "controls": ["reader-pinned-controls-e2e"]
+    },
+    {
+      "criterion": "GRANT-DB-SETUP",
+      "controls": ["ci-supabase-workflows", "ci-supabase-non-ephemeral"]
     }
   ],
   "exemptions": [
