@@ -144,7 +144,11 @@
         "renewal-inactive",
         "renewal-limits",
         "renewal-replay",
-        "renewal-revoke"
+        "renewal-revoke",
+        "renewal-reason",
+        "renewal-binding",
+        "renewal-read-only",
+        "renewal-narrow"
       ]
     },
     {

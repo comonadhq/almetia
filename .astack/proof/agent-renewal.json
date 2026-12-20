@@ -212,6 +212,10 @@
       "obligation": "CITE"
     },
     {
+      "path": "packages/domain-retrieval/src/library-search.ts",
+      "obligation": "CITE"
+    },
+    {
       "path": "packages/schemas/src/captures.ts",
       "obligation": "RECEIPT"
     },
@@ -237,6 +241,10 @@
     },
     {
       "path": "packages/supabase/supabase/tests/grant_scope.test.sql",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
       "obligation": "RENEW"
     },
     {

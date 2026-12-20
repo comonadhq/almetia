@@ -13,6 +13,7 @@
     "apps/app/src/test/pending-agent-grades.test.tsx",
     "packages/domain-retrieval/src/library-search.test.ts",
     "packages/supabase/supabase/tests/grant_scope.test.sql",
+    "packages/supabase/supabase/tests/spaces.test.sql",
     "tooling/e2e/pilot-m6/index.test.ts",
     "tooling/e2e/pilot-m6/mcp-client.test.ts",
     "tooling/e2e/ui-smoke-agent-grants.spec.ts",
@@ -22,6 +23,11 @@
     {
       "criterion": "RENEW",
       "controls": [
+        "renewal-read-only",
+        "renewal-binding",
+        "renewal-narrow",
+        "b19-grant-sql",
+        "pgtap-space-isolation",
         "renewal-limits",
         "renewal-inactive",
         "renewal-discovery",
@@ -35,6 +41,7 @@
     {
       "criterion": "REPLAY",
       "controls": [
+        "b17-space-delete-cascade",
         "renewal-rollback",
         "renewal-replay",
         "renewal-revoke",
@@ -46,6 +53,8 @@
     {
       "criterion": "RECONNECT",
       "controls": [
+        "renewal-reason",
+        "renewal-narrow",
         "renew-in-portal",
         "renewal-settings",
         "renewal-revoke",
@@ -60,6 +69,7 @@
     {
       "criterion": "RECEIPT",
       "controls": [
+        "captures-rls-42501",
         "agent-receipt",
         "agent-receipt-scope",
         "agent-receipt-race",
@@ -75,6 +85,7 @@
     {
       "criterion": "CITE",
       "controls": [
+        "pgtap-library-search",
         "agent-citation",
         "search-passage",
         "b20-cited-scoped-reads",
@@ -91,6 +102,7 @@
     {
       "criterion": "PASSAGE",
       "controls": [
+        "agent-passage-parent",
         "agent-passage",
         "agent-passage-browser",
         "agent-passage-fallback",
@@ -107,6 +119,7 @@
     {
       "criterion": "PRACTISE",
       "controls": [
+        "agent-passage-parent",
         "practice-replay",
         "agent-pending-source",
         "agent-pending-source-browser",
@@ -169,6 +182,11 @@
       "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
     },
     {
+      "control": "b06-media-rls",
+      "kind": "regression",
+      "reason": "Refresh tokens join the Space deletion checks. Mobile sync, learning, imports, media and daily quotes have separate tests."
+    },
+    {
       "control": "b09-captures-page-doors",
       "kind": "regression",
       "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
@@ -189,6 +207,11 @@
       "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
     },
     {
+      "control": "b16-repeat-imports-uploads",
+      "kind": "regression",
+      "reason": "Refresh tokens join the Space deletion checks. Mobile sync, learning, imports, media and daily quotes have separate tests."
+    },
+    {
       "control": "daily-quote-rls-and-doors",
       "kind": "regression",
       "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
@@ -202,6 +225,11 @@
       "control": "empty-selection",
       "kind": "regression",
       "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "learning-rls-sync",
+      "kind": "regression",
+      "reason": "Refresh tokens join the Space deletion checks. Mobile sync, learning, imports, media and daily quotes have separate tests."
     },
     {
       "control": "library-search-hnsw-no-window",
@@ -222,6 +250,11 @@
       "control": "outdated-preview",
       "kind": "regression",
       "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "pgtap-daily-quotes",
+      "kind": "regression",
+      "reason": "Refresh tokens join the Space deletion checks. Mobile sync, learning, imports, media and daily quotes have separate tests."
     },
     {
       "control": "project-media-preview",
@@ -249,6 +282,11 @@
       "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
     },
     {
+      "control": "reading-s3-sync-ops-sql",
+      "kind": "regression",
+      "reason": "Refresh tokens join the Space deletion checks. Mobile sync, learning, imports, media and daily quotes have separate tests."
+    },
+    {
       "control": "retry-replacement",
       "kind": "regression",
       "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
@@ -257,6 +295,11 @@
       "control": "suggestions-label-a11y-e2e",
       "kind": "regression",
       "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
+    },
+    {
+      "control": "sync-ops-rls-42501",
+      "kind": "regression",
+      "reason": "Refresh tokens join the Space deletion checks. Mobile sync, learning, imports, media and daily quotes have separate tests."
     },
     {
       "control": "token-rotation",
