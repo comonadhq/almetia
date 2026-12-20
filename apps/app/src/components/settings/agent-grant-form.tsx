@@ -155,6 +155,7 @@ interface GrantFormProps {
   readonly credentialScopes?: readonly ApiScope[];
   readonly credentialExpiresAt?: string | null;
   readonly scopes?: AgentOperation[] | undefined;
+  readonly offlineAccess?: boolean | undefined;
   readonly existing?: AgentGrant;
   readonly label: string;
   readonly onLabelChange?: (value: string) => void;
@@ -255,7 +256,10 @@ function buildGrantDraft(
   projectIds: readonly string[],
   operations: Rights["operations"],
   expiresAt: string,
-  connection: Pick<GrantPreviewInput, "credential" | "scopes" | "replaceId">,
+  connection: Pick<
+    GrantPreviewInput,
+    "credential" | "scopes" | "offlineAccess" | "replaceId"
+  >,
 ) {
   if (scopeKind === "selected_projects" && projectIds.length === 0)
     return { issue: "Select Projects to preview access." };
@@ -282,6 +286,7 @@ export function GrantChoiceForm(props: GrantFormProps) {
     credential,
     credentialExpiresAt = null,
     scopes,
+    offlineAccess,
     existing,
     label,
     onLabelChange,
@@ -310,12 +315,14 @@ export function GrantChoiceForm(props: GrantFormProps) {
       buildGrantDraft(scopeKind, projectIds, operations, expiresAt, {
         credential,
         ...(scopes === undefined ? {} : { scopes }),
+        ...(offlineAccess ? { offlineAccess } : {}),
         ...(existing ? { replaceId: existing.id } : {}),
       }),
     [
       credential,
       existing,
       expiresAt,
+      offlineAccess,
       operations,
       projectIds,
       scopeKind,

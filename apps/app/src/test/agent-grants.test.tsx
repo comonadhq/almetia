@@ -104,6 +104,7 @@ afterEach(() => {
 function mockDoors(
   options: {
     readonly empty?: boolean;
+    readonly allowRefresh?: boolean;
     readonly noUnusedTokens?: boolean;
     readonly projects?: readonly (typeof project)[];
     readonly grant?: Omit<
@@ -113,6 +114,7 @@ function mockDoors(
       credential:
         typeof grant.credential | { kind: "oauth_client"; clientId: string };
       credentialStatus: string | null;
+      renewableUntil?: string | null;
       credentialExpiresAt: string | null;
     };
     readonly preview?: (
@@ -255,7 +257,10 @@ function mockDoors(
           revokedAt: grant.createdAt,
         });
       case "/trpc/grants.inspectOAuthClient":
-        return trpcOk({ name: "Research client" });
+        return trpcOk({
+          name: "Research client",
+          allowRefresh: options.allowRefresh ?? true,
+        });
       case "/trpc/grants.authorizeOAuthClient":
         return trpcOk({
           redirectUrl: "https://agent.example:444/callback?code=issued",
@@ -1073,5 +1078,69 @@ test("Settings links to token setup when every token already has a grant", async
   expect(link.getAttribute("href")).toBe("/settings#tokens");
   expect(screen.queryByRole("combobox")).toBeNull();
   expect(previews).toEqual([]);
+  expect(writes).toEqual([]);
+});
+
+test("a client registered for sign-in alone cannot offer automatic renewal [control:renewal-registration]", async () => {
+  const { previews, writes } = mockDoors({ allowRefresh: false });
+  render(<OAuthGrantConsent request={{ ...request, offlineAccess: true }} />);
+  await screen.findByText("Research client");
+  expect(screen.queryByText(/can renew access automatically/i)).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain(
+    "without automatic renewal",
+  );
+  expect(screen.queryByRole("button", { name: approve })).toBeNull();
+  expect(previews).toEqual([]);
+  expect(writes).toEqual([]);
+});
+
+test("offline consent keeps automatic renewal separate from actions and previews once [control:renewal-consent]", async () => {
+  const { previews, writes } = mockDoors({ empty: true });
+  const user = userEvent.setup();
+  render(
+    <OAuthGrantConsent
+      request={{ ...request, offlineAccess: true }}
+      onRedirect={() => {}}
+    />,
+  );
+  await screen.findByText("Research client");
+  expect(screen.getByText(/can renew access automatically/i)).toBeTruthy();
+  expect(screen.queryByRole("radio", { name: "Full access" })).toBeNull();
+  await waitFor(() => expect(button(approve).disabled).toBe(false));
+  expect(previews.at(-1)).toMatchObject({
+    offlineAccess: true,
+    operations: readOnly,
+  });
+  await user.click(button(approve));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({
+    offlineAccess: true,
+    operations: readOnly,
+  });
+});
+
+test("Settings separates an expired renewable token from a disconnected client [control:renewal-settings]", async () => {
+  const { writes } = mockDoors({
+    grant: {
+      ...grant,
+      credential: { kind: "oauth_client", clientId: request.clientId },
+      credentialStatus: "expired",
+      credentialExpiresAt: token.createdAt,
+      renewableUntil: futureDate(5) + "T11:30:00.000Z",
+    },
+  });
+  render(<AgentGrantsManager />);
+  await screen.findByText(grant.label);
+  expect(screen.getByText("Can renew")).toBeTruthy();
+  expect(screen.getByText(/The app can renew/).textContent).toContain(
+    futureDate(5) + " 11:30:00 UTC",
+  );
+  expect(screen.queryByText("Reconnect")).toBeNull();
+  expect(screen.queryByText("Active")).toBeNull();
+  expect(
+    screen
+      .getByRole("link", { name: "ChatGPT and Claude setup" })
+      .getAttribute("href"),
+  ).toBe("https://docs.almetia.com/api-and-mcp#connect-an-assistant");
   expect(writes).toEqual([]);
 });

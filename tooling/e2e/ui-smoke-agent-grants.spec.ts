@@ -33,7 +33,7 @@ smokeTest.describe(
   "Almetia UI axe smoke: Agent Grants and OAuth consent (B19)",
   () => {
     smokeTest(
-      "A reader can cancel or connect one library with no Projects [control:empty-library-consent]",
+      "A reader can cancel or connect one library with no Projects [control:empty-library-consent] [control:renew-in-portal]",
       async ({ page, seeded }) => {
         const db = bootSpaceDb({ connectionString: ACTIVE_DB_URL, max: 1 });
         const callback = "http://127.0.0.1:4889/library";
@@ -65,10 +65,9 @@ smokeTest.describe(
               .digest("base64url"),
             code_challenge_method: "S256",
             state: "return-to-library",
-            scope: AGENT_FULL_OPERATIONS.join(" "),
+            scope: [...AGENT_FULL_OPERATIONS, "offline_access"].join(" "),
           });
-          const openConsent = async () => {
-            await page.goto("/oauth/authorize?" + query.toString());
+          const checkConsent = async () => {
             await expect(
               page.getByRole("radio", { name: "Entire library" }),
             ).toBeChecked();
@@ -84,9 +83,26 @@ smokeTest.describe(
           await page.route(callback + "**", (route) =>
             route.fulfill({ status: 200, body: "Return to your assistant" }),
           );
-          await signInPortal(page, seeded.email);
           await page.setViewportSize({ width: 375, height: 812 });
-          await openConsent();
+          const target = "/oauth/authorize?" + query.toString();
+          await page.goto(API_BASE_URL + target);
+          const login = new URL(page.url());
+          expect(login.pathname).toBe("/login");
+          const returnPath = login.searchParams.get("next");
+          expect(returnPath).toBe(target);
+          const confirmation = new URLSearchParams({
+            token_hash: await generateMagicLinkHash(seeded.email),
+            type: "magiclink",
+            next: z.string().parse(returnPath),
+          });
+          await page.goto("/auth/confirm?" + confirmation.toString());
+          await page
+            .getByRole("button", { name: "Continue to Almetia" })
+            .click();
+          await checkConsent();
+          expect(new URL(page.url()).searchParams.toString()).toBe(
+            query.toString(),
+          );
           await page.getByRole("button", { name: /cancel/i }).press("Enter");
           await page.waitForURL(callback + "**");
           const denied = new URL(page.url()).searchParams;
@@ -94,7 +110,21 @@ smokeTest.describe(
           expect(denied.get("state")).toBe("return-to-library");
           expect(denied.has("code")).toBe(false);
           expect(await connections()).toHaveLength(0);
-          await openConsent();
+          const badCallback = new URLSearchParams(query);
+          badCallback.set("redirect_uri", callback + "/unknown");
+          await page.goto("/oauth/authorize?" + badCallback.toString());
+          await expect(
+            page.getByText("Unknown OAuth client or redirect URI"),
+          ).toBeVisible();
+          await expect(
+            page.getByRole("button", { name: /^Allow / }),
+          ).toHaveCount(0);
+          expect(await connections()).toHaveLength(0);
+          await page.goto(target);
+          await checkConsent();
+          await expect(
+            page.getByText(/can renew access automatically/),
+          ).toBeVisible();
           await page.getByRole("radio", { name: "Full access" }).press("Space");
           await expect(
             page.getByRole("region", { name: "Share Preview" }),
@@ -117,6 +147,49 @@ smokeTest.describe(
               operations: [...AGENT_FULL_OPERATIONS],
             },
           ]);
+          const exchange = async (fields: Record<string, string>) => {
+            const response = await fetch(`${API_BASE_URL}/oauth/token`, {
+              method: "POST",
+              body: new URLSearchParams({ client_id: clientId, ...fields }),
+            });
+            expect(response.status).toBe(200);
+            return z
+              .object({ refresh_token: z.string(), scope: z.string() })
+              .parse(await response.json());
+          };
+          const first = await exchange({
+            code: z.string().parse(approved.get("code")),
+            grant_type: "authorization_code",
+            code_verifier: "L".repeat(48),
+            redirect_uri: callback,
+          });
+          const next = await exchange({
+            grant_type: "refresh_token",
+            refresh_token: first.refresh_token,
+          });
+          expect(next.refresh_token).not.toBe(first.refresh_token);
+          expect(next.scope).toBe(
+            [...AGENT_FULL_OPERATIONS, "offline_access"].join(" "),
+          );
+          await page.goto("/settings#agent-grants");
+          await expect(
+            page.getByText(/The app can renew access until/),
+          ).toBeVisible();
+          const revoked = await fetch(`${API_BASE_URL}/oauth/revoke`, {
+            method: "POST",
+            body: new URLSearchParams({
+              client_id: clientId,
+              token: next.refresh_token,
+            }),
+          });
+          expect(revoked.ok).toBe(true);
+          await page.reload();
+          await expect(
+            page.getByText("Reconnect", { exact: true }),
+          ).toBeVisible();
+          await expect(
+            page.getByText(/The app can renew access until/),
+          ).toHaveCount(0);
         } finally {
           await db.client`delete from private.oauth_clients where client_id=${clientId}`;
           await db.close();

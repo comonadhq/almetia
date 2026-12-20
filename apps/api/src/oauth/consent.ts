@@ -37,7 +37,7 @@ export async function inspectOAuthClient(
   }
   const client = await readOAuthClient(db.db, input.clientId);
   requireRedirect(client.redirect_uris, input.redirectUri);
-  return { ...input, name: client.name };
+  return { ...input, name: client.name, allowRefresh: client.allow_refresh };
 }
 
 export async function commitConsent(

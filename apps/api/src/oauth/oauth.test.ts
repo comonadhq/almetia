@@ -21,7 +21,7 @@ import {
   revokeAgentGrant,
   updateAgentGrant,
 } from "../services/grants";
-import { authorizeOAuthClient } from "./consent";
+import { authorizeOAuthClient, inspectOAuthClient } from "./consent";
 import { createOAuthApps } from "./router";
 import {
   type RenewalRequest,
@@ -410,6 +410,9 @@ describe("apps/api OAuth2 PKCE flow", () => {
     ]);
     await spaceDb.client`update public.spaces set plan='comp' where id=${owner.spaceId}`;
     await spaceDb.client`update private.oauth_clients set allow_refresh=false where client_id=${clientId}`;
+    expect(
+      await inspectOAuthClient(spaceDb, owner, { clientId, redirectUri }),
+    ).toMatchObject({ allowRefresh: false });
     await denied();
     expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
       { renewableUntil: null },

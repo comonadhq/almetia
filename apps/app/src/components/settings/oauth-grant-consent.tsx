@@ -2,6 +2,7 @@
 
 import type { GrantCredential } from "@almetia/schemas";
 import {
+  Button,
   Card,
   CardContent,
   CardDescription,
@@ -24,6 +25,7 @@ type Verification =
   | {
       readonly kind: "ready";
       readonly name: string;
+      readonly allowRefresh: boolean;
       readonly library: string;
       readonly credential: GrantCredential;
     };
@@ -59,6 +61,7 @@ export function OAuthGrantConsent({
             result: {
               kind: "ready",
               name: identity.name,
+              allowRefresh: identity.allowRefresh,
               credential: { kind: "oauth_client", clientId },
               library: space.name?.trim() || "Personal library",
             },
@@ -111,6 +114,25 @@ export function OAuthGrantConsent({
         {verified.message}
       </p>
     );
+  if (request.offlineAccess && !verified.allowRefresh)
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle level={2}>
+            <bdi>{verified.name}</bdi>
+          </CardTitle>
+          <p role="alert">
+            This app cannot renew access. Reconnect from the app without
+            automatic renewal.
+          </p>
+        </CardHeader>
+        <CardContent>
+          <Button type="button" onClick={deny}>
+            Cancel
+          </Button>
+        </CardContent>
+      </Card>
+    );
 
   return (
     <Card className="min-w-0 [overflow-wrap:anywhere]">
@@ -137,12 +159,18 @@ export function OAuthGrantConsent({
             </dd>
           </div>
         </dl>
+        <p className="text-sm text-muted-foreground">
+          {request.offlineAccess
+            ? "This app can renew access automatically until the permission expires. Revoke access at any time in Settings."
+            : "Access lasts up to 24 hours. Reconnect from the app to continue after that."}
+        </p>
       </CardHeader>
       <CardContent>
         <GrantChoiceForm
           key={JSON.stringify(request)}
           credential={verified.credential}
           scopes={request.scopes}
+          offlineAccess={request.offlineAccess}
           label={verified.name}
           submitLabel={`Allow ${verified.name}`}
           onSubmit={approve}

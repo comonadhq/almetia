@@ -1,3 +1,4 @@
+import { OAuthScopeSchema } from "@almetia/schemas";
 import { OAuthGrantConsent } from "@/components/settings/oauth-grant-consent";
 import { OAuthGrantRequestSchema } from "@/lib/api";
 import { readSupabasePublicEnv } from "@/lib/supabase/env";
@@ -9,24 +10,17 @@ export default async function OAuthAuthorizePage({
   readonly searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const params = await searchParams;
-  const scopes =
-    typeof params.scope === "string"
-      ? [...new Set(params.scope.split(/\s+/).filter(Boolean))]
-      : undefined;
+  const scope = OAuthScopeSchema.optional().safeParse(params.scope);
   const request = OAuthGrantRequestSchema.safeParse({
     clientId: params.client_id,
     redirectUri: params.redirect_uri,
     codeChallenge: params.code_challenge,
     codeChallengeMethod: params.code_challenge_method,
-    ...(scopes === undefined ? {} : { scopes }),
+    ...scope.data,
     ...(params.resource === undefined ? {} : { resource: params.resource }),
     ...(params.state === undefined ? {} : { state: params.state }),
   });
-  if (
-    params.response_type !== "code" ||
-    Array.isArray(params.scope) ||
-    !request.success
-  ) {
+  if (params.response_type !== "code" || !scope.success || !request.success) {
     return (
       <div className="space-y-2">
         <h1 className="text-2xl font-semibold">Invalid OAuth request</h1>
