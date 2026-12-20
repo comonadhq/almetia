@@ -3,6 +3,7 @@
 import {
   findReaderMatches,
   type HighlightAnchor,
+  HttpUrlSchema,
   MAX_MEDIA_RESOLVE_IDS,
   projectMarkdownToReaderText,
   readReadingProgressUnitFromMetadata,
@@ -17,8 +18,14 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  cn,
   Collapsible,
-  CollapsiblePanel,
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
   EmptyState,
   Field,
   FieldLabel,
@@ -29,8 +36,9 @@ import {
   SelectValue,
   Skeleton,
   toast,
+  usePreference,
 } from "@almetia/ui";
-import { ArrowLeft, FolderKanban, Plus, X } from "lucide-react";
+import { ArrowLeft, ExternalLink, FolderKanban, Plus, X } from "lucide-react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import {
@@ -51,7 +59,12 @@ import {
   type VisibleBlockAnchor,
 } from "@/components/reader/reader-anchors";
 import type { ResolvedReaderMediaItem } from "@/components/reader/reader-media-figure";
-import { READER_PREFERENCES } from "@/components/reader/reader-preferences";
+import {
+  READER_PREFERENCES,
+  readerFontClass,
+  readerFontSizeClass,
+  readerMeasureClass,
+} from "@/components/reader/reader-preferences";
 import { useReadingProgressSync } from "@/components/reader/reader-progress";
 import { ReaderStickyDock } from "@/components/reader/reader-sticky-dock";
 import { ReaderSurface } from "@/components/reader/reader-surface";
@@ -79,11 +92,6 @@ import {
 } from "@/lib/api";
 import { internalPath } from "@/lib/auth/internal-path";
 import { createLatestRequestGuard } from "@/lib/latest-request";
-import {
-  formatBrainStatusLabel,
-  formatReadingStatusLabel,
-  formatSourceLabel,
-} from "@/lib/portal-m2";
 
 type DocumentReaderLoadState =
   | { readonly kind: "loading"; readonly documentId: string }
@@ -305,45 +313,33 @@ function ReaderBackLink({
   }
 }
 
+function useReaderColumnClassName() {
+  const { value: fontFamily } = usePreference(READER_PREFERENCES.fontFamily);
+  const { value: fontSize } = usePreference(READER_PREFERENCES.fontSize);
+  const { value: measure } = usePreference(READER_PREFERENCES.measure);
+  return cn(
+    "mx-auto flex w-full min-w-0 flex-col pt-3 [overflow-wrap:anywhere]",
+    readerFontClass(fontFamily),
+    readerFontSizeClass(fontSize),
+    readerMeasureClass(measure),
+  );
+}
+
 function ReaderLoadingSkeleton() {
+  const columnClassName = useReaderColumnClassName();
   return (
     <div
-      className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]"
+      className={cn(columnClassName, "gap-3")}
       aria-busy="true"
       aria-label="Loading Document"
     >
-      <div className="flex flex-col gap-5">
-        <div className="flex flex-col gap-3 border-b border-gray-alpha-100 pb-5">
-          <div className="flex gap-2">
-            <Skeleton className="h-5 w-16" />
-            <Skeleton className="h-5 w-14" />
-          </div>
-          <Skeleton className="h-9 w-3/4 max-w-lg" />
-          <Skeleton className="h-4 w-40" />
-        </div>
-        <Skeleton className="h-12 w-full" />
-        <div className="flex flex-col gap-3">
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-11/12" />
-          <Skeleton className="h-4 w-5/6" />
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-4/5" />
-        </div>
-      </div>
-      <div className="flex flex-col gap-4">
-        <Card>
-          <CardContent className="flex flex-col gap-3 pt-5">
-            <Skeleton className="h-5 w-24" />
-            <Skeleton className="h-10 w-full" />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="flex flex-col gap-3 pt-5">
-            <Skeleton className="h-5 w-32" />
-            <Skeleton className="h-16 w-full" />
-          </CardContent>
-        </Card>
-      </div>
+      <Skeleton className="h-9 w-3/4" />
+      <Skeleton className="mb-4 h-4 w-40" />
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-11/12" />
+      <Skeleton className="h-4 w-5/6" />
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-4/5" />
     </div>
   );
 }
@@ -624,7 +620,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   >(() => new Map<string, ResolvedReaderMediaItem>());
   const [mediaLoading, setMediaLoading] = useState(false);
   const [savingSelection, setSavingSelection] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const columnClassName = useReaderColumnClassName();
   const [findOpen, setFindOpen] = useState(false);
   const [findFocusSeq, setFindFocusSeq] = useState(0);
   const [findQuery, setFindQuery] = useState("");
@@ -651,6 +648,14 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     loadState.kind === "ready" && loadState.documentId === documentId
       ? loadState.detail
       : null;
+  const originalUrl = detail?.document.canonicalUrl
+    ? HttpUrlSchema.safeParse(detail.document.canonicalUrl).data
+    : undefined;
+  const canRetryFailedCopy =
+    detail?.document.kind === "web" &&
+    originalUrl !== undefined &&
+    detail.document.fetchStatus === "failed" &&
+    detail.document.fetchError !== "blocked_target";
 
   const loadDocument = useCallback(
     async (options?: { readonly background?: boolean }) => {
@@ -1230,43 +1235,28 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
             }}
           />
         ) : (
-          <div
-            data-inspector-open={inspectorOpen ? "true" : "false"}
-            className="grid gap-8 data-[inspector-open=true]:lg:grid-cols-[minmax(0,1fr)_320px]"
-          >
-            <article className="flex min-w-0 flex-col gap-5">
-              <header className="border-b border-gray-alpha-100 pb-5">
-                <div className="flex flex-wrap items-center gap-2">
-                  {formatBrainStatusLabel(
-                    loadState.detail.document.brainStatus,
-                  ) !== null ? (
-                    <Badge
-                      variant={
-                        loadState.detail.document.brainStatus === "evergreen"
-                          ? "evergreen"
-                          : "primary"
-                      }
-                    >
-                      {formatBrainStatusLabel(
-                        loadState.detail.document.brainStatus,
-                      )}
-                    </Badge>
-                  ) : null}
-                  <Badge variant="outline">
-                    {formatReadingStatusLabel(
-                      loadState.detail.document.readingStatus,
-                    )}
-                  </Badge>
-                  <Badge variant="outline">
-                    {formatSourceLabel(loadState.detail.document.kind)}
-                  </Badge>
-                </div>
-                <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">
+          <>
+            <article className={cn(columnClassName, "gap-6")}>
+              <header className="flex flex-col gap-3">
+                <h1 className="font-serif text-3xl leading-tight font-normal tracking-tight text-balance text-foreground sm:text-4xl">
                   {loadState.detail.document.title}
                 </h1>
-                {loadState.detail.document.author ? (
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    By {loadState.detail.document.author}
+                {loadState.detail.document.author || originalUrl ? (
+                  <p className="flex flex-wrap items-center gap-x-4 gap-y-1 font-sans text-sm text-muted-foreground">
+                    {loadState.detail.document.author ? (
+                      <span>By {loadState.detail.document.author}</span>
+                    ) : null}
+                    {originalUrl ? (
+                      <a
+                        href={originalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="-my-2 inline-flex min-h-11 items-center gap-1 text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                      >
+                        Open original
+                        <ExternalLink className="size-3.5" aria-hidden="true" />
+                      </a>
+                    ) : null}
                   </p>
                 ) : null}
               </header>
@@ -1296,7 +1286,23 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               ) : (
                 <EmptyState
                   title="Snapshot pending"
-                  description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
+                  description="The saved text is not available yet. You can still add Highlights in the inspector."
+                  className="font-sans"
+                  action={
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="min-h-11"
+                      disabled={busyRefresh}
+                      onClick={
+                        canRetryFailedCopy
+                          ? handleRefreshCopy
+                          : reloadInBackground
+                      }
+                    >
+                      Retry
+                    </Button>
+                  }
                 />
               )}
 
@@ -1312,56 +1318,77 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               ) : null}
             </article>
 
-            <CollapsiblePanel keepMounted>
-              <aside
-                aria-label="Document inspector"
-                className="flex flex-col gap-4"
+            <Dialog open={inspectorOpen} onOpenChange={setInspectorOpen}>
+              <DialogBackdrop className="transition-opacity duration-[120ms] motion-reduce:transition-none" />
+              <DialogContent
+                keepMounted
+                finalFocus='[data-slot="reader-sticky-dock"] [data-slot="collapsible-trigger"]'
+                className="top-[var(--visual-viewport-top,0px)] right-0 bottom-auto left-auto m-0 h-dvh max-h-[var(--visual-viewport-height,100dvh)] w-full max-w-md gap-0 overflow-hidden rounded-none p-0 transition-[translate,opacity] duration-[180ms] ease-out data-starting-style:translate-x-full data-starting-style:scale-100 data-ending-style:translate-x-full data-ending-style:scale-100 motion-reduce:transition-none"
               >
-                <DocumentProjectsCard
-                  documentId={loadState.detail.document.id}
-                  assignedProjectIds={loadState.detail.projectIds}
-                  assignedProjectSummaries={loadState.detail.projects}
-                  projects={activeProjects}
-                  suggestions={projectSuggestions}
-                  loading={projectsLoading}
-                  onRemoveSuggestion={removeProjectSuggestion}
-                  onMembershipChanged={reloadInBackground}
-                />
+                <div className="flex shrink-0 items-center justify-between gap-3 px-4 pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2">
+                  <DialogTitle>Document inspector</DialogTitle>
+                  <DialogClose
+                    aria-label="Close inspector"
+                    className={buttonVariants({
+                      variant: "ghost",
+                      size: "icon",
+                      className: "size-11 shrink-0",
+                    })}
+                  >
+                    <X aria-hidden="true" />
+                  </DialogClose>
+                </div>
+                <DialogDescription className="sr-only">
+                  Manage Highlights and Projects and use reader tools.
+                </DialogDescription>
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+                  <DocumentHighlightsSidebar
+                    documentId={loadState.detail.document.id}
+                    highlights={loadState.detail.highlights}
+                    resolvedByHighlightId={byHighlightId}
+                    enrolledHighlightIds={enrolledHighlightIds}
+                    busyEnrolmentId={busyEnrolmentId}
+                    onToggleEnrolment={(highlightId, nextEnrolled) =>
+                      void handleToggleHighlightEnrolment(
+                        highlightId,
+                        nextEnrolled,
+                      )
+                    }
+                    onHighlightEnrolled={(highlightId) =>
+                      setEnrolledHighlightIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(highlightId);
+                        return next;
+                      })
+                    }
+                    onLocateHighlight={(highlightId) => {
+                      setInspectorOpen(false);
+                      setLocateRequest((prev) => ({
+                        highlightId,
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                    }}
+                    onHighlightsChanged={reloadInBackground}
+                  />
 
-                <DocumentHighlightsSidebar
-                  documentId={loadState.detail.document.id}
-                  highlights={loadState.detail.highlights}
-                  resolvedByHighlightId={byHighlightId}
-                  enrolledHighlightIds={enrolledHighlightIds}
-                  busyEnrolmentId={busyEnrolmentId}
-                  onToggleEnrolment={(highlightId, nextEnrolled) =>
-                    void handleToggleHighlightEnrolment(
-                      highlightId,
-                      nextEnrolled,
-                    )
-                  }
-                  onHighlightEnrolled={(highlightId) =>
-                    setEnrolledHighlightIds((prev) => {
-                      const next = new Set(prev);
-                      next.add(highlightId);
-                      return next;
-                    })
-                  }
-                  onLocateHighlight={(highlightId) =>
-                    setLocateRequest((prev) => ({
-                      highlightId,
-                      seq: (prev?.seq ?? 0) + 1,
-                    }))
-                  }
-                  onHighlightsChanged={reloadInBackground}
-                />
+                  <DocumentProjectsCard
+                    documentId={loadState.detail.document.id}
+                    assignedProjectIds={loadState.detail.projectIds}
+                    assignedProjectSummaries={loadState.detail.projects}
+                    projects={activeProjects}
+                    suggestions={projectSuggestions}
+                    loading={projectsLoading}
+                    onRemoveSuggestion={removeProjectSuggestion}
+                    onMembershipChanged={reloadInBackground}
+                  />
 
-                <ReaderMarginIntelligence
-                  documentId={loadState.detail.document.id}
-                />
-              </aside>
-            </CollapsiblePanel>
-          </div>
+                  <ReaderMarginIntelligence
+                    documentId={loadState.detail.document.id}
+                  />
+                </div>
+              </DialogContent>
+            </Dialog>
+          </>
         )}
       </Collapsible>
     </div>

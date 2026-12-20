@@ -16,6 +16,7 @@ import {
   trpcOk,
   userEvent,
   waitFor,
+  within,
 } from "./setup";
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -197,10 +198,17 @@ describe("Web Reader mounted behavior", () => {
 
     render(<DocumentReaderPage />);
 
-    await waitFor(() => {
-      expect(screen.getByText("Re-anchored")).toBeTruthy();
-      expect(screen.getByText("Unanchored")).toBeTruthy();
-    });
+    await user.click(
+      await screen.findByRole("button", { name: "Show inspector" }),
+    );
+    const inspector = within(
+      await screen.findByRole("dialog", { name: "Document inspector" }),
+    );
+    expect(inspector.getAllByText("Re-anchored")).toHaveLength(1);
+    expect(inspector.getAllByText("Unanchored")).toHaveLength(1);
+    await user.click(
+      inspector.getByRole("button", { name: "Close inspector" }),
+    );
 
     await user.click(screen.getByRole("button", { name: "Find in Document" }));
     const findInput = screen.getByRole("textbox", {
@@ -540,28 +548,27 @@ describe("Web Reader mounted behavior", () => {
       });
 
       render(<DocumentReaderPage />);
-      await waitFor(() => {
-        expect(screen.getAllByRole("button", { name: "Locate" })).toHaveLength(
-          2,
-        );
+      const trigger = await screen.findByRole("button", {
+        name: "Show inspector",
       });
-
-      const locateButtons = screen.getAllByRole("button", { name: "Locate" });
-      const innerLocate = locateButtons[1];
-      expect(innerLocate).toBeDefined();
-      if (innerLocate === undefined) return;
-      await user.click(innerLocate);
-
-      await waitFor(() => {
-        expect(scrolledTexts).toContain("daily recall");
-      });
-
-      await user.click(innerLocate);
-      await waitFor(() => {
-        expect(
-          scrolledTexts.filter((text) => text === "daily recall"),
-        ).toHaveLength(2);
-      });
+      for (const count of [1, 2]) {
+        await user.click(trigger);
+        const locateButtons = screen.getAllByRole("button", { name: "Locate" });
+        expect(locateButtons).toHaveLength(2);
+        const innerLocate = locateButtons[1];
+        if (innerLocate === undefined)
+          throw new Error("Missing inner Highlight");
+        await user.click(innerLocate);
+        await waitFor(() => {
+          expect(
+            scrolledTexts.filter((text) => text === "daily recall"),
+          ).toHaveLength(count);
+          expect(
+            screen.queryByRole("dialog", { name: "Document inspector" }),
+          ).toBeNull();
+          expect(document.activeElement).toBe(trigger);
+        });
+      }
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
@@ -1434,7 +1441,7 @@ describe("Web Reader mounted behavior", () => {
   });
 });
 
-describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link, triage, collapsible inspector, and mod+f [control:b03-reader-polish]", () => {
+describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link, triage, temporary inspector, and mod+f [control:b03-reader-polish]", () => {
   test("renders Document-scoped Skeleton while loading, distinct 404 without Retry, and retryable error with recovery", async () => {
     const user = userEvent.setup();
     let resolvePendingDoc: ((res: Response) => void) | null = null;
@@ -1567,7 +1574,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     });
   });
 
-  test("supports Triage State actions, collapsible inspector toggle, and mod+f Find bar autofocus", async () => {
+  test("supports Triage State actions, restores inspector drafts and focus on Escape, and focuses Find with mod+f [criterion:READ-CONTEXT]", async () => {
     const user = userEvent.setup();
     let readingStatus: "inbox" | "later" | "archived" = "inbox";
     const triagePayloads: {
@@ -1667,27 +1674,44 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       });
     });
 
-    const hideInspectorBtn = screen.getByRole("button", {
-      name: /Hide inspector/i,
+    const showInspectorBtn = screen.getByRole("button", {
+      name: "Show inspector",
     });
-    expect(hideInspectorBtn.getAttribute("aria-expanded")).toBe("true");
-    const highlightDraftInput = screen.getByRole("textbox", {
+    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      screen.queryByRole("textbox", { name: "Highlight passage" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Open original" }).getAttribute("href"),
+    ).toBe("https://example.com/polished");
+    showInspectorBtn.focus();
+    await user.keyboard("{Enter}");
+    const inspector = await screen.findByRole("dialog", {
+      name: "Document inspector",
+    });
+    expect(inspector.getAttribute("aria-modal")).toBe("true");
+    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(
+      within(inspector).getByRole("button", { name: "Close inspector" }),
+    );
+    expect(
+      within(inspector).getByRole("heading", { name: "Projects" }).textContent,
+    ).toBe("Projects");
+    const highlightDraftInput = within(inspector).getByRole("textbox", {
       name: "Highlight passage",
     });
     await user.type(highlightDraftInput, "Unsaved highlight draft text");
 
-    await user.click(hideInspectorBtn);
-    const showInspectorBtn = await screen.findByRole("button", {
-      name: /Show inspector/i,
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Document inspector" }),
+      ).toBeNull();
+      expect(document.activeElement).toBe(showInspectorBtn);
     });
     expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
-    const panel = document.querySelector('[data-slot="collapsible-panel"]');
-    expect(panel?.hasAttribute("hidden")).toBe(true);
 
     await user.click(showInspectorBtn);
-    await waitFor(() => {
-      expect(panel?.hasAttribute("hidden")).toBe(false);
-    });
     const restoredDraftInput = screen.getByRole("textbox", {
       name: "Highlight passage",
     });
@@ -1696,6 +1720,8 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
         ? restoredDraftInput.value
         : "",
     ).toBe("Unsaved highlight draft text");
+    await user.click(screen.getByRole("button", { name: "Close inspector" }));
+    await waitFor(() => expect(document.activeElement).toBe(showInspectorBtn));
 
     const findToggle = screen.getByRole("button", { name: "Find in Document" });
     expect(findToggle.getAttribute("aria-label")).toBeNull();
