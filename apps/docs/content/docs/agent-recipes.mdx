@@ -18,12 +18,12 @@ Turns your due Recall Cards and Highlights into a multi-round active-recall quiz
 
 ### Required and optional scopes
 
-| Requirement | Operations                                            | Unlocked behavior                                                                       |
-| ----------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Required    | `recall:read`, `highlights:read`, `recall:write`      | Calls `review_daily`, `highlights_list`, and `review_record_events`                     |
-| Optional    | `projects:read`                                       | Enables `projectId` filtering on `review_daily` plus `projects_list` and `projects_get` |
-| Optional    | `brain:read`, `documents:read` | Connects related passages via `brain_related_highlights`                                |
-| Optional    | `capture:write` | Use `notes_create` without a Project for Entire library. For Selected Projects, supply a shared `projectId`. |
+| Requirement | Operations                                       | Unlocked behavior                                                                                            |
+| ----------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| Required    | `recall:read`, `highlights:read`, `recall:write` | Calls `review_daily`, `highlights_list`, and `review_record_events`                                          |
+| Optional    | `projects:read`                                  | Enables `projectId` filtering on `review_daily` plus `projects_list` and `projects_get`                      |
+| Optional    | `brain:read`, `documents:read`                   | Connects related passages via `brain_related_highlights`                                                     |
+| Optional    | `capture:write`                                  | Use `notes_create` without a Project for Entire library. For Selected Projects, supply a shared `projectId`. |
 
 ### Arguments
 

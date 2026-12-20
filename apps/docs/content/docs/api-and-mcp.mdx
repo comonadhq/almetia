@@ -307,20 +307,20 @@ curl -H "Authorization: Bearer alm_pat_your_token" \
 These operations use the Agent Grant for the active connection.
 An owner can also call the save routes directly with the relevant write permission.
 
-| Method and path | Agent scope | Result |
-| --- | --- | --- |
-| `GET /v1/projects` | `projects:read` | Visible Projects and item counts |
-| `GET /v1/documents` | `documents:read` | Visible Document metadata |
-| `GET /v1/documents/detail` | `documents:read` | Citation and optional Snapshot with `source:read` |
-| `GET /v1/library/search` | `documents:read`, `highlights:read` or `brain:read` | Search results with citations |
-| `GET /v1/brain/related-highlights` | `brain:read` | Related Highlights |
-| `GET /v1/recall/daily` | `recall:read` | Due Recall Cards |
-| `GET /v1/review/daily` | `recall:read` | Recall, Rediscover and Reflect lists |
-| `POST /v1/review/events` | `recall:write` | Observed answers and pending grades |
-| `POST /v1/documents/save-url` | `capture:write` | Save a link to Inbox or a shared Project |
-| `POST /v1/highlights/standalone` | `capture:write` | Save a Standalone Highlight |
-| `POST /v1/notes/create` | `capture:write` | Save an Evergreen Note |
-| `GET /v1/captures/detail` | `capture:read` | Check a Capture Event by ID |
-| `POST /v1/documents/archive` | `documents:archive` | Mark a Document as read without changing learning |
-| `GET /v1/space/me` | Owner only | Active Space metadata and inbox slug |
-| `GET /v1/sync/pull` | Owner only | Changes for desktop and mobile sync |
+| Method and path                    | Agent scope                                         | Result                                            |
+| ---------------------------------- | --------------------------------------------------- | ------------------------------------------------- |
+| `GET /v1/projects`                 | `projects:read`                                     | Visible Projects and item counts                  |
+| `GET /v1/documents`                | `documents:read`                                    | Visible Document metadata                         |
+| `GET /v1/documents/detail`         | `documents:read`                                    | Citation and optional Snapshot with `source:read` |
+| `GET /v1/library/search`           | `documents:read`, `highlights:read` or `brain:read` | Search results with citations                     |
+| `GET /v1/brain/related-highlights` | `brain:read`                                        | Related Highlights                                |
+| `GET /v1/recall/daily`             | `recall:read`                                       | Due Recall Cards                                  |
+| `GET /v1/review/daily`             | `recall:read`                                       | Recall, Rediscover and Reflect lists              |
+| `POST /v1/review/events`           | `recall:write`                                      | Observed answers and pending grades               |
+| `POST /v1/documents/save-url`      | `capture:write`                                     | Save a link to Inbox or a shared Project          |
+| `POST /v1/highlights/standalone`   | `capture:write`                                     | Save a Standalone Highlight                       |
+| `POST /v1/notes/create`            | `capture:write`                                     | Save an Evergreen Note                            |
+| `GET /v1/captures/detail`          | `capture:read`                                      | Check a Capture Event by ID                       |
+| `POST /v1/documents/archive`       | `documents:archive`                                 | Mark a Document as read without changing learning |
+| `GET /v1/space/me`                 | Owner only                                          | Active Space metadata and inbox slug              |
+| `GET /v1/sync/pull`                | Owner only                                          | Changes for desktop and mobile sync               |
