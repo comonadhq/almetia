@@ -10,8 +10,12 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
-import { AgentGrantIdSchema } from "@almetia/schemas";
+import {
+  createInMemoryJobTransport,
+  JOB_SCHEMAS,
+  type JobTransport,
+} from "@almetia/jobs";
+import { AgentGrantIdSchema, type ApiScope } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
 import {
   attachDocumentToProject,
@@ -423,42 +427,105 @@ describe("Capture Events service", () => {
     }
   });
 
-  test("reclaims failed agent captures on resubmission after a transient dispatch failure", async () => {
-    const uniq = randomUUID();
+  async function createCaptureAgent() {
     const tokenId = randomUUID();
     const grantId = AgentGrantIdSchema.parse(randomUUID());
+    const scopes: ApiScope[] = ["capture:read", "capture:write"];
     await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
-      (${tokenId}, ${spaceId}, ${`Agent Retry PAT ${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, array['capture:read','capture:write'])`;
+      (${tokenId}, ${spaceId}, ${`Agent Retry PAT ${tokenId}`}, ${createHash("sha256").update(tokenId).digest("hex")}, ${scopes})`;
     await spaceDb.client`insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at) values
-      (${grantId}, ${spaceId}, ${tokenId}, 'Agent Retry Grant', array['capture:read','capture:write'], now() + interval '1 day')`;
+      (${grantId}, ${spaceId}, ${tokenId}, 'Agent Retry Grant', ${scopes}, now() + interval '1 day')`;
     await spaceDb.client`insert into public.agent_grant_projects (space_id, grant_id, project_id) values
       (${spaceId}, ${grantId}, ${activeProjectId})`;
+    return {
+      kind: "pat",
+      userId: USER_A,
+      spaceId,
+      grantId,
+      tokenId,
+      scopes,
+      grantOperations: scopes,
+      plan: "trial",
+      trialEndsAt: null,
+    } as const;
+  }
 
+  test("keeps the committed result if the dispatch reply is lost [control:agent-receipt-race]", async () => {
+    const agent = await createCaptureAgent();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) => attachDocumentToProject(tx, spaceId, activeProjectId, docId),
+    );
+    const transport = createInMemoryJobTransport(async ({ payload }) => {
+      const { captureEventId, claimToken } =
+        JOB_SCHEMAS["capture.replay"].parse(payload);
+      await transitionCaptureEvent(
+        spaceDb,
+        { userId: USER_A, spaceId },
+        {
+          kind: "complete",
+          eventId: captureEventId,
+          claimToken,
+          resultDocumentId: docId,
+        },
+      );
+      throw new Error("Lost dispatch reply");
+    });
+    const input = {
+      provider: "web_clip",
+      destinationProjectId: activeProjectId,
+      payload: { kind: "web_clip", url: "https://example.test/fast" },
+    } as const;
+    const first = await submitAgentCapture(spaceDb, transport, agent, input);
+    if (first.kind !== "submitted") {
+      throw new Error("Expected a receipt after the worker committed");
+    }
+    expect(first).toMatchObject({
+      kind: "submitted",
+      jobQueued: false,
+      deduplicated: false,
+      event: {
+        state: "completed",
+        resultDocumentId: docId,
+        errorCode: null,
+        webCopyStatus: null,
+        citation: null,
+      },
+    });
+    expect(await submitAgentCapture(spaceDb, transport, agent, input)).toEqual({
+      ...first,
+      deduplicated: true,
+    });
+    expect(transport.runs).toHaveLength(1);
+  });
+
+  test("reclaims the same agent Capture Event after a dispatch failure [control:agent-receipt-retry]", async () => {
+    const agent = await createCaptureAgent();
     const failingTransport: JobTransport = {
       trigger: async () => {
         throw new Error("Trigger 503 unavailable");
       },
     };
-    const payload = {
-      kind: "note",
-      createOnly: true,
-      title: `Transient Agent Note ${uniq}`,
-      bodyMarkdown: "Retry me once transport recovers.",
-    };
-
+    const input = {
+      provider: "note",
+      destinationProjectId: activeProjectId,
+      payload: {
+        kind: "note",
+        createOnly: true,
+        title: "Transient Agent Note",
+        bodyMarkdown: "Retry me once transport recovers.",
+      },
+    } as const;
     const first = await submitAgentCapture(
       spaceDb,
       failingTransport,
-      { userId: USER_A, spaceId, grantId },
-      {
-        provider: "note",
-        destinationProjectId: activeProjectId,
-        payload,
-      },
+      agent,
+      input,
     );
-    expect(first.kind).toBe("queued");
-    if (first.kind !== "queued") {
-      throw new Error("Expected initial queued outcome");
+    expect(first.kind).toBe("submitted");
+    if (first.kind !== "submitted") {
+      throw new Error("Expected the stored dispatch failure");
     }
     expect(first.jobQueued).toBe(false);
     expect(first.event.state).toBe("failed");
@@ -468,16 +535,12 @@ describe("Capture Events service", () => {
     const retried = await submitAgentCapture(
       spaceDb,
       healthyTransport,
-      { userId: USER_A, spaceId, grantId },
-      {
-        provider: "note",
-        destinationProjectId: activeProjectId,
-        payload,
-      },
+      agent,
+      input,
     );
-    expect(retried.kind).toBe("queued");
-    if (retried.kind !== "queued") {
-      throw new Error("Expected retried queued outcome");
+    expect(retried.kind).toBe("submitted");
+    if (retried.kind !== "submitted") {
+      throw new Error("Expected a retry receipt");
     }
     expect(retried.jobQueued).toBe(true);
     expect(retried.deduplicated).toBe(true);

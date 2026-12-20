@@ -71,6 +71,7 @@ import {
   withSpaceTxEffect,
 } from "@almetia/runtime";
 import {
+  type AgentCaptureSubmission,
   AgentGrantCreateInputSchema,
   AgentGrantEventsInputSchema,
   AgentGrantIdInputSchema,
@@ -1157,35 +1158,15 @@ function unwrapRoutingOutcome<T>(outcome: RoutingOutcome<T>): T {
 
 function unwrapAgentCaptureOutcome(
   outcome: AgentCaptureOutcome,
-  destinationProjectId: string | null,
-) {
+): AgentCaptureSubmission {
   switch (outcome.kind) {
-    case "queued":
+    case "submitted":
       return {
-        queued: true as const,
+        ...outcome.event,
+        queued: outcome.jobQueued && outcome.event.state === "processing",
         jobQueued: outcome.jobQueued,
         deduplicated: outcome.deduplicated,
         captureEventId: outcome.event.id,
-        state: outcome.event.state,
-        destinationProjectId,
-        resolvedToInbox: false as const,
-        resultDocumentId: outcome.event.resultDocumentId,
-        resultHighlightId: outcome.event.resultHighlightId,
-        resultNoteId: outcome.event.resultNoteId,
-      };
-    case "existing":
-      return {
-        queued: false as const,
-        jobQueued: false,
-        deduplicated: true,
-        captureEventId: outcome.event.id,
-        state: outcome.event.state,
-        destinationProjectId:
-          outcome.event.destinationProjectId ?? destinationProjectId,
-        resolvedToInbox: outcome.event.resolvedToInbox,
-        resultDocumentId: outcome.event.resultDocumentId,
-        resultHighlightId: outcome.event.resultHighlightId,
-        resultNoteId: outcome.event.resultNoteId,
       };
     case "payload_conflict":
       throw new TRPCError({ code: "CONFLICT", message: outcome.message });
@@ -2560,7 +2541,7 @@ export const appRouter = createTRPCRouter({
           }),
           title: "Save URL for background caching",
           description:
-            "Creates a pending Document in the active Space and enqueues background caching, or queues an agent Capture Event within the approved scope.",
+            "Saves a link for background caching. For agent saves, check webCopyStatus with captures_get before reading the copy.",
           readOnly: false,
         },
         scope: { anyOf: ["documents:write", "capture:write"] },
@@ -2610,7 +2591,7 @@ export const appRouter = createTRPCRouter({
               },
             },
           );
-          return unwrapAgentCaptureOutcome(outcome, input.projectId ?? null);
+          return unwrapAgentCaptureOutcome(outcome);
         }
 
         if (!principalHasScope(ctx.principal, "documents:write")) {
@@ -4889,7 +4870,7 @@ export const appRouter = createTRPCRouter({
           tool: "highlights_create_standalone",
           title: "Create a Standalone Highlight",
           description:
-            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document, or queues an agent Capture Event within the approved scope.",
+            "Saves a Standalone Highlight with provenance and optional attribution. Use captures_get to check an agent save.",
           readOnly: false,
         },
         scope: { anyOf: ["highlights:write", "capture:write"] },
@@ -4914,7 +4895,7 @@ export const appRouter = createTRPCRouter({
               payload: { kind: "standalone_highlight", ...standaloneInput },
             },
           );
-          return unwrapAgentCaptureOutcome(outcome, projectId ?? null);
+          return unwrapAgentCaptureOutcome(outcome);
         }
 
         if (!principalHasScope(ctx.principal, "highlights:write")) {
@@ -5961,7 +5942,7 @@ export const appRouter = createTRPCRouter({
           tool: "notes_create",
           title: "Create Evergreen Note",
           description:
-            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links, or queues an agent Capture Event within the approved scope.",
+            "Creates an Evergreen Note with typed Markdown links. Use captures_get to check an agent save.",
           readOnly: false,
         },
         scope: { anyOf: ["brain:write", "capture:write"] },
@@ -5997,7 +5978,7 @@ export const appRouter = createTRPCRouter({
               },
             },
           );
-          return unwrapAgentCaptureOutcome(outcome, projectId ?? null);
+          return unwrapAgentCaptureOutcome(outcome);
         }
 
         if (!principalHasScope(ctx.principal, "brain:write")) {
@@ -7989,7 +7970,7 @@ export const appRouter = createTRPCRouter({
           tool: "captures_list",
           title: "List Capture Events",
           description:
-            "Lists Capture Events in the active Space, optionally filtered by state or provider.",
+            "Lists visible Capture Events by state or provider. Use the event ID with captures_get to check progress.",
           readOnly: true,
         },
         scope: "capture:read",
@@ -8025,7 +8006,7 @@ export const appRouter = createTRPCRouter({
           tool: "captures_get",
           title: "Get Capture Event Detail",
           description:
-            "Returns a single Capture Event with its payload, state, errors, and result pointers.",
+            "Use captureEventId as id to check a save without submitting it again. Agents receive the stored state and permitted results.",
           readOnly: true,
         },
         scope: "capture:read",
@@ -8034,7 +8015,7 @@ export const appRouter = createTRPCRouter({
       })
       .input(CaptureIdInputSchema)
       .query(async ({ ctx, input }) => {
-        let capture: CaptureEventDetail | null;
+        let capture: Awaited<ReturnType<typeof getSpaceCaptureEvent>>;
         try {
           capture = await getSpaceCaptureEvent(
             ctx.spaceDb,

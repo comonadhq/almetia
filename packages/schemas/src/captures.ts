@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CitationSchema } from "./citations";
 
 export const CAPTURE_PROVIDERS = [
   "web_clip",
@@ -233,6 +234,43 @@ export const CaptureEventDetailSchema = CaptureEventSummarySchema.extend({
   leaseExpiresAt: z.iso.datetime().nullable(),
 });
 export type CaptureEventDetail = z.infer<typeof CaptureEventDetailSchema>;
+
+export const AgentCaptureReceiptSchema = CaptureEventSummarySchema.pick({
+  id: true,
+  provider: true,
+  state: true,
+  destinationProjectId: true,
+  resolvedToInbox: true,
+  resultDocumentId: true,
+  resultHighlightId: true,
+  resultNoteId: true,
+  retryCount: true,
+  createdAt: true,
+  updatedAt: true,
+  completedAt: true,
+}).extend({
+  errorCode: z
+    .enum([
+      "dispatch_failed",
+      "cannot_save_here",
+      "web_copy_failed",
+      "capture_failed",
+    ])
+    .nullable(),
+  webCopyStatus: z.enum(["pending", "ready", "failed"]).nullable(),
+  citation: CitationSchema.nullable(),
+});
+export type AgentCaptureReceipt = z.infer<typeof AgentCaptureReceiptSchema>;
+
+export const AgentCaptureSubmissionSchema = AgentCaptureReceiptSchema.extend({
+  captureEventId: z.uuid(),
+  queued: z.boolean(),
+  jobQueued: z.boolean(),
+  deduplicated: z.boolean(),
+});
+export type AgentCaptureSubmission = z.infer<
+  typeof AgentCaptureSubmissionSchema
+>;
 
 export type CaptureCreateInput = {
   readonly provider: CaptureProvider;
