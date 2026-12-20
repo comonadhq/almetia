@@ -4095,7 +4095,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     await db.close();
   }, 60_000);
 
-  test("agent search avoids per-row eligibility calls and preserves HNSW scans", async () => {
+  test("agent search avoids per-row eligibility calls and preserves HNSW scans [control:agent-search-plan]", async () => {
     const brainScopes = new Set<ApiScope>(["brain:read"]);
     const brainContext = (query: string): LibrarySliceContext => ({
       spaceId,

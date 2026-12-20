@@ -45,6 +45,7 @@ create trigger agent_grant_projects_check_scope
 create or replace function private.live_agent_scope(required_operation text)
 returns table (space_id uuid, scope_kind text)
 language sql
+rows 1
 stable
 security definer
 set search_path = ''
@@ -97,7 +98,7 @@ as $$
   join public.projects p on p.space_id = g.space_id and p.deleted_at is null
   where g.scope_kind = 'entire_library' or exists (
     select 1 from public.agent_grant_projects gp
-    where gp.space_id = p.space_id and gp.grant_id = private.current_grant_id() and gp.project_id = p.id
+    where gp.space_id = p.space_id and gp.grant_id = (select private.current_grant_id()) and gp.project_id = p.id
   )
 $$;
 
@@ -114,7 +115,7 @@ as $$
   where d.deleted_at is null and d.reading_status <> 'discarded'
     and (g.scope_kind = 'entire_library' or d.id in (
       select pi.document_id from public.project_items pi
-      where pi.project_id in (select private.granted_project_ids(required_operation))
+      where pi.project_id in (select id from private.granted_project_ids(required_operation) as shared(id))
         and pi.deleted_at is null and pi.document_id is not null
     ))
 $$;
@@ -131,10 +132,10 @@ as $$
   join public.highlights h on h.space_id = g.space_id
   where h.deleted_at is null and (
     (g.scope_kind = 'entire_library' and h.document_id is null)
-    or h.document_id in (select private.grant_document_ids(required_operation))
+    or h.document_id in (select id from private.grant_document_ids(required_operation) as shared(id))
     or (g.scope_kind = 'selected_projects' and h.id in (
       select pi.highlight_id from public.project_items pi
-      where pi.project_id in (select private.granted_project_ids(required_operation))
+      where pi.project_id in (select id from private.granted_project_ids(required_operation) as shared(id))
         and pi.deleted_at is null and pi.highlight_id is not null
     ))
   )
@@ -152,7 +153,7 @@ as $$
   join public.notes n on n.space_id = g.space_id
   where n.deleted_at is null and (g.scope_kind = 'entire_library' or n.id in (
     select pi.note_id from public.project_items pi
-    where pi.project_id in (select private.granted_project_ids(required_operation))
+    where pi.project_id in (select id from private.granted_project_ids(required_operation) as shared(id))
       and pi.deleted_at is null and pi.note_id is not null
   ))
 $$;
