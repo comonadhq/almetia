@@ -42,8 +42,8 @@ Run `astack check spec-drift formal/library-consent-links.json` and `astack chec
 [criterion:READ-POSITION] The Reader restores the saved passage when the viewport changes from desktop to phone.
 The browser test checks the current and saved percentages before it simulates a scroll and a failed progress save.
 
-[criterion:GRANT-DB-SETUP] Each database shard downloads the PostgreSQL, Storage and Auth images during workspace setup.
-Start the grant migrations only after all three downloads succeed. Keep the isolated ports and the 140-second job limit.
+[criterion:GRANT-DB-SETUP] Each database shard uses the pinned Supabase CLI to fetch its slim images.
+The workflow makes no separate Docker pulls. Keep the isolated ports, all migrations and the 140-second job limit.
 GitHub measures the job duration. The consent model excludes runner timing.
 
 The model separates reading, queued work and replacement. Each case varies the Space and membership of one target.

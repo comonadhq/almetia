@@ -32,7 +32,6 @@ const WorkflowSchema = z.object({
       env: z.record(z.string(), z.string()).optional(),
       steps: z.array(
         z.object({
-          uses: z.string().optional(),
           run: z.string().optional(),
         }),
       ),
@@ -141,7 +140,7 @@ describe("tooling/ci-supabase", () => {
     ).toBe(false);
   });
 
-  test("[control:ci-supabase-workflows] DB shards fetch migration images during setup and keep the same isolated ports as production checks", () => {
+  test("[control:ci-supabase-workflows] DB shards use the CLI's slim images without parallel registry pulls and preserve the isolated ports", () => {
     const checkWf = WorkflowSchema.parse(
       Bun.YAML.parse(readFileSync(CHECK_WORKFLOW_PATH, "utf8")),
     );
@@ -149,26 +148,12 @@ describe("tooling/ci-supabase", () => {
       Bun.YAML.parse(readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8")),
     );
 
-    const steps = checkWf.jobs["test-db-shard"]?.steps ?? [];
-    const cli = steps.findIndex(
-      (step) => step.uses === "./.github/actions/setup-supabase-cli",
+    const shard = checkWf.jobs["test-db-shard"];
+    expect(shard?.steps.some((step) => step.run?.includes("docker pull"))).toBe(
+      false,
     );
-    const pull = steps.findIndex((step) => step.run?.includes("docker pull"));
-    const workspace = steps.findIndex(
-      (step) => step.uses === "./.github/actions/setup-workspace",
-    );
-    const start = steps.findIndex((step) => step.run?.includes("start-db"));
-    expect(cli).toBeGreaterThanOrEqual(0);
-    expect(pull).toBeGreaterThan(cli);
-    expect(workspace).toBeGreaterThan(pull);
-    expect(start).toBeGreaterThan(workspace);
-    const download = steps[pull]?.run ?? "";
-    expect(download).toContain("supabase services");
-    for (const service of ["postgres", "storage-api", "gotrue"]) {
-      expect(download).toContain(`supabase/${service}`);
-    }
-    expect(download.trimEnd()).toEndWith("&");
-    expect(steps[start]?.run).toMatch(/flock .*test -f .*start-db/s);
+    expect(shard?.env?.SUPABASE_USE_SLIM_IMAGES).toBe("true");
+    expect(prodWf.jobs.test?.env?.SUPABASE_USE_SLIM_IMAGES).toBeUndefined();
 
     const targets = [
       {
