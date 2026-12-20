@@ -647,6 +647,7 @@ export function ReaderSurface({
   activeMatchIndex,
   focusedHighlightId,
   locateRequestSeq = 0,
+  focusLocatedBlock = false,
   proseContainerRef,
   dockHeightRef,
   pendingTypographyAnchorRef,
@@ -669,6 +670,7 @@ export function ReaderSurface({
   readonly activeMatchIndex: number;
   readonly focusedHighlightId: string | null;
   readonly locateRequestSeq?: number;
+  readonly focusLocatedBlock?: boolean;
   readonly proseContainerRef?: React.RefObject<HTMLDivElement | null>;
   readonly dockHeightRef?: React.RefObject<number>;
   readonly pendingTypographyAnchorRef?: React.RefObject<VisibleBlockAnchor | null>;
@@ -1069,26 +1071,34 @@ export function ReaderSurface({
           liveNode instanceof HTMLElement &&
           typeof liveNode.scrollIntoView === "function"
         ) {
-          liveNode.scrollIntoView({ block: "center" });
+          liveNode.scrollIntoView({ block: "center", behavior: "instant" });
           return true;
         }
         return false;
       };
+      const locate = () => {
+        if (focusLocatedBlock) {
+          hlNode
+            .closest<HTMLElement>("[data-reader-block-id]")
+            ?.focus({ preventScroll: true });
+        }
+        hlNode.scrollIntoView({ block: "center", behavior: "instant" });
+      };
       if (onProgrammaticScroll !== undefined) {
-        onProgrammaticScroll(
-          () => {
-            hlNode.scrollIntoView({ block: "center" });
-          },
-          {
-            preserveGeometryAnchor: false,
-            geometryReanchor: scrollToHighlight,
-          },
-        );
+        onProgrammaticScroll(locate, {
+          preserveGeometryAnchor: false,
+          geometryReanchor: scrollToHighlight,
+        });
       } else {
-        hlNode.scrollIntoView({ block: "center" });
+        locate();
       }
     }
-  }, [focusedHighlightId, locateRequestSeq, onProgrammaticScroll]);
+  }, [
+    focusLocatedBlock,
+    focusedHighlightId,
+    locateRequestSeq,
+    onProgrammaticScroll,
+  ]);
 
   const clearSelection = useCallback(() => {
     pendingAnchorRef.current = null;

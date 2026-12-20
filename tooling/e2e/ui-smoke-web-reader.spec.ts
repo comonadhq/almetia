@@ -1,10 +1,16 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { toProgressPercent } from "@almetia/schemas";
+import { API_SCOPES, toProgressPercent } from "@almetia/schemas";
 import { expect, type Page } from "@playwright/test";
+import { z } from "zod";
 import {
+  API_BASE_URL,
+  SUPABASE_ANON_KEY,
+  SUPABASE_URL,
+  VerifyTokenResponseSchema,
   applyTheme,
   applyViewportAndCheck,
+  generateMagicLinkHash,
   runSeriousAxeCheck,
   seedLongReaderDocument,
   signInPortal,
@@ -17,6 +23,197 @@ async function openReaderAction(page: Page, name: string) {
 }
 
 smokeTest.describe("Almetia UI axe smoke: web reader", () => {
+  smokeTest(
+    "a linked Highlight takes focus without moving the saved place [control:agent-passage-browser]",
+    async ({ page, seeded }) => {
+      const { documentId } = await seedLongReaderDocument(seeded.documentId);
+      await signInPortal(page, seeded.email);
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const path = `/documents/${documentId}`;
+      await page.goto(path, { waitUntil: "networkidle" });
+      let writes = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().includes("/trpc/documents.updateProgress")
+        )
+          writes++;
+      });
+      const save = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url().includes("/trpc/documents.updateProgress") &&
+          response.ok(),
+      );
+      await page
+        .locator('[data-reader-block-id="block-12"]')
+        .evaluate((node) => node.scrollIntoView({ block: "center" }));
+      await save;
+      const progress = page.getByRole("progressbar", {
+        name: "Reading progress",
+      });
+      const position = z
+        .string()
+        .parse(await progress.getAttribute("aria-valuetext"));
+      await page.getByRole("button", { name: "Find in Document" }).click();
+      await page
+        .getByRole("textbox", { name: "Search passage text" })
+        .fill("anchorneedle");
+      const match = page.locator('[data-find-match-index="0"]');
+      await expect(match).toBeInViewport();
+      await match.evaluate((node) => {
+        const selection = window.getSelection();
+        selection?.selectAllChildren(node);
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+      await page.getByRole("button", { name: "Highlight selection" }).click();
+      const mark = page.locator("mark[data-highlight-id]");
+      await expect(mark).toHaveText("anchorneedle");
+      const id = z.uuid().parse(await mark.getAttribute("data-highlight-id"));
+      await page.goto(`${path}?highlight=${id}`, { waitUntil: "networkidle" });
+      await expect(mark).toBeInViewport();
+      await expect(mark).toHaveText("anchorneedle");
+      await expect(page.locator("[data-reader-block-id]:focus")).toContainText(
+        "anchorneedle",
+      );
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(page.locator('[data-reader-marker="saved"]')).toBeVisible();
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+      expect(writes).toBe(1);
+      await page.getByRole("button", { name: /Reading position/ }).click();
+      await page.getByRole("button", { name: /^Return to \d+%$/ }).click();
+      await expect(mark).not.toBeInViewport();
+      await expect(progress).toHaveAttribute("aria-valuetext", position);
+      expect(writes).toBe(1);
+    },
+  );
+
+  smokeTest(
+    "a reader can inspect a proposed grade source, return and dismiss it [control:agent-pending-source-browser]",
+    async ({ page, seeded }) => {
+      const verify = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
+        method: "POST",
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          type: "magiclink",
+          token_hash: await generateMagicLinkHash(seeded.email),
+        }),
+      });
+      const owner = VerifyTokenResponseSchema.parse(await verify.json());
+      async function post(
+        path: string,
+        body: unknown,
+        token = owner.access_token,
+      ): Promise<unknown> {
+        const response = await fetch(`${API_BASE_URL}/v1/${path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+        expect(response.ok, path).toBe(true);
+        return response.json();
+      }
+      const front = "What can you keep in a commonplace book?";
+      const { card } = z.object({ card: z.object({ id: z.uuid() }) }).parse(
+        await post("recall/cards", {
+          subject: {
+            kind: "highlight",
+            highlightId: seeded.standaloneHighlightId,
+          },
+          mode: "qa",
+          front,
+          back: "Fleeting passages.",
+        }),
+      );
+      const { token, rawToken } = z
+        .object({ token: z.object({ id: z.uuid() }), rawToken: z.string() })
+        .parse(
+          await post("space/tokens", {
+            name: "Reading partner",
+            scopes: API_SCOPES,
+          }),
+        );
+      await post("grants", {
+        label: "Reading partner",
+        projectIds: [seeded.projectId],
+        operations: ["recall:write"],
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: token.id },
+      });
+      const answer = "Lines from my books.";
+      await post(
+        "review/events",
+        {
+          events: [
+            {
+              mode: "recall",
+              clientEventId: crypto.randomUUID(),
+              cardId: card.id,
+              rating: 2,
+              reviewedAt: new Date().toISOString(),
+              evidence: {
+                prompt: front,
+                userResponse: answer,
+                rationale: "The answer omits synthesis.",
+                confidence: "unclear",
+              },
+            },
+          ],
+        },
+        rawToken,
+      );
+
+      await signInPortal(page, seeded.email);
+      let resolutions = 0;
+      page.context().on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().includes("/trpc/review.resolvePendingAgentReview")
+        )
+          resolutions++;
+      });
+      await page.goto("/review", { waitUntil: "networkidle" });
+      const source = page.getByRole("link", {
+        name: /Open source for What can you keep/,
+      });
+      const opened = page.waitForEvent("popup");
+      await source.press("Enter");
+      const passage = await opened;
+      await expect(passage.getByRole("blockquote")).toHaveText(
+        "A commonplace book turns fleeting passages into durable synthesis.",
+      );
+      await expect(
+        passage.getByText("Seneca · Letters from a Stoic"),
+      ).toBeVisible();
+      await expect(
+        passage.getByText("Verified", { exact: true }),
+      ).toBeVisible();
+      await expect(passage.getByRole("dialog")).toHaveCount(0);
+      expect(await runSeriousAxeCheck(passage)).toEqual([]);
+      await passage.close();
+      await expect(source).toBeFocused();
+      await expect(page.getByText(answer)).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Adjust rating to 4 Easy" }),
+      ).toBeEnabled();
+      expect(resolutions).toBe(0);
+      await page
+        .getByRole("button", {
+          name: "Dismiss pending grade from Reading partner",
+        })
+        .click();
+      await expect(source).toHaveCount(0);
+      expect(resolutions).toBe(1);
+    },
+  );
+
   smokeTest(
     "Reader returns to the filtered result, the revealed card and the previous queue [criterion:READ-RETURN] [control:reader-return]",
     async ({ page, seeded }) => {

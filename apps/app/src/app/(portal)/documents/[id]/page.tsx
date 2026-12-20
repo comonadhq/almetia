@@ -54,9 +54,15 @@ import {
   useState,
 } from "react";
 import { z } from "zod";
+import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
+import {
+  HighlightUnavailable,
+  readLinkedHighlight,
+  SavedPassage,
+} from "@/components/reader/linked-highlight";
 import {
   captureTopVisibleBlockAnchor,
   resolveHighlightsAgainstProjection,
@@ -108,10 +114,12 @@ import {
 import { formatReadingStatusLabel } from "@/lib/portal-m2";
 import { internalPath } from "@/lib/auth/internal-path";
 import { createLatestRequestGuard } from "@/lib/latest-request";
+import { subscribeOfflineAuthInvalidation } from "@/lib/offline-store";
 
 type DocumentReaderLoadState =
   | { readonly kind: "loading"; readonly documentId: string }
   | { readonly kind: "not_found"; readonly documentId: string }
+  | { readonly kind: "unavailable"; readonly documentId: string }
   | {
       readonly kind: "error";
       readonly documentId: string;
@@ -599,7 +607,13 @@ function DocumentProjectsCard({
   );
 }
 
-function DocumentReaderView({ documentId }: { readonly documentId: string }) {
+function DocumentReaderView({
+  documentId,
+  highlightId,
+}: {
+  readonly documentId: string;
+  readonly highlightId: string | null;
+}) {
   const validDocumentId = z.uuid().safeParse(documentId).success;
   const searchParams = useSearchParams();
   const backOrigin = useMemo(
@@ -656,6 +670,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const [locateRequest, setLocateRequest] = useState<{
     readonly highlightId: string;
     readonly seq: number;
+    readonly source: "citation" | "inspector";
   } | null>(null);
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<string>(documentId),
@@ -704,10 +719,35 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       }
       try {
         const client = createApiClient();
-        const data = await getDocumentDetail(client, documentId);
+        const passage =
+          highlightId === null
+            ? null
+            : await readLinkedHighlight(client, highlightId);
+        if (!requestGuard.isCurrent(token, documentId)) return;
+        if (highlightId !== null && passage?.documentId !== documentId) {
+          setLoadState({ kind: "unavailable", documentId });
+          return;
+        }
+        const response = await getDocumentDetail(client, documentId);
         if (!requestGuard.isCurrent(token, documentId)) {
           return;
         }
+        if (response.document.id !== documentId) {
+          setLoadState({ kind: "unavailable", documentId });
+          return;
+        }
+        const data =
+          passage === null
+            ? response
+            : {
+                ...response,
+                highlights: [
+                  passage,
+                  ...response.highlights.filter(
+                    (item) => item.id !== passage.id,
+                  ),
+                ],
+              };
         setLoadState((prev) => {
           if (
             prev.kind === "ready" &&
@@ -744,6 +784,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         if (!requestGuard.isCurrent(token, documentId)) {
           return;
         }
+        if (highlightId !== null) {
+          setLoadState({ kind: "unavailable", documentId });
+          return;
+        }
         if (
           err instanceof ApiClientError &&
           (err.status === 404 ||
@@ -761,7 +805,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         setLoadState({ kind: "error", documentId, message });
       }
     },
-    [documentId, requestGuard, validDocumentId],
+    [documentId, highlightId, requestGuard, validDocumentId],
   );
 
   const reloadInBackground = useCallback(
@@ -827,13 +871,27 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   useEffect(() => {
     requestGuard.setActiveView(documentId);
     projectsGuard.setActiveView(documentId);
+    const unsubscribe =
+      highlightId === null
+        ? undefined
+        : subscribeOfflineAuthInvalidation(() => {
+            requestGuard.invalidate();
+            projectsGuard.invalidate();
+            setDraftSnapshot(null);
+            setLoadState({ kind: "unavailable", documentId });
+          });
     void loadDocument();
-    void loadProjects();
     return () => {
+      unsubscribe?.();
       requestGuard.invalidate();
       projectsGuard.invalidate();
     };
-  }, [documentId, loadDocument, loadProjects, projectsGuard, requestGuard]);
+  }, [documentId, highlightId, loadDocument, projectsGuard, requestGuard]);
+
+  const canLoadProjects = highlightId === null || detail !== null;
+  useEffect(() => {
+    if (canLoadProjects) void loadProjects();
+  }, [canLoadProjects, loadProjects]);
 
   const snapshot = draftSnapshot ?? detail?.snapshot ?? null;
   const handleDraftChange = useCallback(
@@ -971,6 +1029,17 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     );
   }, [detail, projection, snapshot]);
 
+  const passage =
+    highlightId === null
+      ? undefined
+      : detail?.highlights.find((item) => item.id === highlightId);
+  const location = passage && byHighlightId.get(passage.id);
+  const showSavedText =
+    passage !== undefined &&
+    (location === undefined ||
+      location.status === "unanchored" ||
+      location.exact !== passage.text);
+
   const findMatches = useMemo(() => {
     if (!findOpen || projection === null) {
       return [];
@@ -1034,10 +1103,19 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     initialProgressUnit:
       detail?.document.readingProgressUnit ??
       readReadingProgressUnitFromMetadata(detail?.document.metadata),
-    ready: detail !== null && snapshot !== null,
+    ready: detail !== null && snapshot !== null && !showSavedText,
     contentRef: readerProseRef,
     projection,
     getAnchorTopY: getReaderAnchorTopY,
+    onRestored: () => {
+      if (passage) {
+        setLocateRequest({
+          highlightId: passage.id,
+          seq: 1,
+          source: "citation",
+        });
+      }
+    },
     onProgressSaved: acknowledgeProgress,
   });
 
@@ -1295,6 +1373,30 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     </ReaderBackLink>
   );
 
+  if (showSavedText) {
+    return (
+      <div data-slot="reader-root">
+        {backLink}
+        <article className={cn(columnClassName, "gap-6")}>
+          <h1 className={READER_TITLE_CLASS}>{detail?.document.title}</h1>
+          <p role="status" className="font-sans text-sm text-muted-foreground">
+            We could not locate this passage in the current copy.
+          </p>
+          <SavedPassage text={passage.text} />
+          <Link
+            href={buildDocumentReaderHref(
+              documentId,
+              searchParams.has("from") ? backHref(backOrigin) : undefined,
+            )}
+            className="inline-flex min-h-11 items-center self-start font-sans text-sm underline underline-offset-4"
+          >
+            Open Document
+          </Link>
+        </article>
+      </div>
+    );
+  }
+
   return (
     <div ref={readerRootRef} data-slot="reader-root" className="group/reader">
       <div className="flex flex-col gap-6">
@@ -1376,6 +1478,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
 
         {loadState.kind === "loading" || loadState.documentId !== documentId ? (
           <ReaderLoadingSkeleton />
+        ) : loadState.kind === "unavailable" ? (
+          <HighlightUnavailable />
         ) : loadState.kind === "not_found" ? (
           <EmptyState
             title="Document not found"
@@ -1423,6 +1527,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                   activeMatchIndex={safeActiveMatchIndex}
                   focusedHighlightId={locateRequest?.highlightId ?? null}
                   locateRequestSeq={locateRequest?.seq ?? 0}
+                  focusLocatedBlock={locateRequest?.source === "citation"}
                   proseContainerRef={readerProseRef}
                   dockHeightRef={dockHeightRef}
                   pendingTypographyAnchorRef={pendingTypographyAnchorRef}
@@ -1530,6 +1635,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                       setLocateRequest((prev) => ({
                         highlightId,
                         seq: (prev?.seq ?? 0) + 1,
+                        source: "inspector",
                       }));
                     }}
                     onHighlightsChanged={reloadInBackground}
@@ -1618,11 +1724,23 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   );
 }
 
-export default function DocumentReaderPage() {
+function DocumentReaderRoute() {
   const params = useParams<{ id: string }>();
+  const requested = useSearchParams().getAll("highlight");
+  const highlightId = requested.length > 1 ? "" : (requested[0] ?? null);
+  return (
+    <DocumentReaderView
+      key={JSON.stringify([params.id, highlightId])}
+      documentId={params.id}
+      highlightId={highlightId}
+    />
+  );
+}
+
+export default function DocumentReaderPage() {
   return (
     <Suspense fallback={<ReaderLoadingSkeleton />}>
-      <DocumentReaderView key={params.id} documentId={params.id} />
+      <DocumentReaderRoute />
     </Suspense>
   );
 }
