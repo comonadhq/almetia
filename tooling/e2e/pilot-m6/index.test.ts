@@ -57,6 +57,7 @@ const DailyReviewSchema = z.object({
   recall: z.array(
     z.object({
       cardId: z.uuid(),
+      appUrl: z.url(),
       citation: CitationSchema,
     }),
   ),
@@ -351,7 +352,7 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
     await db.close();
   });
 
-  test("proves OAuth Project A isolation, source:read toggle, spaced-retrieval game, pending owner confirmation, exposure-only podcast brief, audit log, and revocation [criterion:B22-M6-E2E-1] [prop:b22-game-podcast-fsrs] [prop:b22-pilot-m6-e2e] [control:b22-game-podcast-fsrs] [control:b22-pilot-m6-e2e]", async () => {
+  test("proves OAuth Project A isolation, source:read toggle, spaced-retrieval game, pending owner confirmation, exposure-only podcast brief, audit log, and revocation [control:practice-replay] [criterion:B22-M6-E2E-1] [prop:b22-game-podcast-fsrs] [prop:b22-pilot-m6-e2e] [control:b22-game-podcast-fsrs] [control:b22-pilot-m6-e2e]", async () => {
     const prmRes = await fetch(
       `${baseUrl}/.well-known/oauth-protected-resource`,
     );
@@ -492,6 +493,12 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
         [cardClearA, cardUnclearA].sort(),
       );
 
+      expect(
+        daily.recall.find((item) => item.cardId === cardUnclearA),
+      ).toMatchObject({
+        appUrl: `${baseUrl}/portal/documents/${docA}?highlight=${hlA2}`,
+        citation: { kind: "highlight", documentId: docA, highlightId: hlA2 },
+      });
       const gamePrompt = await studyClient.client.getPrompt({
         name: "almetia_spaced_retrieval_game",
         arguments: { projectId: projectA, rounds: "2" },
@@ -550,31 +557,33 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
       `;
       expect(clearAfter?.reps).toBe(1);
 
-      const unclearOutcome = RecordEventsStructuredSchema.parse(
-        (
-          await studyClient.client.callTool({
-            name: "review_record_events",
-            arguments: {
-              events: [
-                {
-                  mode: "recall",
-                  clientEventId: randomUUID(),
-                  cardId: cardUnclearA,
-                  rating: 3,
-                  reviewedAt: new Date().toISOString(),
-                  evidence: {
-                    prompt: "How does SpacedPodcastAlpha interact with FSRS?",
-                    userResponse: "Maybe it helps a bit with memory?",
-                    rationale:
-                      "User did not mention familiarity versus active retrieval.",
-                    confidence: "unclear",
-                  },
-                },
-              ],
+      const answer = {
+        name: "review_record_events",
+        arguments: {
+          events: [
+            {
+              mode: "recall",
+              clientEventId: randomUUID(),
+              cardId: cardUnclearA,
+              rating: 3,
+              reviewedAt: new Date().toISOString(),
+              evidence: {
+                prompt: "How does SpacedPodcastAlpha interact with FSRS?",
+                userResponse: "Maybe it helps a bit with memory?",
+                rationale:
+                  "User did not mention familiarity versus active retrieval.",
+                confidence: "unclear",
+              },
             },
-          })
-        ).structuredContent,
-      );
+          ],
+        },
+      };
+      const submitAnswer = async () =>
+        RecordEventsStructuredSchema.parse(
+          (await studyClient.client.callTool(answer)).structuredContent,
+        );
+      const unclearOutcome = await submitAnswer();
+      expect(await submitAnswer()).toEqual(unclearOutcome);
       const pendingEntry = unclearOutcome.outcomes[0];
       expect(pendingEntry?.status).toBe("pending_confirmation");
       const pendingReviewId =
@@ -810,7 +819,7 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
     expect(revokedMcpRes.status).toBe(403);
   });
 
-  test("registers Fumadocs agent recipes guide covering all four verified MCP clients [criterion:B22-DOCS-1] [control:b22-docs-recipes]", async () => {
+  test("distinguishes client setup from verified journeys [control:assistant-guides] [criterion:B22-DOCS-1] [control:b22-docs-recipes]", async () => {
     const [metaRaw, apiDocs, recipeDocs] = await Promise.all([
       readFile(resolve(REPO_ROOT, "apps/docs/content/docs/meta.json"), "utf8"),
       readFile(
@@ -828,6 +837,19 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
       .parse(JSON.parse(metaRaw));
     expect(meta.pages).toContain("agent-recipes");
     expect(apiDocs).toContain("/agent-recipes");
+    expect(apiDocs).toContain("## Connect an assistant");
+    expect(apiDocs).toContain("offline_access");
+    expect(apiDocs).toContain("Entire library");
+    expect(apiDocs).toContain("captures_get");
+    expect(apiDocs).toContain("webCopyStatus");
+    expect(apiDocs).not.toContain("Two-step capture into granted");
+    expect(apiDocs).toContain("/v1/review/events");
+    expect(apiDocs).not.toContain("highlights?edit=");
+    for (const page of [apiDocs, recipeDocs]) {
+      expect(page).toContain("ChatGPT");
+      expect(page).toContain("/review");
+      expect(page).not.toContain("## Verified client");
+    }
     expect(recipeDocs).toContain("almetia_spaced_retrieval_game");
     expect(recipeDocs).toContain("almetia_study_podcast_brief");
     for (const client of [
