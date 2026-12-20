@@ -1,9 +1,6 @@
 {
   "version": 1,
-  "specs": [
-    "formal/reading-memory-plan-contract.md",
-    "docs/plans/reading-memory/B01.md"
-  ],
+  "specs": ["formal/reading-memory-plan-contract.md"],
   "tests": [
     "formal/ReadingMemoryPlan.tla",
     "apps/app/src/components/reader/reader-triage.test.ts",
@@ -25,7 +22,7 @@
     },
     {
       "criterion": "PLAN-SCOPE",
-      "controls": ["grant-and-revoke"]
+      "controls": ["grant-and-revoke", "agent-citation"]
     },
     {
       "criterion": "PLAN-APPROVAL",
@@ -63,7 +60,8 @@
       "controls": [
         "reader-dual-progress-hook",
         "reader-pinned-controls-ui",
-        "reader-pinned-controls-e2e"
+        "reader-pinned-controls-e2e",
+        "agent-passage-browser"
       ]
     },
     {
@@ -96,7 +94,8 @@
         "reader-finish",
         "search-url-history",
         "search-filters-paging",
-        "search-stale-filter"
+        "search-stale-filter",
+        "agent-pending-source-browser"
       ]
     },
     {

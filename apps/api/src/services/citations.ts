@@ -12,6 +12,8 @@ import {
   buildDocumentCitation,
   buildHighlightCitation,
   buildNoteCitation,
+  type Citation,
+  citationAppUrl,
   type DocumentCitation,
   HighlightAnchorSchema,
   type HighlightCitation,
@@ -32,6 +34,46 @@ export interface ResolvedCitations {
   readonly documents: ReadonlyMap<string, DocumentCitation>;
   readonly highlights: ReadonlyMap<string, HighlightCitation>;
   readonly notes: ReadonlyMap<string, NoteCitation>;
+  readonly appUrl: (
+    citation: Citation,
+    portalBaseUrl?: string,
+  ) => string | null;
+}
+
+export function citeHighlight(
+  citations: ResolvedCitations,
+  highlightId: string,
+  portalBaseUrl?: string,
+) {
+  const citation =
+    citations.highlights.get(highlightId) ??
+    buildHighlightCitation(
+      { highlightId, projectIds: [] },
+      citations.visibleProjectIds,
+    );
+  return { citation, appUrl: citations.appUrl(citation, portalBaseUrl) };
+}
+
+export function citeNote(
+  citations: ResolvedCitations,
+  noteId: string,
+  portalBaseUrl?: string,
+) {
+  const citation =
+    citations.notes.get(noteId) ??
+    buildNoteCitation({ noteId, projectIds: [] }, citations.visibleProjectIds);
+  return { citation, appUrl: citations.appUrl(citation, portalBaseUrl) };
+}
+
+export function highlightSource(citation: HighlightCitation) {
+  return {
+    documentId: citation.documentId,
+    title:
+      citation.documentTitle ??
+      citation.attributedWork ??
+      citation.attributedTo,
+    author: citation.documentAuthor ?? citation.attributedTo,
+  };
 }
 
 function addToMapSet(
@@ -71,6 +113,7 @@ export async function resolveVisibleCitations(
       documents: new Map(),
       highlights: new Map(),
       notes: new Map(),
+      appUrl: () => null,
     };
   }
 
@@ -347,5 +390,14 @@ export async function resolveVisibleCitations(
     documents: documentCitations,
     highlights: highlightCitations,
     notes: noteCitations,
+    appUrl(citation, portalBaseUrl = "http://localhost:3601") {
+      const readable =
+        citation.kind === "highlight"
+          ? highlightById.has(citation.highlightId)
+          : citation.kind === "note"
+            ? noteById.has(citation.noteId)
+            : docById.has(citation.documentId);
+      return readable ? citationAppUrl(citation, portalBaseUrl) : null;
+    },
   };
 }

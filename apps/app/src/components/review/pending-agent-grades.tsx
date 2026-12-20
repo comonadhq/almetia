@@ -16,7 +16,8 @@ import {
   PassageContent,
   toast,
 } from "@almetia/ui";
-import { Bot, Check, X } from "lucide-react";
+import { Bot, Check, ExternalLink, X } from "lucide-react";
+import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -121,6 +122,20 @@ function PendingAgentGradeRow({
             Passage: <PassageContent text={item.passageText} />
           </CardDescription>
         ) : null}
+        <Link
+          href={
+            item.subject.kind === "highlight"
+              ? `/highlights/${item.subject.highlightId}`
+              : `/notes/${item.subject.noteId}`
+          }
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`Open source for ${item.cardFront} (opens in a new tab)`}
+          className="inline-flex min-h-11 w-fit items-center gap-1.5 text-sm text-foreground underline underline-offset-4 focus-visible:ring-2"
+        >
+          Open source
+          <ExternalLink className="size-3.5" aria-hidden="true" />
+        </Link>
       </CardHeader>
 
       <CardContent className="flex flex-col gap-4">

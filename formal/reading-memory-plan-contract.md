@@ -1,7 +1,7 @@
 # Which actions change a saved passage?
 
-The web Reader has six [acceptance criteria](../docs/plans/reading-memory/B01.md).
-The [programme](../docs/plans/reading-memory/index.md) and [connection brief](../docs/plans/reading-memory/B02.md) describe the later changes.
+The web Reader has six acceptance criteria below.
+The [programme](../docs/plans/reading-memory/index.md) and [connection contract](library-consent-contract.md) describe the later changes.
 The model covers three rules. The team proposes library grants and new ways to practise.
 
 - [criterion:PLAN-READ] Archive changes only the queue. Ending practice keeps the passage. Extra Practice never grades a card.
@@ -66,3 +66,12 @@ The earlier pin accepted a single negative control. The current pin runs each of
 The negative controls change Archive, grade Extra Practice, widen a Project grant and accept a stale request.
 Two more allow stale Undo or advance a receipt across another device change.
 The model covers the proposed rules. It cannot establish UI usability, client interoperability, database isolation or implementation correctness.
+
+## Acceptance criteria
+
+- [criterion:READ-FOCUS] At 375, 768 and 1440 px, the Reader has one default row. Tab reaches no hidden control.
+- [criterion:READ-CONTEXT] A selection across two paragraphs keeps its exact text. Opening and closing details moves prose by at most 1 px.
+- [criterion:READ-POSITION] Find, Return and an upward scroll preserve 33% saved. Only Set here can lower it to 25%.
+- [criterion:READ-FINISH] Archive from Inbox and Later creates zero cards. Undo restores the original queue and leaves every existing card intact.
+- [criterion:READ-RACE] Lose a response, change the queue on a second device and try Undo. The newer state wins.
+- [criterion:READ-RETURN] Back restores the last query or review question. A direct link returns to Library.

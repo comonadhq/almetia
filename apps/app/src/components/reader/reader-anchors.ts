@@ -83,7 +83,26 @@ export function resolveHighlightsAgainstProjection(
       highlight.anchor,
       currentSnapshotId,
       resolutionIndex,
+      { requireUnambiguous: true },
     );
+    if (
+      resolved.status === "reanchored" &&
+      currentSnapshotId === highlight.anchor.snapshotId &&
+      plainText.indexOf(resolved.exact) !==
+        plainText.lastIndexOf(resolved.exact)
+    ) {
+      const { prefix, suffix, exact } = highlight.anchor;
+      const context = prefix + resolved.exact + suffix;
+      const start = resolved.startOffset - prefix.length;
+      if (
+        start < 0 ||
+        plainText.indexOf(context) !== start ||
+        plainText.lastIndexOf(context) !== start
+      ) {
+        byHighlightId.set(highlight.id, { status: "unanchored", exact });
+        continue;
+      }
+    }
     byHighlightId.set(highlight.id, resolved);
     if (resolved.status === "exact" || resolved.status === "reanchored") {
       spans.push({

@@ -2,6 +2,7 @@ import {
   type ApiScope,
   DEFAULT_GAME_ROUNDS,
   DEFAULT_PODCAST_MINUTES,
+  type GrantScopeKind,
   MCP_PROMPT_NAMES,
   type McpPromptName,
   principalCanAccessMcpPrompt,
@@ -24,6 +25,56 @@ export interface RenderedPromptMessage {
 export interface RenderedRecipePrompt {
   readonly description: string;
   readonly messages: readonly RenderedPromptMessage[];
+}
+
+export interface PracticeContext {
+  readonly grantScopeKind?: GrantScopeKind | undefined;
+  readonly reviewUrl?: string;
+}
+
+const citationGuide =
+  "Quote the saved words and cite the returned `citation`. Use the returned `appUrl` to open the passage. If it is absent or null, omit the link. Never guess a parent or position.";
+const questionGuide =
+  "Ask one question at a time. Wait for the reader to answer before showing the answer or its source.";
+const quoteGuide =
+  "   - Use `highlights_list` with the returned `highlightId` to check the exact words before quoting a Highlight.";
+
+function gradeGuide({
+  grantScopeKind,
+  reviewUrl = "/review",
+}: PracticeContext) {
+  const unclear =
+    grantScopeKind === undefined
+      ? `Do not submit an unclear grade. Ask the reader to grade the card in ${reviewUrl}.`
+      : `For an ambiguous answer, set \`evidence.confidence\` to "unclear". For \`pending_confirmation\`, send the reader to ${reviewUrl} to check the grade. The schedule stays unchanged until approval. Do not submit a second grade.`;
+  return `Use \`review_record_events\` to record each observed answer once. If the reply is lost, retry the identical event with the same \`clientEventId\` and \`reviewedAt\`. ${unclear}`;
+}
+
+function searchGuide(projectId?: string) {
+  const filter =
+    projectId === undefined ? "" : ` and \`projectIds: ["${projectId}"]\``;
+  return `Use \`library_search\` with a \`query\`${filter} to find supporting passages. ${citationGuide}`;
+}
+
+export function mcpInstructions(
+  tools: ReadonlySet<string>,
+  practice: PracticeContext,
+) {
+  const lines = [
+    "Use only the tools and prompts available to this connection.",
+  ];
+  if (tools.has("library_search")) lines.push(searchGuide());
+  if (tools.has("documents_list"))
+    lines.push("Use `documents_list` to browse Documents.");
+  if (tools.has("projects_list"))
+    lines.push("Use `projects_list` to find a shared Project.");
+  if (tools.has("review_daily"))
+    lines.push(`Use \`review_daily\` for due Recall Cards. ${questionGuide}`);
+  if (tools.has("review_record_events")) lines.push(gradeGuide(practice));
+  lines.push(
+    "Leave deletion, access changes and approvals to the reader in Almetia.",
+  );
+  return lines.join(" ");
 }
 
 export interface McpRecipePromptSpec {
@@ -78,19 +129,21 @@ export function eligibleMcpRecipePrompts(
 function buildSpacedRetrievalGamePrompt(
   args: SpacedRetrievalGameArgs,
   scopes: readonly ApiScope[],
+  practice: PracticeContext,
 ): RenderedRecipePrompt {
   const has = (scope: ApiScope) => scopes.includes(scope);
   const rounds = args.rounds ?? DEFAULT_GAME_ROUNDS;
   const lines: string[] = [
     `Run an interactive ${String(rounds)}-round Almetia spaced-retrieval game grounded strictly in the user's shared library.`,
     "",
-    "1. Load study material:",
+    "1. Find study material",
+    `   - ${searchGuide(has("projects:read") ? args.projectId : undefined)}`,
   ];
 
   if (args.projectId !== undefined && has("projects:read")) {
     lines.push(
       `   - Call \`review_daily\` with \`projectId: "${args.projectId}"\` and \`recallLimit: ${String(rounds)}\` to fetch due Recall Cards and enrolled subjects.`,
-      `   - Call \`projects_get\` with \`id: "${args.projectId}"\` to inspect member Documents, Notes, and Highlights, then call \`highlights_list\` with \`highlightId\` or \`documentId\` when you need verbatim passage context.`,
+      `   - Call \`projects_get\` with \`id: "${args.projectId}"\` to inspect shared material.`,
     );
   } else {
     if (has("projects:read")) {
@@ -102,10 +155,8 @@ function buildSpacedRetrievalGamePrompt(
         `   - Call \`review_daily\` with \`recallLimit: ${String(rounds)}\` (results already respect this connection).`,
       );
     }
-    lines.push(
-      "   - Call `highlights_list` with `highlightId` or `documentId` when you need the full verbatim passage behind a Highlight.",
-    );
   }
+  lines.push(quoteGuide);
 
   if (has("brain:read") && has("documents:read")) {
     lines.push(
@@ -115,28 +166,30 @@ function buildSpacedRetrievalGamePrompt(
 
   lines.push(
     "",
-    "2. Run one round at a time:",
-    "   - Present one Recall Card question or Cloze prompt without revealing the answer first.",
-    "   - Wait for the user's answer before revealing the answer or grading.",
-    "   - Quote passages verbatim and cite every source using the exact `citation` returned by the tools (title, author or provenance, locator, and anchor).",
-    "   - Never fabricate quotes or claim access to unshared Projects.",
+    "2. Practise due Recall Cards",
+    `   - ${questionGuide}`,
+    "   - Use the card question or Cloze prompt. Never grade a skipped question or a search result.",
     "",
-    "3. Record observed review results via `review_record_events`:",
-    "   - Generate a fresh UUID `clientEventId` and ISO-8601 `reviewedAt` timestamp for each round.",
-    '   - For every graded Recall Card (`mode: "recall"`), include `cardId`, `rating` (1=Again, 2=Hard, 3=Good, 4=Easy), and mandatory `evidence`: `{ prompt, userResponse, rationale, confidence }`.',
-    '   - Set `evidence.confidence` to `"clear"` only when the user\'s answer is unmistakably correct or clearly missed (folds FSRS immediately).',
-    '   - Set `evidence.confidence` to `"unclear"` whenever the answer is partial, ambiguous, or hard to score; Almetia holds it as `pending_confirmation` for owner review on `/review` without changing FSRS.',
-    '   - For open reflection turns with no Recall Card grade, you may log `mode: "reflect"` with `subject` (zero FSRS change).',
-    '   - Never submit `mode: "rediscover"`.',
+    "3. Record the answer",
+    `   - ${gradeGuide(practice)}`,
+    "   - Give each new answer a fresh UUID `clientEventId` and ISO-8601 timestamp `reviewedAt`.",
+    '   - Send one event in `events` with `mode: "recall"`, `cardId`, `rating` (1=Again, 2=Hard, 3=Good, 4=Easy) and `evidence`.',
+    '   - Include the actual `prompt`, verbatim `userResponse`, `rationale` and `confidence` in `evidence`. Use "clear" only for an unambiguous grade.',
   );
 
-  if (
-    has("capture:write") &&
-    (has("projects:read") || args.projectId !== undefined)
-  ) {
-    lines.push(
-      "   - If the user asks to save a takeaway as an Evergreen Note, call `notes_create` with an allowed `projectId` for a Project connection. Omit it for an unfiled library save.",
-    );
+  if (has("capture:write")) {
+    if (practice.grantScopeKind === "entire_library") {
+      lines.push(
+        "   - If the reader requests an unfiled Evergreen Note, use `notes_create` without `projectId`.",
+      );
+    } else if (
+      practice.grantScopeKind === "selected_projects" &&
+      has("projects:read")
+    ) {
+      lines.push(
+        "   - If the reader requests an Evergreen Note, use `notes_create` with a shared `projectId`.",
+      );
+    }
   }
 
   return {
@@ -167,17 +220,22 @@ function buildStudyPodcastBriefPrompt(
     lines.push(`Episode focus topic: ${JSON.stringify(args.topic)}.`);
   }
 
-  lines.push("", "1. Gather source material:");
+  lines.push(
+    "",
+    "1. Gather source material",
+    `   - ${searchGuide(args.projectId)}`,
+  );
   if (args.projectId !== undefined) {
     lines.push(
-      `   - Call \`projects_get\` with \`id: "${args.projectId}"\` to load the granted Project's Documents, Notes, and Highlights, then call \`highlights_list\` (optionally with \`documentId\` or \`highlightId\`) for verbatim passages and citations.`,
+      `   - Call \`projects_get\` with \`id: "${args.projectId}"\` to inspect shared material.`,
     );
   } else {
     lines.push(
-      "   - Call `projects_list` (and `projects_get` with `id`) to inspect available Projects. Call `highlights_list` for passages and citations even when there are no Projects.",
+      "   - Use `projects_list` to find Projects. Use `projects_get` with a returned `id` to inspect shared material.",
     );
   }
 
+  lines.push(quoteGuide);
   if (has("recall:read")) {
     lines.push(
       args.projectId !== undefined
@@ -198,7 +256,7 @@ function buildStudyPodcastBriefPrompt(
     );
   } else if (has("documents:read")) {
     lines.push(
-      "   - You may call `documents_get` with `documentId` for Document metadata and citations; full Snapshot text stays redacted because `source:read` is not granted.",
+      "   - Use `documents_get` with `documentId` for Document metadata and citations. This connection lacks `source:read`, so Almetia hides Snapshot text.",
     );
   }
 
@@ -240,10 +298,11 @@ function buildStudyPodcastBriefPrompt(
 export function buildRecipePrompt(
   prompt: PromptArguments,
   scopes: readonly ApiScope[],
+  practice: PracticeContext = {},
 ): RenderedRecipePrompt {
   switch (prompt.name) {
     case "almetia_spaced_retrieval_game":
-      return buildSpacedRetrievalGamePrompt(prompt.args, scopes);
+      return buildSpacedRetrievalGamePrompt(prompt.args, scopes, practice);
     case "almetia_study_podcast_brief":
       return buildStudyPodcastBriefPrompt(prompt.args, scopes);
     default: {

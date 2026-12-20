@@ -1,35 +1,41 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
 import {
   AGENT_FULL_OPERATIONS,
-  AgentOperationSchema,
   AuthorizeOAuthClientInputSchema,
   isSpaceEntitled,
   OAuthRedirectUriSchema,
+  OAuthScopeSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
-import { type PrincipalResolver, sha256Hex } from "../auth/jwks";
+import type { PrincipalResolver } from "../auth/jwks";
 import { authorizeOAuthClient } from "./consent";
+import {
+  commitRenewal,
+  decideRenewal,
+  inspectRenewal,
+  revokeOAuthToken,
+  TokenExchangeSchema,
+} from "./renewal";
+
+const grantTypes = ["authorization_code", "refresh_token"] as const;
 
 const RegisterClientSchema = z.object({
   client_name: z.string().trim().min(1).max(120),
   redirect_uris: z.array(OAuthRedirectUriSchema).min(1).max(10),
   token_endpoint_auth_method: z.literal("none").optional(),
+  grant_types: z
+    .array(z.enum(grantTypes))
+    .refine((types) => types.includes("authorization_code"))
+    .default([...grantTypes]),
 });
 
-const TokenExchangeSchema = z.object({
-  grant_type: z.literal("authorization_code"),
-  client_id: z.string().min(1),
-  redirect_uri: OAuthRedirectUriSchema,
-  code: z.string().min(16),
-  code_verifier: z.string().regex(/^[A-Za-z0-9.~_-]{43,128}$/),
-  resource: z.url().optional(),
+const RevokeTokenSchema = z.object({
+  token: z.string().min(1),
+  client_id: z.string().min(1).optional(),
 });
-
-const RevokeTokenSchema = z.object({ token: z.string().min(16) });
 const PayloadSchema = z.record(z.string(), z.unknown());
 
 async function jsonPayload(request: Request): Promise<Record<string, unknown>> {
@@ -44,15 +50,12 @@ async function tokenPayload(
       .get("content-type")
       ?.startsWith("application/x-www-form-urlencoded")
   ) {
-    return Object.fromEntries(new URLSearchParams(await request.text()));
+    const params = new URLSearchParams(await request.text());
+    if (new Set(params.keys()).size !== params.size) return null;
+    return Object.fromEntries(params);
   }
   return jsonPayload(request).catch(() => null);
 }
-
-const CodeSchema = z.object({
-  user_id: z.uuid(),
-  scopes: z.array(AgentOperationSchema).min(1),
-});
 
 export function createOAuthApps(
   spaceDb: SpaceDb,
@@ -67,7 +70,7 @@ export function createOAuthApps(
     resource,
     authorization_servers: [issuerBaseUrl],
     bearer_methods_supported: ["header"],
-    scopes_supported: AGENT_FULL_OPERATIONS,
+    scopes_supported: [...AGENT_FULL_OPERATIONS, "offline_access"],
   };
   wellKnownApp.get("/oauth-protected-resource", (c) =>
     c.json(protectedResource),
@@ -84,10 +87,10 @@ export function createOAuthApps(
       revocation_endpoint: `${issuerBaseUrl}/oauth/revoke`,
       registration_endpoint: `${issuerBaseUrl}/oauth/register`,
       response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code"],
+      grant_types_supported: grantTypes,
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
-      scopes_supported: AGENT_FULL_OPERATIONS,
+      scopes_supported: [...AGENT_FULL_OPERATIONS, "offline_access"],
     }),
   );
 
@@ -114,8 +117,8 @@ export function createOAuthApps(
     const clientId = `alm_cli_${randomBytes(12).toString("hex")}`;
     const { client_name: name, redirect_uris: redirectUris } = parsed.data;
     await spaceDb.client`
-      insert into private.oauth_clients (client_id, name, redirect_uris)
-      values (${clientId}, ${name}, ${redirectUris})
+      insert into private.oauth_clients (client_id, name, redirect_uris, allow_refresh)
+      values (${clientId}, ${name}, ${redirectUris}, ${parsed.data.grant_types.includes("refresh_token")})
     `;
     return c.json(
       {
@@ -123,6 +126,7 @@ export function createOAuthApps(
         client_name: name,
         redirect_uris: redirectUris,
         token_endpoint_auth_method: "none",
+        grant_types: parsed.data.grant_types,
         clientId,
         name,
         redirectUris,
@@ -136,10 +140,7 @@ export function createOAuthApps(
     const scopes = request.searchParams.getAll("scope");
     if (
       scopes.length > 1 ||
-      scopes.some(
-        (value) =>
-          !CodeSchema.shape.scopes.safeParse(value.trim().split(/\s+/)).success,
-      )
+      scopes.some((value) => !OAuthScopeSchema.safeParse(value).success)
     ) {
       return c.json(
         { error: "invalid_scope", message: "Unsupported OAuth scope" },
@@ -253,62 +254,13 @@ export function createOAuthApps(
       );
     }
 
-    const codeHash = sha256Hex(input.code);
-    const challenge = createHash("sha256")
-      .update(input.code_verifier, "utf8")
-      .digest("base64url");
-    const accessToken = `alm_oat_${randomBytes(32).toString("base64url")}`;
-    const scopes = await spaceDb.db.transaction(async (tx) => {
-      const [code] = await tx.execute(sql`
-        select space_id from private.oauth_codes
-        where code_hash = ${codeHash} and client_id = ${input.client_id}
-      `);
-      if (code === undefined) return null;
-      const spaceId = z.uuid().parse(code.space_id);
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${spaceId + ":" + input.client_id}, 0))`,
-      );
-      const [row] = await tx.execute(sql`
-        update private.oauth_codes c set consumed_at = statement_timestamp()
-        where c.code_hash = ${codeHash} and c.space_id = ${spaceId} and c.client_id = ${input.client_id}
-          and c.redirect_uri = ${input.redirect_uri}
-          and c.code_challenge = ${challenge}
-          and c.consumed_at is null and c.expires_at > statement_timestamp()
-          and cardinality(c.scopes) > 0 and c.scopes <@ ${sql.param(AGENT_FULL_OPERATIONS)}::text[]
-          and exists (
-            select 1 from public.agent_grants g
-            join public.spaces s on s.id = g.space_id and s.owner_id = c.user_id
-            join private.oauth_clients client on client.client_id = g.oauth_client_id
-            where g.space_id = c.space_id and g.oauth_client_id = c.client_id
-              and c.redirect_uri = any(client.redirect_uris)
-              and g.revoked_at is null and g.expires_at > statement_timestamp()
-              and g.created_at <= c.created_at and c.scopes <@ g.operations
-          )
-        returning c.user_id, c.scopes
-      `);
-      if (row === undefined) return null;
-      const record = CodeSchema.parse(row);
-
-      await tx.execute(sql`
-        insert into private.oauth_tokens (token_hash, client_id, space_id, user_id, scopes, expires_at)
-        values (${sha256Hex(accessToken)}, ${input.client_id}, ${spaceId}, ${record.user_id},
-          ${sql.param(record.scopes)}::text[], statement_timestamp() + interval '24 hours')
-      `);
-      return record.scopes;
+    const result = await spaceDb.db.transaction(async (tx) => {
+      const facts = await inspectRenewal(tx, input, resource);
+      return commitRenewal(tx, decideRenewal(facts));
     });
-    if (scopes === null)
-      return c.json(
-        { error: "invalid_grant", message: "Invalid code or PKCE verifier" },
-        400,
-      );
     c.header("Cache-Control", "no-store");
     c.header("Pragma", "no-cache");
-    return c.json({
-      access_token: accessToken,
-      token_type: "Bearer",
-      expires_in: 86_400,
-      scope: scopes.join(" "),
-    });
+    return "error" in result ? c.json(result, 400) : c.json(result);
   });
 
   oauthApp.post("/revoke", async (c) => {
@@ -319,10 +271,9 @@ export function createOAuthApps(
         { error: "invalid_request", message: parsed.error.message },
         400,
       );
-    await spaceDb.client`
-      update private.oauth_tokens set revoked_at = now()
-      where token_hash = ${sha256Hex(parsed.data.token)} and revoked_at is null
-    `;
+    await spaceDb.db.transaction((tx) =>
+      revokeOAuthToken(tx, parsed.data.token, parsed.data.client_id),
+    );
     return c.json({ revoked: true });
   });
 

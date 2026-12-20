@@ -1,35 +1,80 @@
 ---
 title: REST API & MCP Server
-description: Connect Claude Desktop, Cursor, Windsurf, Codex CLI, or scripts to Almetia with Project-scoped Agent Grants, OAuth 2.1, canonical citations, and two-step capture.
+description: Connect an assistant to your library or selected Projects. Save links, open citations and review proposed grades.
 ---
 
-Almetia exposes every capability across three consistent doors backed by a single tRPC router and scope registry:
+## Connect an assistant
 
-- **REST API**: `https://api.almetia.com/v1/*` (OpenAPI 3.1 spec at `https://api.almetia.com/v1/openapi.json`)
-- **MCP Server**: `https://api.almetia.com/mcp` (Streamable HTTP with OAuth 2.1 discovery and structured tool responses)
-- **Web Portal tRPC**: `https://api.almetia.com/trpc`
+Copy `https://api.almetia.com/mcp` from [Settings → Agent Grants](https://app.almetia.com/settings#agent-grants).
+Add it as a remote MCP server with Streamable HTTP and OAuth. Each app gets its own connection.
 
-## MCP configuration with OAuth (Recommended)
+### ChatGPT
 
-Point Claude Desktop, Cursor, Windsurf, Codex CLI, or any OAuth-capable MCP client at `https://api.almetia.com/mcp`.
+If your workspace allows custom servers, open [ChatGPT Plugins](https://chatgpt.com/plugins).
+Select **+** and **Add custom MCP server**. Name it Almetia and paste the address.
+Choose OAuth and automatic registration if prompted. Review the requested access before you approve it.
+Create and install the plugin. Select it with `@` in a new conversation.
 
-Almetia publishes RFC 9728 protected-resource metadata (`/.well-known/oauth-protected-resource`) and RFC 8414 authorization-server metadata (`/.well-known/oauth-authorization-server`) with dynamic client registration and PKCE (`S256`).
+### Claude
 
-When your client opens `/oauth/authorize` in the portal, you pick:
+If your account supports custom connectors, open **Connectors**.
+Choose **Add → Add custom connector** and paste the address.
+Use **OAuth** and **Automatic registration (DCR)**. Choose **Connect** and sign in to Almetia.
 
-- **Projects to share**: The agent sees only those Projects. IDs, search results, related Highlights, Notes, and counts from every other Project stay hidden at the PostgreSQL row-level security (`almetia_agent`) layer.
-- **Operations**: Select read or write scopes. By default, an Agent Grant shares Document metadata, Highlights, and Evergreen Notes while keeping full Snapshots and Document source chunks private unless you explicitly enable `source:read`.
-- **Expiry**: Every Agent Grant requires an expiration date (90-day default, 365-day maximum).
+These steps follow the client documentation. The local MCP SDK tests use disposable clients.
+We have not verified either setup in a live ChatGPT or Claude account.
 
-Before you approve access, Almetia shows a live **Share Preview** with the exact counts of shared Projects, Documents, Highlights, Evergreen Notes, and Recall Cards.
+### Choose access
 
-## Verified client setup checklists
+1. Verify the app name, library and return address. Cancel if you do not recognise them.
+2. Choose **Entire library** to include unfiled items and future saves in this Space. No Project is required.
+   Choose **Selected Projects** to share 1 to 50 Projects.
+3. Start with **Read only** for search and citations.
+   Choose **Custom** for specific actions or **Full access** for every supported action.
+   Apps cannot delete content, approve grades on your behalf or administer your Space.
+4. Read **Share Preview**, set the expiry and approve the app.
 
-### Claude Desktop
+If an action is missing, the client may have requested fewer permissions. Reconnect with the required scopes.
+A request without action scopes permits at most Read only.
+The permission lasts 90 days by default and at most 365 days.
 
-1. Open **Settings → Connectors → Add custom connector** and enter `https://api.almetia.com/mcp`.
-2. Complete the browser OAuth flow on `/oauth/authorize`, choose the Projects to share, and approve the grant.
-3. Ask Claude to run `projects_list` and `library_search` to confirm only the granted Projects appear.
+### Try a saved passage
+
+Ask the app to “Find my Highlight about spaced repetition and link to the exact passage.”
+Open the citation to read the saved words. If the copy has changed, compare the saved passage with the source.
+
+With capture permission, try “Save this link to Inbox and tell me when the copy is ready.”
+With a Project connection, name a shared Project instead.
+For a quiz, ask for one question at a time. Inspect unclear grades in [Review](https://app.almetia.com/review).
+
+### Renewal and reconnect
+
+An access token lasts up to 24 hours. An app that requests `offline_access` can renew only within the approved deadline.
+The consent screen tells you if the app can renew automatically. Renewal grants no additional actions.
+
+If Settings shows **Reconnect**, start the connection again from the app.
+Revocation of a token ends the connection but keeps the permission record.
+Choose **Revoke** under **Agent Grants** to end permission for that app.
+Other apps keep their own grants.
+
+### Protocol details
+
+Almetia advertises the resource at `/.well-known/oauth-protected-resource/mcp` and the issuer at `/.well-known/oauth-authorization-server`.
+Use dynamic registration, a registered redirect URI, PKCE with `S256` and the MCP address as `resource`.
+For automatic renewal, include both `authorization_code` and `refresh_token` in the registered `grant_types`.
+Request `offline_access` alongside the actions you need. The server supports public clients with `token_endpoint_auth_method: none`.
+
+Send a form to `/oauth/token` with `grant_type=refresh_token`, `client_id`, `refresh_token` and the same `resource`.
+Omit `scope` to keep the current actions. Send a subset to narrow access for this and later renewals.
+Sending only `scope=offline_access` retains permitted search actions. If none apply, the server returns `invalid_scope`.
+To restore actions you removed, request consent again.
+
+Store each new token pair together. Send only one renewal at a time.
+Reuse of a spent refresh token stops the connection. Reconnect if the response is lost.
+To revoke the pair, send `token` and `client_id` as form fields to `/oauth/revoke`.
+
+The REST API uses `https://api.almetia.com/v1`. See the [OpenAPI specification](https://api.almetia.com/v1/openapi.json).
+The portal uses tRPC at `https://api.almetia.com/trpc`.
 
 ### Cursor
 
@@ -45,26 +90,26 @@ Before you approve access, Almetia shows a live **Share Preview** with the exact
 }
 ```
 
-2. Trigger OAuth sign-in from the MCP panel (or add an `Authorization: Bearer alm_pat_...` header for a Project-scoped PAT).
+2. Trigger OAuth sign-in from the MCP panel (or add an `Authorization: Bearer alm_pat_...` header for a scoped PAT).
 3. Verify `listTools` exposes only granted tools and `readOnlyHint` annotations match read-only tools.
 
 ### Windsurf
 
 1. Open Windsurf MCP settings and register `https://api.almetia.com/mcp` as a Streamable HTTP server.
-2. Authenticate with OAuth 2.1 or attach a Project-scoped PAT header.
+2. Authenticate with OAuth 2.1 or attach a scoped PAT header.
 3. Confirm `documents_get` returns `sourceTextRedacted: true` when `source:read` is disabled.
 
 ### Codex CLI
 
-1. Register Almetia as a remote MCP server in `~/.codex/config.toml` pointing to `https://api.almetia.com/mcp` with OAuth or a Project-scoped PAT bearer token.
+1. Register Almetia as a remote MCP server in `~/.codex/config.toml` pointing to `https://api.almetia.com/mcp` with OAuth or a scoped PAT bearer token.
 2. Run a read query such as `library_search` and confirm every hit carries a canonical `citation` object with visible-only `projectIds`.
 
-## MCP configuration with a Project-scoped PAT
+## MCP configuration with a scoped PAT
 
 For clients that do not support MCP OAuth yet:
 
 1. Create a Personal Access Token in [app.almetia.com/settings](https://app.almetia.com/settings).
-2. Under **Agent Grants**, click **New grant**, bind that token to one or more Projects, review the **Share Preview**, and save.
+2. Under **Agent Grants**, click **New grant**, choose the token and content scope, then review **Share Preview**. Save the grant.
 3. Add the token to your MCP client config:
 
 ```json
@@ -82,9 +127,25 @@ For clients that do not support MCP OAuth yet:
 
 ## Canonical citations, `source:read` redaction, and agent captures
 
-- **Canonical citations**: `library.search`, `brain.relatedHighlights`, `review.daily`, `highlights.list`, `documents.get`, and `notes.get` return a structured `citation` object on every record across tRPC, REST, and MCP (`structuredContent` plus JSON text). Citations include exact anchor, locator, and Standalone Highlight provenance fields and strip any Project ID outside the caller's grant.
-- **Graceful `source:read` redaction**: Without `source:read`, `documents.get` returns Document metadata with `snapshot: null` and `sourceTextRedacted: true`, and `brain.relatedHighlights` builds its query from the Document title and visible Highlights instead of failing. `library.search` returns Document hits with `snippetMasked: true` and a title-only snippet instead of Document body text. Adding `source:read` exposes the Snapshot, Document source chunks, and unmasked body snippets.
-- **Two-step agent capture**: Grants with `capture:write` can call `documents_save_url`, `highlights_create_standalone`, and `notes_create` with a granted `projectId` (without needing `projects:write`). Each call inserts a `capture_events` row under `almetia_agent` with `fallback_to_inbox = false`, and the background worker creates the target row, attaches it to the granted Project, and indexes its search chunks. Missing or ungranted `projectId` values fail with `403`.
+A visible citation carries only the Project IDs and source details that the client can read.
+Use `appUrl` when available. A linked Highlight opens its passage in the Reader.
+A Standalone Highlight opens a read-only detail page. A hidden parent never appears in a citation.
+
+Without `source:read`, Document search uses the title and hides body text.
+The client also needs the corresponding read permission to retrieve a source.
+The same restrictions apply to the REST API, tRPC and MCP.
+
+With `capture:write`, an assistant can use `documents_save_url`, `highlights_create_standalone` or `notes_create`.
+For **Entire library**, omit `projectId` to send a link to Inbox or leave a passage or Note unfiled.
+For **Selected Projects**, supply a shared `projectId`.
+
+Keep `captureEventId`. Pass it as `id` to `captures_get` to check the stored state.
+If you never received an ID, repeat the same request with its original `idempotencyKey`.
+
+- `jobQueued` reports dispatch. Check `state` for the result of the save.
+- For a readable link, `webCopyStatus` can be `pending`, `ready` or `failed`. A failed web copy can leave the link saved.
+- Use `citation` and `appUrl` only when the result is readable. A private duplicate does not reveal the original item.
+- If `errorCode` is `dispatch_failed`, retry with the same key. For `cannot_save_here`, ask the owner to check the destination.
 
 ## Library search (`GET /v1/library/search` and MCP `library_search`)
 
@@ -106,7 +167,7 @@ For clients that do not support MCP OAuth yet:
 
 ### REST examples
 
-Search across all authorized Projects:
+Search the connected library or selected Projects:
 
 ```bash
 curl -s "https://api.almetia.com/v1/library/search?query=spaced+repetition&limit=20" \
@@ -124,7 +185,7 @@ Array filters accept comma-separated values or repeated keys (`types=document&ty
 
 ### MCP examples
 
-Search across all authorized Projects:
+Search the connected library or selected Projects:
 
 ```json
 {
@@ -174,7 +235,7 @@ Both calls return `structuredContent` (plus the same JSON as text) in this shape
       "matchedIn": ["highlight"],
       "sources": ["fts", "vector"],
       "score": 0.0328,
-      "appUrl": "https://app.almetia.com/highlights?edit=22222222-2222-4222-8222-222222222222",
+      "appUrl": "https://app.almetia.com/documents/33333333-3333-4333-8333-333333333333?highlight=22222222-2222-4222-8222-222222222222",
       "citation": {
         "kind": "highlight",
         "highlightId": "22222222-2222-4222-8222-222222222222",
@@ -224,16 +285,17 @@ Both calls return `structuredContent` (plus the same JSON as text) in this shape
 
 Almetia publishes two scope-filtered MCP prompts on `https://api.almetia.com/mcp`:
 
-- **`almetia_spaced_retrieval_game`**: Guides an interactive cited quiz over due Recall Cards. Agent `recall` submissions require observed `evidence`; `confidence: "clear"` folds FSRS immediately, while `confidence: "unclear"` holds the grade in **Pending Agent Grades** on `/recall` for owner confirmation without moving FSRS.
+- **`almetia_spaced_retrieval_game`**: Guides an interactive cited quiz over due Recall Cards. Agent `recall` submissions require observed `evidence`; `confidence: "clear"` folds FSRS immediately, while `confidence: "unclear"` holds the grade in **Pending Agent Grades** in [Review](https://app.almetia.com/review) for owner confirmation without moving FSRS.
 - **`almetia_study_podcast_brief`**: Builds a cited spoken study brief from granted Projects and logs `mode: "exposure"` (`surface: "agent"`) only when `recall:write` is granted, leaving FSRS scheduling untouched.
 
-See [Agent Recipes](/agent-recipes) for required scopes, arguments, and setup checklists for Claude Desktop, Cursor, Windsurf, and Codex CLI.
+See [Agent Recipes](/agent-recipes) for the required scopes, arguments and example conversations.
 
 ## Audit history and revocation
 
 Every write and allowed or denied door call made through an Agent Grant is recorded in **Settings → Agent Grants → Audit history** for 90 days.
 
-Revoking a grant in Settings takes effect immediately (including on lapsed Spaces) and returns `403 grant_inactive` on the next request.
+Revoking a grant in Settings ends access immediately, including on a lapsed Space.
+Reconnect from the client after a revoked token or inactive grant.
 
 ## Whole-Space Personal Access Tokens
 
@@ -246,16 +308,23 @@ curl -H "Authorization: Bearer alm_pat_your_token" \
 
 ## Common endpoints
 
-| Method & Path                      | Scope                                                                                                                      | Agent Grant access                                                                   | Description                                                 |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| `GET /v1/projects`                 | `projects:read`                                                                                                            | Granted Projects only                                                                | List visible Projects and item counts                       |
-| `GET /v1/documents`                | `documents:read`                                                                                                           | Granted Projects only                                                                | List visible Document metadata                              |
-| `GET /v1/documents/detail`         | `documents:read`                                                                                                           | Metadata + citation (`sourceTextRedacted` without `source:read`)                     | Read Document details, citation, and optional Snapshot      |
-| `GET /v1/library/search`           | `documents:read`, `highlights:read`, or `brain:read` (`source:read` for Document bodies, `projects:read` for `projectIds`) | Granted Documents/Highlights/Notes per scope (`snippetMasked` without `source:read`) | Hybrid full-text and semantic Library search with citations |
-| `GET /v1/brain/related-highlights` | `brain:read`                                                                                                               | Granted Highlights (optional `projectId` filter)                                     | Related Evergreen Highlights with citations                 |
-| `GET /v1/recall/daily`             | `recall:read`                                                                                                              | Granted Projects only                                                                | Due FSRS recall cards                                       |
-| `POST /v1/documents/save-url`      | `documents:write` or `capture:write`                                                                                       | Two-step capture into granted `projectId`                                            | Save a URL into a granted Project                           |
-| `POST /v1/highlights/standalone`   | `highlights:write` or `capture:write`                                                                                      | Two-step capture into granted `projectId`                                            | Capture a Standalone Highlight into a granted Project       |
-| `POST /v1/notes/create`            | `brain:write` or `capture:write`                                                                                           | Two-step capture into granted `projectId`                                            | Capture an Evergreen Note into a granted Project            |
-| `GET /v1/space/me`                 | `space:read`                                                                                                               | Owner only                                                                           | Active Space metadata and inbox slug                        |
-| `GET /v1/sync/pull`                | `documents:read`                                                                                                           | Owner only                                                                           | Delta sync stream for desktop and mobile SQLite             |
+These operations use the Agent Grant for the active connection.
+An owner can also call the save routes directly with the relevant write permission.
+
+| Method and path                    | Agent scope                                         | Result                                            |
+| ---------------------------------- | --------------------------------------------------- | ------------------------------------------------- |
+| `GET /v1/projects`                 | `projects:read`                                     | Visible Projects and item counts                  |
+| `GET /v1/documents`                | `documents:read`                                    | Visible Document metadata                         |
+| `GET /v1/documents/detail`         | `documents:read`                                    | Citation and optional Snapshot with `source:read` |
+| `GET /v1/library/search`           | `documents:read`, `highlights:read` or `brain:read` | Search results with citations                     |
+| `GET /v1/brain/related-highlights` | `brain:read`                                        | Related Highlights                                |
+| `GET /v1/recall/daily`             | `recall:read`                                       | Due Recall Cards                                  |
+| `GET /v1/review/daily`             | `recall:read`                                       | Recall, Rediscover and Reflect lists              |
+| `POST /v1/review/events`           | `recall:write`                                      | Observed answers and pending grades               |
+| `POST /v1/documents/save-url`      | `capture:write`                                     | Save a link to Inbox or a shared Project          |
+| `POST /v1/highlights/standalone`   | `capture:write`                                     | Save a Standalone Highlight                       |
+| `POST /v1/notes/create`            | `capture:write`                                     | Save an Evergreen Note                            |
+| `GET /v1/captures/detail`          | `capture:read`                                      | Check a Capture Event by ID                       |
+| `POST /v1/documents/archive`       | `documents:archive`                                 | Mark a Document as read without changing learning |
+| `GET /v1/space/me`                 | Owner only                                          | Active Space metadata and inbox slug              |
+| `GET /v1/sync/pull`                | Owner only                                          | Changes for desktop and mobile sync               |

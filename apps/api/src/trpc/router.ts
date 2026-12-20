@@ -57,6 +57,7 @@ import {
   type LibrarySearchCursorStale,
   type RetrievalError,
   searchLibrary,
+  withLibraryReadTx,
 } from "@almetia/domain-retrieval";
 import {
   dispatchJob,
@@ -71,6 +72,7 @@ import {
   withSpaceTxEffect,
 } from "@almetia/runtime";
 import {
+  type AgentCaptureSubmission,
   AgentGrantCreateInputSchema,
   AgentGrantEventsInputSchema,
   AgentGrantIdInputSchema,
@@ -85,8 +87,6 @@ import {
   BillingPortalInputSchema,
   BrainStateSchema,
   buildDocumentCitation,
-  buildHighlightCitation,
-  buildNoteCitation,
   CaptureDiscardInputSchema,
   type CaptureEventDetail,
   CaptureIdInputSchema,
@@ -95,7 +95,6 @@ import {
   CaptureRetryInputSchema,
   CaptureUploadCreateInputSchema,
   type CaptureUploadProvider,
-  type Citation,
   classifyListCursor,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
@@ -121,13 +120,13 @@ import {
   FeedUpdateInputSchema,
   HighlightAnchorSchema,
   HighlightDeleteInputSchema,
-  HighlightProvenanceSchema,
   HighlightUpdateInputSchema,
   ImportSummarySchema,
   isSpaceEntitled,
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
+  type LearningSubject,
   LibrarySearchInputSchema,
   ListDocumentsInputSchema,
   ListHighlightsInputSchema,
@@ -253,7 +252,12 @@ import {
   submitAgentCapture,
   transitionCaptureEvent,
 } from "../services/captures";
-import { resolveVisibleCitations } from "../services/citations";
+import {
+  citeHighlight,
+  citeNote,
+  highlightSource,
+  resolveVisibleCitations,
+} from "../services/citations";
 import {
   attachExportMediaDownloads,
   createSpaceExport,
@@ -1157,35 +1161,15 @@ function unwrapRoutingOutcome<T>(outcome: RoutingOutcome<T>): T {
 
 function unwrapAgentCaptureOutcome(
   outcome: AgentCaptureOutcome,
-  destinationProjectId: string | null,
-) {
+): AgentCaptureSubmission {
   switch (outcome.kind) {
-    case "queued":
+    case "submitted":
       return {
-        queued: true as const,
+        ...outcome.event,
+        queued: outcome.jobQueued && outcome.event.state === "processing",
         jobQueued: outcome.jobQueued,
         deduplicated: outcome.deduplicated,
         captureEventId: outcome.event.id,
-        state: outcome.event.state,
-        destinationProjectId,
-        resolvedToInbox: false as const,
-        resultDocumentId: outcome.event.resultDocumentId,
-        resultHighlightId: outcome.event.resultHighlightId,
-        resultNoteId: outcome.event.resultNoteId,
-      };
-    case "existing":
-      return {
-        queued: false as const,
-        jobQueued: false,
-        deduplicated: true,
-        captureEventId: outcome.event.id,
-        state: outcome.event.state,
-        destinationProjectId:
-          outcome.event.destinationProjectId ?? destinationProjectId,
-        resolvedToInbox: outcome.event.resolvedToInbox,
-        resultDocumentId: outcome.event.resultDocumentId,
-        resultHighlightId: outcome.event.resultHighlightId,
-        resultNoteId: outcome.event.resultNoteId,
       };
     case "payload_conflict":
       throw new TRPCError({ code: "CONFLICT", message: outcome.message });
@@ -2244,55 +2228,60 @@ export const appRouter = createTRPCRouter({
               const doc = docRows[0];
               if (doc === undefined) return null;
 
-              const snapRows = await tx
-                .select({
-                  id: documentSnapshots.id,
-                  markdownContent: documentSnapshots.markdownContent,
-                  sanitizedHtml: documentSnapshots.sanitizedHtml,
-                  contentHash: documentSnapshots.contentHash,
-                  extractedWith: documentSnapshots.extractedWith,
-                  syncSeq: documentSnapshots.syncSeq,
-                  syncXid: documentSnapshots.syncXid,
-                  capturedAt: documentSnapshots.capturedAt,
-                })
-                .from(documentSnapshots)
-                .where(
-                  and(
-                    eq(documentSnapshots.spaceId, ctx.principal.spaceId),
-                    eq(documentSnapshots.documentId, doc.id),
-                    isNull(documentSnapshots.deletedAt),
-                  ),
-                )
-                .orderBy(
-                  desc(documentSnapshots.capturedAt),
-                  desc(documentSnapshots.syncSeq),
-                  desc(documentSnapshots.id),
-                )
-                .limit(1);
-
-              const hlRows = await tx
-                .select({
-                  id: highlights.id,
-                  text: highlights.text,
-                  note: highlights.note,
-                  color: highlights.color,
-                  locationStart: highlights.locationStart,
-                  isFavorite: highlights.isFavorite,
-                  createdAt: highlights.createdAt,
-                })
-                .from(highlights)
-                .where(
-                  and(
-                    eq(highlights.spaceId, ctx.principal.spaceId),
-                    eq(highlights.documentId, doc.id),
-                    isNull(highlights.deletedAt),
-                  ),
-                )
-                .orderBy(desc(highlights.createdAt));
-
               const allowedScopes = new Set(
                 effectivePrincipalScopes(ctx.principal),
               );
+              const sourceTextRedacted = !allowedScopes.has("source:read");
+              const snapRows = sourceTextRedacted
+                ? []
+                : await tx
+                    .select({
+                      id: documentSnapshots.id,
+                      markdownContent: documentSnapshots.markdownContent,
+                      sanitizedHtml: documentSnapshots.sanitizedHtml,
+                      contentHash: documentSnapshots.contentHash,
+                      extractedWith: documentSnapshots.extractedWith,
+                      syncSeq: documentSnapshots.syncSeq,
+                      syncXid: documentSnapshots.syncXid,
+                      capturedAt: documentSnapshots.capturedAt,
+                    })
+                    .from(documentSnapshots)
+                    .where(
+                      and(
+                        eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                        eq(documentSnapshots.documentId, doc.id),
+                        isNull(documentSnapshots.deletedAt),
+                      ),
+                    )
+                    .orderBy(
+                      desc(documentSnapshots.capturedAt),
+                      desc(documentSnapshots.syncSeq),
+                      desc(documentSnapshots.id),
+                    )
+                    .limit(1);
+
+              const hlRows = !allowedScopes.has("highlights:read")
+                ? []
+                : await tx
+                    .select({
+                      id: highlights.id,
+                      text: highlights.text,
+                      note: highlights.note,
+                      color: highlights.color,
+                      locationStart: highlights.locationStart,
+                      isFavorite: highlights.isFavorite,
+                      createdAt: highlights.createdAt,
+                    })
+                    .from(highlights)
+                    .where(
+                      and(
+                        eq(highlights.spaceId, ctx.principal.spaceId),
+                        eq(highlights.documentId, doc.id),
+                        isNull(highlights.deletedAt),
+                      ),
+                    )
+                    .orderBy(desc(highlights.createdAt));
+
               const canReadProjects = allowedScopes.has("projects:read");
               let assignedProjects:
                 | {
@@ -2355,11 +2344,13 @@ export const appRouter = createTRPCRouter({
                 },
                 { allowedScopes },
               );
-              const sourceTextRedacted =
-                ctx.principal.grantId !== undefined &&
-                !allowedScopes.has("source:read");
-
               const latestSnap = snapRows[0] ?? null;
+              const citation =
+                citations.documents.get(doc.id) ??
+                buildDocumentCitation(
+                  { documentId: doc.id, projectIds: [] },
+                  citations.visibleProjectIds,
+                );
               return {
                 document: {
                   id: doc.id,
@@ -2380,7 +2371,11 @@ export const appRouter = createTRPCRouter({
                   ),
                   aiSummary: sourceTextRedacted ? null : doc.aiSummary,
                   metadata: (() => {
-                    if (ctx.principal.grantId !== undefined) return {};
+                    if (
+                      ctx.principal.grantId !== undefined ||
+                      sourceTextRedacted
+                    )
+                      return {};
                     const parsedMeta = z
                       .record(z.string(), z.unknown())
                       .safeParse(doc.metadata);
@@ -2389,18 +2384,8 @@ export const appRouter = createTRPCRouter({
                   createdAt: doc.createdAt.toISOString(),
                   updatedAt: doc.updatedAt.toISOString(),
                 },
-                citation:
-                  citations.documents.get(doc.id) ??
-                  buildDocumentCitation(
-                    {
-                      documentId: doc.id,
-                      title: doc.title,
-                      author: doc.author,
-                      canonicalUrl: doc.canonicalUrl,
-                      projectIds: [],
-                    },
-                    citations.visibleProjectIds,
-                  ),
+                citation,
+                appUrl: citations.appUrl(citation, ctx.portalBaseUrl),
                 sourceTextRedacted,
                 snapshot:
                   latestSnap === null
@@ -2416,31 +2401,21 @@ export const appRouter = createTRPCRouter({
                         capturedAt: latestSnap.capturedAt.toISOString(),
                       },
                 highlights: hlRows.map((h) => {
-                  const anchor = citations.highlights.get(h.id)?.anchor ?? null;
+                  const source = citeHighlight(
+                    citations,
+                    h.id,
+                    ctx.portalBaseUrl,
+                  );
                   return {
                     id: h.id,
                     text: h.text,
                     note: h.note,
                     color: h.color,
                     locationStart: h.locationStart,
-                    anchor,
+                    anchor: source.citation.anchor,
                     isFavorite: h.isFavorite,
                     createdAt: h.createdAt.toISOString(),
-                    citation:
-                      citations.highlights.get(h.id) ??
-                      buildHighlightCitation(
-                        {
-                          highlightId: h.id,
-                          documentId: doc.id,
-                          documentTitle: doc.title,
-                          documentAuthor: doc.author,
-                          canonicalUrl: doc.canonicalUrl,
-                          locationStart: h.locationStart,
-                          anchor,
-                          projectIds: [],
-                        },
-                        citations.visibleProjectIds,
-                      ),
+                    ...source,
                   };
                 }),
                 ...(assignedProjects !== undefined
@@ -2560,7 +2535,7 @@ export const appRouter = createTRPCRouter({
           }),
           title: "Save URL for background caching",
           description:
-            "Creates a pending Document in the active Space and enqueues background caching, or queues an agent Capture Event within the approved scope.",
+            "Saves a link for background caching. For agent saves, check webCopyStatus with captures_get before reading the copy.",
           readOnly: false,
         },
         scope: { anyOf: ["documents:write", "capture:write"] },
@@ -2609,8 +2584,9 @@ export const appRouter = createTRPCRouter({
                 fallbackToInbox: false,
               },
             },
+            { portalBaseUrl: ctx.portalBaseUrl },
           );
-          return unwrapAgentCaptureOutcome(outcome, input.projectId ?? null);
+          return unwrapAgentCaptureOutcome(outcome);
         }
 
         if (!principalHasScope(ctx.principal, "documents:write")) {
@@ -4889,7 +4865,7 @@ export const appRouter = createTRPCRouter({
           tool: "highlights_create_standalone",
           title: "Create a Standalone Highlight",
           description:
-            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document, or queues an agent Capture Event within the approved scope.",
+            "Saves a Standalone Highlight with provenance and optional attribution. Use captures_get to check an agent save.",
           readOnly: false,
         },
         scope: { anyOf: ["highlights:write", "capture:write"] },
@@ -4913,8 +4889,9 @@ export const appRouter = createTRPCRouter({
               idempotencyKey,
               payload: { kind: "standalone_highlight", ...standaloneInput },
             },
+            { portalBaseUrl: ctx.portalBaseUrl },
           );
-          return unwrapAgentCaptureOutcome(outcome, projectId ?? null);
+          return unwrapAgentCaptureOutcome(outcome);
         }
 
         if (!principalHasScope(ctx.principal, "highlights:write")) {
@@ -5239,7 +5216,43 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const effectiveScopes = effectivePrincipalScopes(ctx.principal);
         const scopeSet = new Set(effectiveScopes);
-        const canReadDocuments = scopeSet.has("documents:read");
+        const fields = {
+          id: highlights.id,
+          text: highlights.text,
+          note: highlights.note,
+          color: highlights.color,
+          convertedFromDocumentId: highlights.convertedFromDocumentId,
+          isFavorite: highlights.isFavorite,
+          createdAt: highlights.createdAt,
+        };
+        const listItem = (
+          row: Pick<typeof highlights.$inferSelect, keyof typeof fields>,
+          { citation, appUrl }: ReturnType<typeof citeHighlight>,
+        ) => ({
+          id: row.id,
+          documentId: citation.documentId,
+          documentTitle: citation.documentTitle,
+          documentAuthor: citation.documentAuthor,
+          text: row.text,
+          note: row.note,
+          color: row.color,
+          locationStart: citation.locationStart,
+          provenance: citation.provenance,
+          attributedTo: citation.attributedTo,
+          attributedWork: citation.attributedWork,
+          attributedUrl: citation.attributedUrl,
+          attributedLocator: citation.attributedLocator,
+          convertedFromDocumentId:
+            ctx.principal.grantId === undefined &&
+            scopeSet.has("documents:read")
+              ? row.convertedFromDocumentId
+              : null,
+          anchor: citation.anchor,
+          isFavorite: row.isFavorite,
+          createdAt: row.createdAt.toISOString(),
+          citation,
+          appUrl,
+        });
         if (input.projectId !== undefined && !scopeSet.has("projects:read")) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5253,6 +5266,10 @@ export const appRouter = createTRPCRouter({
             message: "Invalid Highlight list cursor",
           });
         }
+        if (input.documentId !== undefined && !scopeSet.has("documents:read")) {
+          return { highlights: [], nextCursor: null };
+        }
+        let ranked: { ids: string[]; nextCursor: string | null } | undefined;
         const trimmedQuery = input.query?.trim() ?? "";
         const dbLayer = makeSpaceDbLayer(ctx.spaceDb);
 
@@ -5301,127 +5318,11 @@ export const appRouter = createTRPCRouter({
               message: "Highlights lookup failed",
             });
           }
-          const matchedHits = searchResult.value.hits.filter(
-            (hit) => hit.kind === "highlight",
+          const ids = searchResult.value.hits.flatMap((hit) =>
+            hit.kind === "highlight" ? [hit.id] : [],
           );
-          if (matchedHits.length === 0) {
-            return { highlights: [], nextCursor: null };
-          }
-          const matchedIds = matchedHits.map((hit) => hit.id);
-          const hydrated = await runDomainEffect(
-            withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-              Effect.promise(async () => {
-                const baseSelect = {
-                  id: highlights.id,
-                  documentId: highlights.documentId,
-                  parentDocId: canReadDocuments
-                    ? documents.id
-                    : sql<string | null>`null`,
-                  documentTitle: canReadDocuments
-                    ? documents.title
-                    : sql<string | null>`null`,
-                  documentAuthor: canReadDocuments
-                    ? documents.author
-                    : sql<string | null>`null`,
-                  text: highlights.text,
-                  note: highlights.note,
-                  color: highlights.color,
-                  locationStart: highlights.locationStart,
-                  provenance: highlights.provenance,
-                  attributedTo: highlights.attributedTo,
-                  attributedWork: highlights.attributedWork,
-                  attributedUrl: highlights.attributedUrl,
-                  attributedLocator: highlights.attributedLocator,
-                  convertedFromDocumentId: highlights.convertedFromDocumentId,
-                  isFavorite: highlights.isFavorite,
-                  createdAt: highlights.createdAt,
-                };
-                const rows = canReadDocuments
-                  ? await tx
-                      .select(baseSelect)
-                      .from(highlights)
-                      .leftJoin(
-                        documents,
-                        and(
-                          eq(documents.spaceId, ctx.principal.spaceId),
-                          eq(documents.id, highlights.documentId),
-                          isNull(documents.deletedAt),
-                        ),
-                      )
-                      .where(
-                        and(
-                          eq(highlights.spaceId, ctx.principal.spaceId),
-                          inArray(highlights.id, matchedIds),
-                          isNull(highlights.deletedAt),
-                        ),
-                      )
-                  : await tx
-                      .select(baseSelect)
-                      .from(highlights)
-                      .where(
-                        and(
-                          eq(highlights.spaceId, ctx.principal.spaceId),
-                          inArray(highlights.id, matchedIds),
-                          isNull(highlights.deletedAt),
-                        ),
-                      );
-                return new Map(rows.map((row) => [row.id, row]));
-              }),
-            ),
-            dbLayer,
-          );
-          if (!hydrated.ok) {
-            throw new TRPCError({
-              code: "INTERNAL_SERVER_ERROR",
-              message: "Highlights lookup failed",
-            });
-          }
-          const rowsById = hydrated.value;
-          return {
-            highlights: matchedHits.flatMap((hit) => {
-              const row = rowsById.get(hit.id);
-              if (row === undefined) return [];
-              const parsedProvenance = HighlightProvenanceSchema.safeParse(
-                row.provenance,
-              );
-              const anchor =
-                hit.citation.kind === "highlight" ? hit.citation.anchor : null;
-              return [
-                {
-                  id: row.id,
-                  documentId: canReadDocuments
-                    ? (row.parentDocId ?? null)
-                    : null,
-                  documentTitle: canReadDocuments
-                    ? (row.documentTitle ?? null)
-                    : null,
-                  documentAuthor: canReadDocuments
-                    ? (row.documentAuthor ?? null)
-                    : null,
-                  text: row.text,
-                  note: row.note,
-                  color: row.color,
-                  locationStart: row.locationStart,
-                  provenance: parsedProvenance.success
-                    ? parsedProvenance.data
-                    : null,
-                  attributedTo: row.attributedTo,
-                  attributedWork: row.attributedWork,
-                  attributedUrl: row.attributedUrl,
-                  attributedLocator: row.attributedLocator,
-                  convertedFromDocumentId:
-                    ctx.principal.grantId === undefined
-                      ? row.convertedFromDocumentId
-                      : null,
-                  anchor,
-                  isFavorite: row.isFavorite,
-                  createdAt: row.createdAt.toISOString(),
-                  citation: hit.citation,
-                },
-              ];
-            }),
-            nextCursor: searchResult.value.nextCursor,
-          };
+          if (ids.length === 0) return { highlights: [], nextCursor: null };
+          ranked = { ids, nextCursor: searchResult.value.nextCursor };
         }
 
         const decodedCursor =
@@ -5429,17 +5330,22 @@ export const appRouter = createTRPCRouter({
             ? classifiedCursor
             : null;
         const result = await runDomainEffect(
-          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+          withLibraryReadTx(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(async () => {
               const conditions = [
                 eq(highlights.spaceId, ctx.principal.spaceId),
                 isNull(highlights.deletedAt),
               ];
+              if (ranked) conditions.push(inArray(highlights.id, ranked.ids));
               if (input.highlightId !== undefined) {
                 conditions.push(eq(highlights.id, input.highlightId));
               }
               if (input.documentId !== undefined) {
-                conditions.push(eq(highlights.documentId, input.documentId));
+                conditions.push(
+                  eq(highlights.documentId, input.documentId),
+                  sql`exists (select 1 from ${documents} d where d.space_id = ${ctx.principal.spaceId}::uuid
+                    and d.id = ${highlights.documentId} and d.deleted_at is null)`,
+                );
               }
               if (input.projectId !== undefined) {
                 const visibleProject = await tx
@@ -5457,12 +5363,11 @@ export const appRouter = createTRPCRouter({
                   return {
                     page: [],
                     hasMore: false,
-                    citations: {
-                      visibleProjectIds: new Set<string>(),
-                      documents: new Map(),
-                      highlights: new Map(),
-                      notes: new Map(),
-                    },
+                    citations: await resolveVisibleCitations(
+                      tx,
+                      ctx.principal.spaceId,
+                      {},
+                    ),
                   };
                 }
                 const inheritedDocumentCondition =
@@ -5496,53 +5401,15 @@ export const appRouter = createTRPCRouter({
                   sql`(${highlights.createdAt}, ${highlights.id}) < (${decodedCursor.createdAt}::timestamptz, ${decodedCursor.id}::uuid)`,
                 );
               }
-              const listSelect = {
-                id: highlights.id,
-                documentId: highlights.documentId,
-                parentDocId: canReadDocuments
-                  ? documents.id
-                  : sql<string | null>`null`,
-                documentTitle: canReadDocuments
-                  ? documents.title
-                  : sql<string | null>`null`,
-                documentAuthor: canReadDocuments
-                  ? documents.author
-                  : sql<string | null>`null`,
-                text: highlights.text,
-                note: highlights.note,
-                color: highlights.color,
-                locationStart: highlights.locationStart,
-                provenance: highlights.provenance,
-                attributedTo: highlights.attributedTo,
-                attributedWork: highlights.attributedWork,
-                attributedUrl: highlights.attributedUrl,
-                attributedLocator: highlights.attributedLocator,
-                convertedFromDocumentId: highlights.convertedFromDocumentId,
-                isFavorite: highlights.isFavorite,
-                createdAt: highlights.createdAt,
-                cursorCreatedAt: sql<string>`to_char(${highlights.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-              };
-              const rows = canReadDocuments
-                ? await tx
-                    .select(listSelect)
-                    .from(highlights)
-                    .leftJoin(
-                      documents,
-                      and(
-                        eq(documents.spaceId, ctx.principal.spaceId),
-                        eq(documents.id, highlights.documentId),
-                        isNull(documents.deletedAt),
-                      ),
-                    )
-                    .where(and(...conditions))
-                    .orderBy(desc(highlights.createdAt), desc(highlights.id))
-                    .limit(input.limit + 1)
-                : await tx
-                    .select(listSelect)
-                    .from(highlights)
-                    .where(and(...conditions))
-                    .orderBy(desc(highlights.createdAt), desc(highlights.id))
-                    .limit(input.limit + 1);
+              const rows = await tx
+                .select({
+                  ...fields,
+                  cursorCreatedAt: sql<string>`to_char(${highlights.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+                })
+                .from(highlights)
+                .where(and(...conditions))
+                .orderBy(desc(highlights.createdAt), desc(highlights.id))
+                .limit(input.limit + 1);
               const page = rows.slice(0, input.limit);
               const hasMore = rows.length > input.limit;
               const citations = await resolveVisibleCitations(
@@ -5562,61 +5429,23 @@ export const appRouter = createTRPCRouter({
             message: "Highlights lookup failed",
           });
         }
-        const { page: highlightListRows, hasMore, citations } = result.value;
-        const lastRow = highlightListRows.at(-1);
+        const { page, hasMore, citations } = result.value;
+        const items = page.map((row) =>
+          listItem(row, citeHighlight(citations, row.id, ctx.portalBaseUrl)),
+        );
+        if (ranked) {
+          const byId = new Map(items.map((item) => [item.id, item]));
+          return {
+            highlights: ranked.ids.flatMap((id) => {
+              const item = byId.get(id);
+              return item === undefined ? [] : [item];
+            }),
+            nextCursor: ranked.nextCursor,
+          };
+        }
+        const lastRow = page.at(-1);
         return {
-          highlights: highlightListRows.map((row) => {
-            const parsedProvenance = HighlightProvenanceSchema.safeParse(
-              row.provenance,
-            );
-            const anchor = citations.highlights.get(row.id)?.anchor ?? null;
-            return {
-              id: row.id,
-              documentId: canReadDocuments ? (row.parentDocId ?? null) : null,
-              documentTitle: canReadDocuments
-                ? (row.documentTitle ?? null)
-                : null,
-              documentAuthor: canReadDocuments
-                ? (row.documentAuthor ?? null)
-                : null,
-              text: row.text,
-              note: row.note,
-              color: row.color,
-              locationStart: row.locationStart,
-              provenance: parsedProvenance.success
-                ? parsedProvenance.data
-                : null,
-              attributedTo: row.attributedTo,
-              attributedWork: row.attributedWork,
-              attributedUrl: row.attributedUrl,
-              attributedLocator: row.attributedLocator,
-              convertedFromDocumentId:
-                ctx.principal.grantId === undefined
-                  ? row.convertedFromDocumentId
-                  : null,
-              anchor,
-              isFavorite: row.isFavorite,
-              createdAt: row.createdAt.toISOString(),
-              citation:
-                citations.highlights.get(row.id) ??
-                buildHighlightCitation(
-                  {
-                    highlightId: row.id,
-                    locationStart: row.locationStart,
-                    anchor,
-                    provenance: parsedProvenance.success
-                      ? parsedProvenance.data
-                      : null,
-                    attributedTo: row.attributedTo,
-                    attributedWork: row.attributedWork,
-                    attributedUrl: row.attributedUrl,
-                    attributedLocator: row.attributedLocator,
-                    projectIds: [],
-                  },
-                  citations.visibleProjectIds,
-                ),
-            };
-          }),
+          highlights: items,
           nextCursor:
             hasMore && lastRow !== undefined
               ? encodeHighlightListCursor({
@@ -5917,23 +5746,21 @@ export const appRouter = createTRPCRouter({
                 {
                   noteIds: [outcome.value.note.id],
                 },
+                {
+                  allowedScopes: new Set(
+                    effectivePrincipalScopes(ctx.principal),
+                  ),
+                },
               );
-              const citation =
-                citations.notes.get(outcome.value.note.id) ??
-                buildNoteCitation(
-                  {
-                    noteId: outcome.value.note.id,
-                    title: outcome.value.note.title,
-                    slug: outcome.value.note.slug,
-                    projectIds: [],
-                  },
-                  citations.visibleProjectIds,
-                );
               return {
                 kind: "ok" as const,
                 value: {
                   ...outcome.value,
-                  citation,
+                  ...citeNote(
+                    citations,
+                    outcome.value.note.id,
+                    ctx.portalBaseUrl,
+                  ),
                 },
               };
             }),
@@ -5961,7 +5788,7 @@ export const appRouter = createTRPCRouter({
           tool: "notes_create",
           title: "Create Evergreen Note",
           description:
-            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links, or queues an agent Capture Event within the approved scope.",
+            "Creates an Evergreen Note with typed Markdown links. Use captures_get to check an agent save.",
           readOnly: false,
         },
         scope: { anyOf: ["brain:write", "capture:write"] },
@@ -5996,8 +5823,9 @@ export const appRouter = createTRPCRouter({
                   : {}),
               },
             },
+            { portalBaseUrl: ctx.portalBaseUrl },
           );
-          return unwrapAgentCaptureOutcome(outcome, projectId ?? null);
+          return unwrapAgentCaptureOutcome(outcome);
         }
 
         if (!principalHasScope(ctx.principal, "brain:write")) {
@@ -6513,7 +6341,7 @@ export const appRouter = createTRPCRouter({
           tool: "review_daily",
           title: "Get Daily Review Plan",
           description:
-            "Returns disjoint daily Recall, Rediscover, and Reflect lists for enrolled subjects in the Space or a Project.",
+            "Returns separate Recall, Rediscover and Reflect lists. Use each citation and its appUrl to open a permitted passage.",
           readOnly: true,
         },
         scope: "recall:read",
@@ -6583,44 +6411,56 @@ export const appRouter = createTRPCRouter({
                   ),
                 },
               );
-              const subjectCitation = (
-                subject:
-                  | { readonly kind: "highlight"; readonly highlightId: string }
-                  | { readonly kind: "note"; readonly noteId: string },
-              ): Citation => {
+              const reviewSource = (subject: LearningSubject) => {
                 if (subject.kind === "highlight") {
-                  return (
-                    citations.highlights.get(subject.highlightId) ??
-                    buildHighlightCitation(
-                      { highlightId: subject.highlightId, projectIds: [] },
-                      citations.visibleProjectIds,
-                    )
+                  const source = citeHighlight(
+                    citations,
+                    subject.highlightId,
+                    ctx.portalBaseUrl,
                   );
+                  return { ...source, ...highlightSource(source.citation) };
                 }
-                return (
-                  citations.notes.get(subject.noteId) ??
-                  buildNoteCitation(
-                    { noteId: subject.noteId, projectIds: [] },
-                    citations.visibleProjectIds,
-                  )
+                const source = citeNote(
+                  citations,
+                  subject.noteId,
+                  ctx.portalBaseUrl,
                 );
+                return {
+                  ...source,
+                  documentId: null,
+                  title: source.citation.title,
+                  author: null,
+                };
               };
               return {
                 kind: "ok" as const,
                 value: {
                   ...plan,
-                  recall: plan.recall.map((item) => ({
-                    ...item,
-                    citation: subjectCitation(item.subject),
-                  })),
-                  rediscover: plan.rediscover.map((item) => ({
-                    ...item,
-                    citation: subjectCitation(item.subject),
-                  })),
-                  reflect: plan.reflect.map((item) => ({
-                    ...item,
-                    citation: subjectCitation(item.subject),
-                  })),
+                  recall: plan.recall.map((item) => {
+                    const { title, author, ...source } = reviewSource(
+                      item.subject,
+                    );
+                    return {
+                      ...item,
+                      ...source,
+                      documentTitle:
+                        source.citation.kind === "highlight" ? title : null,
+                      documentAuthor: author,
+                      noteTitle: source.citation.kind === "note" ? title : null,
+                    };
+                  }),
+                  rediscover: plan.rediscover.flatMap((item) => {
+                    const source = reviewSource(item.subject);
+                    return source.appUrl === null
+                      ? []
+                      : [{ ...item, ...source }];
+                  }),
+                  reflect: plan.reflect.flatMap((item) => {
+                    const source = reviewSource(item.subject);
+                    return source.appUrl === null
+                      ? []
+                      : [{ ...item, ...source }];
+                  }),
                 },
               };
             }),
@@ -6648,7 +6488,7 @@ export const appRouter = createTRPCRouter({
           tool: "review_record_events",
           title: "Record Review Events",
           description:
-            "Records up to 100 idempotent Recall, Rediscover, Reflect, or exposure Review Events. Agents require observed evidence on Recall (clear folds FSRS; unclear queues pending_confirmation), require surface 'agent' on exposure, and cannot submit rediscover.",
+            "Record each observed answer once with evidence. Retry the same event with its original clientEventId. For Agent Grants, unclear grades await confirmation in /review. Use surface 'agent' for exposure. Agents cannot submit rediscover.",
           readOnly: false,
         },
         scope: "recall:write",
@@ -7002,7 +6842,7 @@ export const appRouter = createTRPCRouter({
           tool: "library_search",
           title: "Search Library",
           description:
-            "Searches Documents, Highlights, and Evergreen Notes in authorized Projects using hybrid PostgreSQL full-text search and pgvector embeddings with combinable filters, snippets, citations, and keyset cursors.",
+            "Search the permitted library or selected Projects. Cite the returned passage using its citation and appUrl. Never infer a missing link.",
           readOnly: true,
         },
         scope: {
@@ -7108,6 +6948,7 @@ export const appRouter = createTRPCRouter({
           });
         }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const allowedScopes = new Set(effectivePrincipalScopes(ctx.principal));
         const docContext = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(async () => {
@@ -7128,23 +6969,28 @@ export const appRouter = createTRPCRouter({
               const doc = docRows[0];
               if (doc === undefined) return null;
 
-              const snapRows = await tx
-                .select({
-                  markdownContent: documentSnapshots.markdownContent,
-                })
-                .from(documentSnapshots)
-                .where(
-                  and(
-                    eq(documentSnapshots.spaceId, ctx.principal.spaceId),
-                    eq(documentSnapshots.documentId, doc.id),
-                    isNull(documentSnapshots.deletedAt),
-                  ),
-                )
-                .orderBy(desc(documentSnapshots.capturedAt))
-                .limit(1);
+              const snapRows = !allowedScopes.has("source:read")
+                ? []
+                : await tx
+                    .select({
+                      markdownContent: documentSnapshots.markdownContent,
+                    })
+                    .from(documentSnapshots)
+                    .where(
+                      and(
+                        eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                        eq(documentSnapshots.documentId, doc.id),
+                        isNull(documentSnapshots.deletedAt),
+                      ),
+                    )
+                    .orderBy(desc(documentSnapshots.capturedAt))
+                    .limit(1);
 
               let excerpt = snapRows[0]?.markdownContent.slice(0, 1200) ?? "";
-              if (excerpt.trim().length === 0) {
+              if (
+                excerpt.trim().length === 0 &&
+                allowedScopes.has("highlights:read")
+              ) {
                 const visibleHighlights = await tx
                   .select({ text: highlights.text })
                   .from(highlights)
@@ -7222,11 +7068,7 @@ export const appRouter = createTRPCRouter({
                 {
                   highlightIds: related.value.map((item) => item.highlightId),
                 },
-                {
-                  allowedScopes: new Set(
-                    effectivePrincipalScopes(ctx.principal),
-                  ),
-                },
+                { allowedScopes },
               ),
             ),
           ),
@@ -7242,29 +7084,28 @@ export const appRouter = createTRPCRouter({
 
         return {
           documentId: input.documentId,
-          related: related.value.map((item) => ({
-            highlightId: item.highlightId,
-            documentId: item.documentId,
-            documentTitle: item.documentTitle,
-            documentAuthor: item.documentAuthor,
-            sourceKind: item.sourceKind,
-            text: item.text,
-            note: item.note,
-            score: item.score,
-            sources: item.sources,
-            citation:
-              citations.highlights.get(item.highlightId) ??
-              buildHighlightCitation(
-                {
-                  highlightId: item.highlightId,
-                  documentId: item.documentId,
-                  documentTitle: item.documentTitle,
-                  documentAuthor: item.documentAuthor,
-                  projectIds: [],
-                },
-                citations.visibleProjectIds,
-              ),
-          })),
+          related: related.value.map((item) => {
+            const source = citeHighlight(
+              citations,
+              item.highlightId,
+              ctx.portalBaseUrl,
+            );
+            const { documentId, title, author } = highlightSource(
+              source.citation,
+            );
+            return {
+              highlightId: item.highlightId,
+              documentId,
+              documentTitle: title,
+              documentAuthor: author,
+              sourceKind: item.sourceKind,
+              text: item.text,
+              note: item.note,
+              score: item.score,
+              sources: item.sources,
+              ...source,
+            };
+          }),
         };
       }),
 
@@ -7989,7 +7830,7 @@ export const appRouter = createTRPCRouter({
           tool: "captures_list",
           title: "List Capture Events",
           description:
-            "Lists Capture Events in the active Space, optionally filtered by state or provider.",
+            "Lists visible Capture Events by state or provider. Use the event ID with captures_get to check progress.",
           readOnly: true,
         },
         scope: "capture:read",
@@ -8003,6 +7844,7 @@ export const appRouter = createTRPCRouter({
             ctx.spaceDb,
             ctx.principal,
             input,
+            ctx.portalBaseUrl,
           );
           return { captures };
         } catch {
@@ -8025,7 +7867,7 @@ export const appRouter = createTRPCRouter({
           tool: "captures_get",
           title: "Get Capture Event Detail",
           description:
-            "Returns a single Capture Event with its payload, state, errors, and result pointers.",
+            "Use captureEventId as id to check a save without submitting it again. Agents receive the stored state and permitted results.",
           readOnly: true,
         },
         scope: "capture:read",
@@ -8034,12 +7876,13 @@ export const appRouter = createTRPCRouter({
       })
       .input(CaptureIdInputSchema)
       .query(async ({ ctx, input }) => {
-        let capture: CaptureEventDetail | null;
+        let capture: Awaited<ReturnType<typeof getSpaceCaptureEvent>>;
         try {
           capture = await getSpaceCaptureEvent(
             ctx.spaceDb,
             ctx.principal,
             input.id,
+            ctx.portalBaseUrl,
           );
         } catch {
           throw new TRPCError({

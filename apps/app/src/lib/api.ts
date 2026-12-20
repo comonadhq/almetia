@@ -1883,6 +1883,7 @@ const AgentGrantSchema = z.object({
   operations: z.array(ApiScopeSchema),
   expiresAt: grantTimestamp,
   credentialExpiresAt: grantTimestamp.nullable(),
+  renewableUntil: grantTimestamp.nullable().default(null),
   lastUsedAt: grantTimestamp.nullable(),
   createdAt: grantTimestamp,
   revokedAt: grantTimestamp.nullable(),
@@ -1907,6 +1908,7 @@ export type GrantPreview = z.infer<typeof GrantPreviewSchema>;
 export type GrantPreviewInput = AgentConsentPreview & {
   readonly credential: GrantCredential;
   readonly scopes?: AgentOperation[];
+  readonly offlineAccess?: boolean;
   readonly expiresAt: string;
   readonly replaceId?: AgentGrantId;
 };
@@ -1981,7 +1983,10 @@ export function inspectOAuthClient(
 ) {
   return runTrpc(
     () => client.trpc.grants.inspectOAuthClient.query(input),
-    z.object({ name: z.string().trim().min(1).max(120) }),
+    z.object({
+      name: z.string().trim().min(1).max(120),
+      allowRefresh: z.boolean().default(false),
+    }),
   );
 }
 

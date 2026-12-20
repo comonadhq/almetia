@@ -44,9 +44,18 @@ const GRANT_ID = "22222222-2222-4222-8222-222222222222";
 const CARD_1_ID = "33333333-3333-4333-8333-333333333333";
 const CARD_2_ID = "44444444-4444-4444-8444-444444444444";
 const CARD_3_ID = "55555555-5555-4555-8555-555555555555";
-const HL_1_ID = "66666666-6666-4666-8666-666666666666";
-const HL_2_ID = "77777777-7777-4777-8777-777777777777";
-const HL_3_ID = "88888888-8888-4888-8888-888888888888";
+const firstHighlight = {
+  kind: "highlight",
+  highlightId: "66666666-6666-4666-8666-666666666666",
+} as const;
+const secondHighlight = {
+  kind: "highlight",
+  highlightId: "77777777-7777-4777-8777-777777777777",
+} as const;
+const note = {
+  kind: "note",
+  noteId: "88888888-8888-4888-8888-888888888888",
+} as const;
 const PENDING_1_ID = "99999999-9999-4999-8999-999999999991";
 const PENDING_2_ID = "99999999-9999-4999-8999-999999999992";
 const PENDING_3_ID = "99999999-9999-4999-8999-999999999993";
@@ -54,7 +63,7 @@ const PENDING_3_ID = "99999999-9999-4999-8999-999999999993";
 function makePending(
   id: string,
   cardId: string,
-  highlightId: string,
+  subject: PendingAgentReview["subject"],
   cardFront: string,
   grantLabel: string,
   proposedRating: 1 | 2 | 3 | 4,
@@ -66,7 +75,7 @@ function makePending(
     grantLabel,
     clientEventId: ClientEventIdSchema.parse(id),
     cardId,
-    subject: { kind: "highlight", highlightId },
+    subject,
     cardFront,
     cardBack: "Active recall strengthens retrieval pathways.",
     passageText: `Passage for ${cardFront}`,
@@ -93,11 +102,11 @@ afterEach(() => {
   globalThis.fetch = fetchBefore;
 });
 
-test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dismiss over /trpc with 0 /v1 calls [criterion:B21-UI-1]", async () => {
+test("keeps evidence and decisions pending on source inspection, then runs Accept, Adjust (1 to 4), and Dismiss over /trpc [criterion:B21-UI-1] [control:agent-pending-source]", async () => {
   const item1 = makePending(
     PENDING_1_ID,
     CARD_1_ID,
-    HL_1_ID,
+    firstHighlight,
     "What builds durable memory traces?",
     "Study Coach",
     2,
@@ -105,7 +114,7 @@ test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dis
   const item2 = makePending(
     PENDING_2_ID,
     CARD_2_ID,
-    HL_2_ID,
+    secondHighlight,
     "Why does testing beat rereading?",
     "Quiz Bot",
     2,
@@ -113,7 +122,7 @@ test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dis
   const item3 = makePending(
     PENDING_3_ID,
     CARD_3_ID,
-    HL_3_ID,
+    note,
     "When does interference peak?",
     "Podcast Coach",
     1,
@@ -176,6 +185,22 @@ test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dis
   );
 
   await screen.findByText("Pending Agent Grades");
+  const source = screen.getByRole("link", {
+    name: /Open source for What builds durable memory traces/,
+  });
+  expect(source.getAttribute("href")).toBe(
+    `/highlights/${firstHighlight.highlightId}`,
+  );
+  expect(source.getAttribute("target")).toBe("_blank");
+  await user.click(source);
+  expect(requestedPaths).toEqual(["/trpc/review.listPendingAgentReviews"]);
+  expect(
+    screen
+      .getByRole("link", {
+        name: /Open source for When does interference peak/,
+      })
+      .getAttribute("href"),
+  ).toBe(`/notes/${note.noteId}`);
   expect(screen.getByText("Study Coach")).toBeDefined();
   expect(
     screen.getByText("Passage: Passage for What builds durable memory traces?"),
@@ -237,7 +262,7 @@ test("shows an inline alert when resolving an expired pending agent review fails
   const item = makePending(
     PENDING_1_ID,
     CARD_1_ID,
-    HL_1_ID,
+    firstHighlight,
     "Expired question",
     "Study Coach",
     3,
@@ -268,7 +293,7 @@ test("refills remaining pending grades after resolving a batch and reloads on re
   const item1 = makePending(
     PENDING_1_ID,
     CARD_1_ID,
-    HL_1_ID,
+    firstHighlight,
     "First queued card",
     "Study Coach",
     2,
@@ -276,7 +301,7 @@ test("refills remaining pending grades after resolving a batch and reloads on re
   const item2 = makePending(
     PENDING_2_ID,
     CARD_2_ID,
-    HL_2_ID,
+    secondHighlight,
     "Next batch card",
     "Study Coach",
     3,
@@ -284,7 +309,7 @@ test("refills remaining pending grades after resolving a batch and reloads on re
   const item3 = makePending(
     PENDING_3_ID,
     CARD_3_ID,
-    HL_3_ID,
+    note,
     "Freshly arrived card",
     "Quiz Bot",
     4,
@@ -344,7 +369,7 @@ test("clears pending review evidence on auth invalidation and ignores late in-fl
   const secretItem = makePending(
     PENDING_1_ID,
     CARD_1_ID,
-    HL_1_ID,
+    firstHighlight,
     "Sensitive owner-a card",
     "Study Coach",
     2,
@@ -396,7 +421,7 @@ test("serializes concurrent resolution clicks so resolving two rows never resurr
   const item1 = makePending(
     PENDING_1_ID,
     CARD_1_ID,
-    HL_1_ID,
+    firstHighlight,
     "Concurrent card one",
     "Coach One",
     2,
@@ -404,7 +429,7 @@ test("serializes concurrent resolution clicks so resolving two rows never resurr
   const item2 = makePending(
     PENDING_2_ID,
     CARD_2_ID,
-    HL_2_ID,
+    secondHighlight,
     "Concurrent card two",
     "Coach Two",
     3,

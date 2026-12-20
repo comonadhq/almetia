@@ -5,6 +5,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
 } from "react";
@@ -154,6 +155,7 @@ export function syncReadingProgress({
   activeDocIdRef,
   stateRef,
   onStateChange,
+  onRestored,
   onProgressSaved,
 }: {
   readonly targetDocId: string;
@@ -166,6 +168,7 @@ export function syncReadingProgress({
   readonly activeDocIdRef: RefObject<string | null>;
   readonly stateRef: { current: DualReadingProgressState };
   readonly onStateChange: (next: DualReadingProgressState) => void;
+  readonly onRestored?: () => void;
   readonly onProgressSaved?:
     ((previous: number, next: number) => void) | undefined;
 }): { readonly actions: SessionActions; readonly dispose: () => void } {
@@ -1001,6 +1004,7 @@ export function syncReadingProgress({
       });
     }
     armed = true;
+    onRestored?.();
   });
 
   function handleScroll() {
@@ -1185,6 +1189,7 @@ export function useReadingProgressSync({
   contentRef,
   projection,
   getAnchorTopY,
+  onRestored,
   onProgressSaved,
   debounceMs = DEFAULT_PROGRESS_DEBOUNCE_MS,
 }: {
@@ -1195,6 +1200,7 @@ export function useReadingProgressSync({
   readonly contentRef?: RefObject<HTMLElement | null>;
   readonly projection?: ReaderProjection | null;
   readonly getAnchorTopY?: () => number;
+  readonly onRestored?: () => void;
   readonly onProgressSaved?: (previous: number, next: number) => void;
   readonly debounceMs?: number;
 }): ReadingProgressSyncResult {
@@ -1210,6 +1216,7 @@ export function useReadingProgressSync({
   const projectionRef = useRef<ReaderProjection | null>(projection ?? null);
   const getAnchorTopYRef = useRef<(() => number) | undefined>(getAnchorTopY);
   const sessionActionsRef = useRef<SessionActions | null>(null);
+  const handleRestored = useEffectEvent(() => onRestored?.());
 
   useEffect(() => {
     projectionRef.current = projection ?? null;
@@ -1248,6 +1255,7 @@ export function useReadingProgressSync({
       activeDocIdRef,
       stateRef,
       onStateChange: setState,
+      onRestored: handleRestored,
       onProgressSaved,
     });
     sessionActionsRef.current = session.actions;

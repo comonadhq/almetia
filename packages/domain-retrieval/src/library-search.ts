@@ -13,6 +13,8 @@ import {
   withLibraryReadTx,
 } from "./library-pipeline";
 
+export { withLibraryReadTx };
+
 export type {
   LibraryCitationLookup,
   LibraryCitationResolver,

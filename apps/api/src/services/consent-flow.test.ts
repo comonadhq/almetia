@@ -118,6 +118,7 @@ test("a failed approval preserves the first error and committed writes across co
                 { ...command, previewKey: facts.previewKey },
                 facts,
                 decision,
+                "https://api.example/mcp",
               );
               effects.push("grant and code");
               if (failure === "rollback") throw error;

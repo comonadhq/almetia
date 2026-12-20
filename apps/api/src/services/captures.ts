@@ -25,12 +25,15 @@ import {
 import { dispatchJob, type JobTransport } from "@almetia/jobs";
 import { runPlainEffect } from "@almetia/runtime";
 import {
+  type AgentCaptureReceipt,
+  AgentCaptureReceiptSchema,
   buildImageDocumentSnapshotMarkdown,
   type CaptureCreateInput,
   type CaptureEventDetail,
   type CaptureEventState,
   CaptureEventStateSchema,
   type CaptureEventSummary,
+  CaptureIdInputSchema,
   type CaptureListInput,
   type CaptureProvider,
   CaptureProviderSchema,
@@ -38,6 +41,7 @@ import {
   DEFAULT_CAPTURE_LEASE_SECONDS,
   DEFAULT_CAPTURE_MAX_RETRIES,
   deriveImageDocumentTitle,
+  FetchStatusSchema,
   type HighlightAnchor,
   HighlightAnchorSchema,
   type HighlightProvenance,
@@ -60,8 +64,13 @@ import {
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
-import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
+import {
+  effectivePrincipalScopes,
+  sessionClaimsForPrincipal,
+  type SpacePrincipal,
+} from "../auth/jwks";
 import { embedBatchTexts } from "./brain";
+import { resolveVisibleCitations } from "./citations";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
@@ -304,29 +313,33 @@ function sqlRowToDetail(row: SqlCaptureRow): CaptureEventDetail {
   };
 }
 
-const CAPTURE_SUMMARY_COLUMNS = {
+const CAPTURE_RECEIPT_COLUMNS = {
   id: captureEvents.id,
-  spaceId: captureEvents.spaceId,
   provider: captureEvents.provider,
-  idempotencyKey: captureEvents.idempotencyKey,
   state: captureEvents.state,
   destinationProjectId: captureEvents.destinationProjectId,
-  fallbackToInbox: captureEvents.fallbackToInbox,
   resolvedToInbox: captureEvents.resolvedToInbox,
   resultDocumentId: captureEvents.resultDocumentId,
   resultHighlightId: captureEvents.resultHighlightId,
   resultNoteId: captureEvents.resultNoteId,
-  uploadId: captureEvents.uploadId,
-  resultSummary: captureEvents.resultSummary,
   errorCode: captureEvents.errorCode,
-  errorMessage: captureEvents.errorMessage,
   retryCount: captureEvents.retryCount,
-  payloadPurgedAt: captureEvents.payloadPurgedAt,
-  syncSeq: captureEvents.syncSeq,
-  syncXid: captureEvents.syncXid,
   createdAt: captureEvents.createdAt,
   updatedAt: captureEvents.updatedAt,
   completedAt: captureEvents.completedAt,
+};
+
+const CAPTURE_SUMMARY_COLUMNS = {
+  ...CAPTURE_RECEIPT_COLUMNS,
+  spaceId: captureEvents.spaceId,
+  idempotencyKey: captureEvents.idempotencyKey,
+  fallbackToInbox: captureEvents.fallbackToInbox,
+  uploadId: captureEvents.uploadId,
+  resultSummary: captureEvents.resultSummary,
+  errorMessage: captureEvents.errorMessage,
+  payloadPurgedAt: captureEvents.payloadPurgedAt,
+  syncSeq: captureEvents.syncSeq,
+  syncXid: captureEvents.syncXid,
 };
 
 type CaptureSummaryRow = Pick<
@@ -897,11 +910,7 @@ export async function transitionCaptureEvent(
   );
 }
 
-export async function listCaptureEvents(
-  tx: AlmetiaDb,
-  spaceId: string,
-  input: CaptureListInput,
-): Promise<readonly CaptureEventSummary[]> {
+function captureFilter(spaceId: string, input: CaptureListInput) {
   const conditions = [eq(captureEvents.spaceId, spaceId)];
   if (input.state !== undefined) {
     if (input.state === "failed" && input.includeExpiredProcessing === true) {
@@ -923,11 +932,18 @@ export async function listCaptureEvents(
   if (input.provider !== undefined) {
     conditions.push(eq(captureEvents.provider, input.provider));
   }
+  return and(...conditions);
+}
 
+export async function listCaptureEvents(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: CaptureListInput,
+): Promise<readonly CaptureEventSummary[]> {
   const rows = await tx
     .select(CAPTURE_SUMMARY_COLUMNS)
     .from(captureEvents)
-    .where(and(...conditions))
+    .where(captureFilter(spaceId, input))
     .orderBy(desc(captureEvents.updatedAt), desc(captureEvents.id))
     .limit(input.limit);
 
@@ -936,9 +952,13 @@ export async function listCaptureEvents(
 
 export async function listSpaceCaptureEvents(
   spaceDb: SpaceDb,
-  actor: CaptureActor,
+  actor: SpacePrincipal,
   input: CaptureListInput,
-): Promise<readonly CaptureEventSummary[]> {
+  portalBaseUrl?: string,
+): Promise<readonly CaptureEventSummary[] | readonly AgentCaptureReceipt[]> {
+  if (actor.grantId !== undefined) {
+    return agentCaptureReceipts(spaceDb, actor, input, portalBaseUrl);
+  }
   return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
     listCaptureEvents(tx, actor.spaceId, input),
   );
@@ -964,9 +984,19 @@ export async function getCaptureEvent(
 
 export async function getSpaceCaptureEvent(
   spaceDb: SpaceDb,
-  actor: CaptureActor,
+  actor: SpacePrincipal,
   eventId: string,
-): Promise<CaptureEventDetail | null> {
+  portalBaseUrl?: string,
+): Promise<CaptureEventDetail | AgentCaptureReceipt | null> {
+  if (actor.grantId !== undefined) {
+    const [receipt] = await agentCaptureReceipts(
+      spaceDb,
+      actor,
+      { id: eventId },
+      portalBaseUrl,
+    );
+    return receipt ?? null;
+  }
   return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
     getCaptureEvent(tx, actor.spaceId, eventId),
   );
@@ -1513,14 +1543,10 @@ export async function attachNoteToProject(
 
 export type AgentCaptureOutcome =
   | {
-      readonly kind: "queued";
-      readonly event: CaptureEventDetail;
+      readonly kind: "submitted";
+      readonly event: AgentCaptureReceipt;
       readonly deduplicated: boolean;
       readonly jobQueued: boolean;
-    }
-  | {
-      readonly kind: "existing";
-      readonly event: CaptureEventDetail;
     }
   | {
       readonly kind: "payload_conflict";
@@ -1530,6 +1556,111 @@ export type AgentCaptureOutcome =
       readonly kind: "forbidden";
       readonly message: string;
     };
+
+function captureTargetUnavailable(errorCode: string | null): boolean {
+  return (
+    errorCode === "document_outside_grant" ||
+    errorCode === "highlight_outside_grant" ||
+    errorCode === "slug_conflict"
+  );
+}
+
+function agentCaptureError(
+  state: string,
+  errorCode: string | null,
+  webCopyStatus: AgentCaptureReceipt["webCopyStatus"],
+): AgentCaptureReceipt["errorCode"] {
+  if (state !== "failed") return null;
+  if (errorCode === "dispatch_failed") return "dispatch_failed";
+  if (captureTargetUnavailable(errorCode)) return "cannot_save_here";
+  return webCopyStatus === "failed" ? "web_copy_failed" : "capture_failed";
+}
+
+async function agentCaptureReceipts(
+  spaceDb: SpaceDb,
+  actor: SpacePrincipal,
+  input: CaptureListInput | { readonly id: string },
+  portalBaseUrl?: string,
+): Promise<readonly AgentCaptureReceipt[]> {
+  const allowedScopes = new Set(effectivePrincipalScopes(actor));
+  return withSpaceTransaction(
+    spaceDb,
+    sessionClaimsForPrincipal(actor),
+    async (tx) => {
+      const rows = await tx
+        .select({
+          ...CAPTURE_RECEIPT_COLUMNS,
+          fetchStatus: documents.fetchStatus,
+        })
+        .from(captureEvents)
+        .leftJoin(
+          documents,
+          and(
+            eq(documents.spaceId, captureEvents.spaceId),
+            eq(documents.id, captureEvents.resultDocumentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .where(
+          "id" in input
+            ? and(
+                eq(captureEvents.spaceId, actor.spaceId),
+                eq(captureEvents.id, input.id),
+              )
+            : captureFilter(actor.spaceId, input),
+        )
+        .orderBy(desc(captureEvents.updatedAt), desc(captureEvents.id))
+        .limit("id" in input ? 1 : input.limit);
+
+      const canReadDocuments = allowedScopes.has("documents:read");
+      const citations = await resolveVisibleCitations(
+        tx,
+        actor.spaceId,
+        {
+          documentIds: canReadDocuments
+            ? rows.flatMap((row) => row.resultDocumentId ?? [])
+            : [],
+          highlightIds: allowedScopes.has("highlights:read")
+            ? rows.flatMap((row) => row.resultHighlightId ?? [])
+            : [],
+          noteIds: allowedScopes.has("brain:read")
+            ? rows.flatMap((row) => row.resultNoteId ?? [])
+            : [],
+        },
+        { allowedScopes },
+      );
+      return rows.map(({ fetchStatus, ...row }) => {
+        const status =
+          canReadDocuments && fetchStatus !== null
+            ? FetchStatusSchema.parse(fetchStatus)
+            : null;
+        const webCopyStatus = status === "fetching" ? "pending" : status;
+        const citation =
+          row.resultDocumentId !== null
+            ? citations.documents.get(row.resultDocumentId)
+            : row.resultHighlightId !== null
+              ? citations.highlights.get(row.resultHighlightId)
+              : row.resultNoteId !== null
+                ? citations.notes.get(row.resultNoteId)
+                : null;
+        const appUrl = citation
+          ? citations.appUrl(citation, portalBaseUrl)
+          : null;
+        return AgentCaptureReceiptSchema.parse({
+          ...row,
+          createdAt: row.createdAt.toISOString(),
+          updatedAt: row.updatedAt.toISOString(),
+          completedAt: row.completedAt?.toISOString() ?? null,
+          errorCode: agentCaptureError(row.state, row.errorCode, webCopyStatus),
+          webCopyStatus,
+          citation: appUrl === null ? null : citation,
+          appUrl,
+        });
+      });
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
 
 function isPgPrivilegeError(error: unknown): boolean {
   let current: unknown = error;
@@ -1553,7 +1684,7 @@ function isPgPrivilegeError(error: unknown): boolean {
 export async function submitAgentCapture(
   spaceDb: SpaceDb,
   jobTransport: JobTransport,
-  actor: CaptureActor & {
+  actor: SpacePrincipal & {
     readonly grantId: NonNullable<CaptureActor["grantId"]>;
   },
   input: {
@@ -1565,6 +1696,7 @@ export async function submitAgentCapture(
   options?: {
     readonly leaseSeconds?: number;
     readonly claimToken?: string;
+    readonly portalBaseUrl?: string | undefined;
   },
 ): Promise<AgentCaptureOutcome> {
   const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
@@ -1584,18 +1716,10 @@ export async function submitAgentCapture(
 
   let agentStep:
     | {
-        readonly kind: "claim_needed";
-        readonly row: SqlCaptureRow;
-        readonly insertedFresh: boolean;
+        readonly kind: "new" | "resume" | "reclaim_failed" | "existing";
+        readonly eventId: string;
       }
-    | {
-        readonly kind: "reclaim_failed";
-        readonly row: SqlCaptureRow;
-        readonly insertedFresh: false;
-      }
-    | { readonly kind: "existing"; readonly event: CaptureEventDetail }
-    | { readonly kind: "payload_conflict"; readonly message: string }
-    | { readonly kind: "forbidden"; readonly message: string };
+    | { readonly kind: "payload_conflict"; readonly message: string };
 
   try {
     agentStep = await withSpaceTransaction(
@@ -1623,31 +1747,33 @@ export async function submitAgentCapture(
             false
           )
           on conflict (space_id, provider, idempotency_key) do nothing
-          returning ${SQL_CAPTURE_COLUMNS}
+          returning id
         `);
-        const insertedRows = z
-          .array(SqlCaptureRowSchema)
+        const [inserted] = z
+          .array(CaptureIdInputSchema)
           .parse(Array.from(rawInserted));
-        const inserted = insertedRows[0];
         if (inserted !== undefined) {
-          return {
-            kind: "claim_needed" as const,
-            row: inserted,
-            insertedFresh: true,
-          };
+          return { kind: "new" as const, eventId: inserted.id };
         }
 
-        const rawExisting = await tx.execute(sql`
-          select ${SQL_CAPTURE_COLUMNS}
-          from public.capture_events
-          where space_id = ${actor.spaceId}::uuid
-            and provider = ${input.provider}::text
-            and idempotency_key = ${idempotencyKey}::text
-          limit 1
-        `);
-        const existing = z
-          .array(SqlCaptureRowSchema)
-          .parse(Array.from(rawExisting))[0];
+        const [existing] = await tx
+          .select({
+            id: captureEvents.id,
+            payloadDigest: captureEvents.payloadDigest,
+            destinationProjectId: captureEvents.destinationProjectId,
+            state: captureEvents.state,
+            leaseExpiresAt: captureEvents.leaseExpiresAt,
+            errorCode: captureEvents.errorCode,
+          })
+          .from(captureEvents)
+          .where(
+            and(
+              eq(captureEvents.spaceId, actor.spaceId),
+              eq(captureEvents.provider, input.provider),
+              eq(captureEvents.idempotencyKey, idempotencyKey),
+            ),
+          )
+          .limit(1);
         if (existing === undefined) {
           return {
             kind: "payload_conflict" as const,
@@ -1655,8 +1781,8 @@ export async function submitAgentCapture(
           };
         }
         if (
-          existing.payload_digest !== payloadDigest ||
-          existing.destination_project_id !== input.destinationProjectId
+          existing.payloadDigest !== payloadDigest ||
+          existing.destinationProjectId !== input.destinationProjectId
         ) {
           return {
             kind: "payload_conflict" as const,
@@ -1664,28 +1790,20 @@ export async function submitAgentCapture(
               "Idempotency key was already used with a different capture payload",
           };
         }
-        if (existing.state === "failed") {
-          return {
-            kind: "reclaim_failed" as const,
-            row: existing,
-            insertedFresh: false as const,
-          };
+        if (
+          existing.state === "failed" &&
+          !captureTargetUnavailable(existing.errorCode)
+        ) {
+          return { kind: "reclaim_failed" as const, eventId: existing.id };
         }
         const leaseExpired =
           existing.state === "processing" &&
-          existing.lease_expires_at !== null &&
-          Date.parse(existing.lease_expires_at) < Date.now();
-        if (existing.state !== "received" && !leaseExpired) {
-          return {
-            kind: "existing" as const,
-            event: sqlRowToDetail(existing),
-          };
+          existing.leaseExpiresAt !== null &&
+          existing.leaseExpiresAt.getTime() < Date.now();
+        if (existing.state === "received" || leaseExpired) {
+          return { kind: "resume" as const, eventId: existing.id };
         }
-        return {
-          kind: "claim_needed" as const,
-          row: existing,
-          insertedFresh: false,
-        };
+        return { kind: "existing" as const, eventId: existing.id };
       },
     );
   } catch (error) {
@@ -1698,7 +1816,7 @@ export async function submitAgentCapture(
     throw error;
   }
 
-  if (agentStep.kind === "existing" || agentStep.kind === "payload_conflict") {
+  if (agentStep.kind === "payload_conflict") {
     return agentStep;
   }
 
@@ -1706,108 +1824,72 @@ export async function submitAgentCapture(
     userId: actor.userId,
     spaceId: actor.spaceId,
   };
-  let claimed:
-    | {
-        readonly kind: "claimed";
-        readonly event: CaptureEventDetail;
-        readonly claimToken: string;
-      }
-    | { readonly kind: "existing"; readonly event: CaptureEventDetail };
+  const { eventId } = agentStep;
+  let claimed = false;
   if (agentStep.kind === "reclaim_failed") {
     const reclaimed = await reclaimFailedCaptureEvent(
       spaceDb,
       ownerActor,
-      agentStep.row.id,
+      eventId,
       { leaseSeconds, claimToken },
     );
-    claimed =
-      reclaimed.kind === "claimed"
-        ? {
-            kind: "claimed",
-            event: reclaimed.event,
-            claimToken: reclaimed.claimToken,
-          }
-        : {
-            kind: "existing",
-            event: reclaimed.event ?? sqlRowToDetail(agentStep.row),
-          };
-  } else {
+    claimed = reclaimed.kind === "claimed";
+  } else if (agentStep.kind === "new" || agentStep.kind === "resume") {
     claimed = await withSpaceTransaction(
       spaceDb,
       sessionClaimsForPrincipal(ownerActor),
       async (tx) => {
         const rawClaimed = await tx.execute(sql`
-          select ${SQL_CAPTURE_COLUMNS}
+          select id
           from public.begin_capture_processing(
             ${actor.spaceId}::uuid,
-            ${agentStep.row.id}::uuid,
+            ${eventId}::uuid,
             ${claimToken}::uuid,
             ${leaseSeconds}::integer
           )
         `);
-        const claimedRow = z
-          .array(SqlCaptureRowSchema)
-          .parse(Array.from(rawClaimed))[0];
-        if (claimedRow !== undefined) {
-          return {
-            kind: "claimed" as const,
-            event: sqlRowToDetail(claimedRow),
-            claimToken,
-          };
-        }
-        const latest = await getCaptureEvent(
-          tx,
-          actor.spaceId,
-          agentStep.row.id,
-        );
-        return {
-          kind: "existing" as const,
-          event: latest ?? sqlRowToDetail(agentStep.row),
-        };
+        return rawClaimed.length === 1;
       },
     );
   }
 
-  if (claimed.kind === "existing") {
-    return { kind: "existing", event: claimed.event };
+  let jobQueued = false;
+  if (claimed) {
+    const dispatched = await runPlainEffect(
+      dispatchJob(
+        jobTransport,
+        "capture.replay",
+        { spaceId: actor.spaceId, captureEventId: eventId, claimToken },
+        { retryNonce: claimToken },
+      ),
+    );
+    jobQueued = dispatched.ok;
+    if (!dispatched.ok) {
+      await transitionCaptureEvent(spaceDb, ownerActor, {
+        kind: "fail",
+        eventId,
+        claimToken,
+        errorCode: "dispatch_failed",
+        errorMessage: dispatched.message,
+        resolvedToInbox: false,
+      });
+    }
   }
 
-  const dispatched = await runPlainEffect(
-    dispatchJob(
-      jobTransport,
-      "capture.replay",
-      {
-        spaceId: actor.spaceId,
-        captureEventId: claimed.event.id,
-        claimToken: claimed.claimToken,
-      },
-      { retryNonce: claimed.claimToken },
-    ),
+  const [event] = await agentCaptureReceipts(
+    spaceDb,
+    actor,
+    { id: eventId },
+    options?.portalBaseUrl,
   );
-
-  if (dispatched.ok) {
-    return {
-      kind: "queued",
-      event: claimed.event,
-      deduplicated: !agentStep.insertedFresh,
-      jobQueued: true,
-    };
+  if (event === undefined) {
+    return { kind: "forbidden", message: "Capture Event unavailable" };
   }
-
-  const reverted = await transitionCaptureEvent(spaceDb, ownerActor, {
-    kind: "fail",
-    eventId: claimed.event.id,
-    claimToken: claimed.claimToken,
-    errorCode: "dispatch_failed",
-    errorMessage: dispatched.message,
-    resolvedToInbox: false,
-  });
-
   return {
-    kind: "queued",
-    event: reverted.kind === "updated" ? reverted.event : claimed.event,
-    deduplicated: !agentStep.insertedFresh,
-    jobQueued: false,
+    kind: "submitted",
+    event,
+    deduplicated: agentStep.kind !== "new",
+    jobQueued,
   };
 }
 

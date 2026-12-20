@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
@@ -6,6 +14,9 @@ import { WebFetchService } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import {
   AGENT_FULL_OPERATIONS,
+  AgentCaptureReceiptSchema,
+  AgentCaptureSubmissionSchema,
+  CaptureEventDetailSchema,
   CitationSchema,
   LibrarySearchOutputSchema,
 } from "@almetia/schemas";
@@ -108,6 +119,7 @@ async function connectMcpClient(mcpUrl: string, accessToken: string) {
 
 describe("B20 live @modelcontextprotocol/sdk client harness", () => {
   const userId = randomUUID();
+  const renewalClientId = randomUUID();
   const projectA = randomUUID();
   const projectB = randomUUID();
   const docA1 = randomUUID();
@@ -126,7 +138,8 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
   const cardB = randomUUID();
   const capturePatId = randomUUID();
   const capturePat = `alm_pat_${randomUUID()}`;
-  const jobTransport = createInMemoryJobTransport();
+  let jobTransport: ReturnType<typeof createInMemoryJobTransport>;
+  let rejectNextReplay = false;
 
   let db: SpaceDb;
   let spaceId = "";
@@ -206,7 +219,11 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       (${cardB}, ${spaceId}, ${hlB}, 'qa', 'Private B question', 'Private B answer', now() - interval '1 hour')`;
     await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
       (${capturePatId}, ${spaceId}, 'B20 Capture Only PAT', ${sha256Hex(capturePat)}, array['capture:read', 'capture:write'])`;
+  });
 
+  beforeEach(async () => {
+    jobTransport = createInMemoryJobTransport();
+    rejectNextReplay = false;
     const keys = await generateKeyPair("ES256");
     const jwk = {
       ...(await exportJWK(keys.publicKey)),
@@ -237,7 +254,15 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       spaceDb: db,
       issuerBaseUrl: baseUrl,
       portalBaseUrl: `${baseUrl}/portal`,
-      jobTransport,
+      jobTransport: {
+        async trigger(job) {
+          if (rejectNextReplay && job.taskId === "capture.replay") {
+            rejectNextReplay = false;
+            throw new Error("Private dispatch detail");
+          }
+          return jobTransport.trigger(job);
+        },
+      },
       jwks: {
         jwksUrl: "https://jwks.almetia.test",
         fetchFn: async () => Response.json({ keys: [jwk] }),
@@ -245,9 +270,13 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     });
   });
 
-  afterAll(async () => {
+  afterEach(() => {
     server?.stop(true);
+  });
+
+  afterAll(async () => {
     await db.client`delete from auth.users where id = ${userId}`;
+    await db.client`delete from private.oauth_clients where client_id=${renewalClientId}`;
     if (oauthClientName.length > 0) {
       await db.client`delete from private.oauth_clients where name = ${oauthClientName}`;
     }
@@ -278,7 +307,10 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         scopes_supported: z.array(z.string()),
       })
       .parse(await asRes.json());
-    expect(asMeta.scopes_supported).toEqual([...AGENT_FULL_OPERATIONS]);
+    expect(asMeta.scopes_supported).toEqual([
+      ...AGENT_FULL_OPERATIONS,
+      "offline_access",
+    ]);
 
     oauthClientName = `B20 MCP SDK Client ${userId}`;
     const regRes = await fetch(asMeta.registration_endpoint, {
@@ -396,6 +428,14 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         })
         .parse(JSON.parse(docText));
       expect(docCall.structuredContent).toEqual(JSON.parse(docText));
+      expect(docCall.structuredContent).toMatchObject({
+        appUrl: `${baseUrl}/portal/documents/${docA1}`,
+        highlights: expect.arrayContaining([
+          expect.objectContaining({
+            appUrl: `${baseUrl}/portal/documents/${docA1}?highlight=${hlA1}`,
+          }),
+        ]),
+      });
       expect(docParsed.citation).toEqual({
         kind: "document",
         documentId: docA1,
@@ -651,7 +691,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     }
   });
 
-  test("routes capture:write agent captures through capture_events and owner-bound replay without projects:write [criterion:B20-CAPTURE-1] [control:b20-agent-capture-routing] [prop:b20-agent-capture-routing]", async () => {
+  test("reports dispatch failure and reuses the Capture Event on retry without projects:write [control:agent-receipt] [criterion:B20-CAPTURE-1] [control:b20-agent-capture-routing] [prop:b20-agent-capture-routing]", async () => {
     const grantRes = await fetch(`${baseUrl}/v1/grants`, {
       method: "POST",
       headers: {
@@ -765,7 +805,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         })
         .parse(shCall.structuredContent);
 
-      const noteCall = await session.client.callTool({
+      const noteRequest = {
         name: "notes_create",
         arguments: {
           title: "Agent Captured Note",
@@ -773,26 +813,86 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
           projectId: projectA,
           idempotencyKey: "b20-note-key-1",
         },
+      };
+      rejectNextReplay = true;
+      const failed = await session.client.callTool(noteRequest);
+      const { captureEventId } = z
+        .object({ captureEventId: z.uuid() })
+        .parse(failed.structuredContent);
+      const failedReceipt = {
+        id: captureEventId,
+        provider: "note",
+        state: "failed",
+        destinationProjectId: projectA,
+        resolvedToInbox: false,
+        errorCode: "dispatch_failed",
+        resultDocumentId: null,
+        resultHighlightId: null,
+        resultNoteId: null,
+        retryCount: 0,
+        createdAt: expect.any(String),
+        updatedAt: expect.any(String),
+        completedAt: null,
+        webCopyStatus: null,
+        appUrl: null,
+        citation: null,
+      };
+      expect(failed.structuredContent).toEqual({
+        ...failedReceipt,
+        captureEventId,
+        queued: false,
+        jobQueued: false,
+        deduplicated: false,
       });
+      const ownerDetail = await fetch(
+        `${baseUrl}/v1/captures/detail?id=${captureEventId}`,
+        { headers: { authorization: `Bearer ${ownerJwt}` } },
+      );
+      const { capture } = z
+        .object({ capture: CaptureEventDetailSchema })
+        .parse(await ownerDetail.json());
+      expect(capture).toMatchObject({
+        id: captureEventId,
+        payload: { bodyMarkdown: noteRequest.arguments.bodyMarkdown },
+        idempotencyKey: noteRequest.arguments.idempotencyKey,
+        errorMessage: "Failed to enqueue background job",
+        leaseExpiresAt: null,
+      });
+      const statusRequest = {
+        name: "captures_get",
+        arguments: { id: captureEventId },
+      };
+      const failedStatus = await session.client.callTool(statusRequest);
+      expect(failedStatus.structuredContent).toEqual({
+        capture: failedReceipt,
+      });
+      const failures = await session.client.callTool({
+        name: "captures_list",
+        arguments: { state: "failed", provider: "note" },
+      });
+      expect(failures.structuredContent).toEqual({ captures: [failedReceipt] });
+      for (const reply of [failed, failedStatus, failures]) {
+        const [text] = TextContentSchema.parse(reply.content);
+        expect(text?.text).toBe(JSON.stringify(reply.structuredContent));
+      }
+      const noteCall = await session.client.callTool(noteRequest);
       const noteOut = z
         .object({
           queued: z.literal(true),
-          captureEventId: z.uuid(),
+          jobQueued: z.literal(true),
+          deduplicated: z.literal(true),
+          state: z.literal("processing"),
+          captureEventId: z.literal(captureEventId),
           destinationProjectId: z.literal(projectA),
         })
         .parse(noteCall.structuredContent);
 
-      const dupNoteCall = await session.client.callTool({
-        name: "notes_create",
-        arguments: {
-          title: "Agent Captured Note",
-          bodyMarkdown: "AgentNoteBodyToken captured via MCP.",
-          projectId: projectA,
-          idempotencyKey: "b20-note-key-1",
-        },
-      });
+      const dupNoteCall = await session.client.callTool(noteRequest);
       expect(dupNoteCall.structuredContent).toMatchObject({
         captureEventId: noteOut.captureEventId,
+        queued: false,
+        jobQueued: false,
+        state: "processing",
         deduplicated: true,
       });
 
@@ -896,14 +996,14 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(indexedChunks[0]?.count).toBeGreaterThanOrEqual(3);
 
       expect(session.client.getInstructions()).not.toContain("library_search");
-      const inspectCapture = await session.client.callTool({
-        name: "captures_get",
-        arguments: { id: noteOut.captureEventId },
-      });
-      expect(inspectCapture.structuredContent).toMatchObject({
+      const inspectCapture = await session.client.callTool(statusRequest);
+      expect(inspectCapture.structuredContent).toEqual({
         capture: {
-          id: noteOut.captureEventId,
+          ...failedReceipt,
           state: "completed",
+          errorCode: null,
+          retryCount: 1,
+          completedAt: expect.any(String),
           resultNoteId: completedIds.noteId,
         },
       });
@@ -912,7 +1012,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     }
   });
 
-  test("two clients search, save, archive and disconnect independently [control:library-client] [control:private-duplicate]", async () => {
+  test("two clients search, save, archive and disconnect independently [control:library-client] [control:private-duplicate] [control:agent-receipt-scope]", async () => {
     const person = randomUUID();
     const privatePassage = randomUUID();
     const sharedPassage = randomUUID();
@@ -991,19 +1091,25 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       args: object,
       destination: string | null,
     ) {
-      const result = await client.callTool({
+      const request = {
         name,
         arguments: { ...args, idempotencyKey: randomUUID() },
-      });
+      };
+      const result = await client.callTool(request);
       expect(result.isError).not.toBe(true);
-      const receipt = z
-        .object({
-          queued: z.literal(true),
-          captureEventId: z.uuid(),
-          destinationProjectId: z.uuid().nullable(),
-        })
-        .parse(result.structuredContent);
-      expect(receipt.destinationProjectId).toBe(destination);
+      const receipt = AgentCaptureSubmissionSchema.parse(
+        result.structuredContent,
+      );
+      expect(receipt).toMatchObject({
+        id: receipt.captureEventId,
+        queued: true,
+        jobQueued: true,
+        deduplicated: false,
+        state: "processing",
+        citation: null,
+        appUrl: null,
+        destinationProjectId: destination,
+      });
       const job = jobTransport.runs.find(
         (entry) =>
           entry.taskId === "capture.replay" &&
@@ -1018,10 +1124,16 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         .parse(job?.payload);
       return {
         id: receipt.captureEventId,
-        run: () =>
+        repeat: () => client.callTool(request),
+        status: () =>
+          client.callTool({
+            name: "captures_get",
+            arguments: { id: receipt.captureEventId },
+          }),
+        run: (webFetchLayer = makeFakeWebFetchLayer("Saved for later")) =>
           executeCaptureReplay(payload, {
             spaceDb: db,
-            webFetchLayer: makeFakeWebFetchLayer("Saved for later"),
+            webFetchLayer,
           }),
       };
     }
@@ -1099,10 +1211,114 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
             resultHighlightId: z.uuid(),
           })
           .parse(await quoteJob.run());
-        expect(await noteJob.run()).toMatchObject({
-          outcome: "completed",
-          resultNoteId: expect.any(String),
+        const note = z
+          .object({
+            outcome: z.literal("completed"),
+            resultNoteId: z.uuid(),
+          })
+          .parse(await noteJob.run());
+        const listed = await assistant.client.callTool({
+          name: "captures_list",
+          arguments: { state: "completed" },
         });
+        const { captures } = z
+          .object({ captures: z.array(AgentCaptureReceiptSchema) })
+          .parse(listed.structuredContent);
+        expect(captures).toHaveLength(3);
+        const savedLink = captures.find((event) => event.id === linkJob.id);
+        expect(savedLink).toMatchObject({
+          state: "completed",
+          resultDocumentId: link.resultDocumentId,
+          webCopyStatus: "ready",
+          appUrl: `${baseUrl}/portal/documents/${link.resultDocumentId}`,
+          citation: {
+            kind: "document",
+            documentId: link.resultDocumentId,
+            title: "My original",
+            canonicalUrl: url,
+            projectIds: [],
+          },
+        });
+        expect(
+          captures.find((event) => event.id === quoteJob.id),
+        ).toMatchObject({
+          resultHighlightId: passage.resultHighlightId,
+          appUrl: `${baseUrl}/portal/highlights/${passage.resultHighlightId}`,
+          citation: {
+            kind: "highlight",
+            highlightId: passage.resultHighlightId,
+            documentId: null,
+          },
+          webCopyStatus: null,
+        });
+        expect(captures.find((event) => event.id === noteJob.id)).toMatchObject(
+          {
+            resultNoteId: note.resultNoteId,
+            appUrl: `${baseUrl}/portal/notes/${note.resultNoteId}`,
+            citation: {
+              kind: "note",
+              noteId: note.resultNoteId,
+              title: "Unfiled",
+            },
+          },
+        );
+        const beforeRepeat = jobTransport.runs.length;
+        expect((await linkJob.repeat()).structuredContent).toEqual({
+          ...savedLink,
+          captureEventId: linkJob.id,
+          deduplicated: true,
+          queued: false,
+          jobQueued: false,
+        });
+        expect(jobTransport.runs).toHaveLength(beforeRepeat);
+        const uncached = await queue(
+          assistant.client,
+          "documents_save_url",
+          { url: "https://example.test/uncached", title: "Saved link" },
+          null,
+        );
+        let whileFetching: unknown;
+        const upstreamError = "Private upstream failure";
+        await uncached.run(
+          Layer.succeed(WebFetchService, {
+            fetchHtml: async () => {
+              whileFetching = (await uncached.status()).structuredContent;
+              throw new Error(upstreamError);
+            },
+          }),
+        );
+        const copy = await uncached.status();
+        const { capture: failedCopy } = z
+          .object({ capture: AgentCaptureReceiptSchema })
+          .parse(copy.structuredContent);
+        const linkFields = {
+          id: uncached.id,
+          resultDocumentId: z.uuid().parse(failedCopy.resultDocumentId),
+          citation: {
+            kind: "document",
+            documentId: failedCopy.resultDocumentId,
+            title: "Saved link",
+          },
+        };
+        expect(whileFetching).toMatchObject({
+          capture: {
+            ...linkFields,
+            state: "processing",
+            webCopyStatus: "pending",
+            errorCode: null,
+          },
+        });
+        expect(failedCopy).toMatchObject({
+          ...linkFields,
+          state: "failed",
+          webCopyStatus: "failed",
+          errorCode: "web_copy_failed",
+        });
+        const [storedFailure] =
+          await db.client`select error_message from public.capture_events
+          where id=${uncached.id} and space_id=${library}`;
+        expect(storedFailure?.error_message).toContain(upstreamError);
+        expect(JSON.stringify(copy)).not.toContain(upstreamError);
         const stored =
           await db.client`select reading_status from public.documents where id=${link.resultDocumentId}`;
         expect(stored[0]?.reading_status).toBe("inbox");
@@ -1160,18 +1376,30 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
               project,
             );
             expect(await hidden.run()).toMatchObject({ outcome: "failed" });
-            const status = await research.client.callTool({
-              name: "captures_get",
-              arguments: { id: hidden.id },
-            });
+            const status = await hidden.status();
             expect(status.structuredContent).toMatchObject({
               capture: {
                 state: "failed",
+                errorCode: "cannot_save_here",
+                citation: null,
+                appUrl: null,
+                webCopyStatus: null,
                 resultDocumentId: null,
                 resultHighlightId: null,
               },
             });
-            const visible = JSON.stringify(status);
+            const repeated = await hidden.repeat();
+            expect(repeated.structuredContent).toMatchObject({
+              captureEventId: hidden.id,
+              state: "failed",
+              deduplicated: true,
+              jobQueued: false,
+              queued: false,
+              errorCode: "cannot_save_here",
+              citation: null,
+              appUrl: null,
+            });
+            const visible = JSON.stringify([status, repeated]);
             for (const secret of [
               link.resultDocumentId,
               passage.resultHighlightId,
@@ -1188,6 +1416,59 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
             await db.client`select id from public.project_items where project_id=${project} and
             (document_id=${link.resultDocumentId} or highlight_id=${passage.resultHighlightId})`;
           expect(memberships).toHaveLength(0);
+          const shared = await queue(
+            research.client,
+            "notes_create",
+            {
+              title: "Project field notes",
+              bodyMarkdown: "Original observations",
+              projectId: project,
+            },
+            project,
+          );
+          const { resultNoteId } = z
+            .object({ resultNoteId: z.uuid() })
+            .parse(await shared.run());
+          expect((await shared.status()).structuredContent).toMatchObject({
+            capture: {
+              id: shared.id,
+              resultNoteId,
+              appUrl: `${baseUrl}/portal/notes/${resultNoteId}`,
+              state: "completed",
+              citation: {
+                kind: "note",
+                noteId: resultNoteId,
+                projectIds: [project],
+                title: "Project field notes",
+              },
+            },
+          });
+          await db.client`update public.project_items set deleted_at=now()
+            where space_id=${library} and project_id=${project} and note_id=${resultNoteId}`;
+          const removed = await shared.status();
+          const replay = await shared.repeat();
+          const visibleEvents = await research.client.callTool({
+            name: "captures_list",
+            arguments: {},
+          });
+          expect(removed.isError).toBe(true);
+          expect(replay.isError).toBe(true);
+          const remaining = z
+            .object({ captures: z.array(AgentCaptureReceiptSchema) })
+            .parse(visibleEvents.structuredContent);
+          expect(remaining.captures.map((row) => row.errorCode)).toEqual([
+            "cannot_save_here",
+            "cannot_save_here",
+          ]);
+          const replies = JSON.stringify([removed, replay, visibleEvents]);
+          for (const secret of [
+            resultNoteId,
+            "Project field notes",
+            "Original observations",
+            shared.id,
+          ]) {
+            expect(replies).not.toContain(secret);
+          }
           const progress =
             await db.client`select reading_progress from public.documents where id=${link.resultDocumentId}`;
           expect(progress[0]?.reading_progress).toBe(0.42);
@@ -1234,6 +1515,136 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     } finally {
       await db.client`delete from public.highlights where id=${other}`;
       await db.client`delete from auth.users where id=${person}`;
+    }
+  });
+
+  test("an unfiled agent save keeps its original expiry across renewal [control:renewal-capture]", async () => {
+    const clientId = renewalClientId;
+    const redirectUri = "https://assistant.example/callback";
+    const verifier = randomUUID() + randomUUID();
+    const scopes = ["capture:write", "highlights:read"];
+    await db.client`insert into private.oauth_clients (client_id, name, redirect_uris) values (${clientId}, 'Rotating assistant', ${[redirectUri]})`;
+    const approval = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        clientId,
+        redirectUri,
+        codeChallengeMethod: "S256",
+        codeChallenge: createHash("sha256")
+          .update(verifier)
+          .digest("base64url"),
+        scopeKind: "entire_library",
+        label: "Rotating assistant",
+        expiresAt: liveExpiry(),
+        scopes,
+        operations: scopes,
+        offlineAccess: true,
+      }),
+    });
+    expect(approval.status).toBe(201);
+    const { code } = z
+      .object({ code: z.string() })
+      .parse(await approval.json());
+    const exchange = async (params: Record<string, string>) => {
+      const response = await fetch(`${baseUrl}/oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({
+          client_id: clientId,
+          resource: `${baseUrl}/mcp`,
+          ...params,
+        }),
+      });
+      expect(response.status).toBe(200);
+      return z
+        .object({ refresh_token: z.string(), access_token: z.string() })
+        .parse(await response.json());
+    };
+    const first = await exchange({
+      code,
+      grant_type: "authorization_code",
+      redirect_uri: redirectUri,
+      code_verifier: verifier,
+    });
+    const enqueue = async (client: Client, text: string) => {
+      const call = await client.callTool({
+        name: "highlights_create_standalone",
+        arguments: { text, idempotencyKey: randomUUID() },
+      });
+      expect(call.isError).not.toBe(true);
+      const { captureEventId } = z
+        .object({ captureEventId: z.uuid() })
+        .parse(call.structuredContent);
+      const job = jobTransport.runs.find(
+        (run) =>
+          run.taskId === "capture.replay" &&
+          run.payload.captureEventId === captureEventId,
+      );
+      const payload = z
+        .strictObject({
+          spaceId: z.uuid(),
+          captureEventId: z.uuid(),
+          claimToken: z.uuid(),
+        })
+        .parse(job?.payload);
+      return () =>
+        executeCaptureReplay(payload, {
+          spaceDb: db,
+          webFetchLayer: makeFakeWebFetchLayer("Unused"),
+        });
+    };
+    const initial = await connectMcpClient(
+      `${baseUrl}/mcp`,
+      first.access_token,
+    );
+    try {
+      const ready = await enqueue(
+        initial.client,
+        "A quotation before rotation",
+      );
+      const expired = await enqueue(initial.client, "An expired quotation");
+      const second = await exchange({
+        grant_type: "refresh_token",
+        refresh_token: first.refresh_token,
+      });
+      expect(await ready()).toMatchObject({
+        outcome: "completed",
+        resultHighlightId: expect.any(String),
+      });
+      await db.client`update private.oauth_tokens set expires_at=now()-interval '1 second' where token_hash=${sha256Hex(first.access_token)}`;
+      expect(await expired()).toMatchObject({
+        outcome: "failed",
+        errorCode: "grant_inactive",
+      });
+      const current = await connectMcpClient(
+        `${baseUrl}/mcp`,
+        second.access_token,
+      );
+      try {
+        const revoked = await enqueue(current.client, "A revoked quotation");
+        const response = await fetch(`${baseUrl}/oauth/revoke`, {
+          method: "POST",
+          body: new URLSearchParams({
+            client_id: clientId,
+            token: second.refresh_token,
+          }),
+        });
+        expect(response.status).toBe(200);
+        expect(await revoked()).toMatchObject({
+          outcome: "failed",
+          errorCode: "grant_inactive",
+        });
+        const rows =
+          await db.client`select text from public.highlights where space_id=${spaceId} and text in ('A quotation before rotation','An expired quotation','A revoked quotation')`;
+        expect([...rows]).toEqual([{ text: "A quotation before rotation" }]);
+      } finally {
+        await current.close();
+      }
+    } finally {
+      await initial.close();
     }
   });
 });

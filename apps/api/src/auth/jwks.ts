@@ -395,6 +395,10 @@ export function createPrincipalResolver(
             order by (revoked_at is null) desc, created_at desc, id desc limit 1
           ) g on true
           where t.token_hash = ${hash}
+            and not exists (
+              select 1 from private.oauth_refresh_tokens r where r.access_token_id = t.id
+              and (r.consumed_at is not null or r.grant_id is distinct from g.id)
+            )
             and (t.revoked_at is null or g.revoked_at is not null)
             and t.expires_at > now()
           limit 1

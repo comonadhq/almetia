@@ -43,7 +43,6 @@ import {
 import {
   AlertCircle,
   BookOpen,
-  ExternalLink,
   FolderPlus,
   Pencil,
   Plus,
@@ -87,13 +86,13 @@ import {
 import {
   formatProvenanceLabel,
   isHighlightProvenance,
-  isSafeHttpUrl,
   normalizeOptionalText,
   PROVENANCE_OPTIONS,
   parseTargetConflict,
   provenanceBadgeVariant,
   type TargetConflictInfo,
 } from "@/lib/portal-m2";
+import { HighlightAttributionMeta } from "./highlight-attribution";
 
 type OriginFilter = "all" | "standalone" | "document";
 type ProvenanceFilter = "all" | HighlightProvenance;
@@ -407,34 +406,6 @@ function StandaloneHighlightFields({
         </Field>
       </div>
     </>
-  );
-}
-
-function HighlightAttributionMeta({ item }: { readonly item: HighlightItem }) {
-  const parts: string[] = [];
-  if (item.attributedTo) parts.push(item.attributedTo);
-  if (item.attributedWork) parts.push(item.attributedWork);
-  if (item.attributedLocator) parts.push(item.attributedLocator);
-
-  if (parts.length === 0 && !isSafeHttpUrl(item.attributedUrl)) {
-    return null;
-  }
-
-  return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-      {parts.length > 0 ? <span>{parts.join(" · ")}</span> : null}
-      {isSafeHttpUrl(item.attributedUrl) ? (
-        <a
-          href={item.attributedUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1 text-accent hover:underline"
-        >
-          <span>Source</span>
-          <ExternalLink className="size-3" aria-hidden="true" />
-        </a>
-      ) : null}
-    </div>
   );
 }
 

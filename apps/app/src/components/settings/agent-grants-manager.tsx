@@ -241,7 +241,7 @@ function EditAccess({
     <GrantChoiceForm
       credential={credential}
       credentialScopes={token ? tokenScopes(token) : grant.operations}
-      credentialExpiresAt={grant.credentialExpiresAt}
+      credentialExpiresAt={grant.renewableUntil ?? grant.credentialExpiresAt}
       existing={grant}
       label={grant.label}
       onSubmit={async (choice) => {
@@ -275,11 +275,29 @@ function grantSummary(grant: Grant, now: Date) {
     grant.credentialStatus === "expired" ||
     (grant.credentialExpiresAt !== null &&
       Date.parse(grant.credentialExpiresAt) <= now.getTime());
-  const reconnect =
+  const renewableUntil =
+    grant.credential.kind === "oauth_client" &&
+    grant.credentialStatus !== "revoked" &&
+    grant.credentialStatus !== null &&
+    !expired &&
+    !revoked &&
+    grant.renewableUntil &&
+    Date.parse(grant.renewableUntil) > now.getTime()
+      ? grant.renewableUntil
+      : null;
+  const needsReconnect =
+    !renewableUntil &&
     !revoked &&
     !expired &&
     grant.credential.kind === "oauth_client" &&
     (tokenExpired || grant.credentialStatus !== "active");
+  const reconnect = !needsReconnect
+    ? null
+    : grant.credentialStatus === "revoked"
+      ? "The token was revoked. "
+      : tokenExpired
+        ? "The token expired. "
+        : "";
   const hasProjects = grant.projectIds.length > 0;
   const library = grant.scopeKind === "entire_library";
   const live =
@@ -293,10 +311,12 @@ function grantSummary(grant: Grant, now: Date) {
     ? "Revoked"
     : expired
       ? "Expired"
-      : reconnect
+      : needsReconnect
         ? "Reconnect"
         : tokenExpired
-          ? "Token expired"
+          ? renewableUntil
+            ? "Can renew"
+            : "Token expired"
           : grant.credentialStatus === "revoked"
             ? "Token revoked"
             : live
@@ -310,11 +330,16 @@ function grantSummary(grant: Grant, now: Date) {
       : "No Projects shared";
   return {
     live,
+    renewableUntil,
     reconnect,
     badge,
     scope,
-    rights: live ? presets[preset] : "No access",
-    operations: live ? operations : [],
+    rights: live
+      ? presets[preset]
+      : tokenExpired && renewableUntil
+        ? "Token expired"
+        : "No access",
+    operations: live || renewableUntil ? operations : [],
   };
 }
 
@@ -323,23 +348,26 @@ function GrantSummary({ grant }: { readonly grant: Grant }) {
   useEffect(() => {
     const permission = Date.parse(grant.expiresAt);
     if (grant.status !== "active" || permission <= now.getTime()) return;
-    const token = grant.credentialExpiresAt
-      ? Date.parse(grant.credentialExpiresAt)
-      : null;
-    const next =
-      token !== null && token > now.getTime()
-        ? Math.min(token, permission)
-        : permission;
+    const next = Math.min(
+      permission,
+      ...[grant.credentialExpiresAt, grant.renewableUntil]
+        .flatMap((value) => (value ? [Date.parse(value)] : []))
+        .filter((time) => time > now.getTime()),
+    );
     const timer = window.setTimeout(
       () => setNow(new Date()),
       Math.min(2_147_483_647, Math.max(0, next - Date.now())),
     );
     return () => window.clearTimeout(timer);
-  }, [grant.status, grant.expiresAt, grant.credentialExpiresAt, now]);
-  const { live, badge, scope, rights, operations, reconnect } = grantSummary(
-    grant,
+  }, [
+    grant.status,
+    grant.expiresAt,
+    grant.credentialExpiresAt,
+    grant.renewableUntil,
     now,
-  );
+  ]);
+  const { live, badge, scope, rights, operations, reconnect, renewableUntil } =
+    grantSummary(grant, now);
   const pat = grant.credential.kind === "pat";
   return (
     <div className="space-y-2">
@@ -353,9 +381,16 @@ function GrantSummary({ grant }: { readonly grant: Grant }) {
       <p>
         {scope} · {rights}
       </p>
-      {reconnect ? (
+      {renewableUntil ? (
+        <p className="text-xs text-muted-foreground">
+          The app can renew access until <GrantTime value={renewableUntil} />.
+        </p>
+      ) : null}
+      {reconnect !== null ? (
         <p role="status">
+          {reconnect}
           Reconnect from the app to review permissions and restore access.
+          Revoke the grant here to end permission.
         </p>
       ) : null}
       <dl className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-3">
@@ -644,6 +679,16 @@ function ConnectionSetup() {
         <li>Add a remote MCP server in your app. Paste the address above.</li>
         <li>Choose OAuth. Sign in to Almetia and review access.</li>
       </ol>
+      <p className="text-muted-foreground">
+        <Link
+          className="text-foreground underline underline-offset-4"
+          href="https://docs.almetia.com/api-and-mcp#connect-an-assistant"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          ChatGPT and Claude setup
+        </Link>
+      </p>
       <p className="text-muted-foreground">
         For a personal access token, create a grant below.
       </p>

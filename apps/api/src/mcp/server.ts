@@ -30,6 +30,7 @@ import {
   resolveDoorCaller,
 } from "../api/registry";
 import {
+  effectivePrincipalScopes,
   type PrincipalResolver,
   principalSatisfiesDoorScope,
   type SpacePrincipal,
@@ -43,7 +44,12 @@ import type { MediaStorageDeps } from "../services/media";
 import type { TelegramDeps } from "../services/telegram";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
-import { buildRecipePrompt, eligibleMcpRecipePrompts } from "./prompts";
+import {
+  buildRecipePrompt,
+  eligibleMcpRecipePrompts,
+  mcpInstructions,
+  type PracticeContext,
+} from "./prompts";
 
 const StructuredRecordSchema = z.record(z.string(), z.unknown());
 
@@ -164,16 +170,6 @@ export async function invokeScopedMcpTool(
   }
 }
 
-export function effectiveMcpScopes(
-  principal: Pick<SpacePrincipal, "scopes" | "grantId" | "grantOperations">,
-): readonly ApiScope[] {
-  if (principal.grantId === undefined) {
-    return principal.scopes;
-  }
-  const granted = new Set(principal.grantOperations ?? []);
-  return principal.scopes.filter((scope) => granted.has(scope));
-}
-
 function throwInvalidPromptArgs(promptName: string, error: z.ZodError): never {
   const issue = error.issues[0];
   const path = issue?.path.join(".");
@@ -193,6 +189,7 @@ export function serveMcpPrompt(
   promptName: string,
   rawArguments: Record<string, string | undefined> | undefined,
   scopes: readonly ApiScope[],
+  practice: PracticeContext,
 ): GetPromptResult {
   const nameParsed = McpPromptNameSchema.safeParse(promptName);
   if (!nameParsed.success) {
@@ -228,6 +225,7 @@ export function serveMcpPrompt(
       const rendered = buildRecipePrompt(
         { name: "almetia_spaced_retrieval_game", args: parsed.data },
         scopes,
+        practice,
       );
       return {
         description: rendered.description,
@@ -302,23 +300,15 @@ export function createMcpApp(
       mcpDoorAvailable(door, auth.principal),
     );
     const tools = new Set(doors.map((door) => door.mcp.tool));
-    const startingPoints = [
-      "library_search",
-      "projects_list",
-      "review_daily",
-      "documents_list",
-    ].filter((name) => tools.has(name));
+    const practice = {
+      grantScopeKind: auth.principal.grantScopeKind,
+      reviewUrl: `${portalBaseUrl.replace(/\/+$/, "")}/review`,
+    };
     const server = new McpServer(
       { name: "almetia", version: "0.1.0" },
       {
         capabilities: { prompts: {} },
-        instructions: [
-          "Almetia shows only the tools and prompts available to this connection.",
-          ...(startingPoints.length
-            ? [`Start with ${startingPoints.join(", ")}.`]
-            : []),
-          "Use the owner app for deletion, access changes and approvals.",
-        ].join(" "),
+        instructions: mcpInstructions(tools, practice),
       },
     );
 
@@ -373,7 +363,7 @@ export function createMcpApp(
       );
     }
 
-    const promptScopes = effectiveMcpScopes(auth.principal);
+    const promptScopes = effectivePrincipalScopes(auth.principal);
     const eligiblePrompts = eligibleMcpRecipePrompts(promptScopes);
     for (const spec of eligiblePrompts) {
       switch (spec.name) {
@@ -389,6 +379,7 @@ export function createMcpApp(
               const rendered = buildRecipePrompt(
                 { name: "almetia_spaced_retrieval_game", args },
                 promptScopes,
+                practice,
               );
               return {
                 description: rendered.description,
@@ -433,6 +424,7 @@ export function createMcpApp(
         request.params.name,
         request.params.arguments,
         promptScopes,
+        practice,
       ),
     );
 

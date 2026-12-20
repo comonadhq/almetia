@@ -1,6 +1,6 @@
 ---
 title: Agent Recipes (Quiz & Study Podcast)
-description: Run interactive spaced-retrieval games and cited study podcast briefs over granted Projects with Claude Desktop, Cursor, Windsurf, and Codex CLI.
+description: Run interactive spaced-retrieval games and cited study podcast briefs over your library or selected Projects.
 ---
 
 Almetia registers two interactive MCP prompt recipes on `https://api.almetia.com/mcp`:
@@ -14,16 +14,16 @@ For OAuth 2.1 setup, Agent Grant previews, and Project isolation rules, see [RES
 
 ## `almetia_spaced_retrieval_game`
 
-Turns your due Recall Cards and Highlights into a multi-round active-recall quiz where every question and explanation cites verbatim passages from your shared Projects.
+Turns your due Recall Cards and Highlights into a multi-round active-recall quiz where every question and explanation cites verbatim passages from the library or selected Projects.
 
 ### Required and optional scopes
 
-| Requirement | Operations                                            | Unlocked behavior                                                                       |
-| ----------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Required    | `recall:read`, `highlights:read`, `recall:write`      | Calls `review_daily`, `highlights_list`, and `review_record_events`                     |
-| Optional    | `projects:read`                                       | Enables `projectId` filtering on `review_daily` plus `projects_list` and `projects_get` |
-| Optional    | `brain:read`                                          | Connects related passages via `brain_related_highlights`                                |
-| Optional    | `capture:write` (with `projects:read` or `projectId`) | Saves requested takeaways as Evergreen Notes via `notes_create` in a granted Project    |
+| Requirement | Operations                                       | Unlocked behavior                                                                                            |
+| ----------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| Required    | `recall:read`, `highlights:read`, `recall:write` | Calls `review_daily`, `highlights_list`, and `review_record_events`                                          |
+| Optional    | `projects:read`                                  | Enables `projectId` filtering on `review_daily` plus `projects_list` and `projects_get`                      |
+| Optional    | `brain:read`, `documents:read`                   | Connects related passages via `brain_related_highlights`                                                     |
+| Optional    | `capture:write`                                  | Use `notes_create` without a Project for Entire library. For Selected Projects, supply a shared `projectId`. |
 
 ### Arguments
 
@@ -36,7 +36,8 @@ All MCP prompt arguments are passed as strings:
 
 ### Observed evidence and FSRS rules (ADR 0008)
 
-Almetia separates active retrieval from ambiguous grades so agents never silently corrupt spaced-repetition state:
+Ask one question at a time and wait for the answer.
+Keep the same event ID on retry. Opening a source never grades the answer.
 
 1. For every graded Recall Card (`mode: "recall"`), the agent submits a fresh UUID `clientEventId`, ISO-8601 `reviewedAt`, `cardId`, `rating` (`1` Again, `2` Hard, `3` Good, `4` Easy), and mandatory `evidence`:
    - `prompt`: the exact question asked
@@ -44,7 +45,7 @@ Almetia separates active retrieval from ambiguous grades so agents never silentl
    - `rationale`: why the grade fits
    - `confidence`: `"clear"` or `"unclear"`
 2. **`confidence: "clear"`** folds FSRS immediately and updates the Recall Card's next due date.
-3. **`confidence: "unclear"`** returns `status: "pending_confirmation"`, leaves FSRS unchanged, and queues the grade under **Pending Agent Grades** on `/recall` (30-day expiry) so you can accept, adjust the rating, or reject it.
+3. **`confidence: "unclear"`** returns `status: "pending_confirmation"`, leaves FSRS unchanged, and queues the grade under **Pending Agent Grades** in [Review](https://app.almetia.com/review) (30-day expiry) so you can accept, adjust the rating, or reject it.
 4. Open reflection turns use `mode: "reflect"` (zero FSRS change). Agents cannot submit `mode: "rediscover"`.
 
 ## `almetia_study_podcast_brief`
@@ -74,16 +75,20 @@ Turns a granted Project into a structured, cited spoken brief (opening hook, 3 t
 
 Passive listening is never active recall. When `recall:write` is granted, `almetia_study_podcast_brief` instructs the agent to record featured Highlights or Notes only as `mode: "exposure"` with `surface: "agent"` and never submit `mode: "recall"`. Recall Card `reps`, `stability`, and `due_at` remain unchanged.
 
-## Verified client walkthrough checklists
+## Try a recipe in your client
 
-Before starting a recipe, connect `https://api.almetia.com/mcp` using OAuth 2.1 or a Project-scoped Personal Access Token from [REST API & MCP Server](/api-and-mcp).
+Follow [Connect an assistant](/api-and-mcp#connect-an-assistant). Some clients offer tools without a prompt picker.
+Client menus and available features depend on your account. These examples do not establish live client compatibility.
 
-### Claude Desktop
+### ChatGPT and Claude Desktop
 
-1. Connect the custom connector for `https://api.almetia.com/mcp` in **Settings → Connectors** and approve a Project-scoped grant with `projects:read`, `highlights:read`, `recall:read`, and `recall:write`.
-2. Open a new chat, select the MCP prompt picker, and choose **`almetia_spaced_retrieval_game`** (for example `rounds: "5"`) or **`almetia_study_podcast_brief`** (for example `minutes: "10"`).
-3. Complete one clear answer and one partial answer during the quiz, then verify the partial answer appears in **Pending Agent Grades** on `/recall` while the clear answer updates FSRS immediately.
-4. Run a podcast brief and confirm **Settings → Agent Grants → Audit history** shows `review.recordEvents` exposure logging with zero FSRS drift.
+Ask “Find one due card. Ask the question and wait. After I answer, cite my saved passage.”
+The quiz needs Highlight and Recall read access plus permission to record answers.
+If your client lists MCP prompts, choose `almetia_spaced_retrieval_game` for the guided quiz.
+
+For an unclear grade, open [Review](https://app.almetia.com/review) and follow the source link.
+Return to the pending answer and choose **Accept**, **Adjust** or **Dismiss**.
+Only a confirmed grade can change that card’s schedule.
 
 ### Cursor
 

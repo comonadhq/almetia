@@ -202,6 +202,9 @@ const GrantDetailsSchema = z.object({
   last_used_at: TimestampSchema.nullable(),
   credential_expires_at: TimestampSchema.nullable(),
   credential_revoked_at: TimestampSchema.nullable(),
+  renewable_until: TimestampSchema.nullable(),
+  plan: SpacePlanSchema,
+  trial_ends_at: TimestampSchema.nullable(),
   credential_scopes: z.array(ApiScopeSchema).nullable(),
 });
 
@@ -221,6 +224,19 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
           },
           now,
         );
+  const renewableUntil =
+    status === "active" &&
+    credentialStatus !== "revoked" &&
+    row.renewable_until !== null &&
+    row.renewable_until > now &&
+    isSpaceEntitled(
+      { plan: row.plan, trialEndsAt: row.trial_ends_at },
+      now.getTime(),
+    )
+      ? new Date(
+          Math.min(row.expires_at.getTime(), row.renewable_until.getTime()),
+        ).toISOString()
+      : null;
   return {
     id: row.id,
     label: row.label,
@@ -236,7 +252,9 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
     projectNames: row.project_names,
     operations:
       status === "active" &&
-      (credentialStatus === null || credentialStatus === "active")
+      (credentialStatus === null ||
+        credentialStatus === "active" ||
+        renewableUntil !== null)
         ? liveGrantOperations(
             row.operations,
             row.credential_scopes ?? row.operations,
@@ -245,6 +263,7 @@ function grantDto(row: z.infer<typeof GrantDetailsSchema>) {
         : [],
     expiresAt: row.expires_at.toISOString(),
     credentialExpiresAt: row.credential_expires_at?.toISOString() ?? null,
+    renewableUntil,
     lastUsedAt: row.last_used_at?.toISOString() ?? null,
     revokedAt: row.revoked_at?.toISOString() ?? null,
     createdAt: row.created_at.toISOString(),
@@ -265,6 +284,7 @@ async function readGrants(
            coalesce(t.scopes, o.scopes) as credential_scopes,
            coalesce(t.expires_at, o.expires_at) as credential_expires_at,
            coalesce(t.revoked_at, o.revoked_at) as credential_revoked_at,
+           s.plan, s.trial_ends_at, r.expires_at as renewable_until,
            greatest(case when t.last_used_at between g.created_at and coalesce(g.revoked_at, now()) then t.last_used_at end,
              (select max(e.occurred_at) from public.agent_grant_events e
               where e.space_id = g.space_id and e.grant_id = g.id and e.kind = 'call')) as last_used_at
@@ -277,11 +297,14 @@ async function readGrants(
     join public.spaces s on s.id = g.space_id and s.owner_id = ${principal.userId}
     left join private.api_tokens t on t.space_id = g.space_id and t.id = g.api_token_id
     left join lateral (
-      select scopes, expires_at, revoked_at from private.oauth_tokens
+      select id, scopes, expires_at, revoked_at from private.oauth_tokens
       where space_id = g.space_id and user_id = s.owner_id and client_id = g.oauth_client_id
         and created_at >= g.created_at and (g.revoked_at is null or created_at < g.revoked_at)
       order by created_at desc, id desc limit 1
     ) o on true
+    left join private.oauth_refresh_tokens r
+      on r.grant_id = g.id and r.access_token_id = o.id and r.consumed_at is null
+        and exists (select 1 from private.oauth_clients c where c.client_id = g.oauth_client_id and c.allow_refresh)
     left join lateral (
       select array_agg(p.id order by p.id) as ids, array_agg(p.name order by p.id) as names
       from public.agent_grant_projects gp join public.projects p
@@ -379,11 +402,12 @@ const TokenSchema = z.object({
 const ClientSchema = z.object({
   name: z.string(),
   redirect_uris: z.array(z.string()),
+  allow_refresh: z.boolean(),
 });
 
 export async function readOAuthClient(tx: AlmetiaDb, clientId: string) {
   const [client] = await tx.execute(sql`
-    select name, redirect_uris from private.oauth_clients where client_id = ${clientId} for share
+    select name, redirect_uris, allow_refresh from private.oauth_clients where client_id = ${clientId} for share
   `);
   if (client === undefined)
     throw new TRPCError({
@@ -494,10 +518,16 @@ async function inspectCredential(
   if (target === undefined)
     return { credential, previous, client, token: undefined };
   const [token] = await tx.execute(sql`
-    select scopes, expires_at, revoked_at from private.oauth_tokens where space_id = ${spaceId}
-      and user_id = ${userId} and client_id = ${credential.clientId}
-      and created_at >= (select created_at from public.agent_grants where space_id = ${spaceId} and id = ${target.id})
-    order by created_at desc, id desc limit 1 for update
+    select t.scopes, t.revoked_at,
+      case when r.expires_at is null then t.expires_at
+        else least(g.expires_at, r.expires_at) end as expires_at
+    from private.oauth_tokens t
+    join public.agent_grants g on g.space_id = t.space_id and g.oauth_client_id = t.client_id
+      and g.id = ${target.id} and t.created_at >= g.created_at
+    left join private.oauth_refresh_tokens r on r.access_token_id = t.id
+      and r.grant_id = g.id and r.consumed_at is null and ${client.allow_refresh}
+    where t.space_id = ${spaceId} and t.user_id = ${userId} and t.client_id = ${credential.clientId}
+    order by t.created_at desc, t.id desc limit 1 for update of t
   `);
   return {
     credential,
@@ -607,6 +637,7 @@ export async function inspectConsent(
       replaceId: input.replaceId,
       operations: facts.operations,
       requestedScopes: facts.requestedScopes,
+      offlineAccess: input.offlineAccess ?? false,
       expiresAt,
     }),
   );

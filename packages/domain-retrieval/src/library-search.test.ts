@@ -1529,7 +1529,7 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     expect(inbox.snippet).toContain("<mark>Nebula</mark>");
   });
 
-  test("highlights:read alone hides parent Document metadata and URLs", async () => {
+  test("Highlight links use the scoped parent and open the saved passage [control:search-passage]", async () => {
     const output = await ownerSearch(["highlights:read"]);
     expect(output.hits.every((hit) => hit.kind === "highlight")).toBe(true);
     expect(idsOf(output, "highlight")).toEqual(
@@ -1543,7 +1543,7 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     const inbox = hitById(output, ids.hInbox);
     expect(inbox).toMatchObject({
       title: null,
-      appUrl: `/highlights?edit=${ids.hInbox}`,
+      appUrl: `/highlights/${ids.hInbox}`,
       snippetMasked: false,
       citation: {
         kind: "highlight",
@@ -1555,6 +1555,7 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     });
     expect(hitById(output, ids.hStandalone)).toMatchObject({
       title: "Sayings",
+      appUrl: `/highlights/${ids.hStandalone}`,
       citation: { provenance: "verified", attributedWork: "Sayings" },
     });
     const withDocuments = await ownerSearch([
@@ -1563,6 +1564,7 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     ]);
     expect(hitById(withDocuments, ids.hInbox)).toMatchObject({
       title: "Nebula inbox atlas",
+      appUrl: `/documents/${ids.inbox}?highlight=${ids.hInbox}`,
       citation: {
         documentId: ids.inbox,
         documentTitle: "Nebula inbox atlas",
