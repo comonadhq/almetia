@@ -468,6 +468,16 @@ export function createPrincipalResolver(
 export type DoorScopeRequirement =
   ApiScope | { readonly anyOf: readonly ApiScope[] };
 
+export function effectivePrincipalScopes(
+  principal: SpacePrincipal,
+): readonly ApiScope[] {
+  if (principal.grantId === undefined) {
+    return principal.scopes;
+  }
+  const granted = new Set(principal.grantOperations ?? []);
+  return principal.scopes.filter((scope) => granted.has(scope));
+}
+
 export function principalHasScope(
   principal: SpacePrincipal,
   required: ApiScope,

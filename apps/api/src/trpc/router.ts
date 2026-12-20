@@ -77,7 +77,6 @@ import {
   AgentGrantPreviewInputSchema,
   AgentGrantUpdateInputSchema,
   API_SCOPES,
-  type ApiScope,
   AttachTranscriptInputSchema,
   AuthorizeOAuthClientInputSchema,
   InspectOAuthClientInputSchema,
@@ -195,7 +194,7 @@ import {
   principalHasScope,
   sessionClaimsForPrincipal,
   sha256Hex,
-  type SpacePrincipal,
+  effectivePrincipalScopes,
 } from "../auth/jwks";
 import { authorizeOAuthClient, inspectOAuthClient } from "../oauth/consent";
 import {
@@ -346,16 +345,6 @@ import {
 import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
 import { fetchTodaySummary } from "../services/today";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
-
-function effectivePrincipalScopes(
-  principal: SpacePrincipal,
-): readonly ApiScope[] {
-  if (principal.grantId === undefined) {
-    return principal.scopes;
-  }
-  const granted = new Set(principal.grantOperations ?? []);
-  return principal.scopes.filter((scope) => granted.has(scope));
-}
 
 function resolveLibraryAiLayer(ctx: {
   readonly aiLayer?: Layer.Layer<AiService> | undefined;

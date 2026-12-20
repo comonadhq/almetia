@@ -16,6 +16,7 @@ import { createInMemoryJobTransport } from "@almetia/jobs";
 import {
   API_SCOPES,
   DismissSuggestionOutputSchema,
+  type AgentOperation,
   type ProjectId,
   SuggestForItemOutputSchema,
   SuggestInboxItemsOutputSchema,
@@ -832,5 +833,88 @@ describe("B31 routing API service, non-endorsement, and agent isolation", () => 
     expect(mcpParsed.suggestions.map((s) => s.projectId)).toEqual([
       projGrantedBId,
     ]);
+  });
+
+  test("Project suggestions apply source permission to the cited passage [control:routing-source-mask]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b31", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const anchor = {
+      snapshotId: crypto.randomUUID(),
+      exact: "Replicated State Machines and Raft Quorums",
+      prefix: "Before the quotation",
+      suffix: "After the quotation",
+      startOffset: 20,
+      endOffset: 61,
+    };
+    const passage = crypto.randomUUID();
+    const parent = crypto.randomUUID();
+    await spaceDb.db.insert(documents).values({
+      spaceId,
+      id: parent,
+      kind: "web",
+      title: "Project papers",
+      readingStatus: "archived",
+    });
+    await spaceDb.db.insert(highlights).values({
+      spaceId,
+      id: passage,
+      documentId: parent,
+      text: anchor.exact,
+      contentHash: passage,
+      anchor,
+    });
+    await spaceDb.db
+      .insert(projectItems)
+      .values({ spaceId, projectId: projGrantedBId, highlightId: passage });
+    await spaceDb.db.insert(chunks).values({
+      spaceId,
+      highlightId: passage,
+      chunkIndex: 0,
+      content: anchor.exact,
+      embedding: unitVector(11),
+    });
+    const tokenId = crypto.randomUUID();
+    const token = "alm_pat_" + tokenId;
+    const scopes: AgentOperation[] = [
+      "projects:read",
+      "documents:read",
+      "highlights:read",
+      "brain:read",
+    ];
+    const operations: AgentOperation[] = [...scopes, "source:read"];
+    await spaceDb.client`insert into private.api_tokens (id,space_id,name,token_hash,scopes)
+      values (${tokenId},${spaceId},'Routing',${sha256Hex(token)},${operations})`;
+    await createAgentGrant(spaceDb, ownerPrincipal, {
+      scopeKind: "entire_library",
+      operations,
+      credential: { kind: "pat", apiTokenId: tokenId },
+      label: "Routing",
+      expiresAt: new Date(Date.now() + 86400000).toISOString(),
+    });
+    const citation = async () => {
+      const response = await app.request(
+        `/v1/projects/suggestions/item?documentId=${docInGrantedAId}&limit=10`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(response.status).toBe(200);
+      const { suggestions } = SuggestForItemOutputSchema.parse(
+        await response.json(),
+      );
+      return suggestions
+        .flatMap((entry) => entry.citedSources)
+        .find(
+          (source) =>
+            source.kind === "highlight" && source.highlightId === passage,
+        );
+    };
+    expect(await citation()).toMatchObject({ documentId: parent, anchor });
+    await spaceDb.client`update private.api_tokens set scopes=${scopes} where id=${tokenId}`;
+    expect(await citation()).toMatchObject({
+      documentId: parent,
+      anchor: { ...anchor, prefix: "", suffix: "" },
+    });
   });
 });
