@@ -238,9 +238,12 @@ smokeTest(
     );
     await page.getByRole("link", { name: "Back to Inbox" }).click();
     await expect(later).toHaveAttribute("aria-selected", "true");
-    await expect(
-      result.getByRole("link", { name: "Open Document" }),
-    ).toBeFocused();
+    const open = result.getByRole("link", { name: "Open Document" });
+    await expect(open).toBeFocused();
+    await open.press("Enter");
+    await page.getByRole("link", { name: "Back to Inbox" }).click();
+    await expect(later).toHaveAttribute("aria-selected", "true");
+    await expect(open).toBeFocused();
     expect(writes).toEqual(["documents.saveUrl"]);
   },
 );

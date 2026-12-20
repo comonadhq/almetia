@@ -303,7 +303,15 @@ type LinkSave =
       readonly message: string;
     };
 
-function SavedLink({ document, deduplicated, jobQueued }: LinkReceipt) {
+function SavedLink({
+  receipt,
+  activeTab,
+}: {
+  readonly receipt: LinkReceipt;
+  readonly activeTab: InboxTab;
+}) {
+  const { capture } = useReaderReturn();
+  const { document, deduplicated, jobQueued } = receipt;
   const original =
     document.fetchStatus === "failed"
       ? HttpUrlSchema.safeParse(document.canonicalUrl).data
@@ -329,6 +337,9 @@ function SavedLink({ document, deduplicated, jobQueued }: LinkReceipt) {
       <Link
         data-reader-row="saved-link"
         href={buildDocumentReaderHref(document.id, "/inbox")}
+        onClick={(event) =>
+          capture(event, { page: "inbox", tab: activeTab, receipt })
+        }
         className="inline-flex min-h-11 items-center font-medium underline underline-offset-4 focus-visible:ring-2"
       >
         Open Document
@@ -354,7 +365,7 @@ function SaveUrlCard({
   readonly activeTab: InboxTab;
   readonly onSaved: () => Promise<void>;
 }) {
-  const { entry, capture } = useReaderReturn();
+  const { entry } = useReaderReturn();
   const expectedOwnerId = useContext(PortalOwnerContext);
   const receipt =
     entry?.origin.page === "inbox" ? entry.origin.receipt : undefined;
@@ -455,19 +466,10 @@ function SaveUrlCard({
             {retry.message}
           </p>
         ) : null}
-        <div
-          role="status"
-          aria-label="Link save result"
-          onClickCapture={(event) => {
-            if (save.kind === "saved")
-              capture(event, {
-                page: "inbox",
-                tab: activeTab,
-                receipt: save.receipt,
-              });
-          }}
-        >
-          {save.kind === "saved" ? <SavedLink {...save.receipt} /> : null}
+        <div role="status" aria-label="Link save result">
+          {save.kind === "saved" ? (
+            <SavedLink receipt={save.receipt} activeTab={activeTab} />
+          ) : null}
         </div>
       </CardContent>
     </Card>
