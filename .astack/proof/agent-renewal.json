@@ -1,0 +1,666 @@
+{
+  "version": 1,
+  "change": "agent-renewal",
+  "base": "562998d8d56dbc90b93282f72c7d11e61b763d64",
+  "scope": [
+    {
+      "path": ".astack/proof/agent-renewal.json",
+      "obligation": "RENEW"
+    },
+    {
+      "path": ".astack/proof/highlight-conflict.json",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "apps/api/src/auth/jwks.ts",
+      "obligation": "REPLAY"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "apps/api/src/mcp/prompts.test.ts",
+      "obligation": "PRACTISE"
+    },
+    {
+      "path": "apps/api/src/mcp/prompts.ts",
+      "obligation": "PRACTISE"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "apps/api/src/oauth/consent.ts",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "apps/api/src/oauth/oauth.test.ts",
+      "obligation": "REPLAY"
+    },
+    {
+      "path": "apps/api/src/oauth/renewal.ts",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "apps/api/src/oauth/router.ts",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "apps/api/src/services/captures.test.ts",
+      "obligation": "RECEIPT"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "RECEIPT"
+    },
+    {
+      "path": "apps/api/src/services/citations.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "apps/api/src/services/consent-flow.test.ts",
+      "obligation": "REPLAY"
+    },
+    {
+      "path": "apps/api/src/services/grants.ts",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/[id]/page.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/highlight-attribution.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/oauth/authorize/page.tsx",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "apps/app/src/components/reader/linked-highlight.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-anchors.ts",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress.ts",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/components/review/pending-agent-grades.tsx",
+      "obligation": "PRACTISE"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grant-form.tsx",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grants-manager.tsx",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "apps/app/src/components/settings/oauth-grant-consent.tsx",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "apps/app/src/test/agent-grants.test.tsx",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "apps/app/src/test/agent-passage.test.tsx",
+      "obligation": "PASSAGE"
+    },
+    {
+      "path": "apps/app/src/test/pending-agent-grades.test.tsx",
+      "obligation": "PRACTISE"
+    },
+    {
+      "path": "apps/docs/content/docs/agent-recipes.mdx",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "apps/docs/content/docs/api-and-mcp.mdx",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "apps/docs/content/docs/quickstart.mdx",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "docs/plans/reading-memory/B01.md",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "docs/plans/reading-memory/B02.md",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "docs/plans/reading-memory/B03.md",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "formal/AgentRenewal.cfg",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "formal/AgentRenewal.tla",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "formal/agent-renewal-contract.md",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "formal/agent-renewal-links.json",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "formal/library-consent-contract.md",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "formal/library-consent-links.json",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "formal/reading-memory-plan-contract.md",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "SETUP"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-pipeline.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-search.test.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "packages/schemas/src/captures.ts",
+      "obligation": "RECEIPT"
+    },
+    {
+      "path": "packages/schemas/src/citations.test.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "packages/schemas/src/citations.ts",
+      "obligation": "CITE"
+    },
+    {
+      "path": "packages/schemas/src/grants.ts",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261220000003_oauth_renewal.sql",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/20_oauth_renewal.sql",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/grant_scope.test.sql",
+      "obligation": "RENEW"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/index.test.ts",
+      "obligation": "PRACTISE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
+      "obligation": "RECEIPT"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-agent-grants.spec.ts",
+      "obligation": "RECONNECT"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "PASSAGE"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/oauth/renewal.ts",
+      "symbol": "RenewalFacts"
+    },
+    "terms": [
+      "Space",
+      "Agent Grant",
+      "Entire Library",
+      "Project",
+      "Document",
+      "Highlight",
+      "Evergreen Note",
+      "Capture Event",
+      "Review Event",
+      "Recall Card"
+    ],
+    "invariants": [
+      {
+        "name": "A renewal can only narrow the rights of the original client within the consent deadline.",
+        "modelRef": "Bounded"
+      },
+      {
+        "name": "Reuse of a refresh token ends the connection.",
+        "modelRef": "NoReplay"
+      },
+      {
+        "name": "Ending one connection leaves the other active.",
+        "modelRef": "Separate"
+      },
+      {
+        "name": "A failed transaction leaves the original credential unchanged.",
+        "modelRef": "Atomic"
+      },
+      {
+        "name": "A queued save requires the original credential to remain valid through the write.",
+        "modelRef": "OriginalToken"
+      },
+      {
+        "name": "A citation uses only visible records and source context.",
+        "modelRef": "VisibleLink"
+      },
+      {
+        "name": "Opening a proposed grade leaves its schedule unchanged until the reader decides.",
+        "modelRef": "Pending"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/agent-renewal-links.json",
+      "criteria": [
+        "RENEW",
+        "REPLAY",
+        "RECONNECT",
+        "RECEIPT",
+        "CITE",
+        "PASSAGE",
+        "PRACTISE",
+        "SETUP"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "The first request, inspection or storage error.",
+      "observation": "Compare the effective actions, expiry bounds, first error, call order and persisted credentials after commit or rollback.",
+      "rejection": "A denied exchange creates nothing. Replay revokes one family. A storage failure rolls back the transaction."
+    },
+    "objects": [
+      {
+        "name": "RenewalRequest",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "RenewalRequest"
+        }
+      },
+      {
+        "name": "RenewalFacts",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "RenewalFacts"
+        }
+      },
+      {
+        "name": "RenewalDecision",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "RenewalDecision"
+        }
+      },
+      {
+        "name": "RenewalResult",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "RenewalResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "inspectRenewal",
+        "from": "RenewalRequest",
+        "to": "RenewalFacts",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "inspectRenewal"
+        },
+        "effects": ["network", "clock"]
+      },
+      {
+        "name": "decideRenewal",
+        "from": "RenewalFacts",
+        "to": "RenewalDecision",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "decideRenewal"
+        },
+        "effects": []
+      },
+      {
+        "name": "commitRenewal",
+        "from": "RenewalDecision",
+        "to": "RenewalResult",
+        "link": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "commitRenewal"
+        },
+        "effects": ["network", "clock"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["inspectRenewal", "decideRenewal", "commitRenewal"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Compare the effective actions, expiry bounds, first error, call order and persisted credentials after commit or rollback.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:renewal-rollback"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:renewal-rollback"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:renewal-rollback"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:renewal-rollback"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:renewal-rollback"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:renewal-rollback"
+      }
+    ],
+    "typedWitness": "apps/api/src/oauth/oauth.test.ts"
+  },
+  "abstraction": {
+    "hides": "One transaction checks the live grant and Space, consumes one credential and stores the next pair.",
+    "callersKnow": [
+      "Request offline access at consent. Store each new pair together and renew once.",
+      "Follow the returned citation only when its link is present. Inspect unclear grades in Review."
+    ],
+    "deletionTest": "A worker that reads the latest token can save content after the original token expires.",
+    "alternatives": [
+      {
+        "name": "Extend the grant on each refresh",
+        "rejectedBecause": "Repeated use would override the deadline the reader approved."
+      },
+      {
+        "name": "Build a link from the raw parent ID",
+        "rejectedBecause": "The parent can be private even when the Highlight remains shared."
+      }
+    ],
+    "relation": [
+      {
+        "modelAction": "Tick",
+        "concrete": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "inspectRenewal"
+        }
+      },
+      {
+        "modelAction": "Rotate",
+        "concrete": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "decideRenewal"
+        }
+      },
+      {
+        "modelAction": "Rollback",
+        "concrete": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "commitRenewal"
+        }
+      },
+      {
+        "modelAction": "Replay",
+        "concrete": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "revokeFamily"
+        }
+      },
+      {
+        "modelAction": "Revoke",
+        "concrete": {
+          "path": "apps/api/src/oauth/renewal.ts",
+          "symbol": "revokeOAuthToken"
+        }
+      },
+      {
+        "modelAction": "Queue",
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "submitAgentCapture"
+        }
+      },
+      {
+        "modelAction": "Finish",
+        "concrete": {
+          "path": "apps/tasks/src/trigger/captures.ts",
+          "symbol": "lockCaptureGrant"
+        }
+      },
+      {
+        "modelAction": "Remove",
+        "concrete": {
+          "path": "apps/api/src/services/projects.ts",
+          "symbol": "removeProjectItems"
+        }
+      },
+      {
+        "modelAction": "Lookup",
+        "concrete": {
+          "path": "apps/api/src/services/citations.ts",
+          "symbol": "resolveVisibleCitations"
+        }
+      },
+      {
+        "modelAction": "Propose",
+        "concrete": {
+          "path": "apps/api/src/services/learning.ts",
+          "symbol": "recordReviewEvents"
+        }
+      },
+      {
+        "modelAction": "Inspect",
+        "concrete": {
+          "path": "apps/app/src/components/review/pending-agent-grades.tsx",
+          "symbol": "PendingAgentGradeRow"
+        }
+      },
+      {
+        "modelAction": "Accept",
+        "concrete": {
+          "path": "apps/api/src/services/learning.ts",
+          "symbol": "resolvePendingAgentReview"
+        }
+      }
+    ],
+    "omitted": [
+      "The model treats each locked exchange as one action. Database tests exercise concurrent transactions and rollback.",
+      "Browser tests exercise focus, layout and passage matching. The model tracks visibility and schedule changes."
+    ]
+  },
+  "model": {
+    "module": "formal/AgentRenewal.tla",
+    "config": "formal/AgentRenewal.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two rotations and three clock values for one client with an independent second connection.",
+      "One queued save, one membership, one linked passage and one pending grade in separate scenarios."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "Bounded",
+      "NoReplay",
+      "Separate",
+      "Atomic",
+      "OriginalToken",
+      "VisibleLink",
+      "Pending"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Rotate",
+      "original": "!.write = current.write /\\ requestWrite",
+      "replacement": "!.write = requestWrite",
+      "defect": "A refresh adds a write permission.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Bounded"
+      }
+    },
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Replay",
+      "original": "!.live = FALSE",
+      "replacement": "!.live = TRUE",
+      "defect": "A replay leaves the next credential active.",
+      "expect": {
+        "kind": "invariant",
+        "name": "NoReplay"
+      }
+    },
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Revoke",
+      "original": "!.live = FALSE",
+      "replacement": "!.live = FALSE, !.other = FALSE",
+      "defect": "One revocation disables a second client.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Separate"
+      }
+    },
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Rollback",
+      "original": "current' = current",
+      "replacement": "current' = [current EXCEPT !.generation = @ + 1]",
+      "defect": "A failed exchange spends the original token.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Atomic"
+      }
+    },
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Finish",
+      "original": "current.live /\\ current.tick < 1",
+      "replacement": "Access(current)",
+      "defect": "A worker uses the latest deadline for an earlier save.",
+      "expect": {
+        "kind": "invariant",
+        "name": "OriginalToken"
+      }
+    },
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Lookup",
+      "original": "IF ~current.parent",
+      "replacement": "IF FALSE",
+      "defect": "A client receives a link to a hidden parent.",
+      "expect": {
+        "kind": "invariant",
+        "name": "VisibleLink"
+      }
+    },
+    {
+      "file": "formal/AgentRenewal.tla",
+      "action": "Inspect",
+      "original": "current' = current",
+      "replacement": "current' = [current EXCEPT !.changes = @ + 1]",
+      "defect": "Opening a passage changes the schedule.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Pending"
+      }
+    }
+  ],
+  "limits": [
+    "TLC checks the finite scenarios. The API, browser and MCP SDK tests use local fixtures.",
+    "These tests do not establish live ChatGPT or Claude compatibility."
+  ]
+}

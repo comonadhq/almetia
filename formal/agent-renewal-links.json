@@ -1,0 +1,267 @@
+{
+  "version": 1,
+  "specs": ["docs/plans/reading-memory/B03.md"],
+  "tests": [
+    "formal/AgentRenewal.tla",
+    "apps/api/src/doors.test.ts",
+    "apps/api/src/mcp/prompts.test.ts",
+    "apps/api/src/oauth/oauth.test.ts",
+    "apps/api/src/services/captures.test.ts",
+    "apps/api/src/services/consent-flow.test.ts",
+    "apps/app/src/test/agent-grants.test.tsx",
+    "apps/app/src/test/agent-passage.test.tsx",
+    "apps/app/src/test/pending-agent-grades.test.tsx",
+    "packages/domain-retrieval/src/library-search.test.ts",
+    "packages/supabase/supabase/tests/grant_scope.test.sql",
+    "tooling/e2e/pilot-m6/index.test.ts",
+    "tooling/e2e/pilot-m6/mcp-client.test.ts",
+    "tooling/e2e/ui-smoke-agent-grants.spec.ts",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "RENEW",
+      "controls": [
+        "renewal-limits",
+        "renewal-inactive",
+        "renewal-discovery",
+        "renewal-consent",
+        "oauth-replacement",
+        "legacy-oauth-code",
+        "library-scope",
+        "model-rotate"
+      ]
+    },
+    {
+      "criterion": "REPLAY",
+      "controls": [
+        "renewal-rollback",
+        "renewal-replay",
+        "renewal-revoke",
+        "model-rotate",
+        "consent-composition",
+        "library-client"
+      ]
+    },
+    {
+      "criterion": "RECONNECT",
+      "controls": [
+        "renew-in-portal",
+        "renewal-settings",
+        "renewal-revoke",
+        "renewal-inactive",
+        "renewal-registration",
+        "renewal-capture",
+        "live-status",
+        "oauth-reconnect",
+        "model-worker"
+      ]
+    },
+    {
+      "criterion": "RECEIPT",
+      "controls": [
+        "agent-receipt",
+        "agent-receipt-scope",
+        "agent-receipt-race",
+        "agent-receipt-retry",
+        "renewal-capture",
+        "b20-agent-capture-routing",
+        "private-duplicate",
+        "captures-idempotent",
+        "captures-replay-bounds",
+        "model-worker"
+      ]
+    },
+    {
+      "criterion": "CITE",
+      "controls": [
+        "agent-citation",
+        "search-passage",
+        "b20-cited-scoped-reads",
+        "b20-source-read-redaction",
+        "agent-search-plan",
+        "library-search-source-read-blind",
+        "library-search-project-no-oracle",
+        "library-search-hnsw-isolation",
+        "library-search-owner-pat-scopes",
+        "library-search-list-subset",
+        "model-cite"
+      ]
+    },
+    {
+      "criterion": "PASSAGE",
+      "controls": [
+        "agent-passage",
+        "agent-passage-browser",
+        "agent-passage-fallback",
+        "agent-passage-masked",
+        "agent-passage-private",
+        "agent-passage-standalone",
+        "agent-passage-session",
+        "reader-pinned-controls-e2e",
+        "reader-focus",
+        "reader-context",
+        "model-cite"
+      ]
+    },
+    {
+      "criterion": "PRACTISE",
+      "controls": [
+        "practice-replay",
+        "agent-pending-source",
+        "agent-pending-source-browser",
+        "agent-practice",
+        "b22-game-podcast-fsrs",
+        "b22-pilot-m6-e2e",
+        "b22-mcp-prompt-transport",
+        "b22-prompt-scope-gate",
+        "model-grade"
+      ]
+    },
+    {
+      "criterion": "SETUP",
+      "controls": [
+        "assistant-guides",
+        "renewal-registration",
+        "renewal-consent",
+        "renew-in-portal",
+        "renewal-discovery",
+        "b19-ui-smoke",
+        "empty-library-consent",
+        "b22-docs-recipes",
+        "b20-mcp-sdk-client",
+        "consent-discovery",
+        "explicit-consent",
+        "read-only-consent",
+        "oauth-approval"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "agent-archive",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "agent-token-presets",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "b09-reader-drag-no-shift",
+      "kind": "regression",
+      "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "empty-selection",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "library-search-hnsw-no-window",
+      "kind": "regression",
+      "reason": "Search ranking, paging and query planning stay under the existing search contract."
+    },
+    {
+      "control": "library-search-keyset",
+      "kind": "regression",
+      "reason": "Search ranking, paging and query planning stay under the existing search contract."
+    },
+    {
+      "control": "library-search-phrase-fts",
+      "kind": "regression",
+      "reason": "Search ranking, paging and query planning stay under the existing search contract."
+    },
+    {
+      "control": "outdated-preview",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "project-media-preview",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "project-picker",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "reader-archive",
+      "kind": "regression",
+      "reason": "The same registry checks archive, Today, list paging and lookup separately from the assistant journey."
+    },
+    {
+      "control": "reader-return",
+      "kind": "regression",
+      "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
+    },
+    {
+      "control": "reader-selection-space",
+      "kind": "regression",
+      "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
+    },
+    {
+      "control": "retry-replacement",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "suggestions-label-a11y-e2e",
+      "kind": "regression",
+      "reason": "The Reader contract tests selection, navigation and layout beyond the linked passage."
+    },
+    {
+      "control": "token-rotation",
+      "kind": "regression",
+      "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    }
+  ]
+}

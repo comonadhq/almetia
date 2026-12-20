@@ -95,7 +95,9 @@
         "b20-source-read-redaction",
         "library-search-list-subset",
         "consent-visibility",
-        "rest-consent"
+        "rest-consent",
+        "agent-citation",
+        "search-passage"
       ]
     },
     {
@@ -107,7 +109,10 @@
         "b20-agent-capture-routing",
         "library-client",
         "capture-replay",
-        "private-duplicate"
+        "private-duplicate",
+        "agent-receipt",
+        "agent-receipt-scope",
+        "renewal-capture"
       ]
     },
     {
@@ -130,7 +135,16 @@
         "empty-library-consent",
         "consent-composition",
         "outdated-preview",
-        "retry-replacement"
+        "retry-replacement",
+        "renew-in-portal",
+        "renewal-consent",
+        "renewal-settings",
+        "renewal-registration",
+        "renewal-discovery",
+        "renewal-inactive",
+        "renewal-limits",
+        "renewal-replay",
+        "renewal-revoke"
       ]
     },
     {
@@ -151,7 +165,8 @@
         "oauth-replacement",
         "consent-replay",
         "consent-transaction",
-        "consent-composition"
+        "consent-composition",
+        "renewal-rollback"
       ]
     },
     {
@@ -160,7 +175,11 @@
     },
     {
       "criterion": "READ-POSITION",
-      "controls": ["reader-pinned-controls-e2e"]
+      "controls": [
+        "reader-pinned-controls-e2e",
+        "agent-passage-browser",
+        "agent-pending-source-browser"
+      ]
     },
     {
       "criterion": "GRANT-DB-SETUP",
