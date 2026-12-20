@@ -730,9 +730,16 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await expect(
           page.getByRole("heading", { level: 3, name: "Deep Leverage" }),
         ).toBeVisible();
+        await page
+          .getByRole("button", { name: "More document actions" })
+          .click();
+        await page
+          .getByRole("menuitem", { name: "Highlights and details" })
+          .click();
         await expect(
           page.getByRole("heading", { level: 2, name: "Reader AI" }),
         ).toBeVisible();
+        await page.keyboard.press("Escape");
         expect(
           ((await page.locator("main").textContent()) ?? "").toLowerCase(),
         ).not.toContain("ghostreader");

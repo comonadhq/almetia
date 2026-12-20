@@ -283,11 +283,12 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await page.goto(`/documents/${seeded.documentId}`, {
         waitUntil: "networkidle",
       });
-      const backToInbox = page.getByRole("link", { name: "Back to Inbox" });
-      await expect(backToInbox).toHaveAttribute("href", "/inbox");
+      await expect(
+        page.getByRole("link", { name: "Back to Library" }),
+      ).toHaveAttribute("href", "/library");
       await expect(
         page.getByRole("link", { name: "Commonplace Craft" }),
-      ).toBeVisible();
+      ).toBeHidden();
       await page.keyboard.press("ControlOrMeta+f");
       const readerFindInput = page.getByRole("textbox", {
         name: "Search passage text",
@@ -295,11 +296,8 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await expect(readerFindInput).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(readerFindInput).toBeHidden();
-      await page.getByRole("button", { name: "Hide inspector" }).click();
-      await expect(
-        page.getByRole("button", { name: "Show inspector" }),
-      ).toBeVisible();
-      await page.getByRole("button", { name: "Show inspector" }).click();
+      await page.getByRole("button", { name: "More document actions" }).click();
+      await page.getByRole("menuitem", { name: "Projects" }).click();
       await expect(
         page.getByRole("link", { name: "Commonplace Craft" }),
       ).toBeVisible();

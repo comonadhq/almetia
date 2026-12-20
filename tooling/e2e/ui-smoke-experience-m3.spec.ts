@@ -773,9 +773,14 @@ export async function runM3ExtensionJourney(
       await expect(
         portalPage.getByRole("heading", { level: 1, name: ARTICLE_TITLE }),
       ).toBeVisible();
+      await portalPage
+        .getByRole("button", { name: "More document actions" })
+        .click();
+      await portalPage.getByRole("menuitem", { name: "Projects" }).click();
       await expect(
         portalPage.getByText("M3 Extension Reading").first(),
       ).toBeVisible();
+      await portalPage.keyboard.press("Escape");
 
       const mediaImgs = portalPage.locator(
         '[data-slot="reader-media-figure"] img',
