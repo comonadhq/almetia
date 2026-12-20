@@ -176,6 +176,10 @@
       "obligation": "GRANT-SCOPE"
     },
     {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "AUTHORITY-1"
+    },
+    {
       "path": "packages/db/src/client.ts",
       "obligation": "GRANT-SCOPE"
     },
