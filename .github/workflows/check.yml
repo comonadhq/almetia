@@ -328,7 +328,9 @@ jobs:
           (
             if [ "$PW_CACHE_HIT" = "true" ]; then
               mapfile -t pw_bins < <(find "$HOME/.cache/ms-playwright" -type f \( -name "chrome" -o -name "chrome-headless-shell" \))
-              if [ "${#pw_bins[@]}" -gt 0 ] && ! ldd "${pw_bins[@]}" 2>/dev/null | grep -q "not found"; then
+              if [ "${#pw_bins[@]}" -gt 0 ] &&
+                pw_libs=$(ldd "${pw_bins[@]}" 2>/dev/null) &&
+                [[ "$pw_libs" != *"not found"* ]]; then
                 echo "Playwright Chromium restored from cache with all shared libraries present."
               else
                 bunx --no-install playwright install-deps chromium

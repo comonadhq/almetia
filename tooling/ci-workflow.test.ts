@@ -340,6 +340,14 @@ describe("tooling/ci-workflow", () => {
     const rawCheck = readFileSync(CHECK_WORKFLOW_PATH, "utf8");
     const parsed = CheckWorkflowSchema.parse(Bun.YAML.parse(rawCheck));
 
+    const browserSetup = parsed.jobs["test-ui-shard"]?.steps.find((step) =>
+      step.run?.includes("PW_CACHE_HIT"),
+    );
+    expect(browserSetup?.run).toContain(
+      'pw_libs=$(ldd "${pw_bins[@]}" 2>/dev/null) &&',
+    );
+    expect(browserSetup?.run).toContain('[[ "$pw_libs" != *"not found"* ]]');
+
     for (const jobName of [
       "static",
       "typecheck",
