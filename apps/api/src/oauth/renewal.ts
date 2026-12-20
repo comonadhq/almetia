@@ -2,6 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type { AlmetiaDb } from "@almetia/db";
 import {
   AGENT_READ_ONLY_OPERATIONS,
+  type AgentGrantId,
+  AgentGrantIdSchema,
   AgentOperationSchema,
   closeGrantOperations,
   GrantScopeKindSchema,
@@ -37,7 +39,7 @@ export const TokenExchangeSchema = z.discriminatedUnion("grant_type", [
 export type RenewalRequest = z.infer<typeof TokenExchangeSchema>;
 
 const CredentialSchema = z.object({
-  grant_id: z.uuid(),
+  grant_id: AgentGrantIdSchema,
   user_id: z.uuid(),
   space_id: z.uuid(),
   client_id: z.string(),
@@ -122,7 +124,7 @@ export async function inspectRenewal(
 
 export type RenewalDecision =
   | { kind: "deny"; error: "invalid_scope" | "invalid_grant" }
-  | { kind: "replay"; grantId: string }
+  | { kind: "replay"; grantId: AgentGrantId }
   | {
       kind: "issue";
       hash: string;
@@ -194,7 +196,7 @@ export function decideRenewal({
   };
 }
 
-async function revokeFamily(tx: AlmetiaDb, grantId: string) {
+async function revokeFamily(tx: AlmetiaDb, grantId: AgentGrantId) {
   await tx.execute(sql`
     update private.oauth_tokens t set revoked_at = statement_timestamp()
     from private.oauth_refresh_tokens r
@@ -260,7 +262,7 @@ export async function revokeOAuthToken(
   `);
   if (!match) return;
   const { id, grant_id } = z
-    .object({ id: z.uuid(), grant_id: z.uuid().nullable() })
+    .object({ id: z.uuid(), grant_id: AgentGrantIdSchema.nullable() })
     .parse(match);
   if (grant_id !== null) return revokeFamily(tx, grant_id);
   await tx.execute(sql`update private.oauth_tokens set revoked_at = statement_timestamp()
