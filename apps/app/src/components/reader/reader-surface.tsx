@@ -74,7 +74,7 @@ function resolveReaderSegmentHref(rawHref: string | null): {
         return { href: `/documents/${almetiaLink.toId}`, external: false };
       case "highlight":
         return {
-          href: `/highlights?edit=${encodeURIComponent(almetiaLink.toId)}`,
+          href: `/highlights/${almetiaLink.toId}`,
           external: false,
         };
       case "note":
