@@ -36,6 +36,17 @@ set search_path = ''
 as $$
   select g.space_id, g.scope_kind
   from public.agent_grants g
+  cross join lateral (
+    select case required_operation
+      when 'documents:read' then array['documents:read','documents:archive','documents:write']
+      when 'highlights:read' then array['highlights:read','highlights:write']
+      when 'brain:read' then array['brain:read','brain:write']
+      when 'recall:read' then array['recall:read','recall:write']
+      when 'projects:read' then array['projects:read','projects:write']
+      when 'capture:read' then array['capture:read','capture:write']
+      else array[required_operation]
+    end as scopes
+  ) credential
   where g.id = private.current_grant_id()
     and g.space_id in (select private.space_ids_for_user())
     and g.revoked_at is null and g.expires_at > statement_timestamp()
@@ -45,12 +56,12 @@ as $$
         select 1 from private.api_tokens t
         where t.id = g.api_token_id and t.space_id = g.space_id
           and t.revoked_at is null and (t.expires_at is null or t.expires_at > statement_timestamp())
-          and required_operation = any(t.scopes)
+          and credential.scopes && t.scopes
       ) or exists (
         select 1 from private.oauth_tokens t
         where t.client_id = g.oauth_client_id and t.space_id = g.space_id
           and t.user_id = auth.uid() and t.revoked_at is null and t.expires_at > statement_timestamp()
-          and required_operation = any(t.scopes)
+          and credential.scopes && t.scopes
           and t.id = (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'token_id')::uuid
       )
     )

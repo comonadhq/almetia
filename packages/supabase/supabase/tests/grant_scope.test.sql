@@ -63,6 +63,12 @@ select is((select array_agg(markdown_content) from public.document_snapshots),ar
 select is((select count(*)::int from private.library_eligible_document_ids(null,null)),1,'library source search respects discard and Space');
 select set_config('request.jwt.claims', jsonb_build_object('sub',owner_id,'role','almetia_agent','grant_id',restricted)::text, true) from fixture;
 select is((select count(*)::int from public.documents),1,'a legacy grant sees the shared Document');
+reset role;
+update private.api_tokens set scopes=array['documents:archive','capture:write'] where id=(select other_token from fixture);
+set local role almetia_agent;
+select is((select count(*)::int from public.documents),1,'archive implies its granted Document read');
+select is((select count(*)::int from private.live_agent_scope('capture:read')),1,'capture implies access to its own receipts');
+select is((select count(*)::int from private.live_agent_scope('source:read')),0,'implied reads never include source text');
 select throws_ok($$insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, fallback_to_inbox)
   select space_id, restricted, 'web_clip', 'not-shared', 'digest', '{}', false from fixture$$,'42501',null,'a Project grant requires its destination');
 reset role;

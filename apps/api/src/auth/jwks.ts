@@ -6,6 +6,7 @@ import {
   type ApiScope,
   ApiScopeSchema,
   bindAgentSession,
+  closeGrantOperations,
   type RequestClaimsBinding,
   type SpacePlan,
   SpacePlanSchema,
@@ -25,6 +26,7 @@ export interface SpacePrincipal {
   readonly tokenId?: string;
   readonly oauthClientId?: string;
   readonly grantId?: AgentGrantId;
+  readonly grantScopeKind?: "entire_library" | "selected_projects";
   readonly grantOperations?: readonly ApiScope[];
   readonly spaceId: string;
   readonly scopes: readonly ApiScope[];
@@ -47,6 +49,7 @@ export function sessionClaimsForPrincipal(
 
 type CredentialGrant = {
   readonly grant_id: string | null;
+  readonly grant_scope_kind: string | null;
   readonly grant_operations: string[] | null;
   readonly grant_active: boolean | null;
 };
@@ -56,6 +59,10 @@ function grantBinding(row: CredentialGrant) {
     ? {}
     : {
         grantId: AgentGrantIdSchema.parse(row.grant_id),
+        grantScopeKind:
+          row.grant_scope_kind === "entire_library"
+            ? ("entire_library" as const)
+            : ("selected_projects" as const),
         grantOperations: filterScopes(row.grant_operations ?? []),
       };
 }
@@ -314,12 +321,12 @@ export function createPrincipalResolver(
           })[]
         >`
           select t.id as token_id, t.space_id, s.owner_id, t.scopes, s.plan, s.trial_ends_at,
-                 g.id as grant_id, g.operations as grant_operations,
+                 g.id as grant_id, g.operations as grant_operations, g.scope_kind as grant_scope_kind,
                  (g.revoked_at is null and g.expires_at > now()) as grant_active
           from private.api_tokens t
           join public.spaces s on s.id = t.space_id
           left join lateral (
-            select id, operations, expires_at, revoked_at from public.agent_grants
+            select id, operations, scope_kind, expires_at, revoked_at from public.agent_grants
             where space_id = t.space_id and api_token_id = t.id
             order by (revoked_at is null) desc, created_at desc, id desc limit 1
           ) g on true
@@ -353,7 +360,10 @@ export function createPrincipalResolver(
             ...grantBinding(row),
             userId: row.owner_id,
             spaceId: row.space_id,
-            scopes: filterScopes(row.scopes),
+            scopes:
+              row.grant_id === null
+                ? filterScopes(row.scopes)
+                : closeGrantOperations(filterScopes(row.scopes)),
             plan: SpacePlanSchema.parse(row.plan),
             trialEndsAt: toNullableDate(row.trial_ends_at),
           },
@@ -374,12 +384,12 @@ export function createPrincipalResolver(
           })[]
         >`
           select t.id as token_id, t.client_id, t.space_id, t.user_id, t.scopes, s.plan, s.trial_ends_at,
-                 g.id as grant_id, g.operations as grant_operations,
+                 g.id as grant_id, g.operations as grant_operations, g.scope_kind as grant_scope_kind,
                  (g.revoked_at is null and g.expires_at > now()) as grant_active
           from private.oauth_tokens t
           join public.spaces s on s.id = t.space_id and s.owner_id = t.user_id
           left join lateral (
-            select id, operations, expires_at, revoked_at from public.agent_grants
+            select id, operations, scope_kind, expires_at, revoked_at from public.agent_grants
             where space_id = t.space_id and oauth_client_id = t.client_id
             order by (revoked_at is null) desc, created_at desc, id desc limit 1
           ) g on true
@@ -410,7 +420,7 @@ export function createPrincipalResolver(
             ...grantBinding(row),
             userId: row.user_id,
             spaceId: row.space_id,
-            scopes: filterScopes(row.scopes),
+            scopes: closeGrantOperations(filterScopes(row.scopes)),
             plan: SpacePlanSchema.parse(row.plan),
             trialEndsAt: toNullableDate(row.trial_ends_at),
           },
