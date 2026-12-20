@@ -53,9 +53,10 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       const progress = page.getByRole("progressbar", {
         name: "Reading progress",
       });
-      const position = z
-        .string()
-        .parse(await progress.getAttribute("aria-valuetext"));
+      const progressLabel = z.string().regex(/^\d+% current, \d+% saved$/);
+      const position = progressLabel.parse(
+        await progress.getAttribute("aria-valuetext"),
+      );
       await page.getByRole("button", { name: "Find in Document" }).click();
       await page
         .getByRole("textbox", { name: "Search passage text" })
@@ -71,29 +72,37 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       const mark = page.locator("mark[data-highlight-id]");
       await expect(mark).toHaveText("anchorneedle");
       const id = z.uuid().parse(await mark.getAttribute("data-highlight-id"));
-      await page.goto(`${path}?highlight=${id}`, { waitUntil: "networkidle" });
-      await expect(mark).toBeInViewport();
-      await expect(mark).toHaveText("anchorneedle");
-      await expect(page.locator("[data-reader-block-id]:focus")).toContainText(
-        "anchorneedle",
-      );
-      await expect(page.getByRole("dialog")).toHaveCount(0);
-      await expect(page.locator('[data-reader-marker="saved"]')).toBeVisible();
-      expect(await runSeriousAxeCheck(page)).toEqual([]);
-      expect(writes).toBe(1);
-      await page.getByRole("button", { name: /Reading position/ }).click();
-      await page.getByRole("button", { name: /^Return to \d+%$/ }).click();
-      await expect(mark).not.toBeInViewport();
-      await expect(progress).toHaveAttribute("aria-valuetext", position);
-      expect(writes).toBe(1);
-      await page.goto(`/highlights/${id}`, { waitUntil: "networkidle" });
-      await expect(page.getByRole("blockquote")).toHaveText("anchorneedle");
-      await page.locator(`a[href="${path}?highlight=${id}"]`).click();
-      await expect(page.locator("[data-reader-block-id]:focus")).toContainText(
-        "anchorneedle",
-      );
-      await expect(progress).toHaveAttribute("aria-valuetext", position);
-      expect(writes).toBe(1);
+      const target = `${path}?highlight=${id}`;
+      for (const entry of ["citation", "saved Highlight"]) {
+        if (entry === "citation") {
+          await page.goto(target, { waitUntil: "networkidle" });
+        } else {
+          await page.goto(`/highlights/${id}`, { waitUntil: "networkidle" });
+          await expect(page.getByRole("blockquote")).toHaveText("anchorneedle");
+          await page.locator(`a[href="${target}"]`).click();
+        }
+        await expect(mark).toBeInViewport();
+        await expect(mark).toHaveText("anchorneedle");
+        await expect(
+          page.locator("[data-reader-block-id]:focus"),
+        ).toContainText("anchorneedle");
+        await expect(page.getByRole("dialog")).toHaveCount(0);
+        await expect(
+          page.locator('[data-reader-marker="saved"]'),
+        ).toBeVisible();
+        const located = progressLabel.parse(
+          await progress.getAttribute("aria-valuetext"),
+        );
+        expect(located).not.toBe(position);
+        expect(located.split(", ")[1]).toBe(position.split(", ")[1]);
+        expect(await runSeriousAxeCheck(page)).toEqual([]);
+        expect(writes).toBe(1);
+        await page.getByRole("button", { name: /Reading position/ }).click();
+        await page.getByRole("button", { name: /^Return to \d+%$/ }).click();
+        await expect(mark).not.toBeInViewport();
+        await expect(progress).toHaveAttribute("aria-valuetext", position);
+        expect(writes).toBe(1);
+      }
     },
   );
 
