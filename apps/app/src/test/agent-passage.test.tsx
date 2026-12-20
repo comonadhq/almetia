@@ -205,6 +205,34 @@ test.each([
   },
 );
 
+test("an old link reads the retained passage after its Document is deleted", async () => {
+  const effects = openLink([
+    {
+      ...saved,
+      documentId: null,
+      convertedFromDocumentId: documentId,
+      provenance: "unverified",
+    },
+  ]);
+  testNavigation.searchParams.set("from", "/search?q=rhythm");
+  render(<DocumentReaderPage />);
+  expect((await screen.findByRole("blockquote")).textContent).toBe(saved.text);
+  expect(
+    screen
+      .getByRole("link", { name: "Notes and Projects" })
+      .getAttribute("href"),
+  ).toBe(`/highlights/${highlightId}?from=%2Fsearch%3Fq%3Drhythm`);
+  expect(
+    screen.getByRole("link", { name: "Back to results" }).getAttribute("href"),
+  ).toBe("/search?q=rhythm");
+  expect(screen.queryByRole("link", { name: "Open Document" })).toBeNull();
+  expect(document.body.textContent).not.toContain(detail.document.title);
+  expect(effects).toEqual([{ highlightId, limit: 1 }]);
+  await act(() => clearOfflineStore());
+  await screen.findByText("Highlight unavailable");
+  expect(document.body.textContent).not.toContain(saved.text);
+});
+
 test("a different Document response cannot supply the context of a permitted Highlight", async () => {
   const effects = openLink([saved], {
     ...detail,
@@ -243,6 +271,10 @@ test.each([
   ["missing", []],
   ["different", [{ ...saved, id: snapshotId }]],
   ["masked", [{ ...saved, documentId: null }]],
+  [
+    "another former parent",
+    [{ ...saved, documentId: null, convertedFromDocumentId: snapshotId }],
+  ],
   ["wrong Document", [{ ...saved, documentId: snapshotId }]],
 ] as const)(
   "a %s Highlight reveals neither passage nor Document [control:agent-passage-private]",

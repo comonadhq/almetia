@@ -101,6 +101,7 @@ import {
   type DocumentDetailResponse,
   dismissProjectSuggestion,
   getDocumentDetail,
+  type HighlightItem,
   listLearningEnrolmentsForSubjects,
   listProjects,
   type ProjectRoutingSuggestion,
@@ -127,6 +128,11 @@ type DocumentReaderLoadState =
   | { readonly kind: "loading"; readonly documentId: string }
   | { readonly kind: "not_found"; readonly documentId: string }
   | { readonly kind: "unavailable"; readonly documentId: string }
+  | {
+      readonly kind: "retained";
+      readonly documentId: string;
+      readonly passage: HighlightItem;
+    }
   | {
       readonly kind: "error";
       readonly documentId: string;
@@ -555,6 +561,13 @@ function DocumentReaderView({
             ? null
             : await readLinkedHighlight(client, highlightId);
         if (!requestGuard.isCurrent(token, documentId)) return;
+        if (
+          passage?.documentId === null &&
+          passage.convertedFromDocumentId === documentId
+        ) {
+          setLoadState({ kind: "retained", documentId, passage });
+          return;
+        }
         if (highlightId !== null && passage?.documentId !== documentId) {
           setLoadState({ kind: "unavailable", documentId });
           return;
@@ -861,8 +874,8 @@ function DocumentReaderView({
   }, [detail, projection, snapshot]);
 
   const passage =
-    highlightId === null
-      ? undefined
+    loadState.kind === "retained" && loadState.documentId === documentId
+      ? loadState.passage
       : detail?.highlights.find((item) => item.id === highlightId);
   const location = passage && byHighlightId.get(passage.id);
   const showSavedText =
@@ -1209,9 +1222,13 @@ function DocumentReaderView({
       <div data-slot="reader-root">
         {backLink}
         <article className={cn(columnClassName, "gap-6")}>
-          <h1 className={READER_TITLE_CLASS}>{detail?.document.title}</h1>
+          <h1 className={READER_TITLE_CLASS}>
+            {detail?.document.title ?? "Saved Highlight"}
+          </h1>
           <p role="status" className="font-sans text-sm text-muted-foreground">
-            We could not locate this passage in the current copy.
+            {loadState.kind === "retained"
+              ? "You kept this passage when you deleted the Document."
+              : "We could not locate this passage in the current copy."}
           </p>
           <SavedPassage text={passage.text} />
           <PassageLink
@@ -1223,15 +1240,17 @@ function DocumentReaderView({
           >
             Notes and Projects
           </PassageLink>
-          <PassageLink
-            href={buildDocumentReaderHref(
-              documentId,
-              searchParams.has("from") ? backHref(backOrigin) : undefined,
-            )}
-            className="inline-flex min-h-11 items-center self-start font-sans text-sm underline underline-offset-4"
-          >
-            Open Document
-          </PassageLink>
+          {detail !== null && (
+            <PassageLink
+              href={buildDocumentReaderHref(
+                documentId,
+                searchParams.has("from") ? backHref(backOrigin) : undefined,
+              )}
+              className="inline-flex min-h-11 items-center self-start font-sans text-sm underline underline-offset-4"
+            >
+              Open Document
+            </PassageLink>
+          )}
         </article>
       </div>
     );
@@ -1318,7 +1337,8 @@ function DocumentReaderView({
 
         {loadState.kind === "loading" || loadState.documentId !== documentId ? (
           <ReaderLoadingSkeleton />
-        ) : loadState.kind === "unavailable" ? (
+        ) : loadState.kind === "unavailable" ||
+          loadState.kind === "retained" ? (
           <HighlightUnavailable />
         ) : loadState.kind === "not_found" ? (
           <EmptyState
