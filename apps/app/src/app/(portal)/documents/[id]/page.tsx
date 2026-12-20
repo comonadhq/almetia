@@ -633,6 +633,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     ReadonlyMap<string, ResolvedReaderMediaItem>
   >(() => new Map<string, ResolvedReaderMediaItem>());
   const [mediaLoading, setMediaLoading] = useState(false);
+  const [draftSnapshot, setDraftSnapshot] =
+    useState<DocumentDetailResponse["snapshot"]>(null);
   const [savingSelection, setSavingSelection] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const columnClassName = useReaderColumnClassName();
@@ -833,12 +835,18 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     };
   }, [documentId, loadDocument, loadProjects, projectsGuard, requestGuard]);
 
-  const projection = useMemo(() => {
-    if (detail?.snapshot === null || detail?.snapshot === undefined) {
-      return null;
-    }
-    return projectMarkdownToReaderText(detail.snapshot.markdownContent);
-  }, [detail?.snapshot]);
+  const snapshot = draftSnapshot ?? detail?.snapshot ?? null;
+  const handleDraftChange = useCallback(
+    (active: boolean) => {
+      setDraftSnapshot(active ? snapshot : null);
+    },
+    [snapshot],
+  );
+  const projection = useMemo(
+    () =>
+      snapshot ? projectMarkdownToReaderText(snapshot.markdownContent) : null,
+    [snapshot],
+  );
 
   const mediaIdsKey = useMemo(() => {
     if (projection === null || projection.media.length === 0) {
@@ -959,9 +967,9 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     return resolveHighlightsAgainstProjection(
       projection.plainText,
       detail.highlights,
-      detail.snapshot?.id ?? null,
+      snapshot?.id ?? null,
     );
-  }, [detail, projection]);
+  }, [detail, projection, snapshot]);
 
   const findMatches = useMemo(() => {
     if (!findOpen || projection === null) {
@@ -1026,7 +1034,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     initialProgressUnit:
       detail?.document.readingProgressUnit ??
       readReadingProgressUnitFromMetadata(detail?.document.metadata),
-    ready: detail !== null && detail.snapshot !== null,
+    ready: detail !== null && snapshot !== null,
     contentRef: readerProseRef,
     projection,
     getAnchorTopY: getReaderAnchorTopY,
@@ -1184,20 +1192,31 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         ...(input.note !== undefined ? { note: input.note } : {}),
         color: "amber",
       });
+      if (!requestGuard.isActive()) return false;
+      setLoadState((prev) => {
+        if (prev.kind !== "ready" || prev.documentId !== documentId)
+          return prev;
+        const others = prev.detail.highlights.filter(
+          (highlight) => highlight.id !== res.highlight.id,
+        );
+        return {
+          ...prev,
+          detail: { ...prev.detail, highlights: [res.highlight, ...others] },
+        };
+      });
       toast.success(
         res.recallCardCreated
           ? "Highlight anchored and enrolled in Review."
           : "Highlight anchored.",
       );
       await reloadInBackground();
-      return true;
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to save Highlight.",
-      );
+      return requestGuard.isActive();
+    } catch {
+      if (requestGuard.isActive())
+        toast.error("Could not save this highlight. Your note is still here.");
       return false;
     } finally {
-      setSavingSelection(false);
+      if (requestGuard.isActive()) setSavingSelection(false);
     }
   }
 
@@ -1392,11 +1411,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 </header>
               ) : null}
 
-              {loadState.detail.snapshot !== null && projection !== null ? (
+              {snapshot !== null && projection !== null ? (
                 <ReaderSurface
-                  key={loadState.detail.snapshot.id}
+                  key={snapshot.id}
                   sourceTitle={usesSourceTitle ? { byline } : null}
-                  snapshotId={loadState.detail.snapshot.id}
+                  snapshotId={snapshot.id}
                   projection={projection}
                   preferences={READER_PREFERENCES}
                   highlightSpans={highlightSpans}
@@ -1412,6 +1431,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                   mediaById={mediaById}
                   mediaLoading={mediaLoading}
                   onRefreshMediaUrl={handleRefreshMediaUrl}
+                  onDraftChange={handleDraftChange}
+                  newerCopy={
+                    draftSnapshot !== null &&
+                    detail?.snapshot != null &&
+                    draftSnapshot.id !== detail.snapshot.id
+                  }
                   savingSelection={savingSelection}
                   onSaveSelectionHighlight={handleSaveSelectionHighlight}
                 />

@@ -774,6 +774,121 @@ describe("Web Reader mounted behavior", () => {
     }
   });
 
+  test.each(["refresh", "navigate"])(
+    "keeps a draft in its own Document during %s [control:reader-draft]",
+    async (scenario) => {
+      const user = userEvent.setup();
+      const gate = Promise.withResolvers<Response>();
+      const writes: unknown[] = [];
+      let refreshed = false;
+      const createdAt = "2026-11-30T10:00:00.000Z";
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url, init) => {
+        if (url.includes("/trpc/documents.get")) {
+          const other = testNavigation.params.id === DOC_B_ID;
+          return trpcOk({
+            document: {
+              id: other ? DOC_B_ID : DOC_A_ID,
+              spaceId: DOC_B_ID,
+              kind: "web",
+              title: other ? "Second Document" : "Systems Memory",
+              author: null,
+              canonicalUrl: "https://example.org/reading",
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              createdAt,
+              updatedAt: createdAt,
+            },
+            snapshot: {
+              id: other ? SNAP_B : refreshed ? SNAP_A_V2 : SNAP_A_V1,
+              markdownContent: other || refreshed ? MARKDOWN_B : MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: createdAt,
+            },
+            highlights: [],
+          });
+        }
+        if (url.includes("/trpc/documents.refresh")) {
+          refreshed = true;
+          return trpcOk({
+            queued: true,
+            reason: "queued",
+            documentId: DOC_A_ID,
+          });
+        }
+        if (url.includes("/trpc/highlights.create")) {
+          writes.push(readTrpcInput(url, init));
+          return gate.promise;
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        return trpcOk({});
+      });
+      const view = render(<DocumentReaderPage />);
+      const select = async (text: RegExp) => {
+        const node = await screen.findByText(text, { selector: "span" });
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const selected = window.getSelection();
+        selected?.removeAllRanges();
+        selected?.addRange(range);
+        fireEvent.mouseUp(node);
+        return screen.findByLabelText("Selection note");
+      };
+      const note = await select(/^Alpha memory/);
+      await user.type(note, "Save this thought");
+      if (scenario === "refresh") {
+        await openReaderAction("Refresh copy");
+        await waitFor(() => expect(refreshed).toBe(true));
+        await screen.findByText(/A newer copy is ready/);
+        expect(screen.getByLabelText("Selection note")).toBe(note);
+        expect(note instanceof HTMLInputElement ? note.value : null).toBe(
+          "Save this thought",
+        );
+        expect(document.querySelector("blockquote")?.textContent).toBe(
+          "Alpha memory shapes daily recall across memory links.",
+        );
+        await user.click(
+          screen.getByRole("button", { name: "Dismiss selection" }),
+        );
+        await screen.findByText(/^Fresh essay/);
+        expect(writes).toEqual([]);
+        return;
+      }
+      await user.click(
+        screen.getByRole("button", { name: "Highlight selection" }),
+      );
+      await waitFor(() => expect(writes).toHaveLength(1));
+      testNavigation.params = { id: DOC_B_ID };
+      view.rerender(<DocumentReaderPage />);
+      await select(/^Fresh essay/);
+      await act(async () => {
+        gate.resolve(
+          trpcOk({
+            highlight: {
+              id: SNAP_A_V2,
+              documentId: DOC_A_ID,
+              text: "Alpha memory shapes daily recall across memory links.",
+              note: "Save this thought",
+              color: "amber",
+              anchor: null,
+              createdAt,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+        );
+        await gate.promise;
+      });
+      expect(window.getSelection()?.toString()).toBe(
+        "Fresh essay content for route switch check.",
+      );
+      expect(screen.getByLabelText("Selection note") === note).toBe(false);
+    },
+  );
+
   test("preserves pending selection anchor and reflection note when highlights.create fails so the user can retry", async () => {
     const user = userEvent.setup();
     let createAttempts = 0;
@@ -782,6 +897,7 @@ describe("Web Reader mounted behavior", () => {
     testNavigation.params = { id: DOC_A_ID };
     installFetchMock((url, init) => {
       if (url.includes("/trpc/documents.get")) {
+        if (createAttempts === 2) throw new TypeError("Lost refresh");
         return trpcOk({
           document: {
             id: DOC_A_ID,
@@ -811,7 +927,7 @@ describe("Web Reader mounted behavior", () => {
       if (url.includes("/trpc/highlights.create")) {
         createAttempts += 1;
         const input = z
-          .object({ note: z.string().optional() })
+          .object({ note: z.string().optional(), anchor: z.unknown() })
           .parse(readTrpcInput(url, init));
         if (createAttempts === 1) {
           return new Response(
@@ -836,7 +952,7 @@ describe("Web Reader mounted behavior", () => {
             note: input.note ?? null,
             color: "amber",
             locationStart: "offset:16",
-            anchor: null,
+            anchor: input.anchor,
             createdAt: "2026-11-30T10:06:00.000Z",
           },
           deduplicated: false,
@@ -895,9 +1011,7 @@ describe("Web Reader mounted behavior", () => {
       preservedNote instanceof HTMLInputElement ? preservedNote.value : null,
     ).toBe("Keep this reflection across retry");
 
-    await user.click(
-      screen.getByRole("button", { name: "Highlight selection" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Retry highlight" }));
     await waitFor(() => {
       expect(createAttempts).toBe(2);
       expect(
@@ -905,6 +1019,11 @@ describe("Web Reader mounted behavior", () => {
       ).toBeNull();
     });
     expect(savedNotes).toEqual(["Keep this reflection across retry"]);
+    expect(
+      document.querySelector(
+        'mark[data-highlight-id="55555555-5555-4555-8555-555555555701"]',
+      )?.textContent,
+    ).toBe("Alpha memory shapes");
   });
 
   test.each([

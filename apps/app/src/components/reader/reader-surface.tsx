@@ -656,6 +656,8 @@ export function ReaderSurface({
   mediaLoading = false,
   onRefreshMediaUrl,
   savingSelection,
+  newerCopy = false,
+  onDraftChange,
   onSaveSelectionHighlight,
 }: {
   readonly sourceTitle?: { readonly byline: React.ReactNode } | null;
@@ -678,6 +680,8 @@ export function ReaderSurface({
   readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
   readonly mediaLoading?: boolean;
   readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
+  readonly newerCopy?: boolean;
+  readonly onDraftChange?: (active: boolean) => void;
   readonly savingSelection: boolean;
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;
@@ -702,6 +706,7 @@ export function ReaderSurface({
   const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
     null,
   );
+  const [saveFailed, setSaveFailed] = useState(false);
   const [selectionNote, setSelectionNote] = useState("");
 
   const { value: fontFamily } = usePreference(preferences.fontFamily);
@@ -864,7 +869,9 @@ export function ReaderSurface({
     pendingAnchorRef.current = built.value;
     selectionDraftVersionRef.current += 1;
     setPendingAnchor(built.value);
-  }, [dockHeightRef, projection, snapshotId]);
+    setSaveFailed(false);
+    onDraftChange?.(true);
+  }, [dockHeightRef, projection, snapshotId, onDraftChange]);
 
   useIsomorphicLayoutEffect(() => {
     const isInsideSelectionPopover = (target: EventTarget | null): boolean => {
@@ -1090,6 +1097,7 @@ export function ReaderSurface({
     setSelectionNote("");
     window.getSelection()?.removeAllRanges();
     selectionBlock.current?.focus({ preventScroll: true });
+    onDraftChange?.(false);
   }
 
   async function handleConfirmSelection() {
@@ -1100,10 +1108,13 @@ export function ReaderSurface({
       anchor: pendingAnchor,
       ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
     });
-    if (!saved || selectionDraftVersionRef.current !== submittedVersion) {
+    if (
+      !proseRef.current ||
+      selectionDraftVersionRef.current !== submittedVersion
+    )
       return;
-    }
-    clearSelection();
+    if (saved) clearSelection();
+    else setSaveFailed(true);
   }
 
   function handleSelectionNoteChange(nextNote: string) {
@@ -1186,6 +1197,12 @@ export function ReaderSurface({
                   <p className="text-xs font-medium text-muted-foreground">
                     Selected passage
                   </p>
+                  {newerCopy && (
+                    <p role="status" className="text-sm">
+                      A newer copy is ready. Save or dismiss this selection to
+                      open it.
+                    </p>
+                  )}
                   <blockquote className="mt-1 max-h-28 overflow-y-auto rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
                     {pendingAnchor.exact}
                   </blockquote>
@@ -1221,7 +1238,11 @@ export function ReaderSurface({
                 >
                   <Highlighter className="size-3.5" aria-hidden="true" />
                   <span>
-                    {savingSelection ? "Saving..." : "Highlight selection"}
+                    {savingSelection
+                      ? "Saving..."
+                      : saveFailed
+                        ? "Retry highlight"
+                        : "Highlight selection"}
                   </span>
                 </Button>
               </div>
