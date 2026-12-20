@@ -33,13 +33,16 @@ export interface SpacePrincipal {
 }
 
 export function sessionClaimsForPrincipal(
-  principal: Pick<SpacePrincipal, "userId" | "grantId">,
-): RequestClaimsBinding {
-  return bindAgentSession(
+  principal: Pick<SpacePrincipal, "userId" | "grantId" | "tokenId">,
+): RequestClaimsBinding & Pick<SpacePrincipal, "tokenId"> {
+  const claims = bindAgentSession(
     principal.grantId === undefined
       ? { kind: "owner", userId: principal.userId }
       : { kind: "agent", userId: principal.userId, grantId: principal.grantId },
   );
+  return principal.grantId && principal.tokenId
+    ? { ...claims, tokenId: principal.tokenId }
+    : claims;
 }
 
 type CredentialGrant = {

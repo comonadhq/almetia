@@ -1572,17 +1572,15 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
   });
 
   test("brain:read alone returns Highlight chunks and Notes without Highlight metadata", async () => {
-    for (const output of [
-      await ownerSearch(["brain:read"]),
-      await agentSearch(["brain:read"]),
-    ]) {
+    for (const search of [ownerSearch, agentSearch]) {
+      const output = await search(["brain:read"]);
       expect(idsOf(output, "document")).toEqual([]);
       expect(idsOf(output, "highlight")).toEqual(
         [
           ids.hInbox,
           ids.hStandalone,
           ids.hEvergreen,
-          ids.hDiscardedParent,
+          ...(search === ownerSearch ? [ids.hDiscardedParent] : []),
         ].sort(),
       );
       expect(idsOf(output, "note")).toEqual([ids.note]);
@@ -1665,9 +1663,13 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
       const discarded = await search(scopes, {
         readingStatuses: ["discarded"],
       });
-      expect(idsOf(discarded, "document")).toEqual([ids.discarded]);
+      expect(idsOf(discarded, "document")).toEqual(
+        search === ownerSearch ? [ids.discarded] : [],
+      );
       expect(idsOf(discarded, "highlight")).toEqual(
-        [ids.hDiscardedParent, ids.hStandalone].sort(),
+        search === ownerSearch
+          ? [ids.hDiscardedParent, ids.hStandalone].sort()
+          : [ids.hStandalone],
       );
       expect(idsOf(discarded, "note")).toEqual([ids.note]);
 
@@ -1701,14 +1703,9 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
       readingStatuses: ["discarded"],
     });
     expect(idsOf(output, "highlight")).toEqual(
-      [
-        ids.hInbox,
-        ids.hStandalone,
-        ids.hEvergreen,
-        ids.hDiscardedParent,
-      ].sort(),
+      [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
     );
-    expect(hitById(output, ids.hDiscardedParent)).toMatchObject({
+    expect(hitById(output, ids.hInbox)).toMatchObject({
       title: null,
       citation: { documentId: null, documentTitle: null },
     });
