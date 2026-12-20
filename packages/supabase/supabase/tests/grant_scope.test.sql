@@ -106,5 +106,29 @@ select is((select public.lock_capture_grant(id,claim_token) from public.capture_
 update private.oauth_tokens set revoked_at=now() where token_hash='scope-1';
 select is((select public.lock_capture_grant(id,claim_token) from public.capture_events where idempotency_key='oauth-commit' and space_id=(select space_id from fixture)),
   null,'another token for the same app cannot complete a revoked save');
+
+insert into private.oauth_clients(client_id,name,redirect_uris)
+values ('other-reader','Second app',array['https://other.test/']);
+insert into public.agent_grants(space_id,oauth_client_id,label,operations,expires_at,scope_kind)
+select id,'grant-scope-check','Second Space',array['capture:read'],now()+interval '1 day','entire_library'
+from public.spaces where owner_id=(select other_id from fixture)
+union all select space_id,'other-reader','Second app',array['capture:read'],now()+interval '1 day','entire_library' from fixture;
+insert into private.oauth_refresh_tokens(token_hash,space_id,client_id,access_token_id,grant_id,resource,expires_at)
+select 'renew-scope',t.space_id,t.client_id,t.id,g.id,'https://api.test/mcp',g.expires_at
+from private.oauth_tokens t join public.agent_grants g on g.space_id=t.space_id and g.oauth_client_id=t.client_id
+where t.token_hash='scope-2';
+select is((select count(*)::int from private.oauth_refresh_tokens where token_hash='renew-scope'),1,
+  '[control:renewal-binding] an access token and its grant share a client and Space');
+select throws_ok($$update private.oauth_refresh_tokens set grant_id=(
+  select id from public.agent_grants where label='Second Space' and oauth_client_id='grant-scope-check')
+  where token_hash='renew-scope'$$,'23503',null,'renewal cannot switch Spaces for the same client');
+select throws_ok($$update private.oauth_refresh_tokens set client_id='other-reader',
+  grant_id=(select id from public.agent_grants where oauth_client_id='other-reader')
+  where token_hash='renew-scope'$$,'23503',null,'a second client cannot use the first access token');
+select throws_ok($$insert into private.oauth_codes
+  (code_hash,client_id,space_id,user_id,redirect_uri,code_challenge,expires_at,grant_id)
+  select 'grant-mismatch','other-reader',space_id,owner_id,'https://other.test/','challenge',now()+interval '1 minute',
+    (select grant_id from private.oauth_refresh_tokens where token_hash='renew-scope') from fixture$$,
+  '23503',null,'a code cannot use another client grant');
 select * from finish();
 rollback;

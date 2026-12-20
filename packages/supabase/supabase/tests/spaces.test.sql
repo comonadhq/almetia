@@ -1726,7 +1726,13 @@ begin
     insert into private.oauth_codes (code_hash, client_id, user_id, space_id, redirect_uri, code_challenge, scopes, expires_at)
       values ('b17-code-' || idx, 'b17-cascade-client', u_id, s_id, 'http://localhost/cb', repeat('c', 43), array['space:read'], now() + interval '5 minutes');
     insert into private.oauth_tokens (token_hash, client_id, user_id, space_id, scopes, expires_at)
-      values ('b17-tok-' || idx, 'b17-cascade-client', u_id, s_id, array['space:read'], now() + interval '1 hour');
+      values ('b17-tok-' || idx, 'b17-cascade-client', u_id, s_id, array['projects:read'], now() + interval '1 hour');
+    insert into public.agent_grants (space_id, oauth_client_id, label, operations, expires_at, scope_kind)
+      values (s_id, 'b17-cascade-client', 'Renewal', array['projects:read'], now() + interval '1 day', 'entire_library')
+      returning id into grant_row_id;
+    insert into private.oauth_refresh_tokens (token_hash, space_id, client_id, access_token_id, grant_id, resource, expires_at)
+      select 'b17-refresh-' || idx, space_id, client_id, id, grant_row_id, 'https://api.test/mcp', now() + interval '1 day'
+      from private.oauth_tokens where token_hash = 'b17-tok-' || idx;
     insert into private.space_inbox_slugs (inbox_slug, space_id)
       values ('b17slug00' || idx, s_id);
     insert into private.stripe_webhook_events (event_id, event_type, space_id, outcome)
@@ -1801,6 +1807,7 @@ select is(
       + (select count(*) from private.api_tokens where space_id = s.d_space)
       + (select count(*) from private.oauth_codes where space_id = s.d_space)
       + (select count(*) from private.oauth_tokens where space_id = s.d_space)
+      + (select count(*) from private.oauth_refresh_tokens where space_id = s.d_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.d_space)
       + (select count(*) from private.stripe_webhook_events where space_id = s.d_space)
       + (select count(*) from private.telegram_links where space_id = s.d_space)
@@ -1814,7 +1821,7 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 32 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1871,6 +1878,7 @@ select is(
       + (select count(*) from private.api_tokens where space_id = s.f_space)
       + (select count(*) from private.oauth_codes where space_id = s.f_space)
       + (select count(*) from private.oauth_tokens where space_id = s.f_space)
+      + (select count(*) from private.oauth_refresh_tokens where space_id = s.f_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.f_space)
       + (select count(*) from private.stripe_webhook_events where space_id = s.f_space)
       + (select count(*) from private.telegram_links where space_id = s.f_space)
@@ -1884,7 +1892,7 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 32 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all Space tables'
 );
 
 select is(
@@ -1929,6 +1937,7 @@ select is(
       + (select count(*) from private.api_tokens where space_id = s.e_space)
       + (select count(*) from private.oauth_codes where space_id = s.e_space)
       + (select count(*) from private.oauth_tokens where space_id = s.e_space)
+      + (select count(*) from private.oauth_refresh_tokens where space_id = s.e_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.e_space)
       + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
       + (select count(*) from private.telegram_links where space_id = s.e_space)
@@ -1941,8 +1950,8 @@ select is(
       + (select count(*) from public.daily_quotes where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  37,
-  'sibling Space E preserves all 37 rows across auth.users, users, spaces, and all 33 Space tables (including 2 inbox slugs)'
+  39,
+  'sibling Space E preserves all 39 rows including both grants and the refresh token'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1953,8 +1962,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  34,
-  'exact count of space_id tables across public and private is 34 so cascade coverage cannot drift silently'
+  35,
+  'exact count of space_id tables across public and private is 35 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at

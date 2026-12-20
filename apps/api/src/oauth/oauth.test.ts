@@ -311,7 +311,12 @@ describe("apps/api OAuth2 PKCE flow", () => {
     await spaceDb.client`insert into private.oauth_clients (client_id,name,redirect_uris) values (${otherId}, 'Second reader', ${[redirectUri]})`;
     try {
       const other = await connect(otherId);
-      const { token, access, refresh } = await connect();
+      const { token, access, refresh, grant } = await connect();
+      await expect(
+        spaceDb.client`update private.oauth_refresh_tokens
+          set grant_id = ${other.grant.id}, consumed_at = statement_timestamp()
+          where grant_id = ${grant.id}`,
+      ).rejects.toMatchObject({ code: "23503" });
       const responses = await Promise.all([
         refresh(token.refresh_token),
         refresh(token.refresh_token),

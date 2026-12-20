@@ -233,9 +233,10 @@ export async function commitRenewal(tx: AlmetiaDb, decision: RenewalDecision) {
   if (renewableUntil === null) return { ...common, scope: scopes.join(" ") };
   const refreshToken = `alm_ort_${randomBytes(32).toString("base64url")}`;
   await tx.execute(sql`
-    insert into private.oauth_refresh_tokens (token_hash, access_token_id, grant_id, resource, expires_at)
-    values (${sha256Hex(refreshToken)}, ${z.uuid().parse(access?.id)}, ${credential.grant_id},
-      ${decision.resource}, ${renewableUntil.toISOString()})
+    insert into private.oauth_refresh_tokens
+      (token_hash, space_id, client_id, access_token_id, grant_id, resource, expires_at)
+    values (${sha256Hex(refreshToken)}, ${credential.space_id}, ${credential.client_id},
+      ${z.uuid().parse(access?.id)}, ${credential.grant_id}, ${decision.resource}, ${renewableUntil.toISOString()})
   `);
   return {
     ...common,
