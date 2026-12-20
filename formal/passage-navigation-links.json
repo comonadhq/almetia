@@ -49,6 +49,7 @@
         "passage-search",
         "passage-command-browser",
         "passage-note-return-browser",
+        "passage-note-browser",
         "passage-return-browser",
         "passage-capture-browser",
         "reader-paged-return",

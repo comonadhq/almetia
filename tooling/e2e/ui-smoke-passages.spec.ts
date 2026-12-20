@@ -391,9 +391,8 @@ smokeTest(
     await page
       .getByRole("link", { name: "Saved passage", exact: true })
       .click();
-    await expect(page).toHaveURL(
-      `/highlights/${seeded.standaloneHighlightId}?from=${encodeURIComponent(notePath ?? "")}`,
-    );
+    const fromNote = `/highlights/${seeded.standaloneHighlightId}?from=${encodeURIComponent(notePath ?? "")}`;
+    await expect(page).toHaveURL(fromNote);
     await expect(passage).toHaveText(
       "A commonplace book turns fleeting passages into durable synthesis.",
     );
@@ -410,16 +409,26 @@ smokeTest(
     const noteFilter = page.getByRole("button", { name: "Notes", exact: true });
     await noteFilter.click();
     const searchedNote = page.getByRole("link", { name, exact: true });
-    await searchedNote.click();
-    await page
-      .getByRole("link", { name: "Saved passage", exact: true })
-      .click();
-    await page.getByRole("link", { name: "Back to Note", exact: true }).click();
-    await expect(
-      page.getByRole("link", { name: "Back to results" }),
-    ).toBeVisible();
-    await page.getByRole("link", { name: "Back to results" }).click();
-    await expect(searchedNote).toBeFocused();
-    await expect(noteFilter).toHaveAttribute("aria-pressed", "true");
+    for (const citation of [
+      page.getByRole("link", { name: "Saved passage", exact: true }),
+      page.getByRole("link", { name: /A commonplace book turns/ }),
+    ]) {
+      await searchedNote.click();
+      await expect(heading).toBeVisible();
+      await citation.click();
+      await expect(page).toHaveURL(fromNote);
+      await page
+        .getByRole("link", { name: "Back to Note", exact: true })
+        .click();
+      await expect(heading).toBeVisible();
+      const back = page.getByRole("link", { name: "Back to results" });
+      await expect(back).toBeVisible();
+      await back.click();
+      await expect(searchedNote).toBeFocused();
+      await expect(noteFilter).toHaveAttribute("aria-pressed", "true");
+      await expect(
+        page.getByRole("textbox", { name: "Search query" }),
+      ).toHaveValue("passages");
+    }
   },
 );

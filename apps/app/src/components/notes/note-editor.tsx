@@ -42,6 +42,7 @@ import {
   toast,
 } from "@almetia/ui";
 import { CloudOff, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
+import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -186,7 +187,7 @@ function OutgoingLinksStrip({
         {outgoingLinks.map((link) => (
           <HoverCard key={link.id} delay={150} closeDelay={100}>
             <HoverCardTrigger
-              href={noteTargetHref(link, noteId)}
+              render={<Link href={noteTargetHref(link, noteId)} />}
               target={openInNewTab ? "_blank" : undefined}
               rel={openInNewTab ? "noopener noreferrer" : undefined}
               className="inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-material-base border border-gray-alpha-200 bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
