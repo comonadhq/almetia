@@ -141,6 +141,9 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     const { default: DocumentReaderPage } =
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
+    await user.click(
+      await screen.findByRole("button", { name: "Show inspector" }),
+    );
 
     const enrolSwitch = await screen.findByRole("switch", {
       name: "Enrol in learning",
@@ -605,6 +608,9 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     const { default: DocumentReaderPage } =
       await import("../app/(portal)/documents/[id]/page");
     const readerView = render(<DocumentReaderPage />);
+    await userEvent
+      .setup()
+      .click(await screen.findByRole("button", { name: "Show inspector" }));
     const readerSwitch = await screen.findByRole("switch", {
       name: "Enrol in learning",
     });
@@ -874,6 +880,9 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     const { default: DocumentReaderPage } =
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
+    await user.click(
+      await screen.findByRole("button", { name: "Show inspector" }),
+    );
 
     const readerSwitch = await screen.findByRole("switch", {
       name: "Enrol in learning",

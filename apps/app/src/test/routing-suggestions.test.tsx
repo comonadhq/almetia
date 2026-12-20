@@ -312,6 +312,9 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
     const { default: DocumentDetailPage } =
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentDetailPage />);
+    await user.click(
+      await screen.findByRole("button", { name: "Show inspector" }),
+    );
 
     await screen.findByText("Suggested Projects");
     await user.click(
