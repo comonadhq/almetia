@@ -274,6 +274,7 @@ export function createOAuthApps(
           and c.redirect_uri = ${input.redirect_uri}
           and c.code_challenge = ${challenge}
           and c.consumed_at is null and c.expires_at > statement_timestamp()
+          and cardinality(c.scopes) > 0 and c.scopes <@ ${sql.param(AGENT_FULL_OPERATIONS)}::text[]
           and exists (
             select 1 from public.agent_grants g
             join public.spaces s on s.id = g.space_id and s.owner_id = c.user_id

@@ -226,6 +226,47 @@ describe("apps/api OAuth2 PKCE flow", () => {
     expect(code?.consumed).toBe(true);
   });
 
+  test("an outdated OAuth action returns invalid_grant without issuing a token [control:legacy-oauth-code]", async () => {
+    const { oauthApp } = createOAuthApps(
+      spaceDb,
+      createPrincipalResolver(
+        spaceDb,
+        new Es256JwksVerifier({ jwksUrl: "https://unused.invalid" }),
+      ),
+      "https://api.example.org",
+      "https://portal.example.org",
+    );
+    const verifier = "Q".repeat(48);
+    const input = AuthorizeOAuthClientInputSchema.parse({
+      scopeKind: "entire_library",
+      operations: ["documents:read"],
+      label: "Legacy reader",
+      clientId,
+      redirectUri,
+      codeChallengeMethod: "S256",
+      codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+      expiresAt: new Date(Date.now() + 86400000).toISOString(),
+    });
+    const issued = await authorizeOAuthClient(spaceDb, owner, input, resource);
+    await spaceDb.client`update public.agent_grants set operations=array['documents:write'] where id=${issued.grant.id}`;
+    await spaceDb.client`update private.oauth_codes set scopes=array['documents:write'] where client_id=${clientId}`;
+    const response = await oauthApp.request("/token", {
+      method: "POST",
+      body: new URLSearchParams({
+        code: issued.code,
+        code_verifier: verifier,
+        grant_type: "authorization_code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+      }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(
+      await spaceDb.client`select id from private.oauth_tokens where client_id=${clientId}`,
+    ).toHaveLength(0);
+  });
+
   test("serves discovery metadata, exchanges a scoped PKCE S256 code once and revokes cleanly", async () => {
     const key = await generateKeyPair("ES256");
     const jwk = {
