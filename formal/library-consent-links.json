@@ -15,6 +15,7 @@
     "tooling/e2e/pilot-m6/mcp-client.test.ts",
     "tooling/e2e/ui-smoke-agent-grants.spec.ts",
     "apps/api/src/services/grants.test.ts",
+    "apps/api/src/services/routing.test.ts",
     "apps/api/src/oauth/oauth.test.ts",
     "apps/app/src/test/agent-grants.test.tsx",
     "apps/api/src/services/consent-flow.test.ts"
@@ -61,6 +62,10 @@
       "criterion": "GRANT-MASK",
       "controls": [
         "consent-parity",
+        "edit-source-mask",
+        "routing-source-mask",
+        "b31-routing-agent-isolation",
+        "custom-tools",
         "b19-source-gate",
         "b20-cited-scoped-reads",
         "b20-source-read-redaction",
@@ -73,6 +78,8 @@
       "criterion": "GRANT-CAPTURE",
       "controls": [
         "capture-consent",
+        "capture-lock-expiry",
+        "capture-fetch-revoke",
         "b20-agent-capture-routing",
         "library-client",
         "capture-replay",
@@ -83,6 +90,9 @@
       "criterion": "GRANT-CHANGE",
       "controls": [
         "consent-replay",
+        "preview-membership",
+        "legacy-oauth-code",
+        "live-status",
         "token-rotation",
         "oauth-reconnect",
         "oauth-replacement",
@@ -195,6 +205,11 @@
       "control": "snapshot-chunks-replace",
       "kind": "regression",
       "reason": "Preserves existing snapshot-chunks-replace behaviour on the same surface."
+    },
+    {
+      "control": "b31-routing-no-auto-endorsement",
+      "kind": "regression",
+      "reason": "Preserves existing b31-routing-no-auto-endorsement behaviour on the same surface."
     }
   ]
 }

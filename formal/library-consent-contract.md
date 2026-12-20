@@ -20,15 +20,20 @@ A library connection can save a link to Inbox or leave a passage or Note unfiled
 A Project connection must name a permitted destination. A failed save cannot fall back to Inbox.
 The worker locks the live grant and the submitting credential before it writes.
 A revoked token stops its queued save even if the client has a second token.
+The worker checks expiry after it acquires the locks and before it commits content.
+If access ends during a fetch, the original URL remains. The worker discards the fetched text and marks the fetch as failed.
 
 Archive changes only the reading queue. A client cannot use that command to discard a Document or change its Brain State.
 The MCP registry excludes deletion, approval and changes to consent. The owner handles those actions in Almetia.
 
 ## Change access
 
-A preview describes one set of rights. When that choice changes, the reader needs a new preview.
+A preview covers the chosen rights and the identities and revisions of visible items.
+A membership change can replace two items without changing the count or total revision. That change requires a new preview.
 Before replacement, the server examines the previous grant and the live credential. A failure leaves the original consent intact.
 The client cannot reuse an old approval to restore wider access.
+Settings keeps one row per connection and shows calls from its previous grants.
+The OAuth transaction writes the grant and code together. Losing the response cannot create a second code for the same request.
 
 ## Bounds and verification
 

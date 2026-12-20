@@ -48,6 +48,10 @@
       "obligation": "GRANT-SELECT"
     },
     {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
       "path": "apps/api/src/services/captures.ts",
       "obligation": "GRANT-CAPTURE"
     },
@@ -74,6 +78,14 @@
     {
       "path": "apps/api/src/services/projects.ts",
       "obligation": "GRANT-SELECT"
+    },
+    {
+      "path": "apps/api/src/services/routing.test.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "apps/api/src/services/routing.ts",
+      "obligation": "GRANT-MASK"
     },
     {
       "path": "apps/api/src/trpc/init.ts",
@@ -121,6 +133,10 @@
     },
     {
       "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.ts",
       "obligation": "GRANT-CAPTURE"
     },
     {
