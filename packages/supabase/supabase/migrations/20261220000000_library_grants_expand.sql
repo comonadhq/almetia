@@ -1,3 +1,4 @@
+begin;
 set local lock_timeout = '5s';
 
 alter table public.agent_grants
@@ -22,3 +23,5 @@ alter table public.capture_events
   drop constraint capture_events_grant_fkey,
   add constraint capture_events_grant_fkey foreign key (space_id, grant_id)
     references public.agent_grants (space_id, id) deferrable initially deferred not valid;
+
+commit;

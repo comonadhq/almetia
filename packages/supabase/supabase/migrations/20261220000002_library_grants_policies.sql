@@ -1,3 +1,4 @@
+begin;
 set local lock_timeout = '5s';
 
 lock table public.capture_events in share row exclusive mode;
@@ -538,3 +539,5 @@ create policy capture_events_agent_insert on public.capture_events
       or destination_project_id in (select private.granted_project_ids('capture:write'))
     )
   );
+
+commit;
