@@ -15,7 +15,7 @@ import {
 import type { HighlightViewFilter } from "@/app/(portal)/highlights/page";
 import type { LibraryFilter } from "@/app/(portal)/library/page";
 import type { SearchFilters } from "@/app/(portal)/search/page";
-import type { PassageHref } from "@/lib/passage";
+import { type PassageHref, requestedOrigin } from "@/lib/passage";
 import type { ReviewResume } from "../review/review-session";
 
 type Origin =
@@ -57,9 +57,21 @@ export function ReaderReturnProvider({
   const pathname = usePathname();
   const [current, remember] = useState<ReaderReturn | null>(null);
   useEffect(() => {
-    remember((previous) =>
-      previous && pathname === previous.destination ? previous : null,
-    );
+    const from = requestedOrigin(new URLSearchParams(window.location.search));
+    const sourceNote =
+      from?.startsWith("/notes/") &&
+      (pathname.startsWith("/highlights/") ||
+        pathname.startsWith("/documents/"))
+        ? from
+        : null;
+    remember((previous) => {
+      if (
+        previous?.destination === pathname ||
+        previous?.destination === sourceNote
+      )
+        return previous;
+      return null;
+    });
   }, [pathname]);
   const value = useMemo(() => ({ current, remember }), [current]);
   return (
@@ -101,7 +113,11 @@ export function PassageLink({
       href={href}
       className={className}
       onClick={(event) => {
-        if (context?.current && followsInPlace(event)) {
+        if (
+          context?.current &&
+          !context.current.destination.startsWith("/notes/") &&
+          followsInPlace(event)
+        ) {
           context.remember({
             ...context.current,
             destination: event.currentTarget.pathname,

@@ -399,5 +399,20 @@ smokeTest(
     await page.getByRole("link", { name: "Commonplace Craft" }).click();
     await expect(page).toHaveURL(`/projects/${seeded.projectId}`);
     expect(writes).toEqual(["sync.push", "sync.push"]);
+    await page.goto("/search?q=passages", { waitUntil: "networkidle" });
+    const noteFilter = page.getByRole("button", { name: "Notes", exact: true });
+    await noteFilter.click();
+    const searchedNote = page.getByRole("link", { name, exact: true });
+    await searchedNote.click();
+    await page
+      .getByRole("link", { name: "Saved passage", exact: true })
+      .click();
+    await page.getByRole("link", { name: "Back to Note", exact: true }).click();
+    await expect(
+      page.getByRole("link", { name: "Back to results" }),
+    ).toBeVisible();
+    await page.getByRole("link", { name: "Back to results" }).click();
+    await expect(searchedNote).toBeFocused();
+    await expect(noteFilter).toHaveAttribute("aria-pressed", "true");
   },
 );
