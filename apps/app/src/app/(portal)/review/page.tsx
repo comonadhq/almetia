@@ -1,6 +1,11 @@
 "use client";
 
 import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+
+import {
   compareQuoteObservedAt,
   isSameLearningSubject,
   isTodayQuoteExpired,
@@ -939,6 +944,11 @@ function DailyReviewWorkspace() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const openShellShortcutHelp = useAppShellShortcutHelp();
+  const { entry, capture } = useReaderReturn();
+  const saved = entry?.origin.page === "review" ? entry : null;
+  const resumeRef = useRef(
+    saved?.origin.page === "review" ? saved.origin : null,
+  );
   const normalizedUrlProject = parseUrlProjectId(searchParams.get("projectId"));
 
   const [selectedProjectId, setSelectedProjectId] =
@@ -979,8 +989,13 @@ function DailyReviewWorkspace() {
   const [pinError, setPinError] = useState<string | null>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [fallbackHelpOpen, setFallbackHelpOpen] = useState(false);
-  const [session, dispatch] = useReducer(applyReviewAction, undefined, () =>
-    createInitialReviewSessionState(),
+  const [session, dispatch] = useReducer(
+    applyReviewAction,
+    saved?.origin.page === "review" &&
+      saved.origin.projectId === normalizedUrlProject
+      ? saved.origin.resume.modeFilter
+      : "all",
+    (modeFilter) => ({ ...createInitialReviewSessionState(), modeFilter }),
   );
 
   const mountedRef = useRef(true);
@@ -1618,6 +1633,15 @@ function DailyReviewWorkspace() {
           }
         }
 
+        const takeResume = () => {
+          const origin = resumeRef.current;
+          resumeRef.current = null;
+          return origin &&
+            origin.spaceId === resolvedSpaceId &&
+            origin.projectId === targetScope
+            ? origin.resume
+            : undefined;
+        };
         if (reviewRes.status === "fulfilled") {
           if (resolvedSpaceId !== null) {
             await cacheDailyReviewPlan({
@@ -1651,6 +1675,7 @@ function DailyReviewWorkspace() {
           dispatch({
             type: "load",
             plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
+            resume: takeResume(),
           });
           return;
         }
@@ -1672,6 +1697,7 @@ function DailyReviewWorkspace() {
             dispatch({
               type: "load",
               plan: applyQueuedEventsToPlan(cached.plan, queuedEvents),
+              resume: takeResume(),
             });
             return;
           }
@@ -2566,8 +2592,41 @@ function DailyReviewWorkspace() {
         : false,
   });
 
+  useRestoreReaderRow(
+    saved?.origin.page === "review" &&
+      saved.origin.spaceId === spaceId &&
+      saved.origin.projectId === selectedProjectId
+      ? saved
+      : null,
+    scopeMatches && session.plan !== null,
+  );
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) => {
+        if (!current || !spaceId || submitting) return;
+        const {
+          completedCount,
+          completedKeys,
+          skippedKeys,
+          modeFilter,
+          revealed,
+        } = scopedSession;
+        capture(event, {
+          page: "review",
+          spaceId,
+          projectId: selectedProjectId,
+          resume: {
+            key: current.key,
+            completedCount,
+            completedKeys,
+            skippedKeys,
+            modeFilter,
+            revealed,
+          },
+        });
+      }}
+    >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">

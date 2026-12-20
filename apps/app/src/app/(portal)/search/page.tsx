@@ -1,6 +1,11 @@
 "use client";
 
 import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+
+import {
   type BrainState,
   DEFAULT_LIBRARY_READING_STATUSES,
   type LibrarySearchEntityKind,
@@ -31,6 +36,7 @@ import {
   ToggleGroup,
   toast,
 } from "@almetia/ui";
+import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { BookText, Search } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -118,7 +124,7 @@ function isSearchMode(value: unknown): value is LibrarySearchMode {
   return value === "hybrid" || value === "lexical";
 }
 
-interface SearchFilters {
+export interface SearchFilters {
   readonly types: readonly LibrarySearchEntityKind[];
   readonly mode: LibrarySearchMode;
   readonly projectId: string;
@@ -220,7 +226,13 @@ function SearchResultsSkeleton() {
   );
 }
 
-function SearchHitCard({ hit }: { readonly hit: LibrarySearchHitItem }) {
+function SearchHitCard({
+  hit,
+  from,
+}: {
+  readonly hit: LibrarySearchHitItem;
+  readonly from: string;
+}) {
   return (
     <Card>
       <CardContent className="flex min-w-0 flex-col gap-2 pt-4">
@@ -228,7 +240,13 @@ function SearchHitCard({ hit }: { readonly hit: LibrarySearchHitItem }) {
           <div className="flex min-w-0 items-center gap-2">
             <Badge className="shrink-0">{LIBRARY_KIND_LABEL[hit.kind]}</Badge>
             <Link
-              href={libraryHitHref(hit)}
+              data-search-result={hit.kind}
+              data-reader-row={hit.kind === "document" ? hit.id : undefined}
+              href={
+                hit.kind === "document"
+                  ? buildDocumentReaderHref(hit.id, from)
+                  : libraryHitHref(hit)
+              }
               className="truncate text-sm font-semibold text-foreground hover:underline"
             >
               {libraryHitTitle(hit)}
@@ -506,12 +524,14 @@ function SearchFiltersPanel({
 }
 
 function SearchResultsSection({
+  from,
   current,
   searching,
   loadingMore,
   onLoadMore,
   onRerun,
 }: {
+  readonly from: string;
   readonly current: CurrentResults | null;
   readonly searching: boolean;
   readonly loadingMore: boolean;
@@ -542,7 +562,7 @@ function SearchResultsSection({
       <ul aria-label="Search results" className="flex flex-col gap-3">
         {response.hits.map((hit) => (
           <li key={hitKey(hit)}>
-            <SearchHitCard hit={hit} />
+            <SearchHitCard hit={hit} from={from} />
           </li>
         ))}
       </ul>
@@ -580,7 +600,14 @@ function SearchPageContent() {
   const [syncedUrlQuery, setSyncedUrlQuery] = useState(urlQuery);
   const [query, setQuery] = useState(urlQuery);
   const [activeQuery, setActiveQuery] = useState(() => urlQuery.trim());
-  const [filters, setFilters] = useState<SearchFilters>(DEFAULT_FILTERS);
+  const { entry, capture } = useReaderReturn();
+  const saved =
+    entry?.origin.page === "search" && entry.origin.query === urlQuery.trim()
+      ? entry
+      : null;
+  const [filters, setFilters] = useState<SearchFilters>(
+    saved?.origin.page === "search" ? saved.origin.filters : DEFAULT_FILTERS,
+  );
   const [runCount, setRunCount] = useState(0);
   const projects = useProjectOptions();
   const search = useLibrarySearch(activeQuery, filters, runCount);
@@ -608,13 +635,32 @@ function SearchPageContent() {
     }
   }
 
+  useRestoreReaderRow(
+    saved?.origin.page === "search" &&
+      saved.origin.query === activeQuery &&
+      saved.origin.filters === filters
+      ? saved
+      : null,
+    search.current?.status === "ready" && !search.loadingMore,
+    {
+      loadMore:
+        search.current?.status === "ready" && search.current.response.nextCursor
+          ? search.loadMore
+          : undefined,
+    },
+  );
   const degraded =
     search.current?.status === "ready" &&
     search.current.response.requestedMode === "hybrid" &&
     search.current.response.effectiveMode === "lexical";
 
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) =>
+        capture(event, { page: "search", query: activeQuery, filters })
+      }
+    >
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -676,6 +722,7 @@ function SearchPageContent() {
         ) : null}
 
         <SearchResultsSection
+          from={`/search?q=${encodeURIComponent(activeQuery)}`}
           current={search.current}
           searching={search.searching}
           loadingMore={search.loadingMore}

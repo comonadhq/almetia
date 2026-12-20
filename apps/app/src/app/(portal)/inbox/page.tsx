@@ -1,5 +1,10 @@
 "use client";
 
+import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+
 import type { BrainState, TriageState } from "@almetia/schemas";
 import {
   Badge,
@@ -528,12 +533,16 @@ function useInboxSuggestions() {
 
 export default function TriageQueuePage() {
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState<InboxTab>("inbox");
+  const { entry, capture, remember } = useReaderReturn();
+  const saved = entry?.origin.page === "inbox" ? entry : null;
+  const [activeTab, setActiveTab] = useState<InboxTab>(
+    entry?.origin.page === "inbox" ? entry.origin.tab : "inbox",
+  );
   const [viewState, setViewState] = useState<InboxViewState>({
     kind: "loading",
-    view: "inbox",
+    view: activeTab,
   });
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedIndex, setSelectedIndex] = useState(saved?.index ?? 0);
   const [loading, setLoading] = useState(true);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [captureRefreshTick, setCaptureRefreshTick] = useState(0);
@@ -545,7 +554,7 @@ export default function TriageQueuePage() {
     dismissSuggestion,
   } = useInboxSuggestions();
   const [requestGuard] = useState(() =>
-    createLatestRequestGuard<InboxTab>("inbox"),
+    createLatestRequestGuard<InboxTab>(activeTab),
   );
 
   const loadQueue = useCallback(
@@ -694,6 +703,7 @@ export default function TriageQueuePage() {
     open:
       selectedDoc !== undefined
         ? () => {
+            remember(selectedDoc.id, { page: "inbox", tab: activeTab });
             router.push(buildDocumentReaderHref(selectedDoc.id, "/inbox"));
           }
         : null,
@@ -717,8 +727,20 @@ export default function TriageQueuePage() {
         : null,
   });
 
+  useRestoreReaderRow(
+    saved?.origin.page === "inbox" && saved.origin.tab === activeTab
+      ? saved
+      : null,
+    viewState.kind === "ready" && viewState.view === activeTab,
+    { select: setSelectedIndex },
+  );
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) =>
+        capture(event, { page: "inbox", tab: activeTab })
+      }
+    >
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">

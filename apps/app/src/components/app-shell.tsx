@@ -89,6 +89,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ReaderReturnProvider } from "./reader/reader-return";
 import { createApiClient, searchLibrary } from "@/lib/api";
 import {
   signOutAccount,
@@ -1385,11 +1386,13 @@ export function AppShell({
         )}
       >
         <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
-          {isDocumentDetail ? (
-            children
-          ) : (
-            <div className="mx-auto max-w-5xl">{children}</div>
-          )}
+          <ReaderReturnProvider key={userEmail}>
+            {isDocumentDetail ? (
+              children
+            ) : (
+              <div className="mx-auto max-w-5xl">{children}</div>
+            )}
+          </ReaderReturnProvider>
         </ShortcutHelpTriggerContext.Provider>
       </main>
 

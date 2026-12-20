@@ -1,5 +1,10 @@
 "use client";
 
+import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+
 import type { BrainState, DocumentKind, TriageState } from "@almetia/schemas";
 import {
   Button,
@@ -39,7 +44,7 @@ type LibraryTierFilter = "all" | BrainState;
 type LibraryReadingFilter = "all" | "inbox" | "later" | "archived";
 type LibraryKindFilter = "all" | DocumentKind;
 
-interface LibraryFilter {
+export interface LibraryFilter {
   readonly tier: LibraryTierFilter;
   readonly reading: LibraryReadingFilter;
   readonly kind: LibraryKindFilter;
@@ -311,16 +316,22 @@ function LibraryFilterCard({
 }
 
 export default function LibraryPage() {
-  const [filter, setFilter] = useState<LibraryFilter>(INITIAL_LIBRARY_FILTER);
+  const { entry, capture } = useReaderReturn();
+  const saved = entry?.origin.page === "library" ? entry : null;
+  const [filter, setFilter] = useState<LibraryFilter>(
+    entry?.origin.page === "library"
+      ? entry.origin.filter
+      : INITIAL_LIBRARY_FILTER,
+  );
   const [viewState, setViewState] = useState<LibraryViewState>({
     kind: "loading",
-    view: INITIAL_LIBRARY_FILTER,
+    view: filter,
   });
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [requestGuard] = useState(() =>
-    createLatestRequestGuard<LibraryFilter>(INITIAL_LIBRARY_FILTER),
+    createLatestRequestGuard<LibraryFilter>(filter),
   );
 
   const loadLibrary = useCallback(
@@ -477,8 +488,24 @@ export default function LibraryPage() {
       ? viewState
       : ({ kind: "loading", view: filter } as const);
 
+  const nextCursor =
+    activeState.kind === "ready" ? activeState.nextCursor : null;
+  useRestoreReaderRow(
+    saved?.origin.page === "library" && saved.origin.filter === filter
+      ? saved
+      : null,
+    activeState.kind === "ready" && !loadingMore,
+    {
+      loadMore: nextCursor
+        ? () => void loadLibrary(filter, nextCursor)
+        : undefined,
+    },
+  );
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) => capture(event, { page: "library", filter })}
+    >
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
