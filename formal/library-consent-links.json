@@ -6,6 +6,7 @@
   ],
   "tests": [
     "formal/LibraryConsent.tla",
+    "tooling/e2e/m1.test.ts",
     "tooling/e2e/ui-smoke-web-reader.spec.ts",
     "packages/domain-retrieval/src/library-search.test.ts",
     "tooling/e2e/pilot-m6/library-search.test.ts",
@@ -155,6 +156,10 @@
         "consent-transaction",
         "consent-composition"
       ]
+    },
+    {
+      "criterion": "DESKTOP-SYNC",
+      "controls": ["desktop-sync-snapshot"]
     },
     {
       "criterion": "READ-POSITION",

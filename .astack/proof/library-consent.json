@@ -260,6 +260,10 @@
       "obligation": "GRANT-UNIT-CI"
     },
     {
+      "path": "tooling/e2e/m1.test.ts",
+      "obligation": "DESKTOP-SYNC"
+    },
+    {
       "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
       "obligation": "GRANT-OWNER"
     },
@@ -371,6 +375,7 @@
         "GRANT-CHANGE",
         "GRANT-OWNER",
         "GRANT-ROLLBACK",
+        "DESKTOP-SYNC",
         "READ-POSITION",
         "GRANT-DB-SETUP",
         "GRANT-UNIT-CI"

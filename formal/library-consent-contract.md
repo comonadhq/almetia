@@ -39,6 +39,10 @@ The OAuth transaction writes the grant and code together. Losing the response ca
 
 Run `astack check spec-drift formal/library-consent-links.json` and `astack check proof`.
 
+[criterion:DESKTOP-SYNC] The desktop test pulls two Documents and two Highlights after import, then four of each after review.
+Before each pull, the test records the PostgreSQL snapshot's `xmax` and waits for `xmin` to reach it.
+An older writer can delay visibility. Later writes cannot move the target. The test sends each pull once.
+
 [criterion:READ-POSITION] The Reader restores the saved passage when the viewport changes from desktop to phone.
 The browser test checks the current and saved percentages before it simulates a scroll and a failed progress save.
 
