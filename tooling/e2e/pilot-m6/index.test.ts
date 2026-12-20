@@ -839,6 +839,9 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
     expect(apiDocs).toContain("/agent-recipes");
     expect(apiDocs).toContain("## Connect an assistant");
     expect(apiDocs).toContain("offline_access");
+    expect(apiDocs).toContain("Omit `scope`");
+    expect(apiDocs).toContain("`scope=offline_access`");
+    expect(apiDocs).toContain("`invalid_scope`");
     expect(apiDocs).toContain("Entire library");
     expect(apiDocs).toContain("captures_get");
     expect(apiDocs).toContain("webCopyStatus");

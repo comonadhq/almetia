@@ -65,6 +65,10 @@ For automatic renewal, include both `authorization_code` and `refresh_token` in 
 Request `offline_access` alongside the actions you need. The server supports public clients with `token_endpoint_auth_method: none`.
 
 Send a form to `/oauth/token` with `grant_type=refresh_token`, `client_id`, `refresh_token` and the same `resource`.
+Omit `scope` to keep the current actions. Send a subset to narrow access for this and later renewals.
+Sending only `scope=offline_access` retains permitted search actions. If none apply, the server returns `invalid_scope`.
+To restore actions you removed, request consent again.
+
 Store each new token pair together. Send only one renewal at a time.
 Reuse of a spent refresh token stops the connection. Reconnect if the response is lost.
 To revoke the pair, send `token` and `client_id` as form fields to `/oauth/revoke`.
