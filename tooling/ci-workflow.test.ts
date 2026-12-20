@@ -48,6 +48,11 @@ const StepSchema = z.object({
 const JobSchema = z.object({
   needs: z.union([z.string(), z.array(z.string())]).optional(),
   if: z.string().optional(),
+  strategy: z
+    .object({
+      matrix: z.object({ shard: z.array(z.number().int().positive()) }),
+    })
+    .optional(),
   steps: z.array(StepSchema),
 });
 
@@ -172,9 +177,36 @@ describe("tooling/ci-workflow", () => {
       }
     }
 
-    expect(normalizeNeeds(parsed.jobs["test-unit"]?.needs)).toEqual([
+    const unitShard = parsed.jobs["test-unit-shard"];
+    expect(normalizeNeeds(unitShard?.needs)).toEqual(["select-tests"]);
+    expect(unitShard?.strategy?.matrix.shard).toEqual([1, 2]);
+    const unitRun = unitShard?.steps.find((step) =>
+      step.run?.includes("run-unit"),
+    );
+    expect(unitRun?.run).toContain(
+      "run-unit --shard ${{ matrix.shard }}/${{ strategy.job-total }} --files-json /tmp/selected-unit.json",
+    );
+    const upload = unitShard?.steps.find((step) =>
+      step.uses?.startsWith("actions/upload-artifact@"),
+    );
+    expect(upload?.if).toBeUndefined();
+    expect(upload?.with?.name).toBe("shard-report-unit-${{ matrix.shard }}");
+    expect(upload?.with?.["if-no-files-found"]).toBe("error");
+    const unit = parsed.jobs["test-unit"];
+    expect(normalizeNeeds(unit?.needs)).toEqual([
       "select-tests",
+      "test-unit-shard",
     ]);
+    expect(
+      unit?.steps.some((step) => step.with?.pattern === "shard-report-unit-*"),
+    ).toBe(true);
+    expect(
+      unit?.steps.some((step) =>
+        step.run?.includes(
+          "verify --suite unit --expected-files-json /tmp/selected-unit.json",
+        ),
+      ),
+    ).toBe(true);
     expect(normalizeNeeds(parsed.jobs["test-db-shard"]?.needs)).toEqual([
       "select-tests",
     ]);
@@ -304,6 +336,7 @@ describe("tooling/ci-workflow", () => {
       "typecheck",
       "select-tests",
       "test-unit",
+      "test-unit-shard",
       "test-db-shard",
       "test",
       "test-storage",

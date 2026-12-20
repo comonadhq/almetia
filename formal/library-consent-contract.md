@@ -44,6 +44,10 @@ The browser test checks the current and saved percentages before it simulates a 
 
 [criterion:GRANT-DB-SETUP] Each database shard uses the pinned Supabase CLI to fetch its slim images.
 The workflow makes no separate Docker pulls. Keep the isolated ports, all migrations and the 140-second job limit.
+
+[criterion:GRANT-UNIT-CI] Two unit test shards share the selected files, including the grant and consent tests.
+Each shard has 80 seconds for setup and tests. The required `test-unit` job compares both reports with the selection.
+Missing or duplicate files fail verification. A shard that exceeds its limit fails the budget check.
 GitHub measures the job duration. The consent model excludes runner timing.
 
 The model separates reading, queued work and replacement. Each case varies the Space and membership of one target.

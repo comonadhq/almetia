@@ -93,12 +93,44 @@ jobs:
           fi
           bun --no-install tooling/ci-affected.ts --event "$EVENT_NAME" --base "$base_arg" --github-output "$GITHUB_OUTPUT"
 
-  test-unit:
+  test-unit-shard:
     needs: [select-tests]
+    if: ${{ needs.select-tests.outputs.run_unit == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
-      - name: Skip unit suite when no unit tests are affected
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - name: Unit test shard
+        timeout-minutes: 10
+        env:
+          UNIT_FILES_B64: ${{ needs.select-tests.outputs.unit_files_b64 }}
+        run: |
+          set -eo pipefail
+          printf '%s' "$UNIT_FILES_B64" | base64 -d > /tmp/selected-unit.json
+          bun tooling/ci-shard.ts run-unit --shard ${{ matrix.shard }}/${{ strategy.job-total }} --files-json /tmp/selected-unit.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/unit-${{ matrix.shard }}.json
+      - name: Upload unit shard report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shard-report-unit-${{ matrix.shard }}
+          path: /tmp/shard-reports/unit-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 1
+
+  test-unit:
+    needs: [select-tests, test-unit-shard]
+    if: ${{ !cancelled() && needs.select-tests.result == 'success' && (needs.test-unit-shard.result == 'success' || needs.test-unit-shard.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Skip unit verification when no unit tests are affected
         if: ${{ needs.select-tests.outputs.run_unit != 'true' }}
         run: echo "No unit tests affected on this pull_request (${{ needs.select-tests.outputs.reason }})."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -108,25 +140,21 @@ jobs:
           filter: blob:none
       - uses: ./.github/actions/setup-workspace
         if: ${{ needs.select-tests.outputs.run_unit == 'true' }}
-      - name: Unit test suite
+      - name: Download unit shard reports
         if: ${{ needs.select-tests.outputs.run_unit == 'true' }}
-        timeout-minutes: 10
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: shard-report-unit-*
+          path: /tmp/shard-reports
+          merge-multiple: true
+      - name: Verify every selected unit test file ran across shards
+        if: ${{ needs.select-tests.outputs.run_unit == 'true' }}
         env:
           UNIT_FILES_B64: ${{ needs.select-tests.outputs.unit_files_b64 }}
         run: |
           set -eo pipefail
           printf '%s' "$UNIT_FILES_B64" | base64 -d > /tmp/selected-unit.json
-          bun tooling/ci-shard.ts run-unit --shard 1/1 --files-json /tmp/selected-unit.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/unit-1.json
-      - name: Verify unit test file coverage
-        if: ${{ needs.select-tests.outputs.run_unit == 'true' }}
-        run: bun tooling/ci-shard.ts verify --suite unit --expected-files-json /tmp/selected-unit.json --reports-dir /tmp/shard-reports
-      - name: Upload unit timing report
-        if: ${{ needs.select-tests.outputs.run_unit == 'true' && needs.select-tests.outputs.mode == 'full' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: shard-report-unit-1
-          path: /tmp/shard-reports/unit-1.json
-          retention-days: 1
+          bun tooling/ci-shard.ts verify --suite unit --expected-files-json /tmp/selected-unit.json --reports-dir /tmp/shard-reports
 
   test-db-shard:
     needs: [select-tests]

@@ -244,8 +244,20 @@
       "obligation": "GRANT-SCOPE"
     },
     {
+      "path": "tooling/ci-budgets.test.ts",
+      "obligation": "GRANT-UNIT-CI"
+    },
+    {
       "path": "tooling/ci-supabase.test.ts",
       "obligation": "GRANT-DB-SETUP"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "GRANT-UNIT-CI"
+    },
+    {
+      "path": "tooling/ci/budgets.json",
+      "obligation": "GRANT-UNIT-CI"
     },
     {
       "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
@@ -360,7 +372,8 @@
         "GRANT-OWNER",
         "GRANT-ROLLBACK",
         "READ-POSITION",
-        "GRANT-DB-SETUP"
+        "GRANT-DB-SETUP",
+        "GRANT-UNIT-CI"
       ]
     }
   },
