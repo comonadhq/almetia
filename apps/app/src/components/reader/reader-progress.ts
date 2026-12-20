@@ -154,6 +154,7 @@ export function syncReadingProgress({
   activeDocIdRef,
   stateRef,
   onStateChange,
+  onProgressSaved,
 }: {
   readonly targetDocId: string;
   readonly restoreTarget: number;
@@ -165,6 +166,8 @@ export function syncReadingProgress({
   readonly activeDocIdRef: RefObject<string | null>;
   readonly stateRef: { current: DualReadingProgressState };
   readonly onStateChange: (next: DualReadingProgressState) => void;
+  readonly onProgressSaved?:
+    ((previous: number, next: number) => void) | undefined;
 }): { readonly actions: SessionActions; readonly dispose: () => void } {
   let cancelled = false;
   let armed = false;
@@ -501,9 +504,15 @@ export function syncReadingProgress({
       readingProgress: target,
       readingProgressUnit: "utf16",
     })
-      .then(() => {
+      .then(({ document }) => {
         if (!isSessionLive()) {
           return;
+        }
+        if (
+          document.id === targetDocId &&
+          document.previousSyncSeq !== undefined
+        ) {
+          onProgressSaved?.(document.previousSyncSeq, document.syncSeq);
         }
         applyAction({ kind: "write_succeeded", target });
       })
@@ -1179,6 +1188,7 @@ export function useReadingProgressSync({
   contentRef,
   projection,
   getAnchorTopY,
+  onProgressSaved,
   debounceMs = DEFAULT_PROGRESS_DEBOUNCE_MS,
 }: {
   readonly documentId: string | null;
@@ -1188,6 +1198,7 @@ export function useReadingProgressSync({
   readonly contentRef?: RefObject<HTMLElement | null>;
   readonly projection?: ReaderProjection | null;
   readonly getAnchorTopY?: () => number;
+  readonly onProgressSaved?: (previous: number, next: number) => void;
   readonly debounceMs?: number;
 }): ReadingProgressSyncResult {
   const safeInitial = clampReadingProgress(initialProgress);
@@ -1240,6 +1251,7 @@ export function useReadingProgressSync({
       activeDocIdRef,
       stateRef,
       onStateChange: setState,
+      onProgressSaved,
     });
     sessionActionsRef.current = session.actions;
 
@@ -1247,7 +1259,7 @@ export function useReadingProgressSync({
       sessionActionsRef.current = null;
       session.dispose();
     };
-  }, [contentRef, debounceMs, documentId, ready]);
+  }, [contentRef, debounceMs, documentId, onProgressSaved, ready]);
 
   const jumpToSaved = useCallback(() => {
     sessionActionsRef.current?.jumpToSaved();

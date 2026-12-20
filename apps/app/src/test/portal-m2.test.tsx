@@ -9,6 +9,7 @@ import {
   testNavigation,
   trpcConflict,
   trpcOk,
+  openReaderAction,
   userEvent,
   waitFor,
   within,
@@ -268,9 +269,7 @@ describe("B07 portal M2 regression guards", () => {
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
 
-    await userEvent
-      .setup()
-      .click(await screen.findByRole("button", { name: "Show inspector" }));
+    await openReaderAction("Projects");
     await screen.findByText("Project 26");
     expect(
       screen.getByRole("button", { name: "Remove from Project 26" }),
@@ -350,9 +349,7 @@ describe("B07 portal M2 regression guards", () => {
     outage = false;
     await user.click(screen.getByRole("button", { name: "Retry Document" }));
 
-    await user.click(
-      await screen.findByRole("button", { name: "Show inspector" }),
-    );
+    await openReaderAction("Projects");
     await screen.findByText("Project 1");
     expect(projectsListCalls).toBe(2);
     expect(
@@ -478,9 +475,7 @@ describe("B07 portal M2 regression guards", () => {
     await screen.findByText("Could not load Document");
     await user.click(screen.getByRole("button", { name: "Retry Document" }));
 
-    await user.click(
-      await screen.findByRole("button", { name: "Show inspector" }),
-    );
+    await openReaderAction("Projects");
     await screen.findByText("Project 1");
     await waitFor(() => {
       expect(projectsListCalls).toBe(2);
@@ -579,9 +574,7 @@ describe("B07 portal M2 regression guards", () => {
       await Promise.resolve();
     });
 
-    await userEvent
-      .setup()
-      .click(await screen.findByRole("button", { name: "Show inspector" }));
+    await openReaderAction("Projects");
     await screen.findByText("Project 26");
     expect(
       screen.getByRole("button", { name: "Remove from Project 26" }),
@@ -1689,9 +1682,7 @@ describe("B07 portal M2 regression guards", () => {
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
 
-    await userEvent
-      .setup()
-      .click(await screen.findByRole("button", { name: "Show inspector" }));
+    await openReaderAction("Projects");
     await screen.findByText("Project 101");
     const removeButton = screen.getByRole("button", {
       name: "Remove from Project 101",

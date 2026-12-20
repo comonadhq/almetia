@@ -337,7 +337,10 @@ function ReaderBlockContent({
   );
 }
 
-type ReaderHeadingLevel = 2 | 3 | 4 | 5 | 6;
+export const READER_TITLE_CLASS =
+  "font-serif text-3xl leading-tight font-normal tracking-tight text-balance text-foreground sm:text-4xl";
+
+type ReaderHeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
 
 function toReaderHeadingLevel(value: number): ReaderHeadingLevel {
   if (value <= 2) return 2;
@@ -454,6 +457,7 @@ function ReaderBlockElement({
   readonly headingLevel: ReaderHeadingLevel;
 }) {
   const commonProps = {
+    tabIndex: -1,
     "data-reader-block-id": block.id,
     "data-block-start": block.startOffset,
     "data-block-end": block.endOffset,
@@ -509,6 +513,12 @@ function ReaderBlockElement({
   switch (block.kind) {
     case "heading":
       switch (headingLevel) {
+        case 1:
+          return (
+            <h1 {...commonProps} className={READER_TITLE_CLASS}>
+              {content}
+            </h1>
+          );
         case 2:
           return (
             <h2
@@ -628,6 +638,7 @@ function ReaderBlockElement({
 }
 
 export function ReaderSurface({
+  sourceTitle,
   snapshotId,
   projection,
   preferences,
@@ -647,6 +658,7 @@ export function ReaderSurface({
   savingSelection,
   onSaveSelectionHighlight,
 }: {
+  readonly sourceTitle?: { readonly byline: React.ReactNode } | null;
   readonly snapshotId: string;
   readonly projection: ReaderProjection;
   readonly preferences: ReaderPreferenceSet;
@@ -683,6 +695,8 @@ export function ReaderSurface({
     [proseContainerRef],
   );
   const pendingAnchorRef = useRef<HighlightAnchor | null>(null);
+  const selectionBlock = useRef<HTMLElement | null>(null);
+  const [editorAbove, setEditorAbove] = useState(false);
   const selectionDraftVersionRef = useRef(0);
   const isPointerDraggingRef = useRef(false);
   const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
@@ -702,7 +716,7 @@ export function ReaderSurface({
       return;
     }
     const anchor = pendingTypographyAnchorRef?.current ?? null;
-    let scrolled = false;
+    let handledAnchor = false;
     if (anchor !== null && pendingTypographyAnchorRef !== undefined) {
       pendingTypographyAnchorRef.current = null;
       const dockBottomY = dockHeightRef?.current ?? 0;
@@ -711,11 +725,13 @@ export function ReaderSurface({
         anchor,
         dockBottomY,
       );
-      if (
-        delta !== null &&
-        Math.abs(delta) > 0 &&
-        typeof window.scrollTo === "function"
-      ) {
+      if (delta === 0) {
+        onProgrammaticScroll?.(() => {}, {
+          preserveGeometryAnchor: true,
+          skipNextRemeasureScroll: true,
+        });
+        handledAnchor = true;
+      } else if (delta !== null && typeof window.scrollTo === "function") {
         const nextTop = Math.max(0, Math.round(window.scrollY + delta));
         const performScroll = () => {
           window.scrollTo({ top: nextTop, behavior: "auto" });
@@ -729,10 +745,10 @@ export function ReaderSurface({
         } else {
           performScroll();
         }
-        scrolled = true;
+        handledAnchor = true;
       }
     }
-    if (!scrolled) {
+    if (!handledAnchor) {
       onProgrammaticScroll?.(() => {}, { preserveGeometryAnchor: true });
     }
     onTypographyReflow?.();
@@ -753,8 +769,11 @@ export function ReaderSurface({
   );
 
   const headingLevelByBlockId = useMemo(
-    () => computeReaderHeadingLevels(projection.blocks),
-    [projection.blocks],
+    () =>
+      computeReaderHeadingLevels(
+        sourceTitle ? projection.blocks.slice(1) : projection.blocks,
+      ),
+    [projection.blocks, sourceTitle],
   );
 
   const { standaloneMediaByAfterBlock, blockMediaByBlockId } = useMemo(() => {
@@ -832,10 +851,20 @@ export function ReaderSurface({
     ) {
       return;
     }
+    const start = range.startContainer;
+    const element = start instanceof Element ? start : start.parentElement;
+    selectionBlock.current =
+      element?.closest<HTMLElement>("[data-reader-block-id]") ?? null;
+    const bounds = range.getBoundingClientRect?.();
+    setEditorAbove(
+      bounds !== undefined &&
+        bounds.top - (dockHeightRef?.current ?? 0) >
+          window.innerHeight - bounds.bottom,
+    );
     pendingAnchorRef.current = built.value;
     selectionDraftVersionRef.current += 1;
     setPendingAnchor(built.value);
-  }, [projection, snapshotId]);
+  }, [dockHeightRef, projection, snapshotId]);
 
   useIsomorphicLayoutEffect(() => {
     const isInsideSelectionPopover = (target: EventTarget | null): boolean => {
@@ -1054,6 +1083,15 @@ export function ReaderSurface({
     }
   }, [focusedHighlightId, locateRequestSeq, onProgrammaticScroll]);
 
+  function clearSelection() {
+    pendingAnchorRef.current = null;
+    selectionDraftVersionRef.current += 1;
+    setPendingAnchor(null);
+    setSelectionNote("");
+    window.getSelection()?.removeAllRanges();
+    selectionBlock.current?.focus({ preventScroll: true });
+  }
+
   async function handleConfirmSelection() {
     if (pendingAnchor === null || savingSelection) return;
     const submittedVersion = selectionDraftVersionRef.current;
@@ -1065,11 +1103,7 @@ export function ReaderSurface({
     if (!saved || selectionDraftVersionRef.current !== submittedVersion) {
       return;
     }
-    pendingAnchorRef.current = null;
-    selectionDraftVersionRef.current += 1;
-    setPendingAnchor(null);
-    setSelectionNote("");
-    window.getSelection()?.removeAllRanges();
+    clearSelection();
   }
 
   function handleSelectionNoteChange(nextNote: string) {
@@ -1110,8 +1144,13 @@ export function ReaderSurface({
                 mediaLoading={mediaLoading}
                 onRefreshMediaUrl={onRefreshMediaUrl}
                 focusedHighlightId={focusedHighlightId}
-                headingLevel={headingLevelByBlockId.get(block.id) ?? 2}
+                headingLevel={
+                  sourceTitle && blockIdx === 0
+                    ? 1
+                    : (headingLevelByBlockId.get(block.id) ?? 2)
+                }
               />
+              {blockIdx === 0 ? sourceTitle?.byline : null}
               {(standaloneMediaByAfterBlock.get(blockIdx) ?? []).map((slot) => (
                 <ReaderMediaFigure
                   key={slot.id}
@@ -1128,7 +1167,18 @@ export function ReaderSurface({
         {pendingAnchor !== null ? (
           <Card
             data-slot="selection-highlight-popover"
-            className="fixed inset-x-4 bottom-4 z-40 mx-auto max-w-xl border border-border bg-background text-foreground shadow-menu"
+            className={cn(
+              "fixed inset-x-4 z-40 mx-auto max-h-[calc(100dvh-6rem)] max-w-xl overflow-y-auto border border-border bg-background text-foreground shadow-menu",
+              editorAbove
+                ? "top-[var(--reader-dock-clearance,4.5rem)]"
+                : "bottom-4",
+            )}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || savingSelection) return;
+              event.preventDefault();
+              event.stopPropagation();
+              clearSelection();
+            }}
           >
             <CardContent className="flex flex-col gap-3 pt-4">
               <div className="flex items-start justify-between gap-2">
@@ -1145,13 +1195,9 @@ export function ReaderSurface({
                   size="sm"
                   variant="ghost"
                   aria-label="Dismiss selection"
-                  onClick={() => {
-                    pendingAnchorRef.current = null;
-                    selectionDraftVersionRef.current += 1;
-                    setPendingAnchor(null);
-                    setSelectionNote("");
-                    window.getSelection()?.removeAllRanges();
-                  }}
+                  className="size-11"
+                  disabled={savingSelection}
+                  onClick={clearSelection}
                 >
                   <X className="size-3.5" aria-hidden="true" />
                 </Button>
@@ -1169,6 +1215,7 @@ export function ReaderSurface({
                 <Button
                   type="button"
                   size="sm"
+                  className="min-h-11"
                   disabled={savingSelection}
                   onClick={() => void handleConfirmSelection()}
                 >

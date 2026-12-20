@@ -14,6 +14,7 @@ import {
   screen,
   testNavigation,
   trpcOk,
+  openReaderAction,
   userEvent,
   waitFor,
   within,
@@ -198,9 +199,7 @@ describe("Web Reader mounted behavior", () => {
 
     render(<DocumentReaderPage />);
 
-    await user.click(
-      await screen.findByRole("button", { name: "Show inspector" }),
-    );
+    await openReaderAction("Highlights and details");
     const inspector = within(
       await screen.findByRole("dialog", { name: "Document inspector" }),
     );
@@ -226,9 +225,9 @@ describe("Web Reader mounted behavior", () => {
     expect(proseEl).toBeTruthy();
     if (!(proseEl instanceof HTMLElement)) return;
 
-    const headerHeading = screen.getByRole("heading", { level: 1 });
+    const outsideLink = screen.getByRole("link", { name: "Back to Library" });
     const outsideRange = document.createRange();
-    outsideRange.selectNodeContents(headerHeading);
+    outsideRange.selectNodeContents(outsideLink);
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(outsideRange);
@@ -549,10 +548,10 @@ describe("Web Reader mounted behavior", () => {
 
       render(<DocumentReaderPage />);
       const trigger = await screen.findByRole("button", {
-        name: "Show inspector",
+        name: "More document actions",
       });
       for (const count of [1, 2]) {
-        await user.click(trigger);
+        await openReaderAction("Highlights and details");
         const locateButtons = screen.getAllByRole("button", { name: "Locate" });
         expect(locateButtons).toHaveLength(2);
         const innerLocate = locateButtons[1];
@@ -909,7 +908,6 @@ describe("Web Reader mounted behavior", () => {
   });
 
   test("does not re-restore scroll position or cancel pending scroll writes when loadDocument refreshes the same Document", async () => {
-    const user = userEvent.setup();
     let serverProgress = 0.2;
     let brainStatus: "none" | "evergreen" = "none";
     const progressWrites: number[] = [];
@@ -940,6 +938,7 @@ describe("Web Reader mounted behavior", () => {
             spaceId: "99999999-9999-4999-8999-999999999999",
             kind: "web",
             title: "Refresh Stable Reader",
+            syncSeq: 20,
             author: null,
             canonicalUrl: null,
             readingStatus: "inbox",
@@ -970,6 +969,7 @@ describe("Web Reader mounted behavior", () => {
           document: {
             id: DOC_A_ID,
             readingProgress: parsed.readingProgress,
+            previousSyncSeq: 20,
             syncSeq: 25,
             syncXid: 410,
             updatedAt: "2026-11-30T10:06:00.000Z",
@@ -977,6 +977,11 @@ describe("Web Reader mounted behavior", () => {
         });
       }
       if (url.includes("/trpc/documents.triage")) {
+        expect(readTrpcInput(url, init)).toEqual({
+          documentId: DOC_A_ID,
+          brainStatus: "evergreen",
+          baseSyncSeq: 25,
+        });
         brainStatus = "evergreen";
         return trpcOk({
           document: {
@@ -1019,9 +1024,8 @@ describe("Web Reader mounted behavior", () => {
     });
     fireEvent.scroll(window);
 
-    await user.click(
-      screen.getByRole("button", { name: "Keep in Second Brain" }),
-    );
+    await openReaderAction("Keep in Second Brain");
+    await screen.findByText("Kept in Second Brain");
 
     await waitFor(
       () => {
@@ -1561,9 +1565,9 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
 
     await screen.findByText("Could not load Document");
     const fallbackBackLink = screen.getByRole("link", {
-      name: "Back to Inbox",
+      name: "Back to Library",
     });
-    expect(fallbackBackLink.getAttribute("href")).toBe("/inbox");
+    expect(fallbackBackLink.getAttribute("href")).toBe("/library");
 
     mode = "ready";
     await user.click(screen.getByRole("button", { name: /Retry Document/i }));
@@ -1596,6 +1600,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
             spaceId: "99999999-9999-4999-8999-999999999999",
             kind: "web",
             title: "Polished Reader Article",
+            syncSeq: 3,
             author: "Ada Lovelace",
             canonicalUrl: "https://example.com/polished",
             readingStatus,
@@ -1633,6 +1638,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
             id: DOC_A_ID,
             readingStatus,
             brainStatus: parsed.brainStatus ?? "none",
+            syncSeq: 3 + triagePayloads.length,
           },
           recallCardsEnrolled: 0,
         });
@@ -1658,14 +1664,14 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       "/projects/55555555-5555-4555-8555-555555555501",
     );
 
-    await user.click(screen.getByRole("button", { name: "Later" }));
+    await openReaderAction("Move to Later");
     await waitFor(() => {
       expect(triagePayloads).toEqual([
         { documentId: DOC_A_ID, readingStatus: "later" },
       ]);
     });
 
-    await user.click(screen.getByRole("button", { name: "Archive" }));
+    await user.click(screen.getByRole("button", { name: "Mark as read" }));
     await waitFor(() => {
       expect(triagePayloads).toHaveLength(2);
       expect(triagePayloads[1]).toEqual({
@@ -1675,7 +1681,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     });
 
     const showInspectorBtn = screen.getByRole("button", {
-      name: "Show inspector",
+      name: "More document actions",
     });
     expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
     expect(
@@ -1686,11 +1692,14 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     ).toBe("https://example.com/polished");
     showInspectorBtn.focus();
     await user.keyboard("{Enter}");
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Highlights and details" }),
+    );
     const inspector = await screen.findByRole("dialog", {
       name: "Document inspector",
     });
     expect(inspector.getAttribute("aria-modal")).toBe("true");
-    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(
       within(inspector).getByRole("button", { name: "Close inspector" }),
     );
@@ -1711,7 +1720,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     });
     expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
 
-    await user.click(showInspectorBtn);
+    await openReaderAction("Highlights and details");
     const restoredDraftInput = screen.getByRole("textbox", {
       name: "Highlight passage",
     });
@@ -2232,7 +2241,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       }
     }
 
-    await user.click(screen.getByRole("button", { name: "Refresh copy" }));
+    await openReaderAction("Refresh copy");
     await waitFor(() => {
       expect(refreshCalled).toBe(1);
     });
@@ -2351,7 +2360,11 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       ).toHaveLength(2);
     });
 
-    expect(screen.queryByRole("button", { name: "Refresh copy" })).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "More document actions" }),
+    );
+    expect(screen.queryByRole("menuitem", { name: "Refresh copy" })).toBeNull();
+    await user.keyboard("{Escape}");
 
     await user.click(screen.getByRole("button", { name: "Find in Document" }));
     const findInput = screen.getByRole("textbox", {
@@ -2759,6 +2772,8 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       innerHeight: 1000,
     });
     fireEvent.scroll(window);
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: /Reading position/ }));
     await user.click(
       screen.getByRole("button", {
         name: "Set here (20% saved reading position)",

@@ -18,21 +18,16 @@ export type ReaderLineHeight = (typeof READER_LINE_HEIGHTS)[number];
 export const READER_MEASURES = ["narrow", "comfortable", "wide"] as const;
 export type ReaderMeasure = (typeof READER_MEASURES)[number];
 
-export const READER_TOOLBAR_STATES = ["expanded", "collapsed"] as const;
-export type ReaderToolbarState = (typeof READER_TOOLBAR_STATES)[number];
-
 export interface ReaderPreferenceSet {
   readonly fontFamily: Preference<ReaderFontFamily>;
   readonly fontSize: Preference<ReaderFontSize>;
   readonly lineHeight: Preference<ReaderLineHeight>;
   readonly measure: Preference<ReaderMeasure>;
-  readonly toolbar: Preference<ReaderToolbarState>;
   readonly all: readonly [
     Preference<ReaderFontFamily>,
     Preference<ReaderFontSize>,
     Preference<ReaderLineHeight>,
     Preference<ReaderMeasure>,
-    Preference<ReaderToolbarState>,
   ];
 }
 
@@ -63,20 +58,12 @@ export function createReaderPreferences(
     attribute: "data-reader-measure",
     storage: createLocalStorage(`${storagePrefix}-measure`),
   });
-  const toolbar = createPreference({
-    values: READER_TOOLBAR_STATES,
-    defaultValue: "expanded",
-    attribute: "data-reader-toolbar",
-    storage: createLocalStorage(`${storagePrefix}-toolbar`),
-  });
-
   return {
     fontFamily,
     fontSize,
     lineHeight,
     measure,
-    toolbar,
-    all: [fontFamily, fontSize, lineHeight, measure, toolbar],
+    all: [fontFamily, fontSize, lineHeight, measure],
   };
 }
 
@@ -167,7 +154,7 @@ export function readerMeasureClass(measure: ReaderMeasure): string {
     case "narrow":
       return "max-w-[52ch]";
     case "comfortable":
-      return "max-w-[65ch]";
+      return "max-w-[68ch]";
     case "wide":
       return "max-w-[78ch]";
     default: {
