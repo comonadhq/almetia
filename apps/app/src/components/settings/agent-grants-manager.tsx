@@ -45,7 +45,7 @@ import {
   revokeAgentGrant,
   updateAgentGrant,
 } from "@/lib/api";
-import { GrantActions, presets } from "./agent-grant-controls";
+import { GrantActions, presets, scopeCopy } from "./agent-grant-controls";
 import { GrantChoiceForm, GrantTime } from "./agent-grant-form";
 import { CopyButton } from "./tokens-manager";
 
@@ -302,10 +302,11 @@ function grantSummary(grant: Grant, now: Date) {
             : live
               ? "Active"
               : "Inactive";
+  const { label } = scopeCopy[grant.scopeKind];
   const scope = library
-    ? "Entire library"
+    ? label
     : hasProjects
-      ? "Selected Projects · " + grant.projectNames.join(", ")
+      ? label + " · " + grant.projectNames.join(", ")
       : "No Projects shared";
   return {
     live,

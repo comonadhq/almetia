@@ -199,6 +199,26 @@ export function ProjectPicker({
   );
 }
 
+export const scopeCopy = {
+  entire_library: {
+    label: "Entire library",
+    description: "Includes Inbox, Archive, unfiled material and future saves.",
+    media: "The app can open media linked to Documents in your library.",
+    capture:
+      "Without a Project, links go to Inbox. Highlights and Notes stay unfiled.",
+  },
+  selected_projects: {
+    label: "Selected Projects",
+    description: "Only these Projects and their contents.",
+    media:
+      "The app can open media linked to Documents in the selected Projects.",
+    capture: "Each save must go to a selected Project.",
+  },
+} satisfies Record<
+  AgentConsentPreview["scopeKind"],
+  Record<"label" | "description" | "media" | "capture", string>
+>;
+
 export function ScopeControl({
   value,
   onChange,
@@ -219,19 +239,17 @@ export function ScopeControl({
       >
         <SegmentedControlIndicator className="motion-reduce:transition-none" />
         <SegmentedControlItem className={segmentStyle} value="entire_library">
-          Entire library
+          {scopeCopy.entire_library.label}
         </SegmentedControlItem>
         <SegmentedControlItem
           className={segmentStyle}
           value="selected_projects"
         >
-          Selected Projects
+          {scopeCopy.selected_projects.label}
         </SegmentedControlItem>
       </SegmentedControl>
       <p className="text-sm text-muted-foreground">
-        {value === "entire_library"
-          ? "Includes Inbox, Archive, unfiled material and future saves."
-          : "Only these Projects and their contents."}
+        {scopeCopy[value].description}
       </p>
     </Field>
   );

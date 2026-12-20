@@ -28,6 +28,7 @@ import {
   presets,
   ProjectPicker,
   ScopeControl,
+  scopeCopy,
 } from "./agent-grant-controls";
 
 const DAY_MS = 86_400_000;
@@ -67,6 +68,7 @@ function SharePreviewPanel({
     );
   if (!preview.operations.length)
     return <p>This credential allows none of the selected actions.</p>;
+  const scope = scopeCopy[scopeKind];
   const counts = [
     ["Projects", preview.projectCount],
     ["Documents (metadata)", preview.documentCount],
@@ -77,10 +79,7 @@ function SharePreviewPanel({
   return (
     <>
       <p className="font-medium">
-        {presets[preview.preset]} ·{" "}
-        {scopeKind === "entire_library"
-          ? "Entire library"
-          : "Selected Projects"}
+        {presets[preview.preset]} · {scope.label}
       </p>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         {counts.map(([label, count]) => (
@@ -98,19 +97,9 @@ function SharePreviewPanel({
         To see source text in search, the app also needs access to Documents or
         Evergreen Notes.
       </p>
-      {preview.operations.includes("source:read") ? (
-        <p>
-          {scopeKind === "selected_projects"
-            ? "The app can open media linked to Documents in the selected Projects."
-            : "The app can open media linked to Documents in your library."}
-        </p>
-      ) : null}
+      {preview.operations.includes("source:read") ? <p>{scope.media}</p> : null}
       {preview.operations.includes("capture:write") ? (
-        <p>
-          {scopeKind === "entire_library"
-            ? "Without a Project, links go to Inbox. Highlights and Notes stay unfiled."
-            : "Each save must go to a selected Project."}
-        </p>
+        <p>{scope.capture}</p>
       ) : null}
       <div className="text-xs text-muted-foreground">
         <p>
