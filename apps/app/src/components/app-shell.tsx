@@ -95,7 +95,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ReaderReturnProvider } from "./reader/reader-return";
+import { ReaderReturnProvider, useReaderReturn } from "./reader/reader-return";
 import { createApiClient, searchLibrary } from "@/lib/api";
 import {
   signOutAccount,
@@ -105,6 +105,7 @@ import {
   LIBRARY_KIND_LABEL,
   libraryHitHref,
   libraryHitTitle,
+  libraryRowKey,
   SearchSnippet,
 } from "@/lib/search-snippet";
 
@@ -1066,6 +1067,7 @@ function CommandPaletteBody({
   readonly onClose: () => void;
 }) {
   const router = useRouter();
+  const { rememberCommand } = useReaderReturn();
   const [query, setQuery] = useState("");
   const library = useAsyncOptions(loadPaletteLibrary, {
     debounce: 200,
@@ -1094,14 +1096,18 @@ function CommandPaletteBody({
       router.push(`/search?q=${encodeURIComponent(needle)}`);
       return;
     }
-    const hit = hits.find(
+    const index = hits.findIndex(
       (candidate) => libraryCommandValue(candidate) === value,
     );
+    const hit = hits[index];
     if (hit !== undefined) {
-      onClose();
-      router.push(
-        libraryHitHref(hit, `/search?q=${encodeURIComponent(needle)}`),
+      const href = libraryHitHref(
+        hit,
+        `/search?q=${encodeURIComponent(needle)}`,
       );
+      rememberCommand(needle, libraryRowKey(hit), href, index);
+      onClose();
+      router.push(href);
       return;
     }
     onAction(value);
@@ -1454,30 +1460,30 @@ export function AppShell({
           />
         </>
       )}
-      <main
-        className={cn(
-          "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
-          !isDocumentDetail && "pt-6 md:px-10 md:py-8",
-        )}
-      >
-        <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
-          <ReaderReturnProvider key={userEmail}>
+      <ReaderReturnProvider key={userEmail}>
+        <main
+          className={cn(
+            "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
+            !isDocumentDetail && "pt-6 md:px-10 md:py-8",
+          )}
+        >
+          <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
             {isDocumentDetail ? (
               children
             ) : (
               <div className="mx-auto max-w-5xl">{children}</div>
             )}
-          </ReaderReturnProvider>
-        </ShortcutHelpTriggerContext.Provider>
-      </main>
+          </ShortcutHelpTriggerContext.Provider>
+        </main>
 
-      <CommandPaletteDialog
-        open={paletteOpen}
-        sidebarCommand={sidebarCommand}
-        contentRef={paletteContentRef}
-        onOpenChange={setPaletteOpen}
-        onAction={handleCommandAction}
-      />
+        <CommandPaletteDialog
+          open={paletteOpen}
+          sidebarCommand={sidebarCommand}
+          contentRef={paletteContentRef}
+          onOpenChange={setPaletteOpen}
+          onAction={handleCommandAction}
+        />
+      </ReaderReturnProvider>
 
       <ShortcutHelpDialog
         open={helpOpen}

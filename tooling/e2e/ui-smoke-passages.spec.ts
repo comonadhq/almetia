@@ -119,6 +119,37 @@ smokeTest(
 );
 
 smokeTest(
+  "command search returns to the selected Note result [control:passage-command-browser]",
+  async ({ page, seeded }) => {
+    await signInPortal(page, seeded.email);
+    await page.goto("/library", { waitUntil: "networkidle" });
+    await page
+      .getByRole("button", { name: "Search commands and library" })
+      .click();
+    await page
+      .getByRole("combobox", { name: "Search commands" })
+      .fill("synthesis");
+    await page
+      .getByRole("option", { name: /Commonplace Synthesis/ })
+      .filter({ has: page.getByText("Commonplace Synthesis", { exact: true }) })
+      .click();
+    await expect(page).toHaveURL(`/notes/${seeded.noteId}`);
+    await expect(
+      page.getByRole("link", { name: "Back to results" }),
+    ).toBeVisible();
+    await page.getByRole("link", { name: "Back to results" }).click();
+    const result = page.getByRole("link", {
+      name: "Commonplace Synthesis",
+      exact: true,
+    });
+    await expect(result).toBeFocused();
+    await expect(
+      page.getByRole("textbox", { name: "Search query" }),
+    ).toHaveValue("synthesis");
+  },
+);
+
+smokeTest(
   "a Project opens inherited and standalone passages with one return path [control:passage-project-browser]",
   async ({ page, seeded }, info) => {
     await signInPortal(page, seeded.email);

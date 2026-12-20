@@ -8,6 +8,7 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -26,7 +27,7 @@ type Origin =
   | {
       readonly page: "search";
       readonly query: string;
-      readonly filters: SearchFilters;
+      readonly filters?: SearchFilters;
     }
   | {
       readonly page: "review";
@@ -40,7 +41,7 @@ interface ReaderReturn {
   readonly rowKey: string;
   readonly destination: string;
   readonly index: number;
-  readonly top: number;
+  readonly top: number | null;
 }
 
 const ReturnContext = createContext<{
@@ -60,10 +61,9 @@ export function ReaderReturnProvider({
       previous && pathname === previous.destination ? previous : null,
     );
   }, [pathname]);
+  const value = useMemo(() => ({ current, remember }), [current]);
   return (
-    <ReturnContext.Provider value={{ current, remember }}>
-      {children}
-    </ReturnContext.Provider>
+    <ReturnContext.Provider value={value}>{children}</ReturnContext.Provider>
   );
 }
 
@@ -142,7 +142,21 @@ export function useReaderReturn() {
         : undefined;
     if (id) remember(id, origin);
   }
-  return { entry, remember, capture };
+  function rememberCommand(
+    query: string,
+    rowKey: string,
+    href: string,
+    index: number,
+  ) {
+    context?.remember({
+      origin: { page: "search", query },
+      rowKey,
+      destination: new URL(href, window.location.href).pathname,
+      index,
+      top: null,
+    });
+  }
+  return { entry, remember, capture, rememberCommand };
 }
 
 export function useRestoreReaderRow(
@@ -181,6 +195,10 @@ export function useRestoreReaderRow(
       return;
     }
     options?.select?.(index);
+    if (entry.top === null) {
+      row.focus();
+      return;
+    }
     row.focus({ preventScroll: true });
     const offset = row.getBoundingClientRect().top - entry.top;
     if (Math.abs(offset) > 1)

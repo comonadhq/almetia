@@ -47,6 +47,7 @@
         "passage-origin",
         "passage-composition",
         "passage-search",
+        "passage-command-browser",
         "passage-note-return-browser",
         "passage-return-browser",
         "passage-capture-browser",

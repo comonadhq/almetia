@@ -104,6 +104,10 @@ export function plainSnippetText(snippet: string): string {
 
 export type LibraryHitHref = PassageHref | `/notes/${string}`;
 
+export function libraryRowKey(hit: LibrarySearchHit): string {
+  return hit.kind === "document" ? hit.id : `${hit.kind}:${hit.id}`;
+}
+
 export function libraryHitHref(
   hit: LibrarySearchHit,
   from: string,

@@ -56,6 +56,7 @@ import {
   LIBRARY_SIGNAL_LABEL,
   libraryHitHref,
   libraryHitTitle,
+  libraryRowKey,
   plainSnippetText,
   SearchSnippet,
 } from "@/lib/search-snippet";
@@ -174,16 +175,12 @@ type SearchResults =
       readonly message: string;
     };
 
-function hitKey(hit: LibrarySearchHitItem): string {
-  return `${hit.kind}:${hit.id}`;
-}
-
 function appendUniqueHits(
   current: readonly LibrarySearchHitItem[],
   next: readonly LibrarySearchHitItem[],
 ): LibrarySearchHitItem[] {
-  const seen = new Set(current.map(hitKey));
-  return [...current, ...next.filter((hit) => !seen.has(hitKey(hit)))];
+  const seen = new Set(current.map(libraryRowKey));
+  return [...current, ...next.filter((hit) => !seen.has(libraryRowKey(hit)))];
 }
 
 function errorMessage(cause: unknown, fallback: string): string {
@@ -255,7 +252,7 @@ function SearchHitCard({
                   : undefined
               }
               data-search-result={hit.kind}
-              data-reader-row={hit.kind === "document" ? hit.id : hitKey(hit)}
+              data-reader-row={libraryRowKey(hit)}
               href={libraryHitHref(hit, from)}
               className="truncate text-sm font-semibold text-foreground hover:underline"
             >
@@ -554,7 +551,7 @@ function SearchResultsSection({
     <div className="flex flex-col gap-3">
       <ul aria-label="Search results" className="flex flex-col gap-3">
         {response.hits.map((hit) => (
-          <li key={hitKey(hit)}>
+          <li key={libraryRowKey(hit)}>
             <SearchHitCard hit={hit} from={from} />
           </li>
         ))}
@@ -598,9 +595,11 @@ function SearchPageContent() {
     entry?.origin.page === "search" && entry.origin.query === urlQuery.trim()
       ? entry
       : null;
-  const [filters, setFilters] = useState<SearchFilters>(
-    saved?.origin.page === "search" ? saved.origin.filters : DEFAULT_FILTERS,
-  );
+  const initialFilters =
+    saved?.origin.page === "search"
+      ? (saved.origin.filters ?? DEFAULT_FILTERS)
+      : DEFAULT_FILTERS;
+  const [filters, setFilters] = useState<SearchFilters>(initialFilters);
   const [runCount, setRunCount] = useState(0);
   const { projects } = useProjectOptions("all");
   const search = useLibrarySearch(activeQuery, filters, runCount);
@@ -631,7 +630,7 @@ function SearchPageContent() {
   useRestoreReaderRow(
     saved?.origin.page === "search" &&
       saved.origin.query === activeQuery &&
-      saved.origin.filters === filters
+      initialFilters === filters
       ? saved
       : null,
     search.current?.status === "ready" && !search.loadingMore,
