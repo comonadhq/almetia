@@ -38,7 +38,7 @@ Terms. Space, Agent Grant, Agent Request, Entire Library, Project, Project Membe
 
 ```domain
 context Platform
-agg AgentGrant @ packages/schemas/src/grants.ts: GrantFacts -> GrantDecision
+agg AgentGrant @ packages/schemas/src/grants.ts: GrantFacts
 inv G1 AgentGrant: loss of a Project never expands access
 inv G2 AgentGrant: the client and credential limit the actions and source text
 step decideConsent : GrantFacts -> GrantDecision
