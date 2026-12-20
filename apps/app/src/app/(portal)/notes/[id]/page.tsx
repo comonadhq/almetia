@@ -9,7 +9,7 @@ import {
   NoteEditor,
   type NoteMentionTarget,
 } from "@/components/notes/note-editor";
-import { useNoteSessionActive } from "@/components/notes/use-note-session";
+import { usePortalSessionActive } from "@/components/portal-session";
 import { useReaderReturn } from "@/components/reader/reader-return";
 import { backHref, resolveReaderBackOrigin } from "@/lib/passage";
 import {
@@ -38,7 +38,7 @@ type LoadStatus = "loading" | "ready" | "not_found" | "error";
 export default function NoteDetailPage() {
   const params = useParams<{ id?: string }>();
   const noteId = typeof params.id === "string" ? params.id : "";
-  const active = useNoteSessionActive();
+  const active = usePortalSessionActive();
   if (!active) {
     return (
       <EmptyState

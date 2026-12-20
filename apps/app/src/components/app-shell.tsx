@@ -96,6 +96,7 @@ import {
   useState,
 } from "react";
 import { ReaderReturnProvider, useReaderReturn } from "./reader/reader-return";
+import { PortalOwnerContext } from "./portal-session";
 import { createApiClient, searchLibrary } from "@/lib/api";
 import {
   signOutAccount,
@@ -1250,11 +1251,13 @@ function CommandPaletteDialog({
 
 export function AppShell({
   userEmail,
+  ownerId = null,
   initialSidebarState = "expanded",
   badgeCounts,
   children,
 }: {
   readonly userEmail: string | null;
+  readonly ownerId?: string | null;
   readonly initialSidebarState?: SidebarState;
   readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
   readonly children: React.ReactNode;
@@ -1460,30 +1463,32 @@ export function AppShell({
           />
         </>
       )}
-      <ReaderReturnProvider key={userEmail}>
-        <main
-          className={cn(
-            "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
-            !isDocumentDetail && "pt-6 md:px-10 md:py-8",
-          )}
-        >
-          <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
-            {isDocumentDetail ? (
-              children
-            ) : (
-              <div className="mx-auto max-w-5xl">{children}</div>
+      <PortalOwnerContext.Provider value={ownerId} key={ownerId ?? userEmail}>
+        <ReaderReturnProvider>
+          <main
+            className={cn(
+              "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
+              !isDocumentDetail && "pt-6 md:px-10 md:py-8",
             )}
-          </ShortcutHelpTriggerContext.Provider>
-        </main>
+          >
+            <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
+              {isDocumentDetail ? (
+                children
+              ) : (
+                <div className="mx-auto max-w-5xl">{children}</div>
+              )}
+            </ShortcutHelpTriggerContext.Provider>
+          </main>
 
-        <CommandPaletteDialog
-          open={paletteOpen}
-          sidebarCommand={sidebarCommand}
-          contentRef={paletteContentRef}
-          onOpenChange={setPaletteOpen}
-          onAction={handleCommandAction}
-        />
-      </ReaderReturnProvider>
+          <CommandPaletteDialog
+            open={paletteOpen}
+            sidebarCommand={sidebarCommand}
+            contentRef={paletteContentRef}
+            onOpenChange={setPaletteOpen}
+            onAction={handleCommandAction}
+          />
+        </ReaderReturnProvider>
+      </PortalOwnerContext.Provider>
 
       <ShortcutHelpDialog
         open={helpOpen}

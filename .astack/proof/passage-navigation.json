@@ -28,6 +28,10 @@
       "obligation": "SAVE"
     },
     {
+      "path": "apps/app/src/app/(portal)/layout.tsx",
+      "obligation": "SAVE"
+    },
+    {
       "path": "apps/app/src/app/(portal)/notes/[id]/page.tsx",
       "obligation": "NOTE"
     },
@@ -52,6 +56,10 @@
       "obligation": "SAVE"
     },
     {
+      "path": "apps/app/src/components/capture-error.ts",
+      "obligation": "SAVE"
+    },
+    {
       "path": "apps/app/src/components/notes/note-backlinks.tsx",
       "obligation": "NOTE"
     },
@@ -68,8 +76,8 @@
       "obligation": "NOTE"
     },
     {
-      "path": "apps/app/src/components/notes/use-note-session.ts",
-      "obligation": "NOTE"
+      "path": "apps/app/src/components/portal-session.ts",
+      "obligation": "SAVE"
     },
     {
       "path": "apps/app/src/components/projects/assign-highlight-project-dialog.tsx",

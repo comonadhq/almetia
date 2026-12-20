@@ -25,7 +25,7 @@ import {
 } from "@almetia/ui";
 import { Plus } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   createApiClient,
@@ -36,7 +36,10 @@ import {
 } from "@/lib/api";
 import { isAuthRejectedError } from "@/lib/offline-store";
 import { useEditorPassageLink } from "./note-links";
-import { useNoteSessionActive } from "./use-note-session";
+import {
+  PortalOwnerContext,
+  usePortalSessionActive,
+} from "@/components/portal-session";
 
 type CitingNote = Pick<NoteItem, "id" | "title">;
 type CreateNote = Extract<SyncPushOpInput, { kind: "note.upsert" }>;
@@ -54,6 +57,7 @@ function AddPassageNote({
   readonly onSaved: (note: CitingNote) => void;
   readonly onAccessLost: () => void;
 }) {
+  const expectedOwnerId = useContext(PortalOwnerContext);
   const citation = serializeNoteReference({
     label: "Saved passage",
     toType: "highlight",
@@ -103,7 +107,10 @@ function AddPassageNote({
     }
     setDraft({ kind: "saving" });
     try {
-      const { results } = await pushSyncOps(createApiClient(), [operation]);
+      const { results } = await pushSyncOps(
+        createApiClient({ expectedOwnerId }),
+        [operation],
+      );
       const [result] = results;
       if (
         results.length !== 1 ||
@@ -353,7 +360,7 @@ export function PassageNotes({
 }: {
   readonly highlight: HighlightItem;
 }) {
-  const active = useNoteSessionActive();
+  const active = usePortalSessionActive();
   const id = NoteLinkInputSchema.shape.toId.safeParse(highlight.id);
   if (!active || !id.success) return null;
   return <CitingNotes key={id.data} id={id.data.toLowerCase()} />;

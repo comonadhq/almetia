@@ -2,6 +2,11 @@
 
 import { captureErrorMessage } from "@/components/capture-error";
 import {
+  PortalOwnerContext,
+  usePortalSessionActive,
+} from "@/components/portal-session";
+import { getOfflineStoreGeneration } from "@/lib/offline-store";
+import {
   useReaderReturn,
   useRestoreReaderRow,
 } from "@/components/reader/reader-return";
@@ -34,7 +39,14 @@ import {
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   buildDocumentReaderHref,
   DocumentListCard,
@@ -343,6 +355,7 @@ function SaveUrlCard({
   readonly onSaved: () => Promise<void>;
 }) {
   const { entry, capture } = useReaderReturn();
+  const expectedOwnerId = useContext(PortalOwnerContext);
   const receipt =
     entry?.origin.page === "inbox" ? entry.origin.receipt : undefined;
   const saveParam = useSearchParams().get("save");
@@ -371,15 +384,17 @@ function SaveUrlCard({
   async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving || url.length === 0) return;
+    const generation = getOfflineStoreGeneration();
     const idempotencyKey =
       retry?.idempotencyKey ?? globalThis.crypto.randomUUID();
     setSave({ kind: "saving" });
     try {
-      const receipt = await saveUrl(createApiClient(), {
+      const receipt = await saveUrl(createApiClient({ expectedOwnerId }), {
         url,
         ...(title ? { title } : {}),
         idempotencyKey,
       });
+      if (generation !== getOfflineStoreGeneration()) return;
       setUrlInput("");
       setTitleInput("");
       setSave({ kind: "saved", receipt });
@@ -654,6 +669,18 @@ function useInboxSuggestions() {
 }
 
 export default function TriageQueuePage() {
+  const active = usePortalSessionActive();
+  if (!active)
+    return (
+      <EmptyState
+        title="Session changed"
+        description="Sign in again to open Inbox."
+      />
+    );
+  return <TriageQueue />;
+}
+
+function TriageQueue() {
   const router = useRouter();
   const { entry, remember } = useReaderReturn();
   const saved = entry?.origin.page === "inbox" ? entry : null;

@@ -5,7 +5,9 @@ import {
   type StandaloneHighlightCreateInput,
   StandaloneHighlightCreateInputSchema,
 } from "@almetia/schemas";
+import { clearOfflineStore } from "@/lib/offline-store";
 import {
+  act,
   cleanup,
   readTrpcInput,
   render,
@@ -42,7 +44,7 @@ function saveButton() {
 
 function renderCapture(
   Page: typeof HighlightsPage | typeof TriageQueuePage,
-  save: (input: unknown) => Response,
+  save: (input: unknown) => Response | Promise<Response>,
 ) {
   const writes: string[] = [];
   Reflect.set(
@@ -96,6 +98,68 @@ afterEach(() => {
 });
 
 describe("Link and passage saves [control:passage-save]", () => {
+  test.each(["link", "passage"])(
+    "an account change clears a %s draft and ignores a late retry",
+    async (kind) => {
+      const passage = kind === "passage";
+      if (passage)
+        window.history.replaceState(null, "", "/highlights?save=passage");
+      const pending = Promise.withResolvers<Response>();
+      let attempt = 0;
+      const { user, writes } = renderCapture(
+        passage ? HighlightsPage : TriageQueuePage,
+        () => {
+          attempt += 1;
+          if (attempt === 1) throw new TypeError("Reply lost");
+          return pending.promise;
+        },
+      );
+      const url = "https://example.com/private";
+      const field = passage
+        ? passageField()
+        : screen.getByRole("textbox", { name: "URL" });
+      const submit = passage
+        ? saveButton()
+        : screen.getByRole("button", { name: "Save Link" });
+      await user.type(field, passage ? highlight.text : url);
+      await user.click(submit);
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Could not confirm the save. Try again.",
+      );
+      await user.click(submit);
+      expect(field).toHaveProperty("disabled", true);
+      await act(() => clearOfflineStore());
+      expect(field.isConnected).toBe(false);
+      await act(async () =>
+        pending.resolve(
+          trpcOk(
+            passage
+              ? { highlight, deduplicated: true, recallCardCreated: false }
+              : {
+                  document: {
+                    id: highlight.id,
+                    title: "Private",
+                    canonicalUrl: url,
+                    fetchStatus: "ready",
+                    fetchError: null,
+                  },
+                  deduplicated: true,
+                  jobQueued: false,
+                },
+          ),
+        ),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByRole("link", { name: "Open Document" })).toBeNull();
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(testNavigation.pushed).toEqual([]);
+      const path = passage
+        ? "/trpc/highlights.createStandalone"
+        : "/trpc/documents.saveUrl";
+      expect(writes).toEqual([path, path]);
+    },
+  );
+
   test.each(["link", "passage"])(
     "a %s save shows recovery steps without the response body",
     async (kind) => {

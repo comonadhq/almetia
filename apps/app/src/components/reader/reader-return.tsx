@@ -16,6 +16,7 @@ import type { HighlightViewFilter } from "@/app/(portal)/highlights/page";
 import type { LibraryFilter } from "@/app/(portal)/library/page";
 import type { SearchFilters } from "@/app/(portal)/search/page";
 import type { LinkReceipt } from "@/lib/api";
+import { subscribeOfflineStoreClear } from "@/lib/offline-store";
 import { type PassageHref, requestedOrigin } from "@/lib/passage";
 import type { ReviewResume } from "../review/review-session";
 
@@ -61,6 +62,7 @@ export function ReaderReturnProvider({
 }) {
   const pathname = usePathname();
   const [current, remember] = useState<ReaderReturn | null>(null);
+  useEffect(() => subscribeOfflineStoreClear(() => remember(null)), []);
   useEffect(() => {
     const from = requestedOrigin(new URLSearchParams(window.location.search));
     const sourceNote =

@@ -2,6 +2,11 @@
 
 import { captureErrorMessage } from "@/components/capture-error";
 import {
+  PortalOwnerContext,
+  usePortalSessionActive,
+} from "@/components/portal-session";
+import { getOfflineStoreGeneration } from "@/lib/offline-store";
+import {
   HighlightAttributionSchema,
   type HighlightProvenance,
 } from "@almetia/schemas";
@@ -65,6 +70,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -1078,6 +1084,7 @@ function HighlightsFilterBar({
 }
 
 function HighlightsPageContent() {
+  const expectedOwnerId = useContext(PortalOwnerContext);
   const router = useRouter();
   const searchParams = useSearchParams();
   const searchEditParam = searchParams.get("edit");
@@ -1469,6 +1476,7 @@ function HighlightsPageContent() {
     const submittedDraft = draft;
     const trimmedText = submittedDraft.text.trim();
     if (captureSave.kind === "saving" || trimmedText.length === 0) return;
+    const generation = getOfflineStoreGeneration();
     const input = {
       text: trimmedText,
       note: normalizeOptionalText(submittedDraft.note),
@@ -1490,11 +1498,16 @@ function HighlightsPageContent() {
       await runWithViewRefresh(
         requestGuard,
         async () => {
-          const client = createApiClient();
+          const client = createApiClient({ expectedOwnerId });
           const res = await createStandaloneHighlight(client, {
             ...input,
             idempotencyKey,
           });
+          if (
+            !requestGuard.isActive() ||
+            generation !== getOfflineStoreGeneration()
+          )
+            return;
           setDraft((current) =>
             isSameStandaloneDraft(current, submittedDraft)
               ? EMPTY_DRAFT
@@ -1508,7 +1521,7 @@ function HighlightsPageContent() {
               ? "Matching Standalone Highlight already saved."
               : "Standalone Highlight saved.",
           );
-          if (requestGuard.isActive() && captureDialogOpenRef.current) {
+          if (captureDialogOpenRef.current) {
             const saved = { id: res.highlight.id, documentId: null };
             remember(
               "new-highlight",
@@ -1835,6 +1848,14 @@ function HighlightsPageContent() {
 }
 
 export default function HighlightsPage() {
+  const active = usePortalSessionActive();
+  if (!active)
+    return (
+      <EmptyState
+        title="Session changed"
+        description="Sign in again to open Highlights."
+      />
+    );
   return (
     <Suspense fallback={null}>
       <HighlightsPageContent />

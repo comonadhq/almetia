@@ -37,7 +37,7 @@ import {
   type NoteMentionTarget,
 } from "@/components/notes/note-editor";
 import { resolveNoteLinks } from "@/components/notes/note-links";
-import { useNoteSessionActive } from "@/components/notes/use-note-session";
+import { usePortalSessionActive } from "@/components/portal-session";
 import {
   createApiClient,
   fetchSpaceMe,
@@ -274,7 +274,7 @@ function NotesCardGrid({
 }
 
 export default function NotesIndexPage() {
-  const active = useNoteSessionActive();
+  const active = usePortalSessionActive();
   if (!active) {
     return (
       <EmptyState
