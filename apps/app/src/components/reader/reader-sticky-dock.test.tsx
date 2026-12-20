@@ -113,11 +113,17 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     expect(findButton.getAttribute("aria-label")).toBeNull();
     expect(findButton.getAttribute("aria-keyshortcuts")).toBeTruthy();
 
-    expect(screen.getByRole("button", { name: "Mark as read" })).toBeDefined();
+    expect(
+      screen
+        .getByRole("button", { name: "Mark as read" })
+        .hasAttribute("disabled"),
+    ).toBe(false);
     expect(screen.queryByRole("button", { name: "Controls" })).toBeNull();
     expect(
-      screen.getByRole("toolbar", { name: "Reader controls" }),
-    ).toBeDefined();
+      screen
+        .getByRole("toolbar", { name: "Reader controls" })
+        .contains(findButton),
+    ).toBe(true);
     const more = screen.getByRole("button", { name: "More document actions" });
     await user.click(more);
     for (const name of [
@@ -127,7 +133,9 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
       "Move to Later",
       "Delete document",
     ]) {
-      expect(screen.getByRole("menuitem", { name })).toBeDefined();
+      expect(
+        screen.getByRole("menuitem", { name }).getAttribute("aria-disabled"),
+      ).not.toBe("true");
     }
     await user.click(screen.getByRole("menuitem", { name: "Refresh copy" }));
     expect(refreshCalls).toBe(1);

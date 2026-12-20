@@ -156,8 +156,12 @@ describe("Finish in place [control:reader-finish]", () => {
       () => article,
     );
     await user.click(await finish());
-    expect(await screen.findByText("Moved to Archive")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Read" })).toBeDefined();
+    expect(
+      (await screen.findByText("Moved to Archive")).getAttribute("role"),
+    ).toBe("status");
+    expect(
+      screen.getByRole("button", { name: "Read" }).hasAttribute("disabled"),
+    ).toBe(true);
     await user.click(screen.getByRole("button", { name: "Undo" }));
     await finish();
     expect(effects).toEqual(["read", archiveWrite, undoWrite]);
@@ -227,8 +231,9 @@ describe("Finish in place [control:reader-finish]", () => {
     await user.click(await screen.findByRole("button", { name: "Undo" }));
     await finish();
     expect(
-      await screen.findByText(/Inbox/, { selector: '[role="status"]' }),
-    ).toBeDefined();
+      (await screen.findByText(/Inbox/, { selector: '[role="status"]' }))
+        .textContent,
+    ).toBe("Document changed. In Inbox.");
     expect(effects).toEqual(["read", archiveWrite, undoWrite, "read"]);
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
