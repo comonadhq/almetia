@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { encodeLibrarySearchCursor } from "@almetia/schemas";
+import {
+  encodeHighlightListCursor,
+  encodeLibrarySearchCursor,
+  type ListHighlightsInput,
+  ListHighlightsInputSchema,
+} from "@almetia/schemas";
 import {
   act,
   cleanup,
@@ -1232,7 +1237,7 @@ describe("B07 portal M2 regression guards", () => {
     expect(reopenedPassage).toHaveProperty("value", "");
   });
 
-  test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows", async () => {
+  test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows [control:conflict-page-limit]", async () => {
     const user = userEvent.setup();
     const olderHighlight = makeStandaloneHighlight(
       "40000000-0000-4000-8000-000000000101",
@@ -1245,7 +1250,7 @@ describe("B07 portal M2 regression guards", () => {
       ),
     );
 
-    const requestedHighlightIds: unknown[] = [];
+    const listRequests: ListHighlightsInput[] = [];
     installFetchMock((url, init) => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -1257,20 +1262,18 @@ describe("B07 portal M2 regression guards", () => {
         );
       }
       if (url.includes("/trpc/highlights.list")) {
-        const parsed = readTrpcInput(url, init);
-        const targetId =
-          typeof parsed === "object" &&
-          parsed !== null &&
-          "highlightId" in parsed
-            ? parsed.highlightId
-            : undefined;
-        if (targetId !== undefined) {
-          requestedHighlightIds.push(targetId);
+        const input = ListHighlightsInputSchema.parse(readTrpcInput(url, init));
+        listRequests.push(input);
+        if (input.highlightId === olderHighlight.id) {
+          return trpcOk({ highlights: [olderHighlight], nextCursor: null });
         }
-        if (targetId === olderHighlight.id) {
-          return trpcOk({ highlights: [olderHighlight] });
-        }
-        return trpcOk({ highlights: newerHighlights });
+        const highlights = newerHighlights.slice(0, input.limit);
+        const last = highlights.at(-1);
+        return trpcOk({
+          highlights,
+          nextCursor:
+            last === undefined ? null : encodeHighlightListCursor(last),
+        });
       }
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -1280,8 +1283,12 @@ describe("B07 portal M2 regression guards", () => {
     render(<HighlightsPage />);
 
     await screen.findByText("Recent passage 1");
+    expect(screen.getByText(/^Saved passages \(/).textContent).toBe(
+      "Saved passages (25+)",
+    );
 
-    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    const toolbar = within(screen.getByRole("banner"));
+    await user.click(toolbar.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
       name: "Capture Standalone Highlight",
     });
@@ -1303,7 +1310,10 @@ describe("B07 portal M2 regression guards", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Edit Standalone Highlight",
     });
-    expect(requestedHighlightIds).toEqual([olderHighlight.id]);
+    expect(listRequests).toEqual([
+      { limit: 25 },
+      { highlightId: olderHighlight.id, limit: 1 },
+    ]);
     expect(
       within(dialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", "Archived passage number 101");
