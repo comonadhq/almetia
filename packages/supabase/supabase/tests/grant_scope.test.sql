@@ -88,6 +88,10 @@ select gen_random_uuid(), 'scope-'||x, 'grant-scope-check',space_id,owner_id,arr
 from fixture cross join generate_series(1,2) as x;
 insert into public.agent_grants(space_id,oauth_client_id,label,operations,expires_at,scope_kind)
 select space_id,'grant-scope-check','Library',array['capture:read','capture:write'],now()+interval '1 day','entire_library' from fixture;
+select ok(has_table_privilege('postgres', 'private.oauth_refresh_tokens', 'select'), 'the issuer can inspect a renewal');
+select ok(not has_table_privilege(role_name, 'private.oauth_refresh_tokens', 'select,insert,update,delete'),
+  role_name || ' cannot read or spend a refresh token')
+from unnest(array['authenticated','anon','almetia_agent']) as role_name;
 select set_config('request.jwt.claims',jsonb_build_object('sub',owner_id,'role','almetia_agent',
   'grant_id',(select id from public.agent_grants where oauth_client_id='grant-scope-check'),
   'token_id',(select id from private.oauth_tokens where token_hash='scope-1'))::text,true) from fixture;

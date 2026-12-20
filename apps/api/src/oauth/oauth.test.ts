@@ -23,6 +23,12 @@ import {
 } from "../services/grants";
 import { authorizeOAuthClient } from "./consent";
 import { createOAuthApps } from "./router";
+import {
+  type RenewalRequest,
+  commitRenewal,
+  decideRenewal,
+  inspectRenewal,
+} from "./renewal";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -62,6 +68,358 @@ describe("apps/api OAuth2 PKCE flow", () => {
     await spaceDb.client`delete from private.oauth_clients where client_id = ${clientId}`;
     await spaceDb.client`delete from auth.users where id = ${USER_OAUTH}`;
     await spaceDb.close();
+  });
+
+  test("discovery offers renewable consent separately from agent actions [control:renewal-discovery]", async () => {
+    const { oauthApp, wellKnownApp } = createOAuthApps(
+      spaceDb,
+      createPrincipalResolver(
+        spaceDb,
+        new Es256JwksVerifier({ jwksUrl: "https://unused.invalid" }),
+      ),
+      "https://api.example.org",
+      "https://portal.example.org",
+    );
+    expect(
+      await (await wellKnownApp.request("/oauth-authorization-server")).json(),
+    ).toMatchObject({
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      scopes_supported: expect.arrayContaining([
+        "offline_access",
+        "documents:read",
+      ]),
+    });
+    expect(
+      (
+        await oauthApp.request(
+          "/authorize?scope=offline_access%20documents%3Aread",
+        )
+      ).status,
+    ).toBe(302);
+    expect(
+      (await oauthApp.request("/authorize?scope=offline_access")).status,
+    ).toBe(302);
+    for (const query of [
+      "scope=",
+      "scope=offline_access&scope=documents%3Aread",
+      "scope=offline_access%20space%3Awrite",
+    ]) {
+      expect((await oauthApp.request("/authorize?" + query)).status).toBe(400);
+    }
+  });
+
+  const Renewable = z.object({
+    access_token: z.string().startsWith("alm_oat_"),
+    refresh_token: z.string().startsWith("alm_ort_"),
+    scope: z.string(),
+    expires_in: z.number().int().positive().max(86_400),
+  });
+
+  async function connect(
+    id = clientId,
+    expiresAt = new Date(Date.now() + 3 * 86_400_000).toISOString(),
+  ) {
+    const resolver = createPrincipalResolver(
+      spaceDb,
+      new Es256JwksVerifier({ jwksUrl: "https://unused.invalid" }),
+    );
+    const { oauthApp } = createOAuthApps(
+      spaceDb,
+      resolver,
+      "https://api.example.org",
+      "https://portal.example.org",
+    );
+    const verifier = crypto.randomUUID() + crypto.randomUUID();
+    const input = AuthorizeOAuthClientInputSchema.parse({
+      scopeKind: "entire_library",
+      operations: ["documents:read", "capture:write"],
+      scopes: ["documents:read", "capture:write"],
+      offlineAccess: true,
+      resource,
+      clientId: id,
+      redirectUri,
+      expiresAt,
+      label: "Renewable reader",
+      codeChallengeMethod: "S256",
+      codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+    });
+    const { code, grant } = await authorizeOAuthClient(
+      spaceDb,
+      owner,
+      input,
+      resource,
+    );
+    const post = (fields: Record<string, string>, path = "/token") =>
+      oauthApp.request(path, {
+        method: "POST",
+        body: new URLSearchParams({ client_id: id, ...fields }),
+      });
+    const first = await post({
+      grant_type: "authorization_code",
+      code,
+      code_verifier: verifier,
+      redirect_uri: redirectUri,
+      resource,
+    });
+    expect(first.status).toBe(200);
+    const token = Renewable.parse(await first.json());
+    return {
+      token,
+      grant,
+      access: (value: string) => resolver.resolvePrincipal(`Bearer ${value}`),
+      refresh: (value: string, fields: Record<string, string> = {}) =>
+        post({
+          grant_type: "refresh_token",
+          refresh_token: value,
+          resource,
+          ...fields,
+        }),
+      revoke: (value: string) => post({ token: value }, "/revoke"),
+    };
+  }
+
+  test("refresh after bearer expiry never widens rights or the original deadline [control:renewal-limits]", async () => {
+    const { token, grant, access, refresh } = await connect();
+    expect(token.scope).toBe(
+      "capture:read capture:write documents:read offline_access",
+    );
+    expect(token.expires_in).toBe(86_400);
+    expect(await access(token.access_token)).toMatchObject({
+      ok: true,
+      principal: { grantId: grant.id },
+    });
+    expect(await access(token.refresh_token)).toMatchObject({ ok: false });
+    const [listed] = await listAgentGrants(spaceDb, owner);
+    expect(listed).toMatchObject({ renewableUntil: grant.expiresAt });
+    expect(JSON.stringify(listed)).not.toContain(token.refresh_token);
+    for (const [fields, error] of [
+      [{ client_id: crypto.randomUUID() }, "invalid_grant"],
+      [{ resource: "https://other.example/mcp" }, "invalid_target"],
+      [{ scope: "source:read" }, "invalid_scope"],
+    ] as const) {
+      const failed = await refresh(token.refresh_token, fields);
+      expect(failed.status).toBe(400);
+      expect(await failed.json()).toMatchObject({ error });
+    }
+    await spaceDb.client`update private.oauth_tokens set expires_at = now() - interval '1 second' where client_id=${clientId}`;
+    expect(await access(token.access_token)).toMatchObject({ ok: false });
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { credentialStatus: "expired", renewableUntil: grant.expiresAt },
+    ]);
+    await updateAgentGrant(spaceDb, owner, {
+      id: grant.id,
+      expiresAt: new Date(Date.now() + 6 * 86_400_000).toISOString(),
+    });
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { renewableUntil: grant.expiresAt },
+    ]);
+    const second = await refresh(token.refresh_token, {
+      scope: "documents:read offline_access",
+    });
+    expect(second.headers.get("cache-control")).toBe("no-store");
+    const next = Renewable.parse(await second.json());
+    expect(next.refresh_token).not.toBe(token.refresh_token);
+    expect(next.scope).toBe("documents:read offline_access");
+    expect(await access(next.access_token)).toMatchObject({
+      ok: true,
+      principal: { scopes: ["documents:read"], grantId: grant.id },
+    });
+    const short = new Date(Date.now() + 120_000).toISOString();
+    await updateAgentGrant(spaceDb, owner, { id: grant.id, expiresAt: short });
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { renewableUntil: short },
+    ]);
+    const narrowed = await refresh(next.refresh_token, {
+      scope: "capture:write",
+    });
+    expect(await narrowed.json()).toMatchObject({ error: "invalid_scope" });
+    const last = Renewable.parse(
+      await (await refresh(next.refresh_token)).json(),
+    );
+    expect(last.expires_in).toBeLessThanOrEqual(120);
+    expect(last.scope).toBe(next.scope);
+    expect(await access(next.access_token)).toMatchObject({ ok: false });
+    expect(await access(last.access_token)).toMatchObject({ ok: true });
+  });
+
+  test("concurrent refresh spends once and replay stops only the original grant [control:renewal-replay]", async () => {
+    const otherId = crypto.randomUUID();
+    await spaceDb.client`insert into private.oauth_clients (client_id,name,redirect_uris) values (${otherId}, 'Second reader', ${[redirectUri]})`;
+    try {
+      const other = await connect(otherId);
+      const { token, access, refresh } = await connect();
+      const responses = await Promise.all([
+        refresh(token.refresh_token),
+        refresh(token.refresh_token),
+      ]);
+      expect(responses.map((response) => response.status).sort()).toEqual([
+        200, 400,
+      ]);
+      const winner = responses.find((response) => response.ok);
+      if (!winner) throw new Error("Missing first rotation");
+      const next = Renewable.parse(await winner.json());
+      expect(await access(next.access_token)).toMatchObject({ ok: false });
+      expect((await refresh(next.refresh_token)).status).toBe(400);
+      expect(await other.access(other.token.access_token)).toMatchObject({
+        ok: true,
+      });
+      const replacement = await connect();
+      expect((await refresh(token.refresh_token)).status).toBe(400);
+      expect(await access(replacement.token.access_token)).toMatchObject({
+        ok: true,
+      });
+    } finally {
+      await spaceDb.client`delete from private.oauth_clients where client_id = ${otherId}`;
+    }
+  });
+
+  test("form revocation stops every rotation but keeps permission and later consent separate [control:renewal-revoke]", async () => {
+    for (const field of ["access_token", "refresh_token"] as const) {
+      const { token, refresh, access, revoke, grant } = await connect();
+      const next = Renewable.parse(
+        await (await refresh(token.refresh_token)).json(),
+      );
+      expect((await revoke(token[field])).status).toBe(200);
+      expect(await access(next.access_token)).toMatchObject({ ok: false });
+      expect((await refresh(next.refresh_token)).status).toBe(400);
+      expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+        {
+          id: grant.id,
+          status: "active",
+          credentialStatus: "revoked",
+          renewableUntil: null,
+        },
+      ]);
+      const replacement = await connect();
+      const [race, revoked] = await Promise.all([
+        replacement.refresh(replacement.token.refresh_token),
+        replacement.revoke(replacement.token[field]),
+      ]);
+      expect(revoked.status).toBe(200);
+      expect(await access(replacement.token.access_token)).toMatchObject({
+        ok: false,
+      });
+      if (race.ok) {
+        const winner = Renewable.parse(await race.json());
+        expect(await access(winner.access_token)).toMatchObject({ ok: false });
+        expect((await refresh(winner.refresh_token)).status).toBe(400);
+      } else
+        expect(await race.json()).toMatchObject({ error: "invalid_grant" });
+      const last = await connect();
+      await revoke(replacement.token[field]);
+      expect(await access(last.token.access_token)).toMatchObject({ ok: true });
+      await revokeAgentGrant(spaceDb, owner, last.grant.id);
+      expect((await refresh(last.token.refresh_token)).status).toBe(400);
+    }
+  });
+
+  test("renewal preserves the first error and the ordered transaction across groupings [control:renewal-rollback]", async () => {
+    type Step<A, B> = (a: A) => Promise<B>;
+    function compose<A, B, C>(
+      first: Step<A, B>,
+      second: Step<B, C>,
+    ): Step<A, C> {
+      return async (value) => second(await first(value));
+    }
+    async function identity<T>(value: T) {
+      return value;
+    }
+    for (const failure of ["none", "before", "rollback", "lost"] as const) {
+      for (const grouping of ["left", "right", "leftId", "rightId"] as const) {
+        const { token, grant, refresh, access } = await connect();
+        const command: RenewalRequest = {
+          grant_type: "refresh_token",
+          refresh_token: token.refresh_token,
+          client_id: clientId,
+        };
+        const effects: string[] = [];
+        const issue = new Error(failure);
+        const run = async () => {
+          const receipt = await spaceDb.db.transaction(async (tx) => {
+            const inspect = async (input: RenewalRequest) => {
+              effects.push("lock and read");
+              return inspectRenewal(tx, input, resource);
+            };
+            const decide = async (
+              facts: Awaited<ReturnType<typeof inspect>>,
+            ) => {
+              effects.push("decide");
+              return decideRenewal(facts);
+            };
+            const rotate = async (
+              decision: ReturnType<typeof decideRenewal>,
+            ) => {
+              if (failure === "before") throw issue;
+              const result = await commitRenewal(tx, decision);
+              effects.push("rotate");
+              if (failure === "rollback") throw issue;
+              return Renewable.parse(result);
+            };
+            const left = compose(compose(inspect, decide), rotate);
+            const right = compose(inspect, compose(decide, rotate));
+            return {
+              left,
+              right,
+              leftId: compose(identity<RenewalRequest>, left),
+              rightId: compose(right, identity<z.infer<typeof Renewable>>),
+            }[grouping](command);
+          });
+          effects.push("commit");
+          if (failure === "lost") throw issue;
+          return receipt;
+        };
+        if (failure === "none") {
+          const next = await run();
+          expect(next.scope).toBe(token.scope);
+          expect(await access(next.access_token)).toMatchObject({
+            ok: true,
+            principal: { grantId: grant.id },
+          });
+        } else await expect(run()).rejects.toBe(issue);
+        const committed = failure === "none" || failure === "lost";
+        expect(effects).toEqual([
+          "lock and read",
+          "decide",
+          ...(failure === "before" ? [] : ["rotate"]),
+          ...(committed ? ["commit"] : []),
+        ]);
+        const rows =
+          await spaceDb.client`select consumed_at is not null as used from private.oauth_refresh_tokens where grant_id=${grant.id} order by used desc`;
+        expect([...rows]).toEqual(
+          committed ? [{ used: true }, { used: false }] : [{ used: false }],
+        );
+        expect((await access(token.access_token)).ok).toBe(!committed);
+        expect((await refresh(token.refresh_token)).status).toBe(
+          committed ? 400 : 200,
+        );
+      }
+    }
+  });
+
+  test("renewal stops on loss of entitlement, client capability or permission [control:renewal-inactive]", async () => {
+    const { token, grant, refresh } = await connect();
+    const denied = async () => {
+      const response = await refresh(token.refresh_token);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "invalid_grant" });
+    };
+    await spaceDb.client`update public.spaces set plan='lapsed' where id=${owner.spaceId}`;
+    await denied();
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { renewableUntil: null },
+    ]);
+    await spaceDb.client`update public.spaces set plan='comp' where id=${owner.spaceId}`;
+    await spaceDb.client`update private.oauth_clients set allow_refresh=false where client_id=${clientId}`;
+    await denied();
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { renewableUntil: null },
+    ]);
+    await spaceDb.client`update private.oauth_clients set allow_refresh=true where client_id=${clientId}`;
+    await spaceDb.client`update public.agent_grants set created_at=now()-interval '2 days', expires_at=now()-interval '1 day' where id=${grant.id}`;
+    await denied();
+    expect(await listAgentGrants(spaceDb, owner)).toMatchObject([
+      { status: "expired", renewableUntil: null },
+    ]);
   });
 
   test("library consent at zero Projects defaults to Read only and a repeated approval issues no second code [control:oauth-approval]", async () => {
@@ -156,9 +514,11 @@ describe("apps/api OAuth2 PKCE flow", () => {
         }),
       });
     const response = await exchange(issued.code, verifier);
+    const body = await response.json();
+    expect(body).not.toHaveProperty("refresh_token");
     const token = z
       .object({ access_token: z.string(), scope: z.string() })
-      .parse(await response.json());
+      .parse(body);
     expect(token.scope).toBe("documents:archive documents:read source:read");
     const access = () =>
       resolver.resolvePrincipal(`Bearer ${token.access_token}`);

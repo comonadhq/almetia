@@ -119,6 +119,7 @@ async function connectMcpClient(mcpUrl: string, accessToken: string) {
 
 describe("B20 live @modelcontextprotocol/sdk client harness", () => {
   const userId = randomUUID();
+  const renewalClientId = randomUUID();
   const projectA = randomUUID();
   const projectB = randomUUID();
   const docA1 = randomUUID();
@@ -275,6 +276,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
 
   afterAll(async () => {
     await db.client`delete from auth.users where id = ${userId}`;
+    await db.client`delete from private.oauth_clients where client_id=${renewalClientId}`;
     if (oauthClientName.length > 0) {
       await db.client`delete from private.oauth_clients where name = ${oauthClientName}`;
     }
@@ -305,7 +307,10 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         scopes_supported: z.array(z.string()),
       })
       .parse(await asRes.json());
-    expect(asMeta.scopes_supported).toEqual([...AGENT_FULL_OPERATIONS]);
+    expect(asMeta.scopes_supported).toEqual([
+      ...AGENT_FULL_OPERATIONS,
+      "offline_access",
+    ]);
 
     oauthClientName = `B20 MCP SDK Client ${userId}`;
     const regRes = await fetch(asMeta.registration_endpoint, {
@@ -1494,6 +1499,136 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     } finally {
       await db.client`delete from public.highlights where id=${other}`;
       await db.client`delete from auth.users where id=${person}`;
+    }
+  });
+
+  test("an unfiled agent save keeps its original expiry across renewal [control:renewal-capture]", async () => {
+    const clientId = renewalClientId;
+    const redirectUri = "https://assistant.example/callback";
+    const verifier = randomUUID() + randomUUID();
+    const scopes = ["capture:write", "highlights:read"];
+    await db.client`insert into private.oauth_clients (client_id, name, redirect_uris) values (${clientId}, 'Rotating assistant', ${[redirectUri]})`;
+    const approval = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        clientId,
+        redirectUri,
+        codeChallengeMethod: "S256",
+        codeChallenge: createHash("sha256")
+          .update(verifier)
+          .digest("base64url"),
+        scopeKind: "entire_library",
+        label: "Rotating assistant",
+        expiresAt: liveExpiry(),
+        scopes,
+        operations: scopes,
+        offlineAccess: true,
+      }),
+    });
+    expect(approval.status).toBe(201);
+    const { code } = z
+      .object({ code: z.string() })
+      .parse(await approval.json());
+    const exchange = async (params: Record<string, string>) => {
+      const response = await fetch(`${baseUrl}/oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({
+          client_id: clientId,
+          resource: `${baseUrl}/mcp`,
+          ...params,
+        }),
+      });
+      expect(response.status).toBe(200);
+      return z
+        .object({ refresh_token: z.string(), access_token: z.string() })
+        .parse(await response.json());
+    };
+    const first = await exchange({
+      code,
+      grant_type: "authorization_code",
+      redirect_uri: redirectUri,
+      code_verifier: verifier,
+    });
+    const enqueue = async (client: Client, text: string) => {
+      const call = await client.callTool({
+        name: "highlights_create_standalone",
+        arguments: { text, idempotencyKey: randomUUID() },
+      });
+      expect(call.isError).not.toBe(true);
+      const { captureEventId } = z
+        .object({ captureEventId: z.uuid() })
+        .parse(call.structuredContent);
+      const job = jobTransport.runs.find(
+        (run) =>
+          run.taskId === "capture.replay" &&
+          run.payload.captureEventId === captureEventId,
+      );
+      const payload = z
+        .strictObject({
+          spaceId: z.uuid(),
+          captureEventId: z.uuid(),
+          claimToken: z.uuid(),
+        })
+        .parse(job?.payload);
+      return () =>
+        executeCaptureReplay(payload, {
+          spaceDb: db,
+          webFetchLayer: makeFakeWebFetchLayer("Unused"),
+        });
+    };
+    const initial = await connectMcpClient(
+      `${baseUrl}/mcp`,
+      first.access_token,
+    );
+    try {
+      const ready = await enqueue(
+        initial.client,
+        "A quotation before rotation",
+      );
+      const expired = await enqueue(initial.client, "An expired quotation");
+      const second = await exchange({
+        grant_type: "refresh_token",
+        refresh_token: first.refresh_token,
+      });
+      expect(await ready()).toMatchObject({
+        outcome: "completed",
+        resultHighlightId: expect.any(String),
+      });
+      await db.client`update private.oauth_tokens set expires_at=now()-interval '1 second' where token_hash=${sha256Hex(first.access_token)}`;
+      expect(await expired()).toMatchObject({
+        outcome: "failed",
+        errorCode: "grant_inactive",
+      });
+      const current = await connectMcpClient(
+        `${baseUrl}/mcp`,
+        second.access_token,
+      );
+      try {
+        const revoked = await enqueue(current.client, "A revoked quotation");
+        const response = await fetch(`${baseUrl}/oauth/revoke`, {
+          method: "POST",
+          body: new URLSearchParams({
+            client_id: clientId,
+            token: second.refresh_token,
+          }),
+        });
+        expect(response.status).toBe(200);
+        expect(await revoked()).toMatchObject({
+          outcome: "failed",
+          errorCode: "grant_inactive",
+        });
+        const rows =
+          await db.client`select text from public.highlights where space_id=${spaceId} and text in ('A quotation before rotation','An expired quotation','A revoked quotation')`;
+        expect([...rows]).toEqual([{ text: "A quotation before rotation" }]);
+      } finally {
+        await current.close();
+      }
+    } finally {
+      await initial.close();
     }
   });
 });

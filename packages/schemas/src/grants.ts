@@ -168,6 +168,20 @@ export const AgentConsentChoiceSchema = z.discriminatedUnion("scopeKind", [
 export type AgentConsentChoice = z.infer<typeof AgentConsentChoiceSchema>;
 
 const PreviewKeySchema = z.string().min(1).max(128);
+export const OAuthScopeSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .transform((value) => [...new Set(value.split(/\s+/))])
+  .pipe(z.array(z.union([AgentOperationSchema, z.literal("offline_access")])))
+  .transform((values) => {
+    const scopes = values.filter((scope) => scope !== "offline_access");
+    return {
+      ...(scopes.length > 0 ? { scopes } : {}),
+      ...(values.includes("offline_access") ? { offlineAccess: true } : {}),
+    };
+  });
+
 const RequestedScopesSchema = OperationsSchema.min(1).optional();
 export const GrantScopeKindSchema = z.enum([
   LibraryPreviewSchema.shape.scopeKind.value,
@@ -181,6 +195,7 @@ export const AgentGrantPreviewInputSchema =
     projectIds: ProjectIdsSchema.optional(),
     credential: GrantCredentialSchema.optional(),
     scopes: RequestedScopesSchema,
+    offlineAccess: z.boolean().optional(),
     expiresAt: AgentGrantExpirySchema.optional(),
     replaceId: AgentGrantIdSchema.optional(),
   }).refine(({ scopeKind, projectIds }) => {
@@ -415,6 +430,7 @@ export const OAuthGrantRequestSchema = InspectOAuthClientInputSchema.extend({
   codeChallenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   codeChallengeMethod: z.literal("S256"),
   scopes: RequestedScopesSchema,
+  offlineAccess: z.boolean().optional(),
   resource: z.url().optional(),
   state: z.string().max(2048).optional(),
 });
