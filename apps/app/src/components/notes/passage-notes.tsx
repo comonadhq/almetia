@@ -7,6 +7,7 @@ import {
   parseNoteReferences,
   serializeNoteReference,
   slugifyNoteTitle,
+  type SyncPushOpInput,
 } from "@almetia/schemas";
 import {
   Button,
@@ -24,20 +25,21 @@ import {
 } from "@almetia/ui";
 import { Plus } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   createApiClient,
-  createNote,
   type HighlightItem,
   listNoteBacklinks,
   type NoteItem,
+  pushSyncOps,
 } from "@/lib/api";
 import { isAuthRejectedError } from "@/lib/offline-store";
 import { useEditorPassageLink } from "./note-links";
 import { useNoteSessionActive } from "./use-note-session";
 
 type CitingNote = Pick<NoteItem, "id" | "title">;
+type CreateNote = Extract<SyncPushOpInput, { kind: "note.upsert" }>;
 
 type DraftState =
   | { readonly kind: "closed" | "editing" | "saving" }
@@ -60,6 +62,7 @@ function AddPassageNote({
   const [draft, setDraft] = useState<DraftState>({ kind: "closed" });
   const [title, setTitle] = useState("");
   const [body, setBody] = useState(citation);
+  const submitted = useRef<CreateNote | null>(null);
   const saving = draft.kind === "saving";
   const openPassage = useEditorPassageLink(null, true);
 
@@ -81,15 +84,62 @@ function AddPassageNote({
       });
       return;
     }
+    let operation = submitted.current;
+    if (
+      operation?.title !== cleanTitle ||
+      operation.bodyMarkdown !== bodyMarkdown
+    ) {
+      const clientOpId = globalThis.crypto.randomUUID();
+      const slug = slugifyNoteTitle(cleanTitle);
+      operation = {
+        clientOpId,
+        kind: "note.upsert",
+        createOnly: true,
+        title: cleanTitle,
+        slug: slug === "note" ? `note-${clientOpId.slice(0, 8)}` : slug,
+        bodyMarkdown,
+      };
+      submitted.current = operation;
+    }
     setDraft({ kind: "saving" });
     try {
-      const { note } = await createNote(createApiClient(), {
-        title: cleanTitle,
-        slug: slugifyNoteTitle(cleanTitle),
-        bodyMarkdown,
-      });
+      const { results } = await pushSyncOps(createApiClient(), [operation]);
+      const [result] = results;
+      if (
+        results.length !== 1 ||
+        result?.clientOpId !== operation.clientOpId ||
+        result.kind !== operation.kind
+      ) {
+        setDraft({
+          kind: "error",
+          message: "Could not confirm the save. Try again.",
+        });
+        return;
+      }
+      if (result.status !== "applied") {
+        submitted.current = null;
+        setDraft({
+          kind: "error",
+          message:
+            result.reason === "duplicate_name"
+              ? "A note with this title already exists. Try another title."
+              : result.reason === "not_found"
+                ? "A linked item is unavailable. Your draft is still here."
+                : "Could not save this note. Try again.",
+        });
+        return;
+      }
+      const receipt = NoteLinkInputSchema.shape.toId.safeParse(result.entityId);
+      if (!receipt.success) {
+        setDraft({
+          kind: "error",
+          message: "Could not confirm the save. Try again.",
+        });
+        return;
+      }
+      submitted.current = null;
       setDraft({ kind: "closed" });
-      onSaved({ id: note.id, title: note.title });
+      onSaved({ id: receipt.data, title: cleanTitle });
     } catch (error) {
       if (isAuthRejectedError(error)) {
         onAccessLost();
@@ -114,6 +164,7 @@ function AddPassageNote({
       dismissible={!saving}
       onOpenChange={(open) => {
         if (open) {
+          submitted.current = null;
           setTitle("");
           setBody(citation);
         }

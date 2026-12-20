@@ -327,7 +327,22 @@ smokeTest(
     ).toBeVisible();
     await page.screenshot({ path: info.outputPath("passage-note-375.png") });
     expect(await runSeriousAxeCheck(page)).toEqual([]);
-    await form.getByRole("button", { name: "Save note" }).click();
+    await page.route(
+      "**/trpc/sync.push*",
+      async (route) => {
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+        await route.fulfill({ status: 503, body: "Lost reply" });
+      },
+      { times: 1 },
+    );
+    const save = form.getByRole("button", { name: "Save note" });
+    await save.click();
+    await expect(form.getByRole("alert")).toContainText(
+      "Could not save this note.",
+    );
+    await expect(title).toHaveValue(name);
+    await save.click();
     const backlink = notes.getByRole("link", { name });
     await expect(backlink).toHaveCount(1);
     const notePath = await backlink.getAttribute("href");
@@ -352,6 +367,6 @@ smokeTest(
       .click();
     await page.getByRole("link", { name: "Commonplace Craft" }).click();
     await expect(page).toHaveURL(`/projects/${seeded.projectId}`);
-    expect(writes).toEqual(["notes.create"]);
+    expect(writes).toEqual(["sync.push", "sync.push"]);
   },
 );

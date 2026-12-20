@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { NoteUpsertSyncOpSchema, SyncPushInputSchema } from "@almetia/schemas";
 import { HighlightItemSchema } from "@/lib/api";
 import { clearOfflineStore } from "@/lib/offline-store";
 import {
@@ -63,6 +64,19 @@ function serve(
   return requests;
 }
 
+function noteOp(input: unknown) {
+  const { ops } = SyncPushInputSchema.parse(input);
+  expect(ops).toHaveLength(1);
+  return NoteUpsertSyncOpSchema.parse(ops[0]);
+}
+
+function applied(input: unknown) {
+  const { clientOpId, kind } = noteOp(input);
+  return trpcOk({
+    results: [{ clientOpId, kind, status: "applied", entityId: note.id }],
+  });
+}
+
 const readNotes = {
   path: "/trpc/notes.backlinks",
   input: { targetType: "highlight", targetId: highlight.id },
@@ -118,11 +132,11 @@ describe("Evergreen Notes on a saved passage [control:passage-note]", () => {
 
   test("retry keeps the draft, creates one linked Note and refreshes only this passage without learning writes", async () => {
     let attempts = 0;
-    const requests = serve((path) => {
-      if (path === "/trpc/notes.create") {
+    const requests = serve((path, input) => {
+      if (path === "/trpc/sync.push") {
         attempts += 1;
         if (attempts === 1) return new Response("Offline", { status: 503 });
-        return trpcOk({ note, outgoingLinks: [link], backlinks: [] });
+        return applied(input);
       }
       return trpcOk({ backlinks: attempts === 2 ? [backlink] : [] });
     });
@@ -148,14 +162,68 @@ describe("Evergreen Notes on a saved passage [control:passage-note]", () => {
     expect(saved.getAttribute("href")).toBe(`/notes/${note.id}`);
     expect(screen.queryByRole("dialog")).toBeNull();
     const saveRequest = {
-      path: "/trpc/notes.create",
+      path: "/trpc/sync.push",
       input: {
-        title: note.title,
-        slug: note.slug,
-        bodyMarkdown: note.bodyMarkdown,
+        ops: [
+          {
+            clientOpId: noteOp(requests[1]?.input).clientOpId,
+            kind: "note.upsert",
+            createOnly: true,
+            title: note.title,
+            slug: note.slug,
+            bodyMarkdown: note.bodyMarkdown,
+          },
+        ],
       },
     };
     expect(requests).toEqual([readNotes, saveRequest, saveRequest, readNotes]);
+  });
+
+  test("a lost reply reuses the operation but two non-Latin titles get distinct slugs", async () => {
+    const created = new Map<string, string>();
+    const attempts: string[] = [];
+    serve((path, input) => {
+      if (path === readNotes.path) return trpcOk({ backlinks: [] });
+      const op = noteOp(input);
+      attempts.push(op.clientOpId);
+      const previous = created.get(op.clientOpId);
+      created.set(op.clientOpId, op.slug);
+      if (attempts.length === 1) throw new TypeError("Lost reply");
+      return trpcOk({
+        results: [
+          {
+            kind: op.kind,
+            clientOpId: op.clientOpId,
+            status: "applied",
+            replayed: previous !== undefined,
+            entityId: created.size === 1 ? note.id : link.id,
+          },
+        ],
+      });
+    });
+    const user = userEvent.setup();
+    render(<PassageNotes highlight={highlight} />);
+    for (const name of ["東京", "京都"]) {
+      await user.click(await screen.findByRole("button", { name: "Add note" }));
+      await user.type(
+        await screen.findByRole("textbox", { name: "Note title" }),
+        name,
+      );
+      const save = screen.getByRole("button", { name: "Save note" });
+      await user.click(save);
+      if (name === "東京") {
+        await screen.findByRole("alert");
+        await user.click(save);
+      }
+      await screen.findByRole("link", { name });
+    }
+    expect(attempts).toEqual([
+      expect.any(String),
+      attempts[0],
+      expect.any(String),
+    ]);
+    expect(created.size).toBe(2);
+    expect(new Set(created.values()).size).toBe(2);
   });
 
   test("a failed read retries the same Highlight and lists each citing Note once", async () => {
@@ -247,7 +315,7 @@ describe("Evergreen Notes on a saved passage [control:passage-note]", () => {
     ).toBeNull();
     expect(requests.map((request) => request.path)).toEqual([
       readNotes.path,
-      "/trpc/notes.create",
+      "/trpc/sync.push",
     ]);
   });
 
@@ -275,17 +343,16 @@ describe("Evergreen Notes on a saved passage [control:passage-note]", () => {
     expect(screen.queryByRole("link")).toBeNull();
     expect(requests.map((request) => request.path)).toEqual([
       readNotes.path,
-      "/trpc/notes.create",
-      "/trpc/notes.create",
+      "/trpc/sync.push",
+      "/trpc/sync.push",
     ]);
   });
 
   test("a failed refresh keeps the saved Note and a second draft, and Retry repeats only the read", async () => {
     const refresh = Promise.withResolvers<Response>();
     const updatedTitle = "Recall under pressure";
-    const requests = serve((path) => {
-      if (path === "/trpc/notes.create")
-        return trpcOk({ note, outgoingLinks: [link], backlinks: [] });
+    const requests = serve((path, input) => {
+      if (path === "/trpc/sync.push") return applied(input);
       if (requests.length === 3) return refresh.promise;
       return trpcOk({
         backlinks:
@@ -310,7 +377,10 @@ describe("Evergreen Notes on a saved passage [control:passage-note]", () => {
     await user.type(body, "Testing strengthens recall.");
     await user.click(screen.getByRole("button", { name: "Save note" }));
     await screen.findByRole("link", { name: note.title });
-    expect(requests[1]?.input).toEqual({
+    expect(noteOp(requests[1]?.input)).toEqual({
+      clientOpId: expect.any(String),
+      kind: "note.upsert",
+      createOnly: true,
       title: note.title,
       slug: note.slug,
       bodyMarkdown: note.bodyMarkdown,
@@ -337,7 +407,7 @@ describe("Evergreen Notes on a saved passage [control:passage-note]", () => {
     expect(screen.queryByRole("link", { name: note.title })).toBeNull();
     expect(requests.map((request) => request.path)).toEqual([
       readNotes.path,
-      "/trpc/notes.create",
+      "/trpc/sync.push",
       readNotes.path,
       readNotes.path,
     ]);
