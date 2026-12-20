@@ -86,6 +86,14 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await expect(mark).not.toBeInViewport();
       await expect(progress).toHaveAttribute("aria-valuetext", position);
       expect(writes).toBe(1);
+      await page.goto(`/highlights/${id}`, { waitUntil: "networkidle" });
+      await expect(page.getByRole("blockquote")).toHaveText("anchorneedle");
+      await page.locator(`a[href="${path}?highlight=${id}"]`).click();
+      await expect(page.locator("[data-reader-block-id]:focus")).toContainText(
+        "anchorneedle",
+      );
+      await expect(progress).toHaveAttribute("aria-valuetext", position);
+      expect(writes).toBe(1);
     },
   );
 

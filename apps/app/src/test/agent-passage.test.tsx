@@ -256,6 +256,22 @@ test.each([
   },
 );
 
+test("a saved Highlight links to the passage in its visible Document [control:agent-passage-parent]", async () => {
+  const effects = openLink([
+    { ...saved, documentTitle: detail.document.title },
+  ]);
+  testNavigation.params = { id: highlightId };
+  render(<HighlightDetailPage />);
+  expect((await screen.findByRole("blockquote")).textContent).toBe(saved.text);
+  expect(
+    screen
+      .getByRole("link", { name: detail.document.title })
+      .getAttribute("href"),
+  ).toBe(`/documents/${documentId}?highlight=${highlightId}`);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(effects).toEqual([{ highlightId, limit: 1 }]);
+});
+
 test("a Standalone Highlight opens for reading with its provenance [control:agent-passage-standalone]", async () => {
   const effects = openLink([
     {

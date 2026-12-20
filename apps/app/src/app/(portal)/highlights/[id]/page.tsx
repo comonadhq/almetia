@@ -47,6 +47,14 @@ function HighlightDetail({ id }: { readonly id: string }) {
       <div className="font-serif text-xl">
         <SavedPassage text={item.text} />
       </div>
+      {item.documentId !== null && (
+        <Link
+          href={`/documents/${item.documentId}?highlight=${item.id}`}
+          className="inline-flex min-h-11 items-center self-start text-sm text-accent underline underline-offset-4 focus-visible:ring-2"
+        >
+          {item.documentTitle || "Open Document"}
+        </Link>
+      )}
       {item.provenance !== null && (
         <footer className="flex flex-wrap items-center gap-3">
           <Badge variant={provenanceBadgeVariant(item.provenance)}>
