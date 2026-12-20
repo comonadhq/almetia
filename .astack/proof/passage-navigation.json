@@ -196,6 +196,10 @@
       "obligation": "OPEN"
     },
     {
+      "path": "formal/ci-sharding-links.json",
+      "obligation": "OPEN"
+    },
+    {
       "path": "formal/passage-navigation-links.json",
       "obligation": "OPEN"
     },
