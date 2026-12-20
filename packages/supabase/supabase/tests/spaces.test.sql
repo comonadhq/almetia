@@ -3316,10 +3316,10 @@ begin
     ('document-media', 'not-a-uuid/malformed.png', null, '{"mimetype":"image/png"}'::jsonb);
 
   insert into private.api_tokens (space_id, name, token_hash, scopes)
-    values (s_a, 'B06 source:read token', repeat('a', 64), array['space:read'])
+    values (s_a, 'B06 source:read token', repeat('a', 64), array['projects:read','documents:read','source:read'])
     returning id into tok_sr;
   insert into private.api_tokens (space_id, name, token_hash, scopes)
-    values (s_a, 'B06 docs-only token', repeat('b', 64), array['space:read'])
+    values (s_a, 'B06 docs-only token', repeat('b', 64), array['projects:read','documents:read'])
     returning id into tok_do;
 
   insert into public.agent_grants (space_id, label, api_token_id, operations, expires_at)
@@ -4320,7 +4320,7 @@ grant select on _lib194 to almetia_agent, authenticated;
 
 insert into private.api_tokens (id, space_id, name, token_hash, scopes)
 select pat_id, space_a, 'lib194 pat', 'lib194-pgtap-pat-hash',
-  array['projects:read','documents:read','source:read','highlights:read','brain:read']
+  array['projects:read','documents:read','source:read','highlights:read','brain:read','brain:write']
 from _lib194;
 
 insert into public.projects (space_id, id, name)
@@ -4545,7 +4545,7 @@ select ok(
     select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], 'document', null) eh
     where eh.highlight_id = (select hl_standalone from _lib194)
   )
-  and exists (
+  and not exists (
     select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
     where eh.highlight_id = (select hl_discarded from _lib194)
   )
@@ -4557,7 +4557,7 @@ select ok(
     select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
     where eh.highlight_id = (select hl_private from _lib194)
   ),
-  'library_eligible_highlights admits granted Highlights without parent status leak, filters origin, and hides ungranted Project B Highlight'
+  'search excludes inherited Highlights from discarded Documents and other Projects'
 );
 reset role;
 

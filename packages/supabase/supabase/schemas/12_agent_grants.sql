@@ -19,6 +19,7 @@ create table public.agent_grants (
   label text not null,
   api_token_id uuid,
   oauth_client_id text,
+  scope_kind text not null default 'selected_projects',
   operations text[] not null,
   expires_at timestamptz not null,
   revoked_at timestamptz,
@@ -31,11 +32,12 @@ create table public.agent_grants (
   constraint agent_grants_oauth_client_id_fkey foreign key (oauth_client_id) references private.oauth_clients (client_id) on delete cascade,
   constraint agent_grants_credential_check check (num_nonnulls(api_token_id, oauth_client_id) = 1),
   constraint agent_grants_label_check check (char_length(label) between 1 and 120),
+  constraint agent_grants_scope_check check (scope_kind in ('selected_projects', 'entire_library')),
   constraint agent_grants_operations_check check (
     cardinality(operations) > 0
     and operations <@ array[
       'space:read', 'space:write',
-      'documents:read', 'documents:write',
+      'documents:read', 'documents:write', 'documents:archive',
       'highlights:read', 'highlights:write',
       'recall:read', 'recall:write',
       'brain:read', 'brain:write',
@@ -99,7 +101,7 @@ grant select, insert, delete on table public.agent_grant_projects to authenticat
 
 alter table public.capture_events
   add constraint capture_events_grant_fkey foreign key (space_id, grant_id)
-  references public.agent_grants (space_id, id) on delete set null (grant_id);
+  references public.agent_grants (space_id, id) deferrable initially deferred;
 
 create index capture_events_grant_idx on public.capture_events (space_id, grant_id) where grant_id is not null;
 
@@ -175,6 +177,74 @@ as $$
   end
 $$;
 
+create or replace function private.check_grant_project()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  chosen_scope text;
+begin
+  select scope_kind into chosen_scope from public.agent_grants
+  where space_id = new.space_id and id = new.grant_id for update;
+  if chosen_scope = 'entire_library' or
+    (select count(*) from public.agent_grant_projects where grant_id = new.grant_id and space_id = new.space_id) >= 50 then
+    raise exception 'Invalid Project selection for this grant' using errcode = '23514';
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function private.check_grant_project() from public, anon, authenticated, almetia_agent;
+create trigger agent_grant_projects_check_scope
+  before insert on public.agent_grant_projects
+  for each row execute function private.check_grant_project();
+
+create or replace function private.live_agent_scope(required_operation text)
+returns table (space_id uuid, scope_kind text)
+language sql
+rows 1
+stable
+security definer
+set search_path = ''
+as $$
+  select g.space_id, g.scope_kind
+  from public.agent_grants g
+  cross join lateral (
+    select case required_operation
+      when 'documents:read' then array['documents:read','documents:archive','documents:write']
+      when 'highlights:read' then array['highlights:read','highlights:write']
+      when 'brain:read' then array['brain:read','brain:write']
+      when 'recall:read' then array['recall:read','recall:write']
+      when 'projects:read' then array['projects:read','projects:write']
+      when 'capture:read' then array['capture:read','capture:write']
+      else array[required_operation]
+    end as scopes
+  ) credential
+  where g.id = private.current_grant_id()
+    and g.space_id in (select private.space_ids_for_user())
+    and g.revoked_at is null and g.expires_at > statement_timestamp()
+    and required_operation = any(g.operations)
+    and (
+      exists (
+        select 1 from private.api_tokens t
+        where t.id = g.api_token_id and t.space_id = g.space_id
+          and t.revoked_at is null and (t.expires_at is null or t.expires_at > statement_timestamp())
+          and credential.scopes && t.scopes
+      ) or exists (
+        select 1 from private.oauth_tokens t
+        where t.client_id = g.oauth_client_id and t.space_id = g.space_id
+          and t.user_id = auth.uid() and t.revoked_at is null and t.expires_at > statement_timestamp()
+          and credential.scopes && t.scopes
+          and t.id = (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'token_id')::uuid
+      )
+    )
+$$;
+
+revoke all on function private.live_agent_scope(text) from public, anon, authenticated;
+grant execute on function private.live_agent_scope(text) to almetia_agent;
+
 create or replace function private.granted_project_ids(required_operation text)
 returns setof uuid
 language sql
@@ -182,17 +252,13 @@ stable
 security definer
 set search_path = ''
 as $$
-  select gp.project_id
-  from public.agent_grants g
-  join public.agent_grant_projects gp on gp.grant_id = g.id and gp.space_id = g.space_id
-  join public.projects p on p.space_id = gp.space_id and p.id = gp.project_id and p.deleted_at is null
-  left join private.api_tokens t on t.id = g.api_token_id
-  where g.id = private.current_grant_id()
-    and g.space_id in (select private.space_ids_for_user())
-    and g.revoked_at is null
-    and g.expires_at > statement_timestamp()
-    and required_operation = any (g.operations)
-    and (g.api_token_id is null or (t.revoked_at is null and (t.expires_at is null or t.expires_at > statement_timestamp())))
+  select p.id
+  from private.live_agent_scope(required_operation) g
+  join public.projects p on p.space_id = g.space_id and p.deleted_at is null
+  where g.scope_kind = 'entire_library' or exists (
+    select 1 from public.agent_grant_projects gp
+    where gp.space_id = p.space_id and gp.grant_id = (select private.current_grant_id()) and gp.project_id = p.id
+  )
 $$;
 
 create or replace function private.grant_document_ids(required_operation text)
@@ -202,12 +268,15 @@ stable
 security definer
 set search_path = ''
 as $$
-  select distinct pi.document_id
-  from public.project_items pi
-  join public.documents d on d.space_id = pi.space_id and d.id = pi.document_id and d.deleted_at is null
-  where pi.document_id is not null
-    and pi.deleted_at is null
-    and pi.project_id in (select private.granted_project_ids(required_operation))
+  select d.id
+  from private.live_agent_scope(required_operation) g
+  join public.documents d on d.space_id = g.space_id
+  where d.deleted_at is null and d.reading_status <> 'discarded'
+    and (g.scope_kind = 'entire_library' or d.id in (
+      select pi.document_id from public.project_items pi
+      where pi.project_id in (select id from private.granted_project_ids(required_operation) as shared(id))
+        and pi.deleted_at is null and pi.document_id is not null
+    ))
 $$;
 
 create or replace function private.grant_highlight_ids(required_operation text)
@@ -217,17 +286,18 @@ stable
 security definer
 set search_path = ''
 as $$
-  select pi.highlight_id
-  from public.project_items pi
-  join public.highlights h on h.space_id = pi.space_id and h.id = pi.highlight_id and h.deleted_at is null
-  where pi.highlight_id is not null
-    and pi.deleted_at is null
-    and pi.project_id in (select private.granted_project_ids(required_operation))
-  union
   select h.id
-  from public.highlights h
-  where h.deleted_at is null
-    and h.document_id in (select private.grant_document_ids(required_operation))
+  from private.live_agent_scope(required_operation) g
+  join public.highlights h on h.space_id = g.space_id
+  where h.deleted_at is null and (
+    (g.scope_kind = 'entire_library' and h.document_id is null)
+    or h.document_id in (select id from private.grant_document_ids(required_operation) as shared(id))
+    or (g.scope_kind = 'selected_projects' and h.id in (
+      select pi.highlight_id from public.project_items pi
+      where pi.project_id in (select id from private.granted_project_ids(required_operation) as shared(id))
+        and pi.deleted_at is null and pi.highlight_id is not null
+    ))
+  )
 $$;
 
 create or replace function private.grant_note_ids(required_operation text)
@@ -237,13 +307,68 @@ stable
 security definer
 set search_path = ''
 as $$
-  select distinct pi.note_id
-  from public.project_items pi
-  join public.notes n on n.space_id = pi.space_id and n.id = pi.note_id and n.deleted_at is null
-  where pi.note_id is not null
-    and pi.deleted_at is null
-    and pi.project_id in (select private.granted_project_ids(required_operation))
+  select n.id
+  from private.live_agent_scope(required_operation) g
+  join public.notes n on n.space_id = g.space_id
+  where n.deleted_at is null and (g.scope_kind = 'entire_library' or n.id in (
+    select pi.note_id from public.project_items pi
+    where pi.project_id in (select id from private.granted_project_ids(required_operation) as shared(id))
+      and pi.deleted_at is null and pi.note_id is not null
+  ))
 $$;
+
+create or replace function public.lock_capture_grant(target_event uuid, expected_claim uuid)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  consent public.agent_grants%rowtype;
+  destination uuid;
+  credential uuid;
+  credential_expires_at timestamptz;
+begin
+  select g.* into consent
+  from public.capture_events ce
+  join public.agent_grants g on g.id = ce.grant_id and g.space_id = ce.space_id
+  where ce.id = target_event and ce.claim_token = expected_claim and ce.state = 'processing'
+    and ce.space_id in (select private.space_ids_for_user()) and not ce.fallback_to_inbox
+    and g.revoked_at is null and g.expires_at > clock_timestamp()
+    and 'capture:write' = any(g.operations) and private.space_is_entitled(g.space_id)
+  for share of g, ce;
+  if not found then return null; end if;
+
+  select destination_project_id, grant_token_id into destination, credential from public.capture_events where id = target_event;
+  if consent.api_token_id is not null then
+    select expires_at into credential_expires_at from private.api_tokens
+    where id = consent.api_token_id and space_id = consent.space_id
+      and revoked_at is null and (expires_at is null or expires_at > clock_timestamp())
+      and 'capture:write' = any(scopes) for share;
+  else
+    select expires_at into credential_expires_at from private.oauth_tokens
+    where id = credential and client_id = consent.oauth_client_id and space_id = consent.space_id and user_id = auth.uid()
+      and revoked_at is null and expires_at > clock_timestamp() and 'capture:write' = any(scopes) for share;
+  end if;
+  if not found then return null; end if;
+
+  if destination is not null then
+    perform 1 from public.projects
+    where id = destination and space_id = consent.space_id and deleted_at is null for share;
+    if not found then return null; end if;
+  end if;
+  if consent.scope_kind = 'selected_projects' then
+    perform 1 from public.agent_grant_projects
+    where space_id = consent.space_id and grant_id = consent.id and project_id = destination for share;
+    if not found then return null; end if;
+  end if;
+  if least(consent.expires_at, credential_expires_at) <= clock_timestamp() then return null; end if;
+  return consent.scope_kind;
+end;
+$$;
+
+revoke all on function public.lock_capture_grant(uuid, uuid) from public, anon, almetia_agent;
+grant execute on function public.lock_capture_grant(uuid, uuid) to authenticated;
 
 create or replace function private.highlight_from_unread_none_document(target_highlight_id uuid)
 returns boolean
@@ -317,7 +442,7 @@ as $$
       and d.deleted_at is null
       and d.space_id in (select private.space_ids_for_user())
       and d.id in (select private.grant_document_ids('source:read'))
-      and exists (select 1 from private.granted_project_ids('brain:read'))
+      and d.id in (select private.grant_document_ids('brain:read'))
       and case search_scope
         when 'evergreen' then d.brain_status = 'evergreen'
         when 'all' then d.reading_status <> 'discarded'
@@ -336,42 +461,10 @@ stable
 security definer
 set search_path = ''
 as $$
-  with user_spaces as materialized (
-    select space_id from private.space_ids_for_user() as space_id
-  ),
-  source_projects as materialized (
-    select project_id from private.granted_project_ids('source:read') as project_id
-  ),
-  meta_projects as materialized (
-    select project_id from private.granted_project_ids('documents:read') as project_id
-    union
-    select project_id from private.granted_project_ids('brain:read') as project_id
-  ),
-  source_docs as (
-    select distinct pi.space_id, pi.document_id
-    from public.project_items pi
-    where pi.space_id in (select space_id from user_spaces)
-      and pi.project_id in (select project_id from source_projects)
-      and pi.document_id is not null
-      and pi.deleted_at is null
-  ),
-  meta_docs as (
-    select distinct pi.space_id, pi.document_id
-    from public.project_items pi
-    where pi.space_id in (select space_id from user_spaces)
-      and pi.project_id in (select project_id from meta_projects)
-      and pi.document_id is not null
-      and pi.deleted_at is null
-  )
-  select d.id
-  from source_docs sd
-  join meta_docs md
-    on md.space_id = sd.space_id
-   and md.document_id = sd.document_id
-  join public.documents d
-    on d.space_id = sd.space_id
-   and d.id = sd.document_id
-  where d.deleted_at is null
+  select d.id from public.documents d
+  where d.id in (select private.grant_document_ids('source:read'))
+    and (d.id in (select private.grant_document_ids('documents:read'))
+      or d.id in (select private.grant_document_ids('brain:read')))
     and (
       allowed_reading_statuses is null
       or d.reading_status = any(allowed_reading_statuses)
@@ -398,68 +491,11 @@ stable
 security definer
 set search_path = ''
 as $$
-  with user_spaces as materialized (
-    select space_id from private.space_ids_for_user() as space_id
-  ),
-  read_projects as materialized (
-    select project_id from private.granted_project_ids('brain:read') as project_id
-    union
-    select project_id from private.granted_project_ids('highlights:read') as project_id
-  ),
-  doc_read_projects as materialized (
-    select project_id from private.granted_project_ids('documents:read') as project_id
-  ),
-  doc_read_ids as materialized (
-    select distinct pi.space_id, pi.document_id
-    from public.project_items pi
-    join public.documents d
-      on d.space_id = pi.space_id
-     and d.id = pi.document_id
-     and d.deleted_at is null
-    where pi.space_id in (select space_id from user_spaces)
-      and pi.project_id in (select project_id from doc_read_projects)
-      and pi.document_id is not null
-      and pi.deleted_at is null
-  ),
-  read_docs as (
-    select distinct pi.space_id, pi.document_id
-    from public.project_items pi
-    join public.documents d_inh
-      on d_inh.space_id = pi.space_id
-     and d_inh.id = pi.document_id
-     and d_inh.deleted_at is null
-    where pi.space_id in (select space_id from user_spaces)
-      and pi.project_id in (select project_id from read_projects)
-      and pi.document_id is not null
-      and pi.deleted_at is null
-  ),
-  granted_highlight_ids as (
-    select pi.space_id, pi.highlight_id
-    from public.project_items pi
-    where pi.space_id in (select space_id from user_spaces)
-      and pi.project_id in (select project_id from read_projects)
-      and pi.highlight_id is not null
-      and pi.deleted_at is null
-    union
-    select h_inh.space_id, h_inh.id as highlight_id
-    from read_docs rd
-    join public.highlights h_inh
-      on h_inh.space_id = rd.space_id
-     and h_inh.document_id = rd.document_id
-     and h_inh.deleted_at is null
-  )
-  select
-    h.id as highlight_id,
-    h.text as highlight_text,
-    coalesce(h.note, '') as highlight_note
-  from granted_highlight_ids gh
-  join public.highlights h
-    on h.space_id = gh.space_id
-   and h.id = gh.highlight_id
-  left join public.documents d
-    on d.space_id = h.space_id
-   and d.id = h.document_id
-  where h.deleted_at is null
+  select h.id, h.text, coalesce(h.note, '')
+  from public.highlights h
+  left join public.documents d on d.space_id = h.space_id and d.id = h.document_id
+  where (h.id in (select private.grant_highlight_ids('brain:read'))
+      or h.id in (select private.grant_highlight_ids('highlights:read')))
     and (
       required_origin is null
       or (required_origin = 'document' and h.document_id is not null)
@@ -475,12 +511,7 @@ as $$
         d.id is not null
         and d.deleted_at is null
         and (
-          not exists (
-            select 1
-            from doc_read_ids dr
-            where dr.space_id = d.space_id
-              and dr.document_id = d.id
-          )
+          d.id not in (select private.grant_document_ids('documents:read'))
           or (
             (
               allowed_reading_statuses is null
@@ -526,22 +557,9 @@ begin
       return null;
     end if;
 
-    select g.operations into v_ops
-    from public.agent_grants g
-    left join private.api_tokens t on t.id = g.api_token_id
-    where g.id = v_grant_id
-      and g.space_id = v_space_id
-      and g.revoked_at is null
-      and g.expires_at > statement_timestamp()
-      and (
-        g.api_token_id is null
-        or (
-          t.id is not null
-          and t.space_id = g.space_id
-          and t.revoked_at is null
-          and (t.expires_at is null or t.expires_at > statement_timestamp())
-        )
-      );
+    select array_agg(distinct req.op order by req.op) into v_ops
+    from unnest(requested_ops) as req(op)
+    where exists (select 1 from private.live_agent_scope(req.op));
 
     if v_ops is null then
       return null;
@@ -564,14 +582,13 @@ begin
       || coalesce(max(pi.sync_seq), 0)::text
     into v_member_state
     from public.project_items pi
-    join public.agent_grant_projects agp
-      on agp.space_id = pi.space_id
-     and agp.project_id = pi.project_id
     join public.projects p
       on p.space_id = pi.space_id
      and p.id = pi.project_id
-    where agp.grant_id = v_grant_id
-      and pi.space_id = v_space_id;
+    where pi.space_id = v_space_id and pi.project_id in (
+      select gp.pid from unnest(v_ops) as req(op)
+      cross join lateral private.granted_project_ids(req.op) as gp(pid)
+    );
 
     return encode(
       pg_catalog.sha256(
@@ -796,18 +813,35 @@ create policy documents_agent_select on public.documents
     and id in (select private.grant_document_ids('documents:read'))
   );
 
+grant update (reading_status) on public.documents to almetia_agent;
+create policy documents_agent_archive on public.documents
+  for update to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.grant_document_ids('documents:archive'))
+    and private.space_is_entitled(space_id)
+  )
+  with check (reading_status = 'archived' and id in (select private.grant_document_ids('documents:archive')));
+
+create trigger documents_audit_agent_archive
+  after update of reading_status on public.documents
+  for each row when (current_setting('role', true) = 'almetia_agent')
+  execute function private.audit_agent_write();
+
 grant select on table public.document_snapshots to almetia_agent;
 create policy document_snapshots_agent_select on public.document_snapshots
   for select to almetia_agent
   using (
-    space_id in (select private.space_ids_for_user())
+    deleted_at is null and space_id in (select private.space_ids_for_user())
     and document_id in (select private.grant_document_ids('source:read'))
+    and (document_id in (select private.grant_document_ids('documents:read'))
+      or document_id in (select private.grant_document_ids('brain:read')))
   );
 
 grant select on table public.highlights to almetia_agent;
 grant insert (space_id, document_id, text, note, color, location_start, location_end, chapter, anchor, content_hash)
   on table public.highlights to almetia_agent;
-grant update (note, color, is_favorite, deleted_at) on table public.highlights to almetia_agent;
+grant update (note, color, is_favorite) on table public.highlights to almetia_agent;
 create policy highlights_agent_select on public.highlights
   for select to almetia_agent
   using (
@@ -848,7 +882,7 @@ grant select on table public.chunks to almetia_agent;
 create policy chunks_agent_select on public.chunks
   for select to almetia_agent
   using (
-    space_id in (select private.space_ids_for_user())
+    deleted_at is null and space_id in (select private.space_ids_for_user())
     and (
       case
         when highlight_id is not null then
@@ -870,7 +904,7 @@ grant select on table public.recall_cards to almetia_agent;
 create policy recall_cards_agent_select on public.recall_cards
   for select to almetia_agent
   using (
-    space_id in (select private.space_ids_for_user())
+    deleted_at is null and space_id in (select private.space_ids_for_user())
     and (
       highlight_id in (select private.grant_highlight_ids('recall:read'))
       or note_id in (select private.grant_note_ids('recall:read'))
@@ -893,7 +927,7 @@ grant select on table public.knowledge_links to almetia_agent;
 create policy knowledge_links_agent_select on public.knowledge_links
   for select to almetia_agent
   using (
-    space_id in (select private.space_ids_for_user())
+    deleted_at is null and space_id in (select private.space_ids_for_user())
     and case from_type
       when 'document' then from_id in (select private.grant_document_ids('brain:read'))
       when 'highlight' then from_id in (select private.grant_highlight_ids('brain:read'))
@@ -937,7 +971,13 @@ create policy capture_events_agent_select on public.capture_events
   using (
     space_id in (select private.space_ids_for_user())
     and grant_id = (select private.current_grant_id())
-    and exists (select 1 from private.granted_project_ids('capture:read'))
+    and (
+      (destination_project_id is null and exists (select 1 from private.live_agent_scope('capture:read') where scope_kind = 'entire_library'))
+      or destination_project_id in (select private.granted_project_ids('capture:read'))
+    )
+    and (result_document_id is null or result_document_id in (select private.grant_document_ids('capture:read')))
+    and (result_highlight_id is null or result_highlight_id in (select private.grant_highlight_ids('capture:read')))
+    and (result_note_id is null or result_note_id in (select private.grant_note_ids('capture:read')))
   );
 
 create policy capture_events_agent_insert on public.capture_events
@@ -946,7 +986,11 @@ create policy capture_events_agent_insert on public.capture_events
     space_id in (select private.space_ids_for_user())
     and grant_id = (select private.current_grant_id())
     and not fallback_to_inbox
-    and destination_project_id in (select private.granted_project_ids('capture:write'))
+    and provider in ('web_clip', 'standalone_highlight', 'note')
+    and (
+      (destination_project_id is null and exists (select 1 from private.live_agent_scope('capture:write') where scope_kind = 'entire_library'))
+      or destination_project_id in (select private.granted_project_ids('capture:write'))
+    )
   );
 
 create trigger capture_events_audit_agent_write

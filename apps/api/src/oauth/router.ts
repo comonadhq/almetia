@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
 import {
-  API_SCOPES,
+  AGENT_FULL_OPERATIONS,
+  AgentOperationSchema,
   AuthorizeOAuthClientInputSchema,
   isSpaceEntitled,
   OAuthRedirectUriSchema,
@@ -35,6 +36,24 @@ async function jsonPayload(request: Request): Promise<Record<string, unknown>> {
   return PayloadSchema.parse(await request.json());
 }
 
+async function tokenPayload(
+  request: Request,
+): Promise<Record<string, unknown> | null> {
+  if (
+    request.headers
+      .get("content-type")
+      ?.startsWith("application/x-www-form-urlencoded")
+  ) {
+    return Object.fromEntries(new URLSearchParams(await request.text()));
+  }
+  return jsonPayload(request).catch(() => null);
+}
+
+const CodeSchema = z.object({
+  user_id: z.uuid(),
+  scopes: z.array(AgentOperationSchema).min(1),
+});
+
 export function createOAuthApps(
   spaceDb: SpaceDb,
   resolver: PrincipalResolver,
@@ -48,7 +67,7 @@ export function createOAuthApps(
     resource,
     authorization_servers: [issuerBaseUrl],
     bearer_methods_supported: ["header"],
-    scopes_supported: API_SCOPES,
+    scopes_supported: AGENT_FULL_OPERATIONS,
   };
   wellKnownApp.get("/oauth-protected-resource", (c) =>
     c.json(protectedResource),
@@ -68,7 +87,7 @@ export function createOAuthApps(
       grant_types_supported: ["authorization_code"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
-      scopes_supported: API_SCOPES,
+      scopes_supported: AGENT_FULL_OPERATIONS,
     }),
   );
 
@@ -113,9 +132,22 @@ export function createOAuthApps(
   });
 
   oauthApp.get("/authorize", (c) => {
-    const query = new URL(c.req.url).search;
+    const request = new URL(c.req.url);
+    const scopes = request.searchParams.getAll("scope");
+    if (
+      scopes.length > 1 ||
+      scopes.some(
+        (value) =>
+          !CodeSchema.shape.scopes.safeParse(value.trim().split(/\s+/)).success,
+      )
+    ) {
+      return c.json(
+        { error: "invalid_scope", message: "Unsupported OAuth scope" },
+        400,
+      );
+    }
     const portal = new URL("/oauth/authorize", portalBaseUrl);
-    portal.search = query;
+    portal.search = request.search;
     return c.redirect(portal.toString(), 302);
   });
 
@@ -170,6 +202,13 @@ export function createOAuthApps(
       );
     } catch (error) {
       if (error instanceof TRPCError) {
+        if (error.code === "CONFLICT")
+          return c.json(
+            { error: "invalid_request", message: error.message },
+            409,
+          );
+        if (error.code === "FORBIDDEN")
+          return c.json({ error: "forbidden", message: error.message }, 403);
         if (error.code === "PAYMENT_REQUIRED")
           return c.json(
             { error: "payment_required", message: error.message },
@@ -187,16 +226,7 @@ export function createOAuthApps(
   });
 
   oauthApp.post("/token", async (c) => {
-    const form = c.req
-      .header("content-type")
-      ?.startsWith("application/x-www-form-urlencoded");
-    const raw = await (
-      form
-        ? c.req
-            .text()
-            .then((body) => Object.fromEntries(new URLSearchParams(body)))
-        : jsonPayload(c.req.raw)
-    ).catch(() => null);
+    const raw = await tokenPayload(c.req.raw);
     if (raw === null)
       return c.json(
         { error: "invalid_request", message: "Malformed token request" },
@@ -229,36 +259,40 @@ export function createOAuthApps(
       .digest("base64url");
     const accessToken = `alm_oat_${randomBytes(32).toString("base64url")}`;
     const scopes = await spaceDb.db.transaction(async (tx) => {
-      const [code] = await tx.execute<{ space_id: string }>(sql`
+      const [code] = await tx.execute(sql`
         select space_id from private.oauth_codes
         where code_hash = ${codeHash} and client_id = ${input.client_id}
       `);
       if (code === undefined) return null;
+      const spaceId = z.uuid().parse(code.space_id);
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${code.space_id + ":" + input.client_id}, 0))`,
+        sql`select pg_advisory_xact_lock(hashtextextended(${spaceId + ":" + input.client_id}, 0))`,
       );
-      const [record] = await tx.execute<{
-        user_id: string;
-        scopes: string[];
-      }>(sql`
-        update private.oauth_codes c set consumed_at = now()
-        where c.code_hash = ${codeHash}
+      const [row] = await tx.execute(sql`
+        update private.oauth_codes c set consumed_at = statement_timestamp()
+        where c.code_hash = ${codeHash} and c.space_id = ${spaceId} and c.client_id = ${input.client_id}
           and c.redirect_uri = ${input.redirect_uri}
           and c.code_challenge = ${challenge}
-          and c.consumed_at is null and c.expires_at > now()
+          and c.consumed_at is null and c.expires_at > statement_timestamp()
+          and cardinality(c.scopes) > 0 and c.scopes <@ ${sql.param(AGENT_FULL_OPERATIONS)}::text[]
           and exists (
             select 1 from public.agent_grants g
+            join public.spaces s on s.id = g.space_id and s.owner_id = c.user_id
+            join private.oauth_clients client on client.client_id = g.oauth_client_id
             where g.space_id = c.space_id and g.oauth_client_id = c.client_id
-              and g.revoked_at is null and g.expires_at > now()
+              and c.redirect_uri = any(client.redirect_uris)
+              and g.revoked_at is null and g.expires_at > statement_timestamp()
+              and g.created_at <= c.created_at and c.scopes <@ g.operations
           )
         returning c.user_id, c.scopes
       `);
-      if (record === undefined) return null;
+      if (row === undefined) return null;
+      const record = CodeSchema.parse(row);
 
       await tx.execute(sql`
         insert into private.oauth_tokens (token_hash, client_id, space_id, user_id, scopes, expires_at)
-        values (${sha256Hex(accessToken)}, ${input.client_id}, ${code.space_id}, ${record.user_id},
-          ${sql.param(record.scopes)}::text[], now() + interval '24 hours')
+        values (${sha256Hex(accessToken)}, ${input.client_id}, ${spaceId}, ${record.user_id},
+          ${sql.param(record.scopes)}::text[], statement_timestamp() + interval '24 hours')
       `);
       return record.scopes;
     });
@@ -278,7 +312,7 @@ export function createOAuthApps(
   });
 
   oauthApp.post("/revoke", async (c) => {
-    const raw = await jsonPayload(c.req.raw).catch(() => null);
+    const raw = await tokenPayload(c.req.raw);
     const parsed = RevokeTokenSchema.safeParse(raw);
     if (!parsed.success)
       return c.json(

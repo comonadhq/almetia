@@ -13,9 +13,13 @@
       "maxSeconds": 35,
       "floorNote": "Blobless checkout, Bun setup, and 300 ms Bun.Transpiler workspace import graph scan."
     },
-    "test-unit": {
+    "test-unit-shard": {
       "maxSeconds": 80,
-      "floorNote": "2-vCPU setup (~18 s) plus 55 unit test files (~15 to 23 s)."
+      "floorNote": "Each runner restores the workspace and runs one of two unit test shards."
+    },
+    "test-unit": {
+      "maxSeconds": 55,
+      "floorNote": "Shard artifact download and union coverage verification."
     },
     "test-db-shard": {
       "maxSeconds": 140,

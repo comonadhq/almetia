@@ -610,7 +610,7 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     expect(cancelledSubs).toEqual(["sub_b18_delete_target"]);
   });
 
-  test("enforces 402 across tRPC, REST, MCP, PAT, OAuth, returns 200 ignored to Resend, and keeps allowlist and beta/comp/core open [criterion:B18-GATE-1]", async () => {
+  test("enforces 402 across tRPC, REST, MCP, PAT, OAuth, returns 200 ignored to Resend, and keeps allowlist and beta/comp/core open [criterion:B18-GATE-1] [control:granted-write-billing]", async () => {
     const nowMs = Date.now();
     const expiredSpaceId = spaceIds.get(USER_EXPIRED);
     const expiredJwt = jwts.get(USER_EXPIRED);
@@ -675,7 +675,8 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     if (project === undefined) throw new Error("Expected grant Project");
     const grantSelection = {
       projectIds: [project.id],
-      operations: ["projects:write"],
+      operations: ["documents:read", "projects:write"],
+      scopes: ["documents:read", "projects:read", "projects:write"],
       label: "B18 billing grant",
       expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     };
@@ -691,7 +692,6 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
         codeChallenge: challenge,
         codeChallengeMethod: "S256",
         ...grantSelection,
-        scopes: ["projects:read", "projects:write"],
       }),
     });
     expect(authActiveResp.status).toBe(201);
@@ -711,9 +711,10 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
       }),
     });
     expect(tokenResp.status).toBe(200);
-    const { access_token: oauthToken } = z
-      .object({ access_token: z.string() })
+    const { access_token: oauthToken, scope } = z
+      .object({ access_token: z.string(), scope: z.string() })
       .parse(await tokenResp.json());
+    expect(scope.split(" ")).toEqual(grantSelection.scopes);
 
     // Expire the DB trial_ends_at while plan stays 'trial'.
     await spaceDb.client`
@@ -844,7 +845,6 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
         codeChallenge: challenge,
         codeChallengeMethod: "S256",
         ...grantSelection,
-        scopes: ["projects:write"],
       }),
     });
     expect(oauthAuthorizeLapsed.status).toBe(402);

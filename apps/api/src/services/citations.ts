@@ -17,6 +17,7 @@ import {
   type HighlightCitation,
   HighlightProvenanceSchema,
   type NoteCitation,
+  visibleHighlightAnchor,
 } from "@almetia/schemas";
 import { and, eq, inArray, isNotNull, isNull, or, type SQL } from "drizzle-orm";
 
@@ -306,7 +307,11 @@ export async function resolveVisibleCitations(
           locationStart: row?.locationStart ?? null,
           locationEnd: row?.locationEnd ?? null,
           chapter: row?.chapter ?? null,
-          anchor: parsedAnchor?.success ? parsedAnchor.data : null,
+          anchor: visibleHighlightAnchor(
+            parsedAnchor?.success ? parsedAnchor.data : null,
+            parentDoc?.id ?? null,
+            allowedScopes,
+          ),
           provenance: parsedProvenance?.success ? parsedProvenance.data : null,
           attributedTo: row?.attributedTo ?? null,
           attributedWork: row?.attributedWork ?? null,

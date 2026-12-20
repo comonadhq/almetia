@@ -27,7 +27,11 @@ import {
   type SuggestInboxItemsOutput,
 } from "@almetia/schemas";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
-import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
+import {
+  effectivePrincipalScopes,
+  sessionClaimsForPrincipal,
+  type SpacePrincipal,
+} from "../auth/jwks";
 import { embedQueryText } from "./brain";
 import { resolveVisibleCitations } from "./citations";
 
@@ -94,13 +98,14 @@ function citedSourceKey(source: RoutingCitedSource): string {
 
 async function hydrateRoutingCandidateBatches(
   tx: AlmetiaDb,
-  spaceId: string,
+  principal: SpacePrincipal,
   batches: readonly {
     readonly key: string;
     readonly candidates: readonly RawProjectRoutingCandidate[];
     readonly limit: number;
   }[],
 ): Promise<ReadonlyMap<string, readonly ProjectRoutingSuggestion[]>> {
+  const { spaceId } = principal;
   const documentIds = new Set<string>();
   const highlightIds = new Set<string>();
   const noteIds = new Set<string>();
@@ -131,11 +136,16 @@ async function hydrateRoutingCandidateBatches(
 
   const highlightIdList = Array.from(highlightIds);
   const [resolved, visibleHighlightRows] = await Promise.all([
-    resolveVisibleCitations(tx, spaceId, {
-      documentIds: Array.from(documentIds),
-      highlightIds: highlightIdList,
-      noteIds: Array.from(noteIds),
-    }),
+    resolveVisibleCitations(
+      tx,
+      spaceId,
+      {
+        documentIds: Array.from(documentIds),
+        highlightIds: highlightIdList,
+        noteIds: Array.from(noteIds),
+      },
+      { allowedScopes: new Set(effectivePrincipalScopes(principal)) },
+    ),
     highlightIdList.length > 0
       ? tx
           .select({ id: highlights.id })
@@ -247,19 +257,6 @@ async function hydrateRoutingCandidateBatches(
   return output;
 }
 
-export async function hydrateRoutingCitations(
-  tx: AlmetiaDb,
-  spaceId: string,
-  candidates: readonly RawProjectRoutingCandidate[],
-  limit: number,
-): Promise<readonly ProjectRoutingSuggestion[]> {
-  if (candidates.length === 0) return [];
-  const map = await hydrateRoutingCandidateBatches(tx, spaceId, [
-    { key: "single", candidates, limit },
-  ]);
-  return map.get("single") ?? [];
-}
-
 export async function suggestProjectsForItem(
   spaceDb: SpaceDb,
   principal: SpacePrincipal,
@@ -337,14 +334,16 @@ export async function suggestProjectsForItem(
   }
 
   const suggestions = await withSpaceTransaction(spaceDb, claims, (tx) =>
-    hydrateRoutingCitations(tx, principal.spaceId, candidates, input.limit),
+    hydrateRoutingCandidateBatches(tx, principal, [
+      { key: "single", candidates, limit: input.limit },
+    ]),
   );
 
   return {
     kind: "ok",
     value: {
       target,
-      suggestions: [...suggestions],
+      suggestions: [...(suggestions.get("single") ?? [])],
     },
   };
 }
@@ -485,7 +484,7 @@ export async function suggestInboxItemsForRouting(
   const hydratedMap = await withSpaceTransaction(spaceDb, claims, (tx) =>
     hydrateRoutingCandidateBatches(
       tx,
-      principal.spaceId,
+      principal,
       scoredDocs.map((entry) => ({
         key: entry.doc.id,
         candidates: entry.candidates,

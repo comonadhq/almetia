@@ -1,6 +1,14 @@
 import type { AppRouter } from "@almetia/api/trpc";
 import {
+  type AgentConsentChoice,
+  type AgentConsentPreview,
+  type AgentGrantId,
+  AgentGrantIdSchema,
+  type AgentOperation,
+  type AgentGrantUpdateInput,
+  API_SCOPES,
   type ApiScope,
+  ApiScopeSchema,
   type AttachTranscriptResult,
   AttachTranscriptResultSchema,
   type BillingCheckoutResult,
@@ -48,6 +56,9 @@ import {
   FeedSubscriptionSummarySchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
+  type GrantCredential,
+  GrantCredentialSchema,
+  GrantScopeKindSchema,
   type HighlightAnchor,
   HighlightAnchorSchema,
   type HighlightProjectMembership,
@@ -55,6 +66,8 @@ import {
   type HighlightProvenance,
   HighlightProvenanceSchema,
   type InboxRoutingItemSuggestions,
+  OAuthGrantRequestSchema,
+  type OAuthGrantRequest,
   type ItemSubject,
   type KnowledgeEntityType,
   type LibrarySearchHit,
@@ -287,6 +300,7 @@ export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 
 export const ProjectListResponseSchema = z.object({
   projects: z.array(ProjectSummarySchema),
+  nextOffset: z.number().int().nonnegative().nullish(),
 });
 export type ProjectListResponse = z.infer<typeof ProjectListResponseSchema>;
 
@@ -1329,6 +1343,7 @@ function parseProjectIdOrThrow(
 export interface ProjectFilter {
   readonly status?: ProjectStatus;
   readonly limit?: number;
+  readonly offset?: number;
 }
 
 export function listProjects(
@@ -1338,6 +1353,7 @@ export function listProjects(
   const input: RouterInputs["projects"]["list"] = {
     ...(filter.status !== undefined ? { status: filter.status } : {}),
     ...(filter.limit !== undefined ? { limit: filter.limit } : {}),
+    ...(filter.offset !== undefined ? { offset: filter.offset } : {}),
   };
   return runTrpc(
     () => client.trpc.projects.list.query(input),
@@ -1849,7 +1865,53 @@ export function rotateSpaceInboxSlug(
   );
 }
 
-export { API_SCOPES, type ApiScope } from "@almetia/schemas";
+export { API_SCOPES, type ApiScope };
+
+export { OAuthGrantRequestSchema, type OAuthGrantRequest };
+
+const grantTimestamp = z.iso.datetime({ offset: true });
+const grantStatus = z.enum(["active", "expired", "revoked"]);
+const AgentGrantSchema = z.object({
+  id: AgentGrantIdSchema,
+  label: z.string(),
+  credential: GrantCredentialSchema,
+  status: grantStatus,
+  credentialStatus: grantStatus.nullable(),
+  scopeKind: GrantScopeKindSchema,
+  projectIds: z.array(ProjectIdSchema),
+  projectNames: z.array(z.string()),
+  operations: z.array(ApiScopeSchema),
+  expiresAt: grantTimestamp,
+  credentialExpiresAt: grantTimestamp.nullable(),
+  lastUsedAt: grantTimestamp.nullable(),
+  createdAt: grantTimestamp,
+  revokedAt: grantTimestamp.nullable(),
+});
+export type AgentGrant = z.infer<typeof AgentGrantSchema>;
+
+const count = z.number().int().nonnegative();
+const GrantPreviewSchema = z.object({
+  projectCount: count,
+  documentCount: count,
+  highlightCount: count,
+  noteCount: count,
+  recallCardCount: count,
+  snapshotsShared: z.boolean(),
+  documentChunksShared: z.boolean(),
+  previewKey: z.string().min(1),
+  operations: z.array(ApiScopeSchema),
+  preset: z.enum(["read_only", "full", "custom"]),
+  expiresAt: grantTimestamp,
+});
+export type GrantPreview = z.infer<typeof GrantPreviewSchema>;
+export type GrantPreviewInput = AgentConsentPreview & {
+  readonly credential: GrantCredential;
+  readonly scopes?: AgentOperation[];
+  readonly expiresAt: string;
+  readonly replaceId?: AgentGrantId;
+};
+export type ReviewedGrant = AgentConsentChoice &
+  Pick<GrantPreview, "previewKey">;
 
 async function runGrantDoor<T>(invoke: () => Promise<T>): Promise<T> {
   try {
@@ -1860,32 +1922,53 @@ async function runGrantDoor<T>(invoke: () => Promise<T>): Promise<T> {
 }
 
 export function listAgentGrants(client: AlmetiaApiClient) {
-  return runGrantDoor(() => client.trpc.grants.list.query({}));
+  return runTrpc(
+    () => client.trpc.grants.list.query({}),
+    z.object({ grants: z.array(AgentGrantSchema) }),
+  );
 }
 
 export function previewAgentGrant(
   client: AlmetiaApiClient,
-  input: RouterInputs["grants"]["preview"],
+  input: GrantPreviewInput,
 ) {
-  return runGrantDoor(() => client.trpc.grants.preview.query(input));
+  return runTrpc(
+    () => client.trpc.grants.preview.query(input),
+    GrantPreviewSchema.refine((preview) => {
+      const selected = new Set<ApiScope>(input.operations);
+      return (
+        preview.operations.every((operation) => selected.has(operation)) &&
+        Date.parse(preview.expiresAt) <= Date.parse(input.expiresAt)
+      );
+    }, "The preview exceeds the requested access"),
+  );
 }
 
 export function createAgentGrant(
   client: AlmetiaApiClient,
-  input: RouterInputs["grants"]["create"],
+  input: ReviewedGrant & { readonly credential: GrantCredential },
 ) {
-  return runGrantDoor(() => client.trpc.grants.create.mutate(input));
+  return runTrpc(
+    () => client.trpc.grants.create.mutate(input),
+    AgentGrantSchema,
+  );
 }
 
 export function updateAgentGrant(
   client: AlmetiaApiClient,
-  input: RouterInputs["grants"]["update"],
+  input: AgentGrantUpdateInput,
 ) {
-  return runGrantDoor(() => client.trpc.grants.update.mutate(input));
+  return runTrpc(
+    () => client.trpc.grants.update.mutate(input),
+    AgentGrantSchema.extend({ rawToken: z.string().min(1).optional() }),
+  );
 }
 
 export function revokeAgentGrant(client: AlmetiaApiClient, id: string) {
-  return runGrantDoor(() => client.trpc.grants.revoke.mutate({ id }));
+  return runTrpc(
+    () => client.trpc.grants.revoke.mutate({ id }),
+    AgentGrantSchema,
+  );
 }
 
 export function listAgentGrantEvents(client: AlmetiaApiClient, id: string) {
@@ -1896,15 +1979,19 @@ export function inspectOAuthClient(
   client: AlmetiaApiClient,
   input: RouterInputs["grants"]["inspectOAuthClient"],
 ) {
-  return runGrantDoor(() => client.trpc.grants.inspectOAuthClient.query(input));
+  return runTrpc(
+    () => client.trpc.grants.inspectOAuthClient.query(input),
+    z.object({ name: z.string().trim().min(1).max(120) }),
+  );
 }
 
 export function authorizeOAuthClient(
   client: AlmetiaApiClient,
-  input: RouterInputs["grants"]["authorizeOAuthClient"],
+  input: OAuthGrantRequest & ReviewedGrant,
 ) {
-  return runGrantDoor(() =>
-    client.trpc.grants.authorizeOAuthClient.mutate(input),
+  return runTrpc(
+    () => client.trpc.grants.authorizeOAuthClient.mutate(input),
+    z.object({ redirectUrl: z.url() }),
   );
 }
 

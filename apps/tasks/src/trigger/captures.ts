@@ -127,6 +127,7 @@ import {
   type CacheDocumentDeps,
   dispatchSnapshotMediaRehostBestEffort,
   executeCacheDocumentUrl,
+  lockAgentCapture,
 } from "./documents";
 
 export interface CaptureReplayPayload {
@@ -427,6 +428,22 @@ function matchesStandaloneReplayPayload(
 async function embedReplaySearchText(text: string): Promise<readonly number[]> {
   const vectors = await embedTextsWithFallback([text]);
   return vectors[0] ?? [];
+}
+
+async function lockCaptureGrant(
+  tx: AlmetiaDb,
+  payload: CaptureReplayPayload,
+  grantId: string | null,
+) {
+  if (grantId === null) return null;
+  const scope = await lockAgentCapture(tx, payload);
+  if (scope === null) {
+    throw new CaptureReplayRejectedError(
+      "grant_inactive",
+      "This connection can no longer save here",
+    );
+  }
+  return scope;
 }
 
 async function resolveReplayDestinationProject(
@@ -1890,32 +1907,20 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
-          const requestedProjectId =
-            loaded.destinationProjectId ?? clip.requestedProjectId ?? null;
-          let activeProjectId: string | null = null;
-          let resolvedToInbox = loaded.resolvedToInbox;
-          if (requestedProjectId !== null) {
-            const projRows = await tx
-              .select({ id: projects.id })
-              .from(projects)
-              .where(
-                and(
-                  eq(projects.spaceId, payload.spaceId),
-                  eq(projects.id, requestedProjectId),
-                  isNull(projects.deletedAt),
-                ),
-              )
-              .limit(1)
-              .for("share");
-            if (projRows[0] !== undefined) {
-              activeProjectId = projRows[0].id;
-            } else if (clip.fallbackToInbox || loaded.fallbackToInbox) {
-              resolvedToInbox = true;
-            } else {
-              throw new Error("Destination Project not found");
-            }
-          }
-
+          const scope = await lockCaptureGrant(tx, payload, loaded.grantId);
+          const { activeProjectId, resolvedToInbox } =
+            await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.grantId === null
+                ? (loaded.destinationProjectId ??
+                    clip.requestedProjectId ??
+                    null)
+                : loaded.destinationProjectId,
+              loaded.grantId === null &&
+                (clip.fallbackToInbox || loaded.fallbackToInbox),
+              loaded.resolvedToInbox,
+            );
           let documentId = loaded.resultDocumentId;
           if (documentId === null) {
             documentId =
@@ -1926,29 +1931,23 @@ export async function executeCaptureReplay(
                   canonicalUrl,
                 )
               )?.id ?? null;
-            if (
-              documentId !== null &&
-              loaded.grantId !== null &&
-              activeProjectId !== null
-            ) {
-              const existingMembership = await tx
-                .select({ id: projectItems.id })
-                .from(projectItems)
-                .where(
-                  and(
-                    eq(projectItems.spaceId, payload.spaceId),
-                    eq(projectItems.projectId, activeProjectId),
-                    eq(projectItems.documentId, documentId),
-                    isNull(projectItems.deletedAt),
-                  ),
-                )
-                .limit(1);
-              if (existingMembership[0] === undefined) {
-                throw new CaptureReplayRejectedError(
-                  "document_outside_grant",
-                  "URL already exists outside the granted Project",
-                );
-              }
+          }
+          if (documentId !== null && scope !== null) {
+            const [visible] = await tx.execute(sql`
+              select 1 from public.documents d
+              where d.space_id = ${payload.spaceId} and d.id = ${documentId}
+                and d.deleted_at is null and d.reading_status <> 'discarded'
+                and (${scope} = 'entire_library' or exists (
+                  select 1 from public.project_items pi where pi.space_id = d.space_id and pi.document_id = d.id
+                    and pi.project_id = ${activeProjectId} and pi.deleted_at is null for share
+                ))
+              for share
+            `);
+            if (!visible) {
+              throw new CaptureReplayRejectedError(
+                "document_outside_grant",
+                "Cannot save this link here",
+              );
             }
           }
           if (documentId === null) {
@@ -2009,6 +2008,7 @@ export async function executeCaptureReplay(
               .onConflictDoNothing();
           }
 
+          await lockCaptureGrant(tx, payload, loaded.grantId);
           const rawLinked = await tx.execute(sql`
             select id::text as id
             from public.link_capture_event_result(
@@ -2033,6 +2033,7 @@ export async function executeCaptureReplay(
       const settled = await executeCacheDocumentUrl(
         { spaceId: payload.spaceId, documentId: prepared.documentId },
         deps,
+        loaded.grantId === null ? undefined : payload,
       );
 
       const finalRow = await withSpaceTransaction(
@@ -2054,6 +2055,12 @@ export async function executeCaptureReplay(
           }
           if (rows[0]?.state === "discarded") {
             return "fenced_out" as const;
+          }
+          if (
+            settled.status === "ready" ||
+            settled.error === "already_fetching"
+          ) {
+            await lockCaptureGrant(tx, payload, loaded.grantId);
           }
           if (settled.status === "ready") {
             const ok = await finishCaptureComplete(tx, {
@@ -2180,6 +2187,7 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
+          const scope = await lockCaptureGrant(tx, payload, loaded.grantId);
           const { activeProjectId, resolvedToInbox } =
             await resolveReplayDestinationProject(
               tx,
@@ -2396,6 +2404,9 @@ export async function executeCaptureReplay(
                   eq(documents.spaceId, payload.spaceId),
                   inArray(documents.id, docIds),
                   isNull(documents.deletedAt),
+                  scope === null
+                    ? undefined
+                    : ne(documents.readingStatus, "discarded"),
                 ),
               )
               .orderBy(asc(documents.id))
@@ -2406,11 +2417,11 @@ export async function executeCaptureReplay(
                 "Linked target not found in this Space",
               );
             }
-            if (loaded.grantId !== null) {
+            if (scope === "selected_projects") {
               if (activeProjectId === null) {
                 throw new CaptureReplayRejectedError(
-                  "target_outside_grant",
-                  "Linked target is outside the granted Project",
+                  "target_not_found",
+                  "Linked target not found in this Space",
                 );
               }
               const scopedDocs = await tx
@@ -2423,14 +2434,15 @@ export async function executeCaptureReplay(
                     inArray(projectItems.documentId, docIds),
                     isNull(projectItems.deletedAt),
                   ),
-                );
+                )
+                .for("share");
               if (
                 new Set(scopedDocs.map((r) => r.documentId)).size !==
                 docIds.length
               ) {
                 throw new CaptureReplayRejectedError(
-                  "target_outside_grant",
-                  "Linked target is outside the granted Project",
+                  "target_not_found",
+                  "Linked target not found in this Space",
                 );
               }
             }
@@ -2454,47 +2466,64 @@ export async function executeCaptureReplay(
                 "Linked target not found in this Space",
               );
             }
-            if (loaded.grantId !== null) {
-              if (activeProjectId === null) {
-                throw new CaptureReplayRejectedError(
-                  "target_outside_grant",
-                  "Linked target is outside the granted Project",
-                );
-              }
-              const projectMembers = await tx
-                .select({
-                  documentId: projectItems.documentId,
-                  highlightId: projectItems.highlightId,
-                })
-                .from(projectItems)
+            if (scope !== null) {
+              const parents = foundHls.flatMap((hl) =>
+                hl.documentId === null ? [] : [hl.documentId],
+              );
+              const liveParents = await tx
+                .select({ id: documents.id })
+                .from(documents)
                 .where(
                   and(
-                    eq(projectItems.spaceId, payload.spaceId),
-                    eq(projectItems.projectId, activeProjectId),
-                    isNull(projectItems.deletedAt),
+                    eq(documents.spaceId, payload.spaceId),
+                    inArray(documents.id, parents),
+                    isNull(documents.deletedAt),
+                    ne(documents.readingStatus, "discarded"),
                   ),
+                )
+                .orderBy(asc(documents.id))
+                .for("share");
+              const liveIds = new Set(liveParents.map((row) => row.id));
+              const members =
+                scope === "selected_projects" && activeProjectId !== null
+                  ? await tx
+                      .select({
+                        documentId: projectItems.documentId,
+                        highlightId: projectItems.highlightId,
+                      })
+                      .from(projectItems)
+                      .where(
+                        and(
+                          eq(projectItems.spaceId, payload.spaceId),
+                          eq(projectItems.projectId, activeProjectId),
+                          isNull(projectItems.deletedAt),
+                          or(
+                            inArray(projectItems.highlightId, hlIds),
+                            inArray(projectItems.documentId, parents),
+                          ),
+                        ),
+                      )
+                      .for("share")
+                  : [];
+              const sharedParents = new Set(
+                members.map((row) => row.documentId),
+              );
+              const direct = new Set(members.map((row) => row.highlightId));
+              const visible = foundHls.every(({ id, documentId }) => {
+                if (scope === "entire_library")
+                  return documentId === null || liveIds.has(documentId);
+                return (
+                  direct.has(id) ||
+                  (documentId !== null &&
+                    liveIds.has(documentId) &&
+                    sharedParents.has(documentId))
                 );
-              const allowedDocIds = new Set(
-                projectMembers
-                  .map((r) => r.documentId)
-                  .filter((id): id is string => id !== null),
-              );
-              const allowedHlIds = new Set(
-                projectMembers
-                  .map((r) => r.highlightId)
-                  .filter((id): id is string => id !== null),
-              );
-              const allScoped = foundHls.every(
-                (hl) =>
-                  allowedHlIds.has(hl.id) ||
-                  (hl.documentId !== null && allowedDocIds.has(hl.documentId)),
-              );
-              if (!allScoped) {
+              });
+              if (!visible)
                 throw new CaptureReplayRejectedError(
-                  "target_outside_grant",
-                  "Linked target is outside the granted Project",
+                  "target_not_found",
+                  "Linked target not found in this Space",
                 );
-              }
             }
           }
           if (targetNoteIds.length > 0) {
@@ -2516,11 +2545,11 @@ export async function executeCaptureReplay(
                 "Linked target not found in this Space",
               );
             }
-            if (loaded.grantId !== null) {
+            if (scope === "selected_projects") {
               if (activeProjectId === null) {
                 throw new CaptureReplayRejectedError(
-                  "target_outside_grant",
-                  "Linked target is outside the granted Project",
+                  "target_not_found",
+                  "Linked target not found in this Space",
                 );
               }
               const scopedNotes = await tx
@@ -2533,14 +2562,15 @@ export async function executeCaptureReplay(
                     inArray(projectItems.noteId, targetNoteIds),
                     isNull(projectItems.deletedAt),
                   ),
-                );
+                )
+                .for("share");
               if (
                 new Set(scopedNotes.map((r) => r.noteId)).size !==
                 targetNoteIds.length
               ) {
                 throw new CaptureReplayRejectedError(
-                  "target_outside_grant",
-                  "Linked target is outside the granted Project",
+                  "target_not_found",
+                  "Linked target not found in this Space",
                 );
               }
             }
@@ -2716,6 +2746,7 @@ export async function executeCaptureReplay(
               .onConflictDoNothing();
           }
 
+          await lockCaptureGrant(tx, payload, loaded.grantId);
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
@@ -2905,6 +2936,7 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
+          const scope = await lockCaptureGrant(tx, payload, loaded.grantId);
           const { activeProjectId, resolvedToInbox } =
             await resolveReplayDestinationProject(
               tx,
@@ -2965,11 +2997,11 @@ export async function executeCaptureReplay(
                 "Standalone Highlight insert conflict did not resolve row",
               );
             }
-            if (loaded.grantId !== null) {
+            if (scope === "selected_projects") {
               if (activeProjectId === null) {
                 throw new CaptureReplayRejectedError(
                   "highlight_outside_grant",
-                  "Standalone Highlight already exists outside the granted Project",
+                  "Cannot save this passage here",
                 );
               }
               const existingMembership = await tx
@@ -2983,11 +3015,12 @@ export async function executeCaptureReplay(
                     isNull(projectItems.deletedAt),
                   ),
                 )
-                .limit(1);
+                .limit(1)
+                .for("share");
               if (existingMembership[0] === undefined) {
                 throw new CaptureReplayRejectedError(
                   "highlight_outside_grant",
-                  "Standalone Highlight already exists outside the granted Project",
+                  "Cannot save this passage here",
                 );
               }
             }
@@ -3011,6 +3044,7 @@ export async function executeCaptureReplay(
               })
               .onConflictDoNothing();
           }
+          await lockCaptureGrant(tx, payload, loaded.grantId);
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,

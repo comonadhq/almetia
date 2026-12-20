@@ -4,7 +4,11 @@ import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { WebFetchService } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
-import { CitationSchema } from "@almetia/schemas";
+import {
+  AGENT_FULL_OPERATIONS,
+  CitationSchema,
+  LibrarySearchOutputSchema,
+} from "@almetia/schemas";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -127,6 +131,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
   let db: SpaceDb;
   let spaceId = "";
   let ownerJwt = "";
+  let signOwner: (id: string) => Promise<string>;
   let baseUrl = "";
   let server: ReturnType<typeof Bun.serve> | null = null;
   let oauthAccessToken = "";
@@ -149,6 +154,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       (${docA1}, ${spaceId}, 'web', 'B20 Wayfinding Essay', 'Ada Lovelace', 'https://example.com/b20-wayfinding', 'later', 'evergreen'),
       (${docA2}, ${spaceId}, 'web', 'B20 Celestial Navigation', 'Grace Hopper', 'https://example.com/b20-navigation', 'later', 'evergreen'),
       (${docB}, ${spaceId}, 'web', 'B20 Private Blueprint', 'Secret Author', 'https://example.com/b20-private', 'later', 'evergreen')`;
+    await db.client`update public.documents set metadata='{"byline":"PrivateDocumentMetadata"}',ai_summary='PrivateSourceSummary' where id=${docA1}`;
     await db.client`insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash) values
       (${snapA1}, ${spaceId}, ${docA1}, 'Full snapshot text for AstrolabeCalibrationToken study.', '<p>Full snapshot</p>', 'defuddle', 'b20-snap-a1'),
       (${snapA2}, ${spaceId}, ${docA2}, 'Navigation snapshot text.', '<p>Nav</p>', 'defuddle', 'b20-snap-a2'),
@@ -158,8 +164,8 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         {
           snapshotId: snapA1,
           exact: "SextantBearingToken aligns stars with ocean currents.",
-          prefix: "",
-          suffix: "",
+          prefix: "PrivateAnchorContext",
+          suffix: "PrivateAnchorContext",
           startOffset: 0,
           endOffset: 52,
         },
@@ -207,11 +213,13 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       kid: "b20",
       alg: "ES256",
     };
-    ownerJwt = await new SignJWT({ role: "authenticated" })
-      .setSubject(userId)
-      .setProtectedHeader({ alg: "ES256", kid: "b20" })
-      .setExpirationTime("30m")
-      .sign(keys.privateKey);
+    signOwner = (id) =>
+      new SignJWT({ role: "authenticated" })
+        .setSubject(id)
+        .setProtectedHeader({ alg: "ES256", kid: "b20" })
+        .setExpirationTime("30m")
+        .sign(keys.privateKey);
+    ownerJwt = await signOwner(userId);
 
     let apiApp: ReturnType<typeof createApiApp> | null = null;
     server = Bun.serve({
@@ -267,8 +275,10 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       .object({
         registration_endpoint: z.string(),
         token_endpoint: z.string(),
+        scopes_supported: z.array(z.string()),
       })
       .parse(await asRes.json());
+    expect(asMeta.scopes_supported).toEqual([...AGENT_FULL_OPERATIONS]);
 
     oauthClientName = `B20 MCP SDK Client ${userId}`;
     const regRes = await fetch(asMeta.registration_endpoint, {
@@ -300,6 +310,13 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         codeChallengeMethod: "S256",
         label: "B20 Live MCP Client",
         projectIds: [projectA],
+        scopes: [
+          "projects:read",
+          "documents:read",
+          "highlights:read",
+          "brain:read",
+          "recall:read",
+        ],
         operations: [
           "projects:read",
           "documents:read",
@@ -396,6 +413,10 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         projectIds: [projectA],
       });
       expect(docText).not.toContain(projectB);
+      expect(docText).not.toContain("PrivateAnchorContext");
+      expect(docText).not.toContain("PrivateDocumentMetadata");
+      expect(docText).not.toContain("PrivateSourceSummary");
+      expect(session.client.getInstructions()).toContain("library_search");
 
       const restDocRes = await fetch(
         `${baseUrl}/v1/documents/detail?documentId=${docA1}`,
@@ -436,6 +457,15 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         projectIds: [projectA],
       });
       expect(hlText).not.toContain(projectB);
+      expect(hlText).not.toContain("PrivateAnchorContext");
+      const search = await session.client.callTool({
+        name: "library_search",
+        arguments: { query: "SextantBearingToken", mode: "lexical" },
+      });
+      expect(JSON.stringify(search.structuredContent)).toContain(hlA1);
+      expect(JSON.stringify(search.structuredContent)).not.toContain(
+        "PrivateAnchorContext",
+      );
 
       const noteCall = await session.client.callTool({
         name: "notes_get",
@@ -557,6 +587,9 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         name: "documents_get",
         arguments: { documentId: docA1 },
       });
+      expect(JSON.stringify(withSourceDoc.structuredContent)).toContain(
+        "PrivateAnchorContext",
+      );
       expect(withSourceDoc.structuredContent).toMatchObject({
         sourceTextRedacted: false,
         snapshot: {
@@ -674,6 +707,15 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(toolNames).toContain("notes_create");
       expect(toolNames).toContain("captures_list");
       expect(toolNames).toContain("captures_get");
+      for (const name of [
+        "documents_save_url",
+        "highlights_create_standalone",
+        "notes_create",
+      ]) {
+        expect(
+          listed.tools.find((tool) => tool.name === name)?.inputSchema.required,
+        ).toContain("projectId");
+      }
       expect(toolNames).not.toContain("projects_add_items");
       expect(toolNames).not.toContain("highlights_create");
 
@@ -853,6 +895,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       `;
       expect(indexedChunks[0]?.count).toBeGreaterThanOrEqual(3);
 
+      expect(session.client.getInstructions()).not.toContain("library_search");
       const inspectCapture = await session.client.callTool({
         name: "captures_get",
         arguments: { id: noteOut.captureEventId },
@@ -866,6 +909,331 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       });
     } finally {
       await session.close();
+    }
+  });
+
+  test("two clients search, save, archive and disconnect independently [control:library-client] [control:private-duplicate]", async () => {
+    const person = randomUUID();
+    const privatePassage = randomUUID();
+    const sharedPassage = randomUUID();
+    const project = randomUUID();
+    const other = randomUUID();
+    const assistantId = randomUUID();
+    const researchId = randomUUID();
+    const assistantToken = `alm_pat_${assistantId}`;
+    const researchToken = `alm_pat_${researchId}`;
+    const scopes = [
+      "highlights:read",
+      "documents:read",
+      "documents:archive",
+      "capture:read",
+      "capture:write",
+      "brain:read",
+      "projects:read",
+    ];
+    const signed = await signOwner(person);
+    const owner = (path: string, body: object) =>
+      fetch(`${baseUrl}/v1/${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${signed}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    async function grant(
+      apiTokenId: string,
+      choice:
+        | { scopeKind: "entire_library" }
+        | { scopeKind: "selected_projects"; projectIds: string[] },
+    ) {
+      const credential = { kind: "pat", apiTokenId };
+      const expiresAt = liveExpiry();
+      const params = new URLSearchParams({
+        scopeKind: choice.scopeKind,
+        operations: scopes.join(","),
+        credential: JSON.stringify(credential),
+        expiresAt,
+      });
+      if (choice.scopeKind === "selected_projects")
+        params.set("projectIds", choice.projectIds.join(","));
+      const preview = await fetch(`${baseUrl}/v1/grants/preview?${params}`, {
+        headers: { authorization: `Bearer ${signed}` },
+      });
+      expect(preview.status).toBe(200);
+      const data = z
+        .object({
+          previewKey: z.string().min(1),
+          projectCount: z.number(),
+          highlightCount: z.number(),
+          snapshotsShared: z.boolean(),
+        })
+        .parse(await preview.json());
+      expect(data.projectCount).toBe(
+        choice.scopeKind === "entire_library" ? 0 : 1,
+      );
+      expect(data.highlightCount).toBe(1);
+      expect(data.snapshotsShared).toBe(false);
+      const response = await owner("grants", {
+        credential,
+        previewKey: data.previewKey,
+        label: "Assistant",
+        expiresAt,
+        operations: scopes,
+        ...choice,
+      });
+      expect(response.status).toBe(200);
+      return z.object({ id: z.uuid() }).parse(await response.json()).id;
+    }
+    async function queue(
+      client: Client,
+      name: string,
+      args: object,
+      destination: string | null,
+    ) {
+      const result = await client.callTool({
+        name,
+        arguments: { ...args, idempotencyKey: randomUUID() },
+      });
+      expect(result.isError).not.toBe(true);
+      const receipt = z
+        .object({
+          queued: z.literal(true),
+          captureEventId: z.uuid(),
+          destinationProjectId: z.uuid().nullable(),
+        })
+        .parse(result.structuredContent);
+      expect(receipt.destinationProjectId).toBe(destination);
+      const job = jobTransport.runs.find(
+        (entry) =>
+          entry.taskId === "capture.replay" &&
+          entry.payload.captureEventId === receipt.captureEventId,
+      );
+      const payload = z
+        .strictObject({
+          spaceId: z.uuid(),
+          captureEventId: z.uuid(),
+          claimToken: z.uuid(),
+        })
+        .parse(job?.payload);
+      return {
+        id: receipt.captureEventId,
+        run: () =>
+          executeCaptureReplay(payload, {
+            spaceDb: db,
+            webFetchLayer: makeFakeWebFetchLayer("Saved for later"),
+          }),
+      };
+    }
+    async function search(client: Client) {
+      const result = await client.callTool({
+        name: "library_search",
+        arguments: { query: "OrchardToken", mode: "lexical" },
+      });
+      const { hits } = LibrarySearchOutputSchema.parse(
+        result.structuredContent,
+      );
+      return hits.map((hit) => hit.id).sort();
+    }
+    await db.client`insert into auth.users(id,email) values(${person},${person + "@agent.test"})`;
+    const [row] =
+      await db.client`select id from public.spaces where owner_id=${person}`;
+    const library = z.object({ id: z.uuid() }).parse(row).id;
+    try {
+      await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes) values
+      (${assistantId},${library},'Personal',${sha256Hex(assistantToken)},${scopes}),
+      (${researchId},${library},'Research',${sha256Hex(researchToken)},${scopes})`;
+      await db.client`insert into public.highlights(id,space_id,text,content_hash,provenance) values
+      (${privatePassage},${library},'OrchardToken before setup',${privatePassage},'unverified'),
+      (${other},${spaceId},'OrchardToken other owner',${other},'unverified')`;
+      await db.client`insert into public.chunks(space_id,highlight_id,content)
+        select space_id,id,text from public.highlights where id in (${other},${privatePassage})`;
+      const assistantGrant = await grant(assistantId, {
+        scopeKind: "entire_library",
+      });
+      const assistant = await connectMcpClient(
+        `${baseUrl}/mcp`,
+        assistantToken,
+      );
+      try {
+        expect(await search(assistant.client)).toEqual([privatePassage]);
+        const { tools } = await assistant.client.listTools();
+        for (const name of [
+          "documents_save_url",
+          "highlights_create_standalone",
+          "notes_create",
+        ]) {
+          const tool = tools.find((item) => item.name === name);
+          expect(tool?.description).toContain("unfiled");
+          expect(tool?.inputSchema.required ?? []).not.toContain("projectId");
+        }
+        const url = "https://example.test/personal-library-link";
+        const quote = { text: "Save this once", provenance: "unverified" };
+        const linkJob = await queue(
+          assistant.client,
+          "documents_save_url",
+          { url, title: "My original" },
+          null,
+        );
+        const quoteJob = await queue(
+          assistant.client,
+          "highlights_create_standalone",
+          quote,
+          null,
+        );
+        const noteJob = await queue(
+          assistant.client,
+          "notes_create",
+          { title: "Unfiled", bodyMarkdown: "Keep this note" },
+          null,
+        );
+        const link = z
+          .object({
+            outcome: z.literal("completed"),
+            resultDocumentId: z.uuid(),
+          })
+          .parse(await linkJob.run());
+        const passage = z
+          .object({
+            outcome: z.literal("completed"),
+            resultHighlightId: z.uuid(),
+          })
+          .parse(await quoteJob.run());
+        expect(await noteJob.run()).toMatchObject({
+          outcome: "completed",
+          resultNoteId: expect.any(String),
+        });
+        const stored =
+          await db.client`select reading_status from public.documents where id=${link.resultDocumentId}`;
+        expect(stored[0]?.reading_status).toBe("inbox");
+        await db.client`update public.documents set reading_progress=0.42 where id=${link.resultDocumentId}`;
+        await db.client`insert into public.projects(id,space_id,name) values(${project},${library},'New research')`;
+        await db.client`insert into public.highlights(id,space_id,text,content_hash,provenance) values
+          (${sharedPassage},${library},'OrchardToken after setup',${sharedPassage},'unverified')`;
+        await db.client`insert into public.chunks(space_id,highlight_id,content)
+          select space_id,id,text from public.highlights where id=${sharedPassage}`;
+        await db.client`insert into public.project_items(space_id,project_id,highlight_id) values(${library},${project},${sharedPassage})`;
+        expect(await search(assistant.client)).toEqual(
+          [privatePassage, sharedPassage].sort(),
+        );
+        const limitedId = await grant(researchId, {
+          scopeKind: "selected_projects",
+          projectIds: [project],
+        });
+        const research = await connectMcpClient(
+          `${baseUrl}/mcp`,
+          researchToken,
+        );
+        try {
+          expect(await search(research.client)).toEqual([sharedPassage]);
+          const unfiled = await research.client.callTool({
+            name: "notes_create",
+            arguments: { title: "Out of scope", bodyMarkdown: "Not shared" },
+          });
+          expect(unfiled.isError).toBe(true);
+          const foreign = await assistant.client.callTool({
+            name: "documents_save_url",
+            arguments: { url, projectId: projectA },
+          });
+          expect(foreign.isError).toBe(true);
+          const deniedArchive = await research.client.callTool({
+            name: "documents_archive",
+            arguments: { documentId: link.resultDocumentId },
+          });
+          expect(deniedArchive.isError).toBe(true);
+          for (const [name, args, result] of [
+            [
+              "documents_save_url",
+              { url },
+              { resultDocumentId: link.resultDocumentId },
+            ],
+            [
+              "highlights_create_standalone",
+              quote,
+              { resultHighlightId: passage.resultHighlightId },
+            ],
+          ] as const) {
+            const hidden = await queue(
+              research.client,
+              name,
+              { ...args, projectId: project },
+              project,
+            );
+            expect(await hidden.run()).toMatchObject({ outcome: "failed" });
+            const status = await research.client.callTool({
+              name: "captures_get",
+              arguments: { id: hidden.id },
+            });
+            expect(status.structuredContent).toMatchObject({
+              capture: {
+                state: "failed",
+                resultDocumentId: null,
+                resultHighlightId: null,
+              },
+            });
+            const visible = JSON.stringify(status);
+            for (const secret of [
+              link.resultDocumentId,
+              passage.resultHighlightId,
+              "My original",
+            ])
+              expect(visible).not.toContain(secret);
+            const again = await queue(assistant.client, name, args, null);
+            expect(await again.run()).toMatchObject({
+              outcome: "completed",
+              ...result,
+            });
+          }
+          const memberships =
+            await db.client`select id from public.project_items where project_id=${project} and
+            (document_id=${link.resultDocumentId} or highlight_id=${passage.resultHighlightId})`;
+          expect(memberships).toHaveLength(0);
+          const progress =
+            await db.client`select reading_progress from public.documents where id=${link.resultDocumentId}`;
+          expect(progress[0]?.reading_progress).toBe(0.42);
+          const archive = await assistant.client.callTool({
+            name: "documents_archive",
+            arguments: { documentId: link.resultDocumentId },
+          });
+          expect(archive.structuredContent).toMatchObject({
+            document: { readingStatus: "archived" },
+            recallCardsEnrolled: 0,
+          });
+          const pending = await queue(
+            research.client,
+            "highlights_create_standalone",
+            { text: "Do not store", projectId: project },
+            project,
+          );
+          expect((await owner("grants/revoke", { id: limitedId })).status).toBe(
+            200,
+          );
+          expect(await pending.run()).toMatchObject({
+            outcome: "failed",
+            errorCode: "grant_inactive",
+          });
+          expect(
+            await db.client`select id from public.highlights where space_id=${library} and text='Do not store'`,
+          ).toHaveLength(0);
+          const res = await fetch(`${baseUrl}/v1/highlights`, {
+            headers: { authorization: `Bearer ${researchToken}` },
+          });
+          expect(res.status).toBe(403);
+          expect(await search(assistant.client)).toEqual(
+            [privatePassage, sharedPassage].sort(),
+          );
+          expect(
+            (await owner("grants/revoke", { id: assistantGrant })).status,
+          ).toBe(200);
+        } finally {
+          await research.close();
+        }
+      } finally {
+        await assistant.close();
+      }
+    } finally {
+      await db.client`delete from public.highlights where id=${other}`;
+      await db.client`delete from auth.users where id=${person}`;
     }
   });
 });

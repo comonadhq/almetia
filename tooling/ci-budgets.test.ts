@@ -50,6 +50,12 @@ describe("tooling/ci-budgets", () => {
           durationSeconds: 40,
         },
         {
+          name: "test-unit-shard (1)",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 80,
+        },
+        {
           name: "test-db-shard (1)",
           status: "completed",
           conclusion: "success",
@@ -95,7 +101,7 @@ describe("tooling/ci-budgets", () => {
       config,
     );
     expect(passing.ok).toBe(true);
-    expect(passing.checked).toHaveLength(10);
+    expect(passing.checked).toHaveLength(11);
     expect(passing.skippedJobs).toEqual(["test-ui-shard (1)"]);
     expect(passing.missingJobs).toEqual([]);
 
@@ -140,6 +146,12 @@ describe("tooling/ci-budgets", () => {
           conclusion: "success",
           durationSeconds: 155,
         },
+        {
+          name: "test-unit-shard (2)",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 81,
+        },
       ],
       config,
     );
@@ -147,6 +159,7 @@ describe("tooling/ci-budgets", () => {
     expect(failing.violations.map((v) => v.jobName)).toEqual([
       "static",
       "test-db-shard (2)",
+      "test-unit-shard (2)",
     ]);
 
     const parsedApi = parseGitHubJobsPayload({

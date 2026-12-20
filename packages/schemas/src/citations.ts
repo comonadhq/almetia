@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ApiScope } from "./grants";
 import {
   type HighlightAnchor,
   HighlightAnchorSchema,
@@ -85,6 +86,18 @@ export function buildDocumentCitation(
     canonicalUrl: input.canonicalUrl ?? null,
     projectIds: filterVisibleProjectIds(input.projectIds, visibleProjectIds),
   };
+}
+
+export function visibleHighlightAnchor(
+  anchor: HighlightAnchor | null,
+  documentId: string | null,
+  scopes: ReadonlySet<ApiScope> | undefined,
+): HighlightAnchor | null {
+  if (anchor === null || scopes === undefined) return anchor;
+  if (documentId === null || !scopes.has("documents:read")) return null;
+  return scopes.has("source:read")
+    ? anchor
+    : { ...anchor, prefix: "", suffix: "" };
 }
 
 export interface HighlightCitationInput {

@@ -54,6 +54,7 @@ import {
 import { logError, logInfo, logWarn } from "@almetia/logger";
 import {
   formatMediaRef,
+  GrantScopeKindSchema,
   MAX_MEDIA_PER_DOCUMENT,
   SnapshotMediaRehostStateSchema,
 } from "@almetia/schemas";
@@ -124,6 +125,21 @@ export interface CacheDocumentPayload {
   readonly documentId: string;
 }
 
+interface AgentCaptureClaim {
+  readonly captureEventId: string;
+  readonly claimToken: string;
+}
+
+export async function lockAgentCapture(
+  tx: AlmetiaDb,
+  claim: AgentCaptureClaim,
+) {
+  const [row] = await tx.execute(sql`
+    select public.lock_capture_grant(${claim.captureEventId}::uuid, ${claim.claimToken}::uuid) as scope
+  `);
+  return GrantScopeKindSchema.nullable().parse(row?.scope);
+}
+
 export interface CacheDocumentDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
@@ -147,6 +163,7 @@ async function syncLinkedCaptureEvents(
   const linked = await tx
     .select({
       id: captureEvents.id,
+      grantId: captureEvents.grantId,
       claimToken: captureEvents.claimToken,
       resolvedToInbox: captureEvents.resolvedToInbox,
     })
@@ -162,7 +179,20 @@ async function syncLinkedCaptureEvents(
 
   for (const row of linked) {
     if (row.claimToken === null) continue;
-    if (outcome.kind === "completed") {
+    const inactive =
+      row.grantId !== null &&
+      (await lockAgentCapture(tx, {
+        captureEventId: row.id,
+        claimToken: row.claimToken,
+      })) === null;
+    const result = inactive
+      ? {
+          kind: "failed" as const,
+          errorCode: "grant_inactive",
+          errorMessage: "This connection can no longer save here",
+        }
+      : outcome;
+    if (result.kind === "completed") {
       await tx.execute(sql`
         select id from public.complete_capture_event(
           ${spaceId}::uuid,
@@ -181,8 +211,8 @@ async function syncLinkedCaptureEvents(
           ${spaceId}::uuid,
           ${row.id}::uuid,
           ${row.claimToken}::uuid,
-          ${outcome.errorCode}::text,
-          ${outcome.errorMessage}::text,
+          ${result.errorCode}::text,
+          ${result.errorMessage}::text,
           ${row.resolvedToInbox}::boolean,
           false::boolean
         )
@@ -366,6 +396,7 @@ export async function dispatchSnapshotMediaRehostBestEffort(
 export async function executeCacheDocumentUrl(
   payload: CacheDocumentPayload,
   deps: CacheDocumentDeps,
+  agentClaim?: AgentCaptureClaim,
 ): Promise<FetchSettled> {
   const ownerId = await lookupSpaceOwnerId(deps.spaceDb, payload.spaceId);
   if (ownerId === null) {
@@ -381,6 +412,8 @@ export async function executeCacheDocumentUrl(
     deps.spaceDb,
     { userId: ownerId, role: "authenticated" },
     async (tx) => {
+      if (agentClaim && (await lockAgentCapture(tx, agentClaim)) === null)
+        return { kind: "already_failed", error: "grant_inactive", attempts: 0 };
       const claimedRows = await tx
         .update(documents)
         .set({
@@ -605,6 +638,42 @@ export async function executeCacheDocumentUrl(
     }
   }
 
+  const inactive = new Error("Capture permission ended");
+  const checkPermission = async (tx: AlmetiaDb) => {
+    if (agentClaim && (await lockAgentCapture(tx, agentClaim)) === null)
+      throw inactive;
+  };
+  const markInactive = async (error: unknown) => {
+    if (error !== inactive) throw error;
+    return withSpaceTransaction(
+      deps.spaceDb,
+      { userId: ownerId, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(documents)
+          .set({ fetchStatus: "failed", fetchError: "grant_inactive" })
+          .where(
+            and(
+              eq(documents.spaceId, payload.spaceId),
+              eq(documents.id, payload.documentId),
+              eq(documents.fetchStatus, "fetching"),
+              eq(documents.fetchAttempts, claim.attempts),
+              isNull(documents.deletedAt),
+            ),
+          );
+        return {
+          outcome: {
+            status: "failed",
+            documentId: payload.documentId,
+            error: "grant_inactive",
+            attempts: claim.attempts,
+          },
+          committed: false,
+          hasRehostableMedia: false,
+        } as const;
+      },
+    );
+  };
   const exit = await Effect.runPromiseExit(
     Effect.provide(
       extractUrl(claim.canonicalUrl),
@@ -622,6 +691,7 @@ export async function executeCacheDocumentUrl(
       readonly outcome: FetchSettled;
       readonly committed: boolean;
     }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
+      await checkPermission(tx);
       const currentRows = await tx
         .select({
           id: documents.id,
@@ -674,6 +744,7 @@ export async function executeCacheDocumentUrl(
                 isNull(documents.deletedAt),
               ),
             );
+          await checkPermission(tx);
           await syncLinkedCaptureEvents(
             tx,
             payload.spaceId,
@@ -719,6 +790,7 @@ export async function executeCacheDocumentUrl(
         };
       }
       const errorCode = fetchError.split(":")[0]?.trim() || fetchError;
+      await checkPermission(tx);
       await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
         kind: "failed",
         errorCode,
@@ -733,7 +805,7 @@ export async function executeCacheDocumentUrl(
         },
         committed: true,
       };
-    });
+    }).catch(markInactive);
     if (settledFailure.committed && settledFailure.outcome.status === "ready") {
       logInfo("task.document.cache_url.ready", {
         spaceId: payload.spaceId,
@@ -912,6 +984,7 @@ export async function executeCacheDocumentUrl(
     readonly committed: boolean;
     readonly hasRehostableMedia: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
+    await checkPermission(tx);
     const currentDocRows = await tx
       .select({
         title: documents.title,
@@ -1106,6 +1179,7 @@ export async function executeCacheDocumentUrl(
         payload.spaceId,
         payload.documentId,
       );
+      await checkPermission(tx);
       await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
         kind: "completed",
       });
@@ -1238,6 +1312,7 @@ export async function executeCacheDocumentUrl(
       embeddings: chunkEmbeddings,
     });
 
+    await checkPermission(tx);
     await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
       kind: "completed",
     });
@@ -1251,7 +1326,7 @@ export async function executeCacheDocumentUrl(
       committed: true,
       hasRehostableMedia,
     };
-  });
+  }).catch(markInactive);
 
   if (settledReady.committed && settledReady.outcome.status === "ready") {
     logInfo("task.document.cache_url.ready", {

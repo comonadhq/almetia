@@ -768,7 +768,7 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(restoredReviews.map((r) => r.id)).toEqual([reviewId]);
   });
 
-  test("enforces JWT-only space.delete, confirmation phrase, Stripe-first abort, Auth-first delete, and MCP destructiveHint", async () => {
+  test("enforces JWT-only space.delete, confirmation phrase, Stripe-first abort, Auth-first delete, and omits deletion from MCP", async () => {
     const callOrder: string[] = [];
     let failStripe = true;
     let failAuth = false;
@@ -893,7 +893,6 @@ describe("B17 export, restore, and interactive Space deletion", () => {
       .where(eq(spaces.id, spaceDId));
     expect(spaceDAfterAuthFail?.id).toBe(spaceDId);
 
-    // MCP tools/list reports destructiveHint: true on space_delete
     const mcpListResp = await app.request("/mcp", {
       method: "POST",
       headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtD}` },
@@ -916,7 +915,7 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     const exportTool = mcpList.result.tools.find(
       (tool) => tool.name === "export_create",
     );
-    expect(deleteTool?.annotations?.destructiveHint).toBe(true);
+    expect(deleteTool).toBeUndefined();
     expect(exportTool?.annotations?.destructiveHint).toBe(false);
 
     // Auth Admin success -> Stripe first, then Auth Admin DELETE, cascades Space D cleanly

@@ -1,6 +1,11 @@
 "use client";
 
-import { ApiScopeSchema } from "@almetia/schemas";
+import {
+  AGENT_FULL_OPERATIONS,
+  ApiScopeSchema,
+  decideConsent,
+  type GrantCredential,
+} from "@almetia/schemas";
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -26,7 +31,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@almetia/ui";
-import { useEffect, useState } from "react";
+import { Copy } from "lucide-react";
+import Link from "next/link";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
 import {
   type ApiTokenItem,
   createAgentGrant,
@@ -35,18 +42,32 @@ import {
   listAgentGrantEvents,
   listAgentGrants,
   listApiTokens,
-  listProjects,
   revokeAgentGrant,
   updateAgentGrant,
 } from "@/lib/api";
-import { type GrantChoice, GrantChoiceForm } from "./agent-grant-form";
+import { GrantActions, presets, scopeCopy } from "./agent-grant-controls";
+import { GrantChoiceForm, GrantTime } from "./agent-grant-form";
+import { CopyButton } from "./tokens-manager";
 
-type Grant = Awaited<ReturnType<typeof listAgentGrants>>["grants"][number];
+type Grant = Awaited<ReturnType<typeof updateAgentGrant>>;
 type GrantEvents = Awaited<ReturnType<typeof listAgentGrantEvents>>["events"];
-type FormOptions = {
-  readonly tokens: ApiTokenItem[];
-  readonly projects: Awaited<ReturnType<typeof listProjects>>["projects"];
-};
+
+const auditSubjects = new Map([
+  ["documents", "Document"],
+  ["highlights", "Highlight"],
+  ["notes", "Note"],
+  ["project_items", "Project membership"],
+  ["capture_events", "Capture"],
+]);
+
+function describeEvent(event: GrantEvents[number]) {
+  if (event.kind === "call") return `${event.door} · ${event.outcome}`;
+  const action = event.operation === "insert" ? "Added" : "Updated";
+  const subject = auditSubjects.get(event.tableName ?? "") ?? "item";
+  return [`${action} ${subject}`, event.targetTitle]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 function readableError(error: unknown) {
   return error instanceof Error
@@ -88,17 +109,10 @@ function GrantAudit({ id }: { readonly id: string }) {
               key={event.id}
               className="flex flex-wrap justify-between gap-x-3"
             >
-              <span>
-                {event.kind === "call"
-                  ? `${event.door} · ${event.outcome}`
-                  : `${event.operation} · ${event.tableName} · ${event.rowId}`}
+              <span>{describeEvent(event)}</span>
+              <span className="text-muted-foreground">
+                <GrantTime value={event.occurredAt} />
               </span>
-              <time
-                className="text-muted-foreground"
-                dateTime={event.occurredAt}
-              >
-                {event.occurredAt.replace("T", " ").slice(0, 19)} UTC
-              </time>
             </li>
           ))}
         </ol>
@@ -117,10 +131,11 @@ function GrantEdit({
   readonly onClose: () => void;
 }) {
   const [label, setLabel] = useState(grant.label);
-  const [date, setDate] = useState(grant.expiresAt.slice(0, 10));
+  const [date, setDate] = useState(() => grant.expiresAt.slice(0, 10));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  async function save() {
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     setSaving(true);
     setError(null);
     try {
@@ -141,13 +156,7 @@ function GrantEdit({
     }
   }
   return (
-    <form
-      className="space-y-3 border-t pt-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void save();
-      }}
-    >
+    <form className="space-y-3 border-t pt-3" onSubmit={save}>
       <Field>
         <FieldLabel>Grant label</FieldLabel>
         <Input
@@ -160,21 +169,227 @@ function GrantEdit({
       <Field>
         <FieldLabel>Expires on (UTC)</FieldLabel>
         <Input type="date" required value={date} onValueChange={setDate} />
+        <p className="text-xs text-muted-foreground">
+          Change this date to renew the grant. The token expiry stays the same.
+        </p>
       </Field>
       {error !== null ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
       ) : null}
-      <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={saving}>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="submit"
+          size="sm"
+          data-agent-confirm={`Update ${grant.label}`}
+          disabled={saving}
+        >
           Save changes
         </Button>
-        <Button type="button" size="sm" variant="outline" onClick={onClose}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={saving}
+          onClick={onClose}
+        >
           Cancel edit
         </Button>
       </div>
     </form>
+  );
+}
+
+function EditAccess({
+  grant,
+  onChange,
+  onClose,
+}: {
+  readonly grant: Grant;
+  readonly onChange: (value: Grant) => void;
+  readonly onClose: () => void;
+}) {
+  const [token, setToken] = useState<ApiTokenItem | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { credential } = grant;
+  useEffect(() => {
+    if (credential.kind !== "pat") return;
+    let cancelled = false;
+    void listApiTokens(createApiClient()).then(
+      ({ tokens }) => {
+        if (cancelled) return;
+        const selected = tokens.find(
+          (item) =>
+            item.id === credential.apiTokenId && item.revokedAt === null,
+        );
+        if (selected) setToken(selected);
+        else setError("This token is no longer available.");
+      },
+      (cause) => {
+        if (!cancelled) setError(readableError(cause));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [credential]);
+  if (error) return <p role="alert">{error}</p>;
+  if (credential.kind === "pat" && !token)
+    return <p role="status">Checking token permissions…</p>;
+  return (
+    <GrantChoiceForm
+      credential={credential}
+      credentialScopes={token ? tokenScopes(token) : grant.operations}
+      credentialExpiresAt={grant.credentialExpiresAt}
+      existing={grant}
+      label={grant.label}
+      onSubmit={async (choice) => {
+        onChange(
+          await updateAgentGrant(createApiClient(), {
+            ...choice,
+            id: grant.id,
+          }),
+        );
+        onClose();
+      }}
+      submitLabel="Save access"
+      onCancel={onClose}
+    />
+  );
+}
+
+function grantSummary(grant: Grant, now: Date) {
+  const { operations, preset, status } = decideConsent({
+    scopeKind: grant.scopeKind,
+    operations: grant.operations,
+    credentialScopes: AGENT_FULL_OPERATIONS,
+    requestedScopes: AGENT_FULL_OPERATIONS,
+    expiresAt: new Date(grant.expiresAt),
+    revokedAt: grant.revokedAt ? new Date(grant.revokedAt) : null,
+    now,
+  });
+  const revoked = status === "revoked" || grant.status === "revoked";
+  const expired = status === "expired" || grant.status === "expired";
+  const tokenExpired =
+    grant.credentialStatus === "expired" ||
+    (grant.credentialExpiresAt !== null &&
+      Date.parse(grant.credentialExpiresAt) <= now.getTime());
+  const reconnect =
+    !revoked &&
+    !expired &&
+    grant.credential.kind === "oauth_client" &&
+    (tokenExpired || grant.credentialStatus !== "active");
+  const hasProjects = grant.projectIds.length > 0;
+  const library = grant.scopeKind === "entire_library";
+  const live =
+    !revoked &&
+    !expired &&
+    !tokenExpired &&
+    grant.credentialStatus === "active" &&
+    (library || hasProjects) &&
+    operations.length > 0;
+  const badge = revoked
+    ? "Revoked"
+    : expired
+      ? "Expired"
+      : reconnect
+        ? "Reconnect"
+        : tokenExpired
+          ? "Token expired"
+          : grant.credentialStatus === "revoked"
+            ? "Token revoked"
+            : live
+              ? "Active"
+              : "Inactive";
+  const { label } = scopeCopy[grant.scopeKind];
+  const scope = library
+    ? label
+    : hasProjects
+      ? label + " · " + grant.projectNames.join(", ")
+      : "No Projects shared";
+  return {
+    live,
+    reconnect,
+    badge,
+    scope,
+    rights: live ? presets[preset] : "No access",
+    operations: live ? operations : [],
+  };
+}
+
+function GrantSummary({ grant }: { readonly grant: Grant }) {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const permission = Date.parse(grant.expiresAt);
+    if (grant.status !== "active" || permission <= now.getTime()) return;
+    const token = grant.credentialExpiresAt
+      ? Date.parse(grant.credentialExpiresAt)
+      : null;
+    const next =
+      token !== null && token > now.getTime()
+        ? Math.min(token, permission)
+        : permission;
+    const timer = window.setTimeout(
+      () => setNow(new Date()),
+      Math.min(2_147_483_647, Math.max(0, next - Date.now())),
+    );
+    return () => window.clearTimeout(timer);
+  }, [grant.status, grant.expiresAt, grant.credentialExpiresAt, now]);
+  const { live, badge, scope, rights, operations, reconnect } = grantSummary(
+    grant,
+    now,
+  );
+  const pat = grant.credential.kind === "pat";
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-baseline gap-2">
+        <span className="font-medium">{grant.label}</span>
+        <Badge variant={live ? "evergreen" : "outline"}>{badge}</Badge>
+        <span className="text-xs text-muted-foreground">
+          {pat ? "Personal access token" : "OAuth"}
+        </span>
+      </div>
+      <p>
+        {scope} · {rights}
+      </p>
+      {reconnect ? (
+        <p role="status">
+          Reconnect from the app to review permissions and restore access.
+        </p>
+      ) : null}
+      <dl className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-3">
+        <div>
+          <dt>Permission expires</dt>
+          <dd>
+            <GrantTime value={grant.expiresAt} />
+          </dd>
+        </div>
+        <div>
+          <dt>Token expires</dt>
+          <dd>
+            {grant.credentialExpiresAt ? (
+              <GrantTime value={grant.credentialExpiresAt} />
+            ) : pat ? (
+              "Never"
+            ) : (
+              "No token"
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>Last used</dt>
+          <dd>
+            {grant.lastUsedAt ? (
+              <GrantTime value={grant.lastUsedAt} />
+            ) : (
+              "Never"
+            )}
+          </dd>
+        </div>
+      </dl>
+      <GrantActions label={`Inspect ${grant.label}`} operations={operations} />
+    </div>
   );
 }
 
@@ -185,8 +400,9 @@ function GrantRow({
   readonly grant: Grant;
   readonly onChange: (value: Grant) => void;
 }) {
+  const { rawToken, ...details } = grant;
   const [showAudit, setShowAudit] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<"details" | "access" | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -203,27 +419,39 @@ function GrantRow({
     }
   }
   return (
-    <li className="space-y-3 rounded-material-base border p-3">
-      <div className="flex flex-wrap items-baseline gap-2">
-        <span className="font-medium">{grant.label}</span>
-        <Badge variant="outline" className="capitalize">
-          {grant.status === "revoked" ? "Revoked" : grant.status}
-        </Badge>
-        <span className="text-sm text-muted-foreground">
-          {grant.credential.kind === "pat" ? "Personal access token" : "OAuth"}{" "}
-          · {grant.projectIds.length} Projects · Expires{" "}
-          {grant.expiresAt.slice(0, 10)}
-        </span>
-      </div>
-      <p className="text-sm text-muted-foreground">
-        {grant.operations.join(", ")}
-      </p>
+    <li className="min-w-0 space-y-3 rounded-material-base bg-background p-3 text-sm [overflow-wrap:anywhere]">
+      <GrantSummary grant={grant} />
+      {rawToken ? (
+        <div className="space-y-2 rounded-material-base border p-3">
+          <p role="status">
+            Access updated. Copy your new token now. The old token has stopped
+            working.
+          </p>
+          <code className="block break-all text-xs">{rawToken}</code>
+          <div className="flex flex-wrap gap-2">
+            <CopyButton value={rawToken} label="Copy new token" />
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => onChange(details)}
+            >
+              Hide new token
+            </Button>
+          </div>
+        </div>
+      ) : null}
       <div className="flex flex-wrap gap-2">
-        <ToggleAudit
-          label={grant.label}
-          active={showAudit}
-          toggle={() => setShowAudit(!showAudit)}
-        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-label={`Audit for ${grant.label}`}
+          aria-expanded={showAudit}
+          onClick={() => setShowAudit(!showAudit)}
+        >
+          Audit history
+        </Button>
         {grant.status !== "revoked" ? (
           <>
             <Button
@@ -231,10 +459,22 @@ function GrantRow({
               size="sm"
               variant="outline"
               aria-label={`Edit ${grant.label}`}
-              aria-expanded={editing}
-              onClick={() => setEditing(!editing)}
+              aria-expanded={editing === "details"}
+              onClick={() =>
+                setEditing(editing === "details" ? null : "details")
+              }
             >
               Edit
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-label={`Edit access for ${grant.label}`}
+              aria-expanded={editing === "access"}
+              onClick={() => setEditing(editing === "access" ? null : "access")}
+            >
+              Edit access
             </Button>
             <AlertDialog
               open={confirming}
@@ -251,10 +491,12 @@ function GrantRow({
               </AlertDialogTrigger>
               <AlertDialogBackdrop />
               <AlertDialogContent>
-                <AlertDialogTitle>Revoke {grant.label}?</AlertDialogTitle>
+                <AlertDialogTitle className="[overflow-wrap:anywhere]">
+                  Revoke {grant.label}?
+                </AlertDialogTitle>
                 <AlertDialogDescription>
-                  The credential loses access through this Agent Grant
-                  immediately.
+                  This app loses access immediately. It can keep a copy of
+                  material it already read.
                 </AlertDialogDescription>
                 {error !== null ? (
                   <p role="alert" className="text-sm text-destructive">
@@ -268,6 +510,7 @@ function GrantRow({
                   <Button
                     type="button"
                     variant="destructive"
+                    data-agent-confirm={`Revoke ${grant.label}`}
                     disabled={revoking}
                     onClick={() => void revoke()}
                   >
@@ -279,11 +522,18 @@ function GrantRow({
           </>
         ) : null}
       </div>
-      {editing && grant.status !== "revoked" ? (
+      {editing === "access" && grant.status !== "revoked" ? (
+        <EditAccess
+          grant={grant}
+          onChange={onChange}
+          onClose={() => setEditing(null)}
+        />
+      ) : null}
+      {editing === "details" && grant.status !== "revoked" ? (
         <GrantEdit
           grant={grant}
           onChange={onChange}
-          onClose={() => setEditing(false)}
+          onClose={() => setEditing(null)}
         />
       ) : null}
       {showAudit ? <GrantAudit id={grant.id} /> : null}
@@ -291,81 +541,112 @@ function GrantRow({
   );
 }
 
-function ToggleAudit({
-  label,
-  active,
-  toggle,
-}: {
-  readonly label: string;
-  readonly active: boolean;
-  readonly toggle: () => void;
-}) {
-  return (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      aria-label={`Audit for ${label}`}
-      aria-expanded={active}
-      onClick={toggle}
-    >
-      Audit history
-    </Button>
-  );
+function tokenScopes(token: ApiTokenItem) {
+  return token.scopes.flatMap((scope) => {
+    const parsed = ApiScopeSchema.safeParse(scope);
+    return parsed.success ? [parsed.data] : [];
+  });
 }
 
 function NewGrant({
-  options,
+  tokens,
   onCreate,
   onClose,
 }: {
-  readonly options: FormOptions;
+  readonly tokens: readonly ApiTokenItem[];
   readonly onCreate: (value: Grant) => void;
   readonly onClose: () => void;
 }) {
-  const [tokenId, setTokenId] = useState(options.tokens[0]?.id ?? null);
-  const token = options.tokens.find(({ id }) => id === tokenId);
-  async function create(choice: GrantChoice, apiTokenId: string) {
-    onCreate(
-      await createAgentGrant(createApiClient(), {
-        ...choice,
-        credential: { kind: "pat", apiTokenId },
-      }),
+  const [tokenId, setTokenId] = useState(tokens[0]?.id ?? null);
+  const [label, setLabel] = useState("");
+  const token = tokens.find(({ id }) => id === tokenId);
+  const credential = useMemo<GrantCredential | null>(
+    () => (token ? { kind: "pat", apiTokenId: token.id } : null),
+    [token],
+  );
+  const scopes = useMemo(() => (token ? tokenScopes(token) : []), [token]);
+  if (token === undefined || !credential) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        No unused tokens.{" "}
+        <Link className="underline" href="/settings#tokens">
+          Create a personal access token
+        </Link>{" "}
+        or connect with OAuth.
+      </p>
     );
-    onClose();
   }
   return (
-    <div className="space-y-4 rounded-material-base border p-4">
-      <Select value={tokenId} onValueChange={(id) => setTokenId(id)}>
+    <div className="space-y-4 rounded-material-base bg-background p-4">
+      <Select
+        value={tokenId}
+        onValueChange={setTokenId}
+        items={tokens.map((item) => ({ value: item.id, label: item.name }))}
+      >
         <SelectLabel>Personal access token</SelectLabel>
         <SelectTrigger>
           <SelectValue placeholder="Select a token" />
         </SelectTrigger>
         <SelectContent>
-          {options.tokens.map((item) => (
+          {tokens.map((item) => (
             <SelectItem key={item.id} value={item.id}>
               {item.name}
             </SelectItem>
           ))}
         </SelectContent>
       </Select>
-      {token === undefined ? (
-        <p className="text-sm text-muted-foreground">
-          Create a personal access token in Settings before adding a grant.
-        </p>
-      ) : (
-        <GrantChoiceForm
-          key={token.id}
-          allowedOperations={token.scopes.flatMap((scope) => {
-            const parsed = ApiScopeSchema.safeParse(scope);
-            return parsed.success ? [parsed.data] : [];
-          })}
-          projects={options.projects}
-          initialLabel=""
-          submitLabel="Create grant"
-          onSubmit={(choice) => create(choice, token.id)}
-        />
-      )}
+      <GrantChoiceForm
+        credential={credential}
+        credentialScopes={scopes}
+        credentialExpiresAt={token.expiresAt}
+        label={label}
+        onLabelChange={setLabel}
+        submitLabel="Create grant"
+        onSubmit={async (choice) => {
+          onCreate(
+            await createAgentGrant(createApiClient(), {
+              ...choice,
+              credential,
+            }),
+          );
+          onClose();
+        }}
+        onCancel={onClose}
+      />
+    </div>
+  );
+}
+
+function ConnectionSetup() {
+  const [feedback, setFeedback] = useState("");
+  const address = DEFAULT_API_BASE_URL.replace(/\/$/, "") + "/mcp";
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(address);
+      setFeedback("Address copied.");
+    } catch {
+      setFeedback("Select the address and copy it manually.");
+    }
+  }
+  return (
+    <div className="space-y-2 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-material-base bg-background px-3 py-2">
+        <code className="min-w-0 break-all text-xs select-all">{address}</code>
+        <Button type="button" size="sm" variant="outline" onClick={copy}>
+          <Copy className="size-3.5" aria-hidden="true" />
+          Copy address
+        </Button>
+      </div>
+      <p role="status" className="text-xs empty:hidden">
+        {feedback}
+      </p>
+      <ol className="list-decimal space-y-1 pl-5 text-muted-foreground">
+        <li>Add a remote MCP server in your app. Paste the address above.</li>
+        <li>Choose OAuth. Sign in to Almetia and review access.</li>
+      </ol>
+      <p className="text-muted-foreground">
+        For a personal access token, create a grant below.
+      </p>
     </div>
   );
 }
@@ -373,9 +654,7 @@ function NewGrant({
 export function AgentGrantsManager() {
   const [grants, setGrants] = useState<Grant[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [options, setOptions] = useState<FormOptions | null>(null);
+  const [tokens, setTokens] = useState<ApiTokenItem[] | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -393,64 +672,62 @@ export function AgentGrantsManager() {
   }, []);
 
   async function beginCreate() {
-    if (creating) {
-      setCreating(false);
+    if (tokens !== null) {
+      setTokens(null);
       return;
     }
-    setLoading(true);
+    if (!grants) return;
     setError(null);
-    const client = createApiClient();
     try {
-      const [tokens, projects] = await Promise.all([
-        listApiTokens(client),
-        listProjects(client, { limit: 100 }),
-      ]);
-      setOptions({
-        projects: projects.projects,
-        tokens: tokens.tokens.filter(
-          (token) =>
-            token.revokedAt === null &&
-            (token.expiresAt === null ||
-              Date.parse(token.expiresAt) > Date.now()),
+      const used = new Set(
+        grants.flatMap(({ credential }) =>
+          credential.kind === "pat" ? [credential.apiTokenId] : [],
         ),
-      });
-      setCreating(true);
+      );
+      const result = await listApiTokens(createApiClient());
+      const now = Date.now();
+      setTokens(
+        result.tokens.filter(
+          (token) =>
+            !used.has(token.id) &&
+            token.revokedAt === null &&
+            (token.expiresAt === null || Date.parse(token.expiresAt) > now),
+        ),
+      );
     } catch (cause) {
       setError(readableError(cause));
-    } finally {
-      setLoading(false);
     }
   }
 
   return (
-    <Card id="agent-grants" className="scroll-mt-20">
+    <Card id="agent-grants" className="min-w-0 scroll-mt-20">
       <CardHeader>
         <CardTitle level={2}>Agent Grants</CardTitle>
         <CardDescription>
-          Share selected Projects with an external agent. For MCP, connect to{" "}
-          <code className="break-all">{DEFAULT_API_BASE_URL}/mcp</code> and sign
-          in with OAuth, or add a grant to a personal access token.
+          Connect an app to your library or a few Projects. Choose what it can
+          do.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        <ConnectionSetup />
         <Button
           type="button"
           variant="outline"
-          disabled={loading}
-          aria-expanded={creating}
-          onClick={() => void beginCreate()}
+          disabled={grants === null}
+          aria-expanded={tokens !== null}
+          onClick={beginCreate}
         >
-          {loading ? "Loading…" : creating ? "Close grant form" : "New grant"}
+          {tokens !== null ? "Close grant form" : "New grant"}
         </Button>
         {error !== null ? (
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
         ) : null}
-        {creating && options !== null ? (
+        {tokens !== null ? (
           <NewGrant
-            options={options}
-            onClose={() => setCreating(false)}
+            tokens={tokens}
+            onClose={() => setTokens(null)}
             onCreate={(grant) =>
               setGrants((current) => [grant, ...(current ?? [])])
             }
@@ -473,7 +750,7 @@ export function AgentGrantsManager() {
                 onChange={(value) =>
                   setGrants(
                     (rows) =>
-                      rows?.map((row) => (row.id === value.id ? value : row)) ??
+                      rows?.map((row) => (row.id === grant.id ? value : row)) ??
                       null,
                   )
                 }

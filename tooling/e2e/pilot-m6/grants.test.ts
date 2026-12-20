@@ -367,7 +367,10 @@ describe("B19 Agent Grant lifecycle", () => {
     ).toBe(200);
     const audit = await rest(`/grants/events?id=${grantId}`, ownerJwt);
     expect(audit.status).toBe(200);
-    expect(await audit.json()).toMatchObject({
+    const events = await audit.json();
+    expect(JSON.stringify(events)).not.toContain("Atlatl shared passage");
+    expect(JSON.stringify(events)).not.toContain("Atlatl audited Note");
+    expect(events).toMatchObject({
       events: expect.arrayContaining([
         expect.objectContaining({
           kind: "call",
@@ -393,16 +396,30 @@ describe("B19 Agent Grant lifecycle", () => {
           kind: "write",
           tableName: "highlights",
           rowId: ids.highlightA,
+          targetTitle: "Atlatl Research A2",
           operation: "update",
         }),
         expect.objectContaining({
           kind: "write",
           tableName: "notes",
           rowId: ids.noteA,
+          targetTitle: "Atlatl Note A",
           operation: "update",
         }),
       ]),
     });
+    await db.client`update public.documents set reading_status='discarded' where id=${ids.secondDocumentA}`;
+    const hidden = await rest(`/grants/events?id=${grantId}`, ownerJwt);
+    expect(await hidden.json()).toMatchObject({
+      events: expect.arrayContaining([
+        expect.objectContaining({ rowId: ids.highlightA, targetTitle: null }),
+        expect.objectContaining({
+          rowId: ids.noteA,
+          targetTitle: "Atlatl Note A",
+        }),
+      ]),
+    });
+    await db.client`update public.documents set reading_status='later' where id=${ids.secondDocumentA}`;
     await db.client`update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 hour' where id = ${space}`;
     expect(
       (
@@ -1176,6 +1193,7 @@ describe("B19 Agent Grant lifecycle", () => {
         highlights: z.array(
           z.object({
             id: z.string(),
+            documentId: z.null(),
             documentTitle: z.string().nullable(),
             membership: HighlightProjectMembershipSchema,
           }),
@@ -1248,5 +1266,316 @@ describe("B19 Agent Grant lifecycle", () => {
       status: result.exitCode,
       errors: result.exitCode === 0 ? "" : result.stderr.toString(),
     }).toEqual({ status: 0, errors: "" });
+  });
+
+  test("Custom grants list only tools with a readable target [control:custom-tools]", async () => {
+    const tokenId = randomUUID();
+    const token = `alm_pat_${tokenId}`;
+    const operations = ["projects:write", "brain:read", "documents:read"];
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values(${tokenId},${space},'Tools',${hash(token)},${operations})`;
+    const created = await rest("/grants", ownerJwt, {
+      scopeKind: "entire_library",
+      operations,
+      credential: { kind: "pat", apiTokenId: tokenId },
+      label: "Custom",
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+    async function tools(scopes: string[]) {
+      await db.client`update private.api_tokens set scopes=${scopes} where id=${tokenId}`;
+      const response = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...mcpHeaders, ...auth(token) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(response.status).toBe(200);
+      return z
+        .object({
+          result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+        })
+        .parse(await response.json())
+        .result.tools.map(({ name }) => name);
+    }
+    expect(await tools(operations)).toEqual(
+      expect.arrayContaining([
+        "brain_related_highlights",
+        "projects_add_items",
+        "projects_suggest_for_item",
+      ]),
+    );
+    const notes = await tools(["brain:read", "projects:write"]);
+    expect(notes).toContain("projects_add_items");
+    expect(notes).toContain("notes_get");
+    expect(notes).not.toContain("brain_related_highlights");
+    expect(notes).not.toContain("projects_suggest_for_item");
+    expect(
+      (
+        await rest(
+          `/brain/related-highlights?documentId=${ids.documentA}`,
+          token,
+        )
+      ).status,
+    ).toBe(403);
+    expect((await tools(["projects:write"])).sort()).toEqual([
+      "projects_get",
+      "projects_list",
+    ]);
+  });
+
+  test("Highlight edits retain only visible source context before and after conversion [control:edit-source-mask]", async () => {
+    const document = randomUUID();
+    const passage = randomUUID();
+    const project = randomUUID();
+    const anchor = {
+      snapshotId: randomUUID(),
+      exact: "Shared excerpt",
+      prefix: "Nearby text",
+      suffix: "More source",
+      startOffset: 11,
+      endOffset: 25,
+    };
+    await db.client`insert into public.projects(id,space_id,name) values(${project},${space},'Editorial')`;
+    await db.client`insert into public.documents(id,space_id,kind,title) values(${document},${space},'web','Original')`;
+    await db.client`insert into public.highlights(id,space_id,document_id,text,content_hash,anchor)
+      values(${passage},${space},${document},${anchor.exact},${passage},${JSON.stringify(anchor)}::jsonb)`;
+    await db.client`insert into public.project_items(space_id,project_id,highlight_id) values(${space},${project},${passage})`;
+    const tokenId = randomUUID();
+    const token = `alm_pat_${tokenId}`;
+    const rights = ["documents:read", "highlights:read", "highlights:write"];
+    const operations = [...rights, "source:read"];
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values(${tokenId},${space},'Editor',${hash(token)},${operations})`;
+    const created = await rest("/grants", ownerJwt, {
+      scopeKind: "selected_projects",
+      projectIds: [project],
+      operations,
+      credential: { kind: "pat", apiTokenId: tokenId },
+      label: "Editorial",
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+    const edit = async (isFavorite: boolean) => {
+      const response = await rest(
+        "/highlights",
+        token,
+        { id: passage, isFavorite },
+        "PATCH",
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const hidden = {
+      highlight: {
+        id: passage,
+        documentId: null,
+        convertedFromDocumentId: null,
+        anchor: null,
+      },
+    };
+    expect(await edit(true)).toMatchObject(hidden);
+    await db.client`insert into public.project_items(space_id,project_id,document_id) values(${space},${project},${document})`;
+    expect(await edit(false)).toMatchObject({
+      highlight: { documentId: document, anchor },
+    });
+    await db.client`update private.api_tokens set scopes=${rights} where id=${tokenId}`;
+    expect(await edit(true)).toMatchObject({
+      highlight: {
+        documentId: document,
+        anchor: { ...anchor, prefix: "", suffix: "" },
+      },
+    });
+    expect(
+      (await rest("/documents", ownerJwt, { documentId: document }, "DELETE"))
+        .status,
+    ).toBe(200);
+    expect(await edit(false)).toMatchObject(hidden);
+  });
+
+  test("converting a Document keeps direct membership and removes inherited access [control:grant-conversion]", async () => {
+    const document = randomUUID();
+    const direct = randomUUID();
+    const inherited = randomUUID();
+    const project = randomUUID();
+    const allId = randomUUID();
+    const selectedId = randomUUID();
+    const all = `alm_pat_${allId}`;
+    const selected = `alm_pat_${selectedId}`;
+    const operations = ["projects:read", "documents:read", "highlights:read"];
+    const list = async (token: string) => {
+      const response = await rest("/highlights?limit=50", token);
+      expect(response.status).toBe(200);
+      const rows = z
+        .object({
+          highlights: z.array(
+            z.object({
+              id: z.uuid(),
+              convertedFromDocumentId: z.uuid().nullable(),
+              citation: z.object({
+                documentId: z.uuid().nullable(),
+                projectIds: z.array(z.uuid()),
+              }),
+            }),
+          ),
+        })
+        .parse(await response.json());
+      return rows.highlights.filter(
+        (item) => item.id === direct || item.id === inherited,
+      );
+    };
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes) values
+        (${allId},${space},'Personal',${hash(all)},${operations}),
+        (${selectedId},${space},'Project',${hash(selected)},${operations})`;
+    await db.client`insert into public.projects(id,space_id,name) values(${project},${space},'Passage research')`;
+    await db.client`insert into public.documents(id,space_id,kind,title) values(${document},${space},'web','Keep the passages')`;
+    await db.client`insert into public.highlights(id,space_id,document_id,text,content_hash) values
+        (${direct},${space},${document},'Direct membership',${direct}),
+        (${inherited},${space},${document},'Inherited membership',${inherited})`;
+    await db.client`insert into public.project_items(space_id,project_id,document_id,highlight_id) values
+        (${space},${project},${document},null),(${space},${project},null,${direct})`;
+    for (const [apiTokenId, content] of [
+      [allId, { scopeKind: "entire_library" }],
+      [selectedId, { scopeKind: "selected_projects", projectIds: [project] }],
+    ] as const) {
+      const created = await rest("/grants", ownerJwt, {
+        ...content,
+        operations,
+        credential: { kind: "pat", apiTokenId },
+        label: "Passages",
+        expiresAt: liveExpiry(),
+      });
+      expect(created.status).toBe(200);
+    }
+    const both = [direct, inherited].sort();
+    for (const token of [all, selected])
+      expect((await list(token)).map((item) => item.id).sort()).toEqual(both);
+    expect(
+      (await rest("/documents", ownerJwt, { documentId: document }, "DELETE"))
+        .status,
+    ).toBe(200);
+    expect((await list(all)).map((item) => item.id).sort()).toEqual(both);
+    expect(await list(selected)).toEqual([
+      {
+        id: direct,
+        convertedFromDocumentId: null,
+        citation: { documentId: null, projectIds: [project] },
+      },
+    ]);
+  });
+
+  test("REST describes both consent choices and previews the live credential [control:rest-consent]", async () => {
+    const tokenId = randomUUID();
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values(${tokenId},${space},'Limited',${hash(tokenId)},array['documents:read'])`;
+    const schema = await rest("/openapi.json", ownerJwt);
+    expect(await schema.json()).toMatchObject({
+      paths: {
+        "/grants/preview": {
+          get: {
+            parameters: expect.arrayContaining([
+              expect.objectContaining({ name: "scopeKind" }),
+              expect.objectContaining({
+                name: "projectIds",
+                required: false,
+                explode: true,
+              }),
+              expect.objectContaining({
+                name: "operations",
+                required: true,
+                explode: true,
+              }),
+              expect.objectContaining({
+                name: "credential",
+                content: expect.objectContaining({
+                  "application/json": expect.any(Object),
+                }),
+              }),
+            ]),
+          },
+        },
+      },
+    });
+    const params = new URLSearchParams({
+      scopeKind: "entire_library",
+      operations: "documents:read,highlights:read",
+      credential: JSON.stringify({ kind: "pat", apiTokenId: tokenId }),
+      expiresAt: liveExpiry(),
+    });
+    params.append("operations", "source:read");
+    const preview = () =>
+      rest("/grants/preview?" + params.toString(), ownerJwt);
+    const response = await preview();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      operations: ["documents:read"],
+      snapshotsShared: false,
+      highlightCount: 0,
+      previewKey: expect.any(String),
+    });
+    params.set("projectIds", ids.projectA);
+    expect((await preview()).status).toBe(400);
+    params.delete("projectIds");
+    params.set("credential", "{");
+    expect((await preview()).status).toBe(400);
+  });
+
+  test("the fiftieth Project can be shared and the last removal denies reads [control:grant-boundaries]", async () => {
+    const tokenId = randomUUID();
+    const token = `alm_pat_${tokenId}`;
+    const projectIds = Array.from({ length: 101 }, () => randomUUID());
+    const operations = ["projects:read"];
+    await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values(${tokenId},${space},'Selections',${hash(token)},${operations})`;
+    await db.client`insert into public.projects(space_id,id,name)
+      select ${space},p,p::text from unnest(${projectIds}::uuid[]) p`;
+    const page = async (offset: number) => {
+      const result = await rest(
+        `/projects?limit=100&offset=${offset}`,
+        ownerJwt,
+      );
+      expect(result.status).toBe(200);
+      return z
+        .object({
+          projects: z.array(idOutput),
+          nextOffset: z.number().nullable(),
+        })
+        .parse(await result.json());
+    };
+    const first = await page(0);
+    expect(first.nextOffset).toBe(100);
+    const last = await page(100);
+    expect(last.nextOffset).toBeNull();
+    const allProjects = [...first.projects, ...last.projects].map(
+      (item) => item.id,
+    );
+    expect(new Set(allProjects).size).toBe(allProjects.length);
+    expect(allProjects).toEqual(expect.arrayContaining(projectIds));
+    const create = (items: string[]) =>
+      rest("/grants", ownerJwt, {
+        scopeKind: "selected_projects",
+        projectIds: items,
+        operations,
+        credential: { kind: "pat", apiTokenId: tokenId },
+        label: "Selected",
+        expiresAt: liveExpiry(),
+      });
+    expect((await create([])).status).toBe(400);
+    expect((await create(projectIds.slice(0, 51))).status).toBe(400);
+    const allowed = projectIds.slice(0, 50);
+    const saved = await create(allowed);
+    expect(saved.status).toBe(200);
+    const grant = idOutput.parse(await saved.json());
+    const visible = async () => {
+      const res = await rest("/projects?limit=50", token);
+      expect(res.status).toBe(200);
+      return z
+        .object({ projects: z.array(idOutput) })
+        .parse(await res.json())
+        .projects.map((p) => p.id)
+        .sort();
+    };
+    expect(await visible()).toEqual(allowed.sort());
+    await db.client`delete from public.agent_grant_projects where grant_id=${grant.id}`;
+    expect(await visible()).toEqual([]);
   });
 });

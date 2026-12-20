@@ -608,6 +608,7 @@ export async function listProjects(
   input: {
     readonly status?: ProjectStatus | undefined;
     readonly limit: number;
+    readonly offset?: number | undefined;
   },
   options?: { readonly isAgent?: boolean },
 ): Promise<readonly ProjectSummaryDto[]> {
@@ -623,8 +624,9 @@ export async function listProjects(
     .select()
     .from(projects)
     .where(and(...conditions))
-    .orderBy(desc(projects.updatedAt), asc(projects.name))
-    .limit(input.limit);
+    .orderBy(desc(projects.updatedAt), asc(projects.name), asc(projects.id))
+    .limit(input.limit)
+    .offset(input.offset ?? 0);
 
   const countsMap = await loadProjectCounts(
     tx,
@@ -1101,7 +1103,10 @@ export async function getProjectDetail(
     if (row === undefined) continue;
     detailHighlights.push({
       id: row.id,
-      documentId: row.documentId,
+      documentId:
+        row.documentId !== null && docTitleById.has(row.documentId)
+          ? row.documentId
+          : null,
       documentTitle:
         row.documentId !== null
           ? (docTitleById.get(row.documentId) ?? null)

@@ -1008,7 +1008,17 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         ).toBeLessThanOrEqual(2);
       }
 
-      await page.setViewportSize({ width: 375, height: 812 });
+      expect(
+        await applyViewportAndCheck(page, {
+          viewport: { width: 375, height: 812 },
+        }),
+      ).toEqual([]);
+      await expect(
+        page.getByRole("progressbar", { name: "Reading progress" }),
+      ).toHaveAttribute(
+        "aria-valuetext",
+        `${expectedPercent}% current, ${expectedPercent}% saved`,
+      );
       let failedMobileWrites = 0;
       await page.route("**/trpc/documents.updateProgress*", async (route) => {
         failedMobileWrites += 1;

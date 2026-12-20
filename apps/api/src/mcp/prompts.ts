@@ -51,7 +51,7 @@ export const MCP_RECIPE_PROMPTS: Readonly<
     name: "almetia_study_podcast_brief",
     title: "Almetia Study Podcast Brief",
     description:
-      "Builds a cited spoken study brief from granted Projects and Highlights without moving FSRS state.",
+      "Builds a cited spoken study brief from shared library material without moving FSRS state.",
     argsShape: StudyPodcastBriefArgsShape,
     argsSchema: StudyPodcastBriefArgsSchema,
   },
@@ -99,7 +99,7 @@ function buildSpacedRetrievalGamePrompt(
       );
     } else {
       lines.push(
-        `   - Call \`review_daily\` with \`recallLimit: ${String(rounds)}\` (results are already scoped to granted Projects by RLS).`,
+        `   - Call \`review_daily\` with \`recallLimit: ${String(rounds)}\` (results already respect this connection).`,
       );
     }
     lines.push(
@@ -107,7 +107,7 @@ function buildSpacedRetrievalGamePrompt(
     );
   }
 
-  if (has("brain:read")) {
+  if (has("brain:read") && has("documents:read")) {
     lines.push(
       "   - Optionally call `brain_related_highlights` with `documentId` after a round to connect related Highlights.",
     );
@@ -125,7 +125,7 @@ function buildSpacedRetrievalGamePrompt(
     "   - Generate a fresh UUID `clientEventId` and ISO-8601 `reviewedAt` timestamp for each round.",
     '   - For every graded Recall Card (`mode: "recall"`), include `cardId`, `rating` (1=Again, 2=Hard, 3=Good, 4=Easy), and mandatory `evidence`: `{ prompt, userResponse, rationale, confidence }`.',
     '   - Set `evidence.confidence` to `"clear"` only when the user\'s answer is unmistakably correct or clearly missed (folds FSRS immediately).',
-    '   - Set `evidence.confidence` to `"unclear"` whenever the answer is partial, ambiguous, or hard to score; Almetia holds it as `pending_confirmation` for owner review on `/recall` without changing FSRS.',
+    '   - Set `evidence.confidence` to `"unclear"` whenever the answer is partial, ambiguous, or hard to score; Almetia holds it as `pending_confirmation` for owner review on `/review` without changing FSRS.',
     '   - For open reflection turns with no Recall Card grade, you may log `mode: "reflect"` with `subject` (zero FSRS change).',
     '   - Never submit `mode: "rediscover"`.',
   );
@@ -135,7 +135,7 @@ function buildSpacedRetrievalGamePrompt(
     (has("projects:read") || args.projectId !== undefined)
   ) {
     lines.push(
-      "   - If the user asks to save a takeaway as an Evergreen Note, call `notes_create` with a granted `projectId`.",
+      "   - If the user asks to save a takeaway as an Evergreen Note, call `notes_create` with an allowed `projectId` for a Project connection. Omit it for an unfiled library save.",
     );
   }
 
@@ -160,7 +160,7 @@ function buildStudyPodcastBriefPrompt(
   const has = (scope: ApiScope) => scopes.includes(scope);
   const minutes = args.minutes ?? DEFAULT_PODCAST_MINUTES;
   const lines: string[] = [
-    `Prepare a cited ${String(minutes)}-minute spoken study podcast brief grounded strictly in the user's granted Almetia Projects.`,
+    `Prepare a cited ${String(minutes)}-minute spoken study podcast brief using only material this Almetia connection can access.`,
   ];
 
   if (args.topic !== undefined) {
@@ -174,7 +174,7 @@ function buildStudyPodcastBriefPrompt(
     );
   } else {
     lines.push(
-      "   - Call `projects_list` (and `projects_get` with `id`) to inspect granted Projects, then call `highlights_list` to gather verbatim passages and citations.",
+      "   - Call `projects_list` (and `projects_get` with `id`) to inspect available Projects. Call `highlights_list` for passages and citations even when there are no Projects.",
     );
   }
 
@@ -186,7 +186,7 @@ function buildStudyPodcastBriefPrompt(
     );
   }
 
-  if (has("brain:read")) {
+  if (has("brain:read") && has("documents:read")) {
     lines.push(
       "   - Call `brain_related_highlights` with `documentId` to weave cross-source links between related passages.",
     );

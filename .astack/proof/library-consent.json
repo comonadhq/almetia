@@ -1,0 +1,671 @@
+{
+  "version": 1,
+  "change": "library-consent",
+  "base": "665118fe8568d256338f60bdaf12af6978e22c0a",
+  "scope": [
+    {
+      "path": ".astack/proof/library-consent.json",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": ".astack/proof/reading-memory-plan.json",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "GRANT-DB-SETUP"
+    },
+    {
+      "path": "apps/api/src/api/registry.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/api/src/auth/jwks.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "apps/api/src/mcp/prompts.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "apps/api/src/oauth/consent.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/oauth/oauth.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/oauth/router.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "GRANT-SELECT"
+    },
+    {
+      "path": "apps/api/src/services/billing.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "apps/api/src/services/citations.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "apps/api/src/services/consent-flow.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/services/export.test.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "apps/api/src/services/grants.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/services/grants.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/api/src/services/projects.ts",
+      "obligation": "GRANT-SELECT"
+    },
+    {
+      "path": "apps/api/src/services/routing.test.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "apps/api/src/services/routing.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/oauth/authorize/page.tsx",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grant-controls.tsx",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grant-form.tsx",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grants-manager.tsx",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/app/src/components/settings/oauth-grant-consent.tsx",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/app/src/components/settings/tokens-manager.tsx",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "apps/app/src/test/agent-grants.test.tsx",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.test.ts",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.ts",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "docs/adr/README.md",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "docs/plans/reading-memory/B02.md",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "formal/LibraryConsent.cfg",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "formal/LibraryConsent.tla",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "formal/library-consent-contract.md",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "formal/library-consent-links.json",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "AUTHORITY-1"
+    },
+    {
+      "path": "packages/db/src/client.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-pipeline.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-search.test.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "packages/schemas/src/citations.ts",
+      "obligation": "GRANT-MASK"
+    },
+    {
+      "path": "packages/schemas/src/grants.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "packages/schemas/src/grants.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/schemas/src/sync.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261220000000_library_grants_expand.sql",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261220000001_library_grants_validate.sql",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261220000002_library_grants_policies.sql",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/08_capture_events.sql",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/12_agent_grants.sql",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/grant_scope.test.sql",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "tooling/ci-budgets.test.ts",
+      "obligation": "GRANT-UNIT-CI"
+    },
+    {
+      "path": "tooling/ci-supabase.test.ts",
+      "obligation": "GRANT-DB-SETUP"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "GRANT-UNIT-CI"
+    },
+    {
+      "path": "tooling/ci/budgets.json",
+      "obligation": "GRANT-UNIT-CI"
+    },
+    {
+      "path": "tooling/e2e/m1.test.ts",
+      "obligation": "DESKTOP-SYNC"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "tooling/e2e/pilot-m5/export-delete.test.ts",
+      "obligation": "GRANT-OWNER"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/grants.test.ts",
+      "obligation": "GRANT-CHANGE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
+      "obligation": "GRANT-CAPTURE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-agent-grants.spec.ts",
+      "obligation": "GRANT-SCOPE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "READ-POSITION"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/services/grants.ts",
+      "symbol": "GrantState"
+    },
+    "terms": [
+      "Space",
+      "Agent Grant",
+      "Entire Library",
+      "Project",
+      "Project Membership",
+      "Document",
+      "Highlight",
+      "Evergreen Note",
+      "Capture Event"
+    ],
+    "invariants": [
+      {
+        "name": "Only an active connection can see material inside its content scope and Space.",
+        "modelRef": "VisibleScope"
+      },
+      {
+        "name": "Source text requires the grant and credential to permit it.",
+        "modelRef": "SourceMask"
+      },
+      {
+        "name": "Archive preserves curation and changes only the reading queue.",
+        "modelRef": "ArchiveOnly"
+      },
+      {
+        "name": "The original credential and grant must still permit the save at commit.",
+        "modelRef": "CaptureAuthority"
+      },
+      {
+        "name": "A failed replacement keeps the old grant. No replacement changes an unrelated client.",
+        "modelRef": "AtomicConsent"
+      },
+      {
+        "name": "Replacing consent invalidates the previous authorisation.",
+        "modelRef": "StaleCredential"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/library-consent-links.json",
+      "criteria": [
+        "CAPTURE-1",
+        "CONVERT-1",
+        "AUTHORITY-1",
+        "GRANT-SCOPE",
+        "GRANT-SELECT",
+        "GRANT-MASK",
+        "GRANT-CAPTURE",
+        "GRANT-CHANGE",
+        "GRANT-OWNER",
+        "GRANT-ROLLBACK",
+        "DESKTOP-SYNC",
+        "READ-POSITION",
+        "GRANT-DB-SETUP",
+        "GRANT-UNIT-CI"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "The first rejection from inspection, consent or storage.",
+      "observation": "Compare the effective operations, first failure, ordered calls and resulting grant after the transaction.",
+      "rejection": "Stop at the first rejection. A transaction failure rolls back all writes."
+    },
+    "objects": [
+      {
+        "name": "GrantCommand",
+        "link": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "GrantCommand"
+        }
+      },
+      {
+        "name": "GrantFacts",
+        "link": {
+          "path": "packages/schemas/src/grants.ts",
+          "symbol": "GrantFacts"
+        }
+      },
+      {
+        "name": "GrantDecision",
+        "link": {
+          "path": "packages/schemas/src/grants.ts",
+          "symbol": "GrantDecision"
+        }
+      },
+      {
+        "name": "GrantState",
+        "link": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "GrantState"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "inspectConsent",
+        "from": "GrantCommand",
+        "to": "GrantFacts",
+        "link": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "inspectConsent"
+        },
+        "effects": ["network", "clock"]
+      },
+      {
+        "name": "decideConsent",
+        "from": "GrantFacts",
+        "to": "GrantDecision",
+        "link": {
+          "path": "packages/schemas/src/grants.ts",
+          "symbol": "decideConsent"
+        },
+        "effects": []
+      },
+      {
+        "name": "commitConsent",
+        "from": "GrantDecision",
+        "to": "GrantState",
+        "link": {
+          "path": "apps/api/src/oauth/consent.ts",
+          "symbol": "commitConsent"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["inspectConsent", "decideConsent", "commitConsent"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Compare the effective operations, first failure, ordered calls and resulting grant after the transaction.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:consent-composition"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:consent-composition"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:consent-composition"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:consent-composition"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:consent-composition"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:consent-composition"
+      }
+    ],
+    "typedWitness": "apps/api/src/services/consent-flow.test.ts"
+  },
+  "abstraction": {
+    "hides": "One grant binds one client, Space, credential and permission set. SQL checks live visibility and the worker rechecks authority.",
+    "callersKnow": [
+      "Choose a content scope and actions. Confirm the current preview.",
+      "Project captures require a permitted destination. Library captures can stay unfiled."
+    ],
+    "deletionTest": "Treating an empty selection as a library would grant access when the last shared Project disappears.",
+    "alternatives": [
+      {
+        "name": "Share every current Project",
+        "rejectedBecause": "This excludes future Projects and unfiled saves."
+      },
+      {
+        "name": "Use the owner role",
+        "rejectedBecause": "This removes the separate role and the default restriction on tables."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "previewAgentGrant"
+        },
+        "modelAction": "Preview"
+      },
+      {
+        "concrete": {
+          "path": "packages/schemas/src/grants.ts",
+          "symbol": "decideConsent"
+        },
+        "modelAction": "Lookup"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "updateAgentGrant"
+        },
+        "modelAction": "Replace"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "revokeAgentGrant"
+        },
+        "modelAction": "Revoke"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/captures.ts",
+          "symbol": "lockCaptureGrant"
+        },
+        "modelAction": "Replay"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "submitAgentCapture"
+        },
+        "modelAction": "Submit"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/trpc/router.ts",
+          "symbol": "lockReaderDocument"
+        },
+        "modelAction": "Archive"
+      }
+    ],
+    "omitted": [
+      "The model abstracts the network, storage and SQL locking as atomic transitions.",
+      "The two-client SDK tests exercise independent clients. The model records the second connection as a flag."
+    ]
+  },
+  "model": {
+    "module": "formal/LibraryConsent.tla",
+    "config": "formal/LibraryConsent.cfg",
+    "dependencies": [],
+    "bounds": [
+      "One Space boundary, one target, two content scopes and one shared membership.",
+      "One queued save, one replacement version, two credential states and one unrelated connection."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "VisibleScope",
+      "SourceMask",
+      "ArchiveOnly",
+      "CaptureAuthority",
+      "AtomicConsent",
+      "StaleCredential"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Lookup",
+      "original": "IF ~Permitted(current)",
+      "replacement": "IF ~(current.live /\\ current.credential /\\ current.sameSpace)",
+      "defect": "A Project client sees unfiled material.",
+      "expect": {
+        "kind": "invariant",
+        "name": "VisibleScope"
+      }
+    },
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Lookup",
+      "original": "current.source /\\ current.tokenSource",
+      "replacement": "current.source",
+      "defect": "A limited credential reveals full text.",
+      "expect": {
+        "kind": "invariant",
+        "name": "SourceMask"
+      }
+    },
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Archive",
+      "original": "!.queue = \"archived\"",
+      "replacement": "!.queue = \"archived\", !.kept = TRUE",
+      "defect": "Moving a Document changes curation.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ArchiveOnly"
+      }
+    },
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Replay",
+      "original": "IF Permitted(current)",
+      "replacement": "IF InScope(current)",
+      "defect": "A revoked grant finishes a queued save.",
+      "expect": {
+        "kind": "invariant",
+        "name": "CaptureAuthority"
+      }
+    },
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Rollback",
+      "original": "current' = current",
+      "replacement": "current' = [current EXCEPT !.live = FALSE]",
+      "defect": "An interrupted replacement revokes the previous grant.",
+      "expect": {
+        "kind": "invariant",
+        "name": "AtomicConsent"
+      }
+    },
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Replace",
+      "original": "current.preview = \"ready\"",
+      "replacement": "current.preview # \"none\"",
+      "defect": "An old preview survives loss of access.",
+      "expect": {
+        "kind": "invariant",
+        "name": "AtomicConsent"
+      }
+    },
+    {
+      "file": "formal/LibraryConsent.tla",
+      "action": "Replace",
+      "original": "!.credential = FALSE",
+      "replacement": "!.credential = TRUE",
+      "defect": "The previous credential survives replacement.",
+      "expect": {
+        "kind": "invariant",
+        "name": "StaleCredential"
+      }
+    }
+  ],
+  "limits": [
+    "Only this finite model has a mathematical check. SQL, SDK and browser tests exercise the implementation.",
+    "No production migration, remote client, token renewal or destructive proposal runs in this change."
+  ]
+}

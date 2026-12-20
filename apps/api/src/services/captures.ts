@@ -68,7 +68,10 @@ import {
   tryCanonicalizeUrl,
 } from "./ingestion";
 
-export interface CaptureActor extends Pick<SpacePrincipal, "grantId"> {
+export interface CaptureActor extends Pick<
+  SpacePrincipal,
+  "grantId" | "tokenId"
+> {
   readonly userId: string;
   readonly spaceId: string;
 }
@@ -1555,7 +1558,7 @@ export async function submitAgentCapture(
   },
   input: {
     readonly provider: "web_clip" | "standalone_highlight" | "note";
-    readonly destinationProjectId: string;
+    readonly destinationProjectId: string | null;
     readonly idempotencyKey?: string | undefined;
     readonly payload: Readonly<Record<string, unknown>>;
   },

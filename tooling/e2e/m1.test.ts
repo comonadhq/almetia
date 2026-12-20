@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setInterval } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
@@ -22,6 +23,33 @@ const DB_URL =
   "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
 
 const PERSONA_USER = "aa111111-1111-4111-8111-111111111111";
+
+const SyncSnapshotSchema = z.object({
+  xmin: z.coerce.bigint(),
+  xmax: z.coerce.bigint(),
+});
+
+async function readSyncSnapshot(spaceDb: SpaceDb) {
+  const [row] = await spaceDb.client`
+    select pg_snapshot_xmin(s)::text as xmin, pg_snapshot_xmax(s)::text as xmax
+    from pg_current_snapshot() s
+  `;
+  return SyncSnapshotSchema.parse(row);
+}
+
+async function waitForSyncVisibility(spaceDb: SpaceDb) {
+  const { xmin, xmax: afterWrites } = await readSyncSnapshot(spaceDb);
+  if (xmin >= afterWrites) return;
+  for await (const start of setInterval(10, performance.now())) {
+    const { xmin: oldest } = await readSyncSnapshot(spaceDb);
+    if (oldest >= afterWrites) return;
+    if (performance.now() - start >= 1_000) {
+      throw new Error(
+        `Sync snapshot xmin ${oldest} did not reach ${afterWrites}`,
+      );
+    }
+  }
+}
 
 const MCP_HEADERS = {
   "content-type": "application/json",
@@ -73,7 +101,7 @@ const ARTICLE_HTML = `<!doctype html>
   </body>
 </html>`;
 
-describe("Almetia M1 End-to-End Journey", () => {
+describe("Almetia M1 End-to-End Journey [control:desktop-sync-snapshot]", () => {
   let spaceDb: SpaceDb;
   let jwt = "";
   let jwksFetch: (url: string) => Promise<Response>;
@@ -166,6 +194,9 @@ describe("Almetia M1 End-to-End Journey", () => {
       kindleUsbPath: clippingsFile,
       fetchFn: async (url, init) => {
         const parsedUrl = new URL(url);
+        if (parsedUrl.pathname === "/v1/sync/pull") {
+          await waitForSyncVisibility(spaceDb);
+        }
         return apiApp.request(`${parsedUrl.pathname}${parsedUrl.search}`, init);
       },
     });

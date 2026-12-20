@@ -21,6 +21,7 @@ export interface SpaceClaims {
   readonly userId: string | null;
   readonly role: SpaceRole;
   readonly grantId?: string;
+  readonly tokenId?: string;
 }
 
 export interface SpaceTransactionOptions {
@@ -53,7 +54,9 @@ export async function withSpaceTransaction<T>(
   const jwtPayload = JSON.stringify({
     role: claims.role,
     ...(claims.userId === null ? {} : { sub: claims.userId }),
-    ...(claims.role === "almetia_agent" ? { grant_id: claims.grantId } : {}),
+    ...(claims.role === "almetia_agent"
+      ? { grant_id: claims.grantId, token_id: claims.tokenId }
+      : {}),
   });
   const subValue = claims.userId ?? "";
 

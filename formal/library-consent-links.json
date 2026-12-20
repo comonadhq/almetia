@@ -1,0 +1,301 @@
+{
+  "version": 1,
+  "specs": [
+    "docs/plans/reading-memory/B02.md",
+    "formal/library-consent-contract.md"
+  ],
+  "tests": [
+    "formal/LibraryConsent.tla",
+    "tooling/e2e/m1.test.ts",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts",
+    "packages/domain-retrieval/src/library-search.test.ts",
+    "tooling/e2e/pilot-m6/library-search.test.ts",
+    "tooling/storage/media.storage.test.ts",
+    "packages/supabase/supabase/tests/grant_scope.test.sql",
+    "apps/api/src/doors.test.ts",
+    "tooling/e2e/pilot-m3/sync-push.test.ts",
+    "apps/tasks/src/trigger/captures.test.ts",
+    "packages/schemas/src/grants.test.ts",
+    "tooling/e2e/pilot-m6/grants.test.ts",
+    "tooling/e2e/pilot-m6/mcp-client.test.ts",
+    "tooling/e2e/ui-smoke-agent-grants.spec.ts",
+    "apps/api/src/services/grants.test.ts",
+    "apps/api/src/services/routing.test.ts",
+    "apps/api/src/services/billing.test.ts",
+    "apps/api/src/oauth/oauth.test.ts",
+    "apps/app/src/test/agent-grants.test.tsx",
+    "apps/api/src/services/consent-flow.test.ts",
+    "tooling/ci-supabase.test.ts",
+    "tooling/ci-workflow.test.ts",
+    "tooling/ci-budgets.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "CAPTURE-1",
+      "controls": ["private-duplicate", "capture-consent"]
+    },
+    {
+      "criterion": "CONVERT-1",
+      "controls": ["grant-conversion"]
+    },
+    {
+      "criterion": "AUTHORITY-1",
+      "controls": ["agent-archive", "consent-discovery"]
+    },
+    {
+      "criterion": "GRANT-SCOPE",
+      "controls": [
+        "library-scope",
+        "oauth-approval",
+        "consent-visibility",
+        "library-client",
+        "b19-grant-sql",
+        "b20-mcp-sdk-client",
+        "empty-library-consent",
+        "b19-ui-smoke",
+        "b19-portal-grants",
+        "read-only-consent"
+      ]
+    },
+    {
+      "criterion": "GRANT-SELECT",
+      "controls": [
+        "grant-boundaries",
+        "rest-consent",
+        "b19-source-gate",
+        "project-picker",
+        "empty-selection"
+      ]
+    },
+    {
+      "criterion": "GRANT-MASK",
+      "controls": [
+        "agent-search-plan",
+        "library-search-source-read-blind",
+        "library-search-keyset",
+        "library-search-owner-pat-scopes",
+        "library-search-project-no-oracle",
+        "library-search-phrase-fts",
+        "library-search-hnsw-isolation",
+        "library-search-hnsw-no-window",
+        "e2e-library-search-parity",
+        "e2e-library-search-scope-fixtures",
+        "e2e-library-search-cursor-paging",
+        "e2e-library-search-cursor-errors",
+        "e2e-library-search-query-lists",
+        "e2e-library-search-p95",
+        "project-media",
+        "project-media-preview",
+        "b06-media-doors",
+        "b06-media-export-purge",
+        "consent-parity",
+        "edit-source-mask",
+        "routing-source-mask",
+        "b31-routing-agent-isolation",
+        "custom-tools",
+        "b19-source-gate",
+        "b20-cited-scoped-reads",
+        "b20-source-read-redaction",
+        "library-search-list-subset",
+        "consent-visibility",
+        "rest-consent"
+      ]
+    },
+    {
+      "criterion": "GRANT-CAPTURE",
+      "controls": [
+        "capture-consent",
+        "capture-lock-expiry",
+        "capture-fetch-revoke",
+        "b20-agent-capture-routing",
+        "library-client",
+        "capture-replay",
+        "private-duplicate"
+      ]
+    },
+    {
+      "criterion": "GRANT-CHANGE",
+      "controls": [
+        "consent-replay",
+        "granted-write-billing",
+        "preview-membership",
+        "legacy-oauth-code",
+        "live-status",
+        "token-rotation",
+        "oauth-reconnect",
+        "oauth-replacement",
+        "credential-preview",
+        "consent-transaction",
+        "b19-audit-revoke",
+        "b19-oauth-parity",
+        "library-client",
+        "b19-ui-smoke",
+        "empty-library-consent",
+        "consent-composition",
+        "outdated-preview",
+        "retry-replacement"
+      ]
+    },
+    {
+      "criterion": "GRANT-OWNER",
+      "controls": [
+        "sync-push-scopes",
+        "live-archive",
+        "agent-token-presets",
+        "agent-archive",
+        "consent-discovery",
+        "door-auth-parity",
+        "explicit-consent"
+      ]
+    },
+    {
+      "criterion": "GRANT-ROLLBACK",
+      "controls": [
+        "oauth-replacement",
+        "consent-replay",
+        "consent-transaction",
+        "consent-composition"
+      ]
+    },
+    {
+      "criterion": "DESKTOP-SYNC",
+      "controls": ["desktop-sync-snapshot"]
+    },
+    {
+      "criterion": "READ-POSITION",
+      "controls": ["reader-pinned-controls-e2e"]
+    },
+    {
+      "criterion": "GRANT-DB-SETUP",
+      "controls": ["ci-supabase-workflows", "ci-supabase-non-ephemeral"]
+    },
+    {
+      "criterion": "GRANT-UNIT-CI",
+      "controls": [
+        "ci-suite-partition",
+        "ci-parallel-contract",
+        "ci-cache-contract",
+        "ci-budgets-enforcement",
+        "ci-budgets-terminal-in-progress",
+        "ci-budgets-workflow"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "reader-return",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-RETURN in B01."
+    },
+    {
+      "control": "reader-selection-space",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-CONTEXT in B01."
+    },
+    {
+      "control": "reader-focus",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-FINISH in B01."
+    },
+    {
+      "control": "reader-context",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-CONTEXT in B01."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-FOCUS in B01."
+    },
+    {
+      "control": "b09-reader-drag-no-shift",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-CONTEXT in B01."
+    },
+    {
+      "control": "suggestions-label-a11y-e2e",
+      "kind": "shared",
+      "reason": "The Reader matrix checks READ-FOCUS in B01."
+    },
+    {
+      "control": "reader-archive",
+      "kind": "regression",
+      "reason": "Preserves existing reader-archive behaviour on the same surface."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves existing b02-today-review-parity behaviour on the same surface."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves existing b02-today-doors-rls behaviour on the same surface."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves existing b02-library-filters behaviour on the same surface."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "Preserves existing b05-highlights-paging behaviour on the same surface."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "Preserves existing b09-captures-page-doors behaviour on the same surface."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "Preserves existing b10-documents-url-lookup behaviour on the same surface."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "regression",
+      "reason": "Preserves existing daily-quote-rls-and-doors behaviour on the same surface."
+    },
+    {
+      "control": "sync-push-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing sync-push-idempotent behaviour on the same surface."
+    },
+    {
+      "control": "sync-push-conflicts",
+      "kind": "regression",
+      "reason": "Preserves existing sync-push-conflicts behaviour on the same surface."
+    },
+    {
+      "control": "sync-pull-captures",
+      "kind": "regression",
+      "reason": "Preserves existing sync-pull-captures behaviour on the same surface."
+    },
+    {
+      "control": "sqlite-push-outbox",
+      "kind": "regression",
+      "reason": "Preserves existing sqlite-push-outbox behaviour on the same surface."
+    },
+    {
+      "control": "captures-purge-30d",
+      "kind": "regression",
+      "reason": "Preserves existing captures-purge-30d behaviour on the same surface."
+    },
+    {
+      "control": "b09-page-replay",
+      "kind": "regression",
+      "reason": "Preserves existing b09-page-replay behaviour on the same surface."
+    },
+    {
+      "control": "snapshot-chunks-replace",
+      "kind": "regression",
+      "reason": "Preserves existing snapshot-chunks-replace behaviour on the same surface."
+    },
+    {
+      "control": "b31-routing-no-auto-endorsement",
+      "kind": "regression",
+      "reason": "Preserves existing b31-routing-no-auto-endorsement behaviour on the same surface."
+    }
+  ]
+}

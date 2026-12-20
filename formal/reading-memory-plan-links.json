@@ -21,7 +21,7 @@
   "links": [
     {
       "criterion": "PLAN-READ",
-      "controls": ["read-and-practise"]
+      "controls": ["read-and-practise", "consent-discovery", "agent-archive"]
     },
     {
       "criterion": "PLAN-SCOPE",

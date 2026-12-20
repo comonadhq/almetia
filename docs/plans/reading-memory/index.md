@@ -132,6 +132,10 @@ For deletion or an end to practice, the client can only send an Agent Request.
 Almetia shows the client, action, target, counts and expiry. Approve or decline each request in the app.
 If the grant expires or the impact changes, apply nothing. Never expose an approval tool to agents.
 
+B06 covers the following approval test.
+[criterion:REQUEST-1] Propose deletion of a Document with two passages. Add a third before approval. Apply nothing.
+Reissue with the correct impact. Two concurrent approvals commit once. Decline, expiry and revocation make no content change.
+
 Settings shows each connection, its current scope, recent actions and expiry. Narrow or revoke one connection while the other keeps working.
 Test zero Projects, an unfiled Standalone Highlight, a new Project, deleted content, two clients, two Spaces and a revoked request in flight.
 

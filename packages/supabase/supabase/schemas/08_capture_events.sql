@@ -57,6 +57,7 @@ create table public.capture_events (
   id uuid not null default gen_random_uuid(),
   space_id uuid not null,
   grant_id uuid,
+  grant_token_id uuid default (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'token_id')::uuid,
   provider text not null,
   idempotency_key text not null,
   payload_digest text not null,

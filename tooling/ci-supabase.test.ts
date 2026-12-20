@@ -140,13 +140,20 @@ describe("tooling/ci-supabase", () => {
     ).toBe(false);
   });
 
-  test("[control:ci-supabase-workflows] check.yml and production.yml boot throwaway Supabase on ports 24921 and 24922", () => {
+  test("[control:ci-supabase-workflows] DB shards use the CLI's slim images without parallel registry pulls and preserve the isolated ports", () => {
     const checkWf = WorkflowSchema.parse(
       Bun.YAML.parse(readFileSync(CHECK_WORKFLOW_PATH, "utf8")),
     );
     const prodWf = WorkflowSchema.parse(
       Bun.YAML.parse(readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8")),
     );
+
+    const shard = checkWf.jobs["test-db-shard"];
+    expect(shard?.steps.some((step) => step.run?.includes("docker pull"))).toBe(
+      false,
+    );
+    expect(shard?.env?.SUPABASE_USE_SLIM_IMAGES).toBe("true");
+    expect(prodWf.jobs.test?.env?.SUPABASE_USE_SLIM_IMAGES).toBeUndefined();
 
     const targets = [
       {
