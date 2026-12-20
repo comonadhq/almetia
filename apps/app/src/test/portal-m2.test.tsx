@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  decodeHighlightListCursor,
   encodeHighlightListCursor,
   encodeLibrarySearchCursor,
   type ListHighlightsInput,
@@ -1274,6 +1275,50 @@ describe("B07 portal M2 regression guards", () => {
     });
     expect(reopenedPassage).toHaveProperty("disabled", false);
     expect(reopenedPassage).toHaveProperty("value", "");
+  });
+
+  test("Highlight pages keep their order and cursors across request compositions [control:conflict-page-composition]", async () => {
+    const { olderHighlight, conflictPage } = makeConflictLibrary();
+    const compose =
+      <A, B, C>(first: (value: A) => B, second: (value: B) => C) =>
+      (value: A) =>
+        second(first(value));
+    const identity = <T,>(value: T) => value;
+    const decode = ListHighlightsInputSchema.parse;
+    const left = compose(compose(decode, conflictPage), trpcOk);
+    const right = compose(decode, compose(conflictPage, trpcOk));
+    const lookup = { highlightId: olderHighlight.id, limit: 1 };
+    const requests = [1, 25, 50, 100].map((limit) => ({ limit }));
+    for (const input of [...requests, lookup]) {
+      const page = conflictPage(input);
+      const last = page.highlights.at(-1);
+      if (last === undefined)
+        throw new Error("Expected a nonempty Highlight page");
+      expect(page.highlights).toHaveLength(input.limit);
+      if ("highlightId" in input) {
+        expect(last.id).toBe(olderHighlight.id);
+        expect(page.nextCursor).toBeNull();
+      } else {
+        expect(
+          page.highlights.every(
+            (item) => item.createdAt > olderHighlight.createdAt,
+          ),
+        ).toBe(true);
+        expect(decodeHighlightListCursor(page.nextCursor ?? "")).toEqual({
+          id: last.id,
+          createdAt: last.createdAt,
+        });
+      }
+      const expected = await trpcOk(page).text();
+      for (const run of [
+        left,
+        right,
+        compose(identity, left),
+        compose(right, identity),
+      ]) {
+        expect(await run(input).text()).toBe(expected);
+      }
+    }
   });
 
   test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows [control:conflict-page-limit]", async () => {

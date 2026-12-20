@@ -87,6 +87,13 @@
           "path": "apps/app/src/lib/api.ts",
           "symbol": "HighlightListResponse"
         }
+      },
+      {
+        "name": "Reply",
+        "link": {
+          "path": "apps/app/src/test/setup.ts",
+          "symbol": "trpcOk"
+        }
       }
     ],
     "arrows": [
@@ -109,30 +116,40 @@
           "symbol": "conflictPage"
         },
         "effects": []
+      },
+      {
+        "name": "encode",
+        "from": "Page",
+        "to": "Reply",
+        "link": {
+          "path": "apps/app/src/test/setup.ts",
+          "symbol": "trpcOk"
+        },
+        "effects": []
       }
     ],
     "composites": [
       {
-        "arrows": ["respond", "decode"],
+        "arrows": ["encode", "respond", "decode"],
         "op": "o"
       }
     ],
-    "equality": "Compare the ordered list inputs, the first page count and continuation, and the passage in the editor.",
+    "equality": "Compare the serialized replies for each grouping. The mounted test also compares the ordered requests, heading and editor text.",
     "laws": [
       {
         "law": "id-left",
         "status": "witnessed",
-        "witness": "control:conflict-page-limit"
+        "witness": "control:conflict-page-composition"
       },
       {
         "law": "id-right",
         "status": "witnessed",
-        "witness": "control:conflict-page-limit"
+        "witness": "control:conflict-page-composition"
       },
       {
         "law": "assoc",
         "status": "witnessed",
-        "witness": "control:conflict-page-limit"
+        "witness": "control:conflict-page-composition"
       }
     ],
     "typedWitness": "apps/app/src/test/portal-m2.test.tsx"

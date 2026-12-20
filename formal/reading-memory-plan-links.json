@@ -101,7 +101,7 @@
     },
     {
       "criterion": "CONFLICT-PAGE",
-      "controls": ["conflict-page-limit"]
+      "controls": ["conflict-page-limit", "conflict-page-composition"]
     },
     {
       "criterion": "CLOCK-FIXTURE",
