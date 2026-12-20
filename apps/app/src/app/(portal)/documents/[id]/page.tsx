@@ -1296,7 +1296,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   );
 
   return (
-    <div ref={readerRootRef} data-slot="reader-root">
+    <div ref={readerRootRef} data-slot="reader-root" className="group/reader">
       <div className="flex flex-col gap-6">
         {detail !== null ? (
           <ReaderStickyDock
@@ -1557,7 +1557,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         )}
       </div>
       {notice ? (
-        <div className="fixed inset-x-3 bottom-6 z-30 mx-auto flex w-fit max-w-[calc(100vw-1.5rem)] items-center gap-2 rounded-material-menu bg-background py-1 pr-1 pl-4 text-sm shadow-menu transition-opacity duration-[120ms] starting:opacity-0 motion-reduce:transition-none">
+        <div className="fixed inset-x-3 bottom-6 z-30 mx-auto group-has-[[data-selection-edge=bottom]]/reader:bottom-auto group-has-[[data-selection-edge=bottom]]/reader:top-[var(--reader-dock-clearance,4.5rem)] flex w-fit max-w-[calc(100vw-1.5rem)] items-center gap-2 rounded-material-menu bg-background py-1 pr-1 pl-4 text-sm shadow-menu transition-opacity duration-[120ms] starting:opacity-0 motion-reduce:transition-none">
           <span role="status">{notice.message}</span>
           {notice.action && (
             <Button

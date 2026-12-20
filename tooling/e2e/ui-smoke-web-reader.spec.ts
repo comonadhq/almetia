@@ -248,6 +248,29 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await expect(
         page.getByRole("button", { name: "Read", exact: true }),
       ).toBeVisible();
+      const firstBlock = prose.locator("[data-reader-block-id]").first();
+      await firstBlock.evaluate((node) => {
+        const range = new Range();
+        range.selectNodeContents(node);
+        window.getSelection()?.removeAllRanges();
+        window.getSelection()?.addRange(range);
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+      const editor = page.locator('[data-slot="selection-highlight-popover"]');
+      await expect(editor).toBeVisible();
+      const overlap = await page
+        .getByRole("button", { name: "Undo" })
+        .evaluate((button) => {
+          const draft = document.querySelector(
+            '[data-slot="selection-highlight-popover"]',
+          );
+          if (!draft) throw new Error("Missing selection editor");
+          const a = button.getBoundingClientRect();
+          const b = draft.getBoundingClientRect();
+          return Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        });
+      expect(overlap).toBeLessThanOrEqual(0);
+      await page.getByRole("button", { name: "Dismiss selection" }).click();
       await page.getByRole("button", { name: "Undo" }).click();
       await expect(page.getByText("Moved to Later")).toBeVisible();
       await openReaderAction(page, "Keep in Second Brain");
@@ -536,6 +559,19 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       expect(
         Math.abs(proseTopAfter - geometry.proseTopBefore),
       ).toBeLessThanOrEqual(0.5);
+      await expect(selectionPopover.locator("blockquote")).toHaveText(
+        targetPhrase,
+      );
+
+      await page.keyboard.press("Escape");
+      await expect(selectionPopover).toBeHidden();
+      expect(
+        await page.evaluate(() => window.getSelection()?.isCollapsed),
+      ).toBe(true);
+      await page.mouse.move(geometry.startPt.x, geometry.startPt.y);
+      await page.mouse.down();
+      await page.mouse.move(geometry.endPt.x, geometry.endPt.y, { steps: 8 });
+      await page.mouse.up();
       await expect(selectionPopover.locator("blockquote")).toHaveText(
         targetPhrase,
       );

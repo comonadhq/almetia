@@ -1090,7 +1090,7 @@ export function ReaderSurface({
     }
   }, [focusedHighlightId, locateRequestSeq, onProgrammaticScroll]);
 
-  function clearSelection() {
+  const clearSelection = useCallback(() => {
     pendingAnchorRef.current = null;
     selectionDraftVersionRef.current += 1;
     setPendingAnchor(null);
@@ -1098,7 +1098,25 @@ export function ReaderSurface({
     window.getSelection()?.removeAllRanges();
     selectionBlock.current?.focus({ preventScroll: true });
     onDraftChange?.(false);
-  }
+  }, [onDraftChange]);
+
+  useEffect(() => {
+    if (!pendingAnchor || savingSelection) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing)
+        return;
+      const target = event.target;
+      if (
+        target !== document.body &&
+        !(target instanceof Node && proseRef.current?.contains(target))
+      )
+        return;
+      event.preventDefault();
+      clearSelection();
+    };
+    document.addEventListener("keydown", dismiss);
+    return () => document.removeEventListener("keydown", dismiss);
+  }, [pendingAnchor, savingSelection, clearSelection]);
 
   async function handleConfirmSelection() {
     if (pendingAnchor === null || savingSelection) return;
@@ -1178,6 +1196,7 @@ export function ReaderSurface({
         {pendingAnchor !== null ? (
           <Card
             data-slot="selection-highlight-popover"
+            data-selection-edge={editorAbove ? "top" : "bottom"}
             className={cn(
               "fixed inset-x-4 z-40 mx-auto max-h-[calc(100dvh-6rem)] max-w-xl overflow-y-auto border border-border bg-background text-foreground shadow-menu",
               editorAbove
