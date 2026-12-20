@@ -1,6 +1,6 @@
 # How a connected assistant returns to the library
 
-The [assistant journey](../docs/plans/reading-memory/B03.md) covers consent, saves, citations and practice.
+The assistant journey covers consent, saves, citations and practice.
 [ADR 0017](../docs/adr/0017-each-agent-gets-a-library-scope-and-a-separate-set-of-actions.md) defines the content and actions.
 
 ## One grant, one connection
@@ -44,3 +44,14 @@ The preflight compares the versions of the migrations before the new API starts.
 Stop new renewals before you restore an API that cannot recognise spent refresh tokens.
 Revoke access tokens in renewable families while the current API still enforces rotation.
 Keep the private tables and existing grant restrictions. Affected clients must reconnect after the rollback.
+
+## Acceptance checks
+
+- [criterion:SETUP] Verify discovery, sign-in, cancellation and errors. Separate local SDK results from each client check.
+- [criterion:RENEW] Renew after access expiry. Reject a wrong client, target, wider rights, expired permission and replacement.
+- [criterion:REPLAY] Race two renewals. Reuse disables the family. A failed transaction spends nothing. Keep other clients active.
+- [criterion:RECONNECT] Distinguish token revocation, expiry and disconnect. Keep old access deadlines and require new consent for offline access.
+- [criterion:RECEIPT] Check queued, failed and completed saves, replay and unshared duplicates. Omit private details from every agent receipt.
+- [criterion:CITE] Inspect all daily lists and search across two Spaces. Hide private parents and source context without permission.
+- [criterion:PASSAGE] Open the exact linked or standalone text. Test changed copies, ambiguous matches, unavailable records and unchanged progress.
+- [criterion:PRACTISE] Ask one question. Replay one observed answer. Open a pending grade source and return to the same grade.
