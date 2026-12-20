@@ -242,6 +242,34 @@ describe("apps/api OAuth2 PKCE flow", () => {
     expect(await access(last.access_token)).toMatchObject({ ok: true });
   });
 
+  test("offline access alone requests only permitted search actions [control:renewal-read-only]", async () => {
+    const { token, refresh } = await connect();
+    const renew = { scope: "offline_access" };
+    const next = Renewable.parse(
+      await (await refresh(token.refresh_token, renew)).json(),
+    );
+    expect(next.scope).toBe("documents:read offline_access");
+    const wider = await refresh(next.refresh_token, { scope: "capture:write" });
+    expect(await wider.json()).toEqual({ error: "invalid_scope" });
+    const retained = Renewable.parse(
+      await (await refresh(next.refresh_token)).json(),
+    );
+    expect(retained.scope).toBe(next.scope);
+
+    const other = await connect();
+    const capture = Renewable.parse(
+      await (
+        await refresh(other.token.refresh_token, { scope: "capture:write" })
+      ).json(),
+    );
+    const empty = await refresh(capture.refresh_token, renew);
+    expect(await empty.json()).toEqual({ error: "invalid_scope" });
+    const unchanged = Renewable.parse(
+      await (await refresh(capture.refresh_token)).json(),
+    );
+    expect(unchanged.scope).toBe("capture:read capture:write offline_access");
+  });
+
   test("an owner can narrow renewable rights between access tokens [control:renewal-narrow]", async () => {
     const { grant, token, refresh, access } = await connect();
     await spaceDb.client`update private.oauth_tokens set expires_at = now() - interval '1 second' where client_id=${clientId}`;

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { AlmetiaDb } from "@almetia/db";
 import {
+  AGENT_READ_ONLY_OPERATIONS,
   AgentOperationSchema,
   closeGrantOperations,
   GrantScopeKindSchema,
@@ -167,7 +168,10 @@ export function decideRenewal({
     const parsed = OAuthScopeSchema.safeParse(request.scope);
     if (!parsed.success) return { kind: "deny", error: "invalid_scope" };
     const requested = closeGrantOperations(
-      parsed.data.scopes ?? credential.scopes,
+      parsed.data.scopes ??
+        AGENT_READ_ONLY_OPERATIONS.filter((scope) =>
+          credential.scopes.includes(scope),
+        ),
     );
     scopes = liveGrantOperations(
       credential.scopes,
