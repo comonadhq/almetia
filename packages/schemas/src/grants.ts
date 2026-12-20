@@ -5,6 +5,7 @@ export const ApiScopeSchema = z.enum([
   "space:read",
   "space:write",
   "documents:read",
+  "documents:archive",
   "documents:write",
   "highlights:read",
   "highlights:write",
@@ -20,6 +21,90 @@ export const ApiScopeSchema = z.enum([
 ]);
 export const API_SCOPES = ApiScopeSchema.options;
 export type ApiScope = z.infer<typeof ApiScopeSchema>;
+
+export const AGENT_ACTIONS = [
+  {
+    group: "search",
+    operation: "documents:read",
+    description: "Find and cite Documents by title and author.",
+  },
+  {
+    group: "search",
+    operation: "highlights:read",
+    description: "Find and cite Highlights.",
+  },
+  {
+    group: "search",
+    operation: "brain:read",
+    description: "Find and cite Evergreen Notes and related Highlights.",
+  },
+  {
+    group: "search",
+    operation: "projects:read",
+    description: "Read Projects and filter search results by Project.",
+  },
+  {
+    group: "source",
+    operation: "source:read",
+    description:
+      "Read source text and Snapshots with the matching read permission.",
+  },
+  {
+    group: "capture",
+    operation: "capture:read",
+    description: "Check the status of saved material.",
+  },
+  {
+    group: "capture",
+    operation: "capture:write",
+    description: "Save links, Standalone Highlights and Evergreen Notes.",
+  },
+  {
+    group: "edit",
+    operation: "highlights:write",
+    description: "Edit Highlight notes, colors and favorites.",
+  },
+  {
+    group: "edit",
+    operation: "brain:write",
+    description: "Edit Evergreen Notes.",
+  },
+  {
+    group: "membership",
+    operation: "projects:write",
+    description: "Add material to Projects or remove it from Projects.",
+  },
+  {
+    group: "archive",
+    operation: "documents:archive",
+    description: "Move Documents to Archive.",
+  },
+  {
+    group: "practice",
+    operation: "recall:read",
+    description: "Read Recall Cards and Learning Enrolments.",
+  },
+  {
+    group: "practice",
+    operation: "recall:write",
+    description: "Record grades for answers the app observes.",
+  },
+] as const satisfies readonly {
+  group: string;
+  operation: Exclude<ApiScope, `space:${string}` | "documents:write">;
+  description: string;
+}[];
+
+export const AGENT_FULL_OPERATIONS = Object.freeze(
+  AGENT_ACTIONS.map(({ operation }) => operation).sort(),
+);
+export const AGENT_READ_ONLY_OPERATIONS = Object.freeze(
+  AGENT_ACTIONS.filter(({ group }) => group === "search")
+    .map(({ operation }) => operation)
+    .sort(),
+);
+export const AgentOperationSchema = z.enum(AGENT_FULL_OPERATIONS);
+export type AgentOperation = z.infer<typeof AgentOperationSchema>;
 
 export const AgentGrantIdSchema = z.uuid().brand<"AgentGrantId">();
 export type AgentGrantId = z.infer<typeof AgentGrantIdSchema>;
@@ -41,19 +126,63 @@ export const AgentGrantExpirySchema = z.iso
     return remaining > 0 && remaining <= 365 * DAY_MS;
   }, "Expiry must be in the next 365 days");
 
+const ProjectIdsSchema = z
+  .array(ProjectIdSchema)
+  .max(50)
+  .refine(
+    (ids) => new Set(ids.map((id) => id.toLowerCase())).size === ids.length,
+    "Select each Project only once",
+  );
+const GrantFields = {
+  label: z.string().trim().min(1).max(120),
+  expiresAt: AgentGrantExpirySchema,
+};
+const OperationsSchema = z
+  .array(AgentOperationSchema)
+  .max(AGENT_FULL_OPERATIONS.length);
+const LibraryPreviewSchema = z.strictObject({
+  scopeKind: z.literal("entire_library"),
+  operations: OperationsSchema,
+});
+const SelectedProjectsPreviewSchema = z.strictObject({
+  scopeKind: z.literal("selected_projects").default("selected_projects"),
+  projectIds: ProjectIdsSchema,
+  operations: OperationsSchema,
+});
+export const AgentConsentPreviewSchema = z.discriminatedUnion("scopeKind", [
+  LibraryPreviewSchema,
+  SelectedProjectsPreviewSchema,
+]);
+export type AgentConsentPreview = z.infer<typeof AgentConsentPreviewSchema>;
+
+const ConsentFields = { ...GrantFields, operations: OperationsSchema.min(1) };
+export const AgentConsentChoiceSchema = z.discriminatedUnion("scopeKind", [
+  LibraryPreviewSchema.extend(ConsentFields),
+  SelectedProjectsPreviewSchema.extend({
+    ...ConsentFields,
+    projectIds: ProjectIdsSchema.min(1),
+  }),
+]);
+export type AgentConsentChoice = z.infer<typeof AgentConsentChoiceSchema>;
+
 export const AgentGrantPreviewInputSchema = z.strictObject({
-  projectIds: z.array(ProjectIdSchema).max(50),
-  operations: z.array(ApiScopeSchema).max(API_SCOPES.length),
+  projectIds: ProjectIdsSchema,
+  operations: z
+    .array(ApiScopeSchema)
+    .max(API_SCOPES.length)
+    .refine(
+      (operations) => !operations.includes("documents:archive"),
+      "The Project API does not support archive",
+    ),
 });
 export type AgentGrantPreviewInput = z.infer<
   typeof AgentGrantPreviewInputSchema
 >;
 
 export const AgentGrantChoiceSchema = AgentGrantPreviewInputSchema.extend({
-  projectIds: AgentGrantPreviewInputSchema.shape.projectIds.min(1),
+  ...GrantFields,
+  projectIds: ProjectIdsSchema.min(1),
   operations: AgentGrantPreviewInputSchema.shape.operations.min(1),
-  label: z.string().trim().min(1).max(120),
-  expiresAt: AgentGrantExpirySchema,
 });
 
 export const AgentGrantCreateInputSchema = AgentGrantChoiceSchema.extend({
@@ -106,6 +235,7 @@ export function grantStatus(
 
 const READ_OPERATIONS: Partial<Record<ApiScope, ApiScope>> = {
   "space:write": "space:read",
+  "documents:archive": "documents:read",
   "documents:write": "documents:read",
   "highlights:write": "highlights:read",
   "brain:write": "brain:read",
@@ -123,6 +253,54 @@ export function closeGrantOperations(
     if (read !== undefined) closed.add(read);
   }
   return [...closed].sort();
+}
+
+export interface GrantFacts {
+  readonly operations: readonly ApiScope[];
+  readonly credentialScopes: readonly ApiScope[];
+  readonly requestedScopes?: readonly ApiScope[] | undefined;
+  readonly expiresAt: Date;
+  readonly revokedAt: Date | null;
+  readonly now: Date;
+}
+
+export interface GrantDecision {
+  readonly status: GrantStatus;
+  readonly operations: readonly AgentOperation[];
+  readonly preset: "read_only" | "full" | "custom";
+  readonly snapshotsShared: boolean;
+  readonly documentChunksShared: boolean;
+}
+
+export function decideConsent(facts: GrantFacts): GrantDecision {
+  const status = grantStatus(facts, facts.now);
+  const selected = closeGrantOperations(facts.operations);
+  const credential = closeGrantOperations(facts.credentialScopes);
+  const requested = closeGrantOperations(
+    facts.requestedScopes ?? AGENT_READ_ONLY_OPERATIONS,
+  );
+  const permitted = AGENT_FULL_OPERATIONS.filter(
+    (operation) =>
+      status === "active" &&
+      selected.includes(operation) &&
+      credential.includes(operation) &&
+      requested.includes(operation),
+  );
+  const canReadSource = permitted.includes("source:read");
+  const snapshotsShared = canReadSource && permitted.includes("documents:read");
+  const documentChunksShared =
+    snapshotsShared || (canReadSource && permitted.includes("brain:read"));
+  const operations = permitted.filter(
+    (operation) => operation !== "source:read" || documentChunksShared,
+  );
+  const matchesPreset = (preset: readonly AgentOperation[]) =>
+    operations.length === selected.length &&
+    operations.length === preset.length &&
+    preset.every((operation) => operations.includes(operation));
+  let preset: GrantDecision["preset"] = "custom";
+  if (matchesPreset(AGENT_FULL_OPERATIONS)) preset = "full";
+  else if (matchesPreset(AGENT_READ_ONLY_OPERATIONS)) preset = "read_only";
+  return { status, operations, preset, snapshotsShared, documentChunksShared };
 }
 
 export function toRequestClaims(binding: SessionBinding): RequestClaimsBinding {
