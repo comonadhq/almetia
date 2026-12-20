@@ -2390,6 +2390,63 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
   });
 
+  test("revocation during a link fetch stops the Snapshot and search chunks [control:capture-fetch-revoke]", async () => {
+    const token = randomUUID();
+    const grant = randomUUID();
+    const captureEventId = randomUUID();
+    const claimToken = randomUUID();
+    const url = "https://example.com/" + captureEventId;
+    const clip = {
+      kind: "web_clip",
+      url,
+      readingStatus: "inbox",
+      fallbackToInbox: false,
+    };
+    await spaceDb.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+      values (${token},${spaceId},'Assistant',${token},array['capture:read','capture:write'])`;
+    await spaceDb.client`insert into public.agent_grants(id,space_id,api_token_id,label,operations,expires_at,scope_kind)
+      values (${grant},${spaceId},${token},'Assistant',array['capture:read','capture:write'],now()+interval '1 day','entire_library')`;
+    await spaceDb.client`insert into public.capture_events(id,space_id,grant_id,provider,idempotency_key,payload_digest,payload,fallback_to_inbox)
+      values (${captureEventId},${spaceId},${grant},'web_clip',${captureEventId},'digest',${JSON.stringify(clip)}::jsonb,false)`;
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId},${captureEventId},${claimToken},300)`,
+        ),
+    );
+    let fetches = 0;
+    const webFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        fetches += 1;
+        await spaceDb.client`update public.agent_grants set revoked_at=now() where id=${grant}`;
+        return "<article><h1>Later</h1><p>The reader disconnected the assistant before this text arrived. Leave this passage out of search.</p></article>";
+      },
+    });
+    const outcome = await executeCaptureReplay(
+      { spaceId, captureEventId, claimToken },
+      { spaceDb, webFetchLayer },
+    );
+    expect(fetches).toBe(1);
+    expect(outcome).toMatchObject({
+      outcome: "failed",
+      errorCode: "grant_inactive",
+    });
+    const [stored] =
+      await spaceDb.client`select ce.state,ce.error_code,d.fetch_status,
+      (select count(*)::int from public.document_snapshots where document_id=d.id) as snapshots,
+      (select count(*)::int from public.chunks where document_id=d.id) as chunks
+      from public.capture_events ce join public.documents d on d.id=ce.result_document_id where ce.id=${captureEventId}`;
+    expect(stored).toEqual({
+      state: "failed",
+      error_code: "grant_inactive",
+      fetch_status: "failed",
+      snapshots: 0,
+      chunks: 0,
+    });
+  });
+
   test("an unfiled capture needs a live library grant at commit [control:capture-consent]", async () => {
     const token = randomUUID();
     const grant = randomUUID();

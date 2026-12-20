@@ -105,7 +105,6 @@ import {
   DEFAULT_CAPTURE_PURGE_DAYS,
   deriveImageDocumentTitle,
   formatMediaRef,
-  GrantScopeKindSchema,
   HighlightAnchorSchema,
   MAX_MEDIA_PER_DOCUMENT,
   MAX_OPML_XML_BYTES,
@@ -128,6 +127,7 @@ import {
   type CacheDocumentDeps,
   dispatchSnapshotMediaRehostBestEffort,
   executeCacheDocumentUrl,
+  lockAgentCapture,
 } from "./documents";
 
 export interface CaptureReplayPayload {
@@ -436,17 +436,14 @@ async function lockCaptureGrant(
   grantId: string | null,
 ) {
   if (grantId === null) return null;
-  const [row] = await tx.execute(sql`
-    select public.lock_capture_grant(${payload.captureEventId}::uuid, ${payload.claimToken}::uuid) as scope
-  `);
-  const scope = GrantScopeKindSchema.safeParse(row?.scope);
-  if (!scope.success) {
+  const scope = await lockAgentCapture(tx, payload);
+  if (scope === null) {
     throw new CaptureReplayRejectedError(
       "grant_inactive",
       "This connection can no longer save here",
     );
   }
-  return scope.data;
+  return scope;
 }
 
 async function resolveReplayDestinationProject(
@@ -2035,6 +2032,7 @@ export async function executeCaptureReplay(
       const settled = await executeCacheDocumentUrl(
         { spaceId: payload.spaceId, documentId: prepared.documentId },
         deps,
+        loaded.grantId === null ? undefined : payload,
       );
 
       const finalRow = await withSpaceTransaction(
@@ -2056,6 +2054,12 @@ export async function executeCaptureReplay(
           }
           if (rows[0]?.state === "discarded") {
             return "fenced_out" as const;
+          }
+          if (
+            settled.status === "ready" ||
+            settled.error === "already_fetching"
+          ) {
+            await lockCaptureGrant(tx, payload, loaded.grantId);
           }
           if (settled.status === "ready") {
             const ok = await finishCaptureComplete(tx, {

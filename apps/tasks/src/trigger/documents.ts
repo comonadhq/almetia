@@ -54,6 +54,7 @@ import {
 import { logError, logInfo, logWarn } from "@almetia/logger";
 import {
   formatMediaRef,
+  GrantScopeKindSchema,
   MAX_MEDIA_PER_DOCUMENT,
   SnapshotMediaRehostStateSchema,
 } from "@almetia/schemas";
@@ -124,6 +125,21 @@ export interface CacheDocumentPayload {
   readonly documentId: string;
 }
 
+interface AgentCaptureClaim {
+  readonly captureEventId: string;
+  readonly claimToken: string;
+}
+
+export async function lockAgentCapture(
+  tx: AlmetiaDb,
+  claim: AgentCaptureClaim,
+) {
+  const [row] = await tx.execute(sql`
+    select public.lock_capture_grant(${claim.captureEventId}::uuid, ${claim.claimToken}::uuid) as scope
+  `);
+  return GrantScopeKindSchema.nullable().parse(row?.scope);
+}
+
 export interface CacheDocumentDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
@@ -147,6 +163,7 @@ async function syncLinkedCaptureEvents(
   const linked = await tx
     .select({
       id: captureEvents.id,
+      grantId: captureEvents.grantId,
       claimToken: captureEvents.claimToken,
       resolvedToInbox: captureEvents.resolvedToInbox,
     })
@@ -162,7 +179,20 @@ async function syncLinkedCaptureEvents(
 
   for (const row of linked) {
     if (row.claimToken === null) continue;
-    if (outcome.kind === "completed") {
+    const inactive =
+      row.grantId !== null &&
+      (await lockAgentCapture(tx, {
+        captureEventId: row.id,
+        claimToken: row.claimToken,
+      })) === null;
+    const result = inactive
+      ? {
+          kind: "failed" as const,
+          errorCode: "grant_inactive",
+          errorMessage: "This connection can no longer save here",
+        }
+      : outcome;
+    if (result.kind === "completed") {
       await tx.execute(sql`
         select id from public.complete_capture_event(
           ${spaceId}::uuid,
@@ -181,8 +211,8 @@ async function syncLinkedCaptureEvents(
           ${spaceId}::uuid,
           ${row.id}::uuid,
           ${row.claimToken}::uuid,
-          ${outcome.errorCode}::text,
-          ${outcome.errorMessage}::text,
+          ${result.errorCode}::text,
+          ${result.errorMessage}::text,
           ${row.resolvedToInbox}::boolean,
           false::boolean
         )
@@ -366,6 +396,7 @@ export async function dispatchSnapshotMediaRehostBestEffort(
 export async function executeCacheDocumentUrl(
   payload: CacheDocumentPayload,
   deps: CacheDocumentDeps,
+  agentClaim?: AgentCaptureClaim,
 ): Promise<FetchSettled> {
   const ownerId = await lookupSpaceOwnerId(deps.spaceDb, payload.spaceId);
   if (ownerId === null) {
@@ -381,6 +412,8 @@ export async function executeCacheDocumentUrl(
     deps.spaceDb,
     { userId: ownerId, role: "authenticated" },
     async (tx) => {
+      if (agentClaim && (await lockAgentCapture(tx, agentClaim)) === null)
+        return { kind: "already_failed", error: "grant_inactive", attempts: 0 };
       const claimedRows = await tx
         .update(documents)
         .set({
@@ -605,6 +638,32 @@ export async function executeCacheDocumentUrl(
     }
   }
 
+  const stopIfRevoked = async (tx: AlmetiaDb) => {
+    if (!agentClaim || (await lockAgentCapture(tx, agentClaim)) !== null)
+      return null;
+    await tx
+      .update(documents)
+      .set({ fetchStatus: "failed", fetchError: "grant_inactive" })
+      .where(
+        and(
+          eq(documents.spaceId, payload.spaceId),
+          eq(documents.id, payload.documentId),
+          eq(documents.fetchStatus, "fetching"),
+          eq(documents.fetchAttempts, claim.attempts),
+          isNull(documents.deletedAt),
+        ),
+      );
+    return {
+      outcome: {
+        status: "failed",
+        documentId: payload.documentId,
+        error: "grant_inactive",
+        attempts: claim.attempts,
+      },
+      committed: false,
+      hasRehostableMedia: false,
+    } as const;
+  };
   const exit = await Effect.runPromiseExit(
     Effect.provide(
       extractUrl(claim.canonicalUrl),
@@ -622,6 +681,8 @@ export async function executeCacheDocumentUrl(
       readonly outcome: FetchSettled;
       readonly committed: boolean;
     }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
+      const stopped = await stopIfRevoked(tx);
+      if (stopped) return stopped;
       const currentRows = await tx
         .select({
           id: documents.id,
@@ -912,6 +973,8 @@ export async function executeCacheDocumentUrl(
     readonly committed: boolean;
     readonly hasRehostableMedia: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
+    const stopped = await stopIfRevoked(tx);
+    if (stopped) return stopped;
     const currentDocRows = await tx
       .select({
         title: documents.title,
