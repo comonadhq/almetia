@@ -344,18 +344,25 @@ async function countContent(
       where space_id = ${spaceId} and deleted_at is null
         and (${library} or id in (select note_id from members))
     ), shared_cards as (
-      select sync_seq from public.recall_cards where space_id = ${spaceId} and deleted_at is null
+      select id, sync_seq from public.recall_cards where space_id = ${spaceId} and deleted_at is null
         and (highlight_id in (select id from shared_highlights) or note_id in (select id from shared_notes))
+    ), visible(kind, id, sync_seq) as (
+      select 'project', id, sync_seq from selected_projects
+      union all select 'document', id, sync_seq from shared_documents
+      union all select 'highlight', id, sync_seq from shared_highlights
+      union all select 'note', id, sync_seq from shared_notes
+      union all select 'card', id, sync_seq from shared_cards
     )
     select
-      (select count(*)::int from selected_projects) as projects,
-      (select count(*)::int from shared_documents) as documents,
-      (select count(*)::int from shared_highlights) as highlights,
-      (select count(*)::int from shared_notes) as notes,
-      (select count(*)::int from shared_cards) as cards,
-      array[(select sum(sync_seq) from selected_projects), (select sum(sync_seq) from shared_documents),
-        (select sum(sync_seq) from shared_highlights), (select sum(sync_seq) from shared_notes),
-        (select sum(sync_seq) from shared_cards)]::text as revision
+      count(*) filter (where kind = 'project')::int as projects,
+      count(*) filter (where kind = 'document')::int as documents,
+      count(*) filter (where kind = 'highlight')::int as highlights,
+      count(*) filter (where kind = 'note')::int as notes,
+      count(*) filter (where kind = 'card')::int as cards,
+      encode(sha256(convert_to(coalesce(
+        string_agg(kind || ':' || id || ':' || sync_seq, ',' order by kind, id), ''
+      ), 'UTF8')), 'hex') as revision
+    from visible
   `);
   return CountsSchema.parse(counts);
 }

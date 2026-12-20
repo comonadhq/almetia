@@ -386,6 +386,47 @@ test("selected and library previews count distinct live content without leaking 
   }
 });
 
+test("a Project preview changes when different Documents have the same total revision [control:preview-membership]", async () => {
+  const apiTokenId = crypto.randomUUID();
+  const selected = ProjectIdSchema.parse(crypto.randomUUID());
+  await db.client`insert into private.api_tokens(id,space_id,name,token_hash,scopes)
+    values (${apiTokenId},${owner.spaceId},'Library',${sha256Hex(apiTokenId)},${API_SCOPES})`;
+  await db.client`insert into public.projects(id,space_id,name) values (${selected},${owner.spaceId},'Papers')`;
+  const documents =
+    await db.client`insert into public.documents(space_id,kind,title,sync_seq)
+    select ${owner.spaceId},'web','Paper ' || n, n from generate_series(1,4) n returning id, sync_seq`;
+  const share = async (a: number, b: number) => {
+    const ids = documents
+      .filter((doc) => [a, b].includes(Number(doc.sync_seq)))
+      .map((doc) => z.uuid().parse(doc.id));
+    await db.client`insert into public.project_items(space_id,project_id,document_id)
+      select ${owner.spaceId},${selected},unnest(${ids}::uuid[])`;
+  };
+  const choice = {
+    credential: { kind: "pat" as const, apiTokenId },
+    scopeKind: "selected_projects" as const,
+    projectIds: [selected],
+    expiresAt: new Date(Date.now() + 86400000).toISOString(),
+    operations: ["documents:read"] satisfies ApiScope[],
+  };
+  await share(1, 4);
+  const first = await previewAgentGrant(db, owner, choice);
+  expect(first.documentCount).toBe(2);
+  expect(await previewAgentGrant(db, owner, choice)).toEqual(first);
+  await db.client`update public.project_items set deleted_at=now() where project_id=${selected}`;
+  await share(2, 3);
+  const next = await previewAgentGrant(db, owner, choice);
+  expect(next.documentCount).toBe(2);
+  expect(next.previewKey).not.toBe(first.previewKey);
+  await expect(
+    createAgentGrant(db, owner, {
+      ...choice,
+      label: "Reader",
+      previewKey: first.previewKey,
+    }),
+  ).rejects.toMatchObject({ code: "CONFLICT" });
+});
+
 test("[control:consent-replay] PAT replacement rolls back after invalidation and concurrent approvals rotate the credential once", async () => {
   const apiTokenId = crypto.randomUUID();
   const secret = `alm_pat_${crypto.randomUUID()}`;
