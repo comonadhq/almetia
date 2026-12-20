@@ -285,12 +285,19 @@ function grantSummary(grant: Grant, now: Date) {
     Date.parse(grant.renewableUntil) > now.getTime()
       ? grant.renewableUntil
       : null;
-  const reconnect =
+  const needsReconnect =
     !renewableUntil &&
     !revoked &&
     !expired &&
     grant.credential.kind === "oauth_client" &&
     (tokenExpired || grant.credentialStatus !== "active");
+  const reconnect = !needsReconnect
+    ? null
+    : grant.credentialStatus === "revoked"
+      ? "The token was revoked. "
+      : tokenExpired
+        ? "The token expired. "
+        : "";
   const hasProjects = grant.projectIds.length > 0;
   const library = grant.scopeKind === "entire_library";
   const live =
@@ -304,7 +311,7 @@ function grantSummary(grant: Grant, now: Date) {
     ? "Revoked"
     : expired
       ? "Expired"
-      : reconnect
+      : needsReconnect
         ? "Reconnect"
         : tokenExpired
           ? renewableUntil
@@ -379,8 +386,9 @@ function GrantSummary({ grant }: { readonly grant: Grant }) {
           The app can renew access until <GrantTime value={renewableUntil} />.
         </p>
       ) : null}
-      {reconnect ? (
+      {reconnect !== null ? (
         <p role="status">
+          {reconnect}
           Reconnect from the app to review permissions and restore access.
           Revoke the grant here to end permission.
         </p>

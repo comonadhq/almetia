@@ -894,6 +894,9 @@ test.each(["pat", "oauth_client"] as const)(
       await screen.findByText(kind === "pat" ? "Token expired" : "Reconnect");
       expect(screen.queryByText("Active")).toBeNull();
       expect(screen.getByText(/No access/)).toBeTruthy();
+      if (kind === "oauth_client") {
+        expect(screen.getByText(/The token expired\. Reconnect/)).toBeTruthy();
+      }
       setSystemTime(now + 60);
       await screen.findByText("Expired");
       expect(screen.queryByText("Reconnect")).toBeNull();
@@ -902,6 +905,21 @@ test.each(["pat", "oauth_client"] as const)(
     }
   },
 );
+
+test("Settings distinguishes a revoked token from expired access [control:renewal-reason]", async () => {
+  mockDoors({
+    grant: {
+      ...grant,
+      credential: { kind: "oauth_client", clientId: request.clientId },
+      credentialStatus: "revoked",
+      credentialExpiresAt: futureDate(-1) + "T14:30:00.000Z",
+    },
+  });
+  render(<AgentGrantsManager />);
+  await screen.findByText("Reconnect");
+  expect(screen.getByText(/The token was revoked\. Reconnect/)).toBeTruthy();
+  expect(screen.getByText(/No access/)).toBeTruthy();
+});
 
 test("OAuth changes explain reconnection and never label a missing token active [control:oauth-reconnect]", async () => {
   const oauth = {
@@ -930,7 +948,7 @@ test("OAuth changes explain reconnection and never label a missing token active 
   await user.click(button("Save access"));
   await screen.findByText("Reconnect");
   expect(screen.queryByText("Active")).toBeNull();
-  expect(screen.getByText(/Reconnect from the app/)).toBeTruthy();
+  expect(screen.getByText(/^Reconnect from the app/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Copy new token" })).toBeNull();
 });
 
