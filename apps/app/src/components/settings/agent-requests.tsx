@@ -26,6 +26,7 @@ import {
   listAgentRequests,
   resolveAgentRequest,
 } from "@/lib/api";
+import type { PassageHref } from "@/lib/passage";
 import { formatCount } from "@/lib/portal-m2";
 import { GrantTime } from "./agent-grant-form";
 
@@ -49,7 +50,11 @@ function outcome(request: AgentRequest, status: AgentRequest["status"]) {
   return `${label} · ${request.title} · ${request.clientName}. ${detail}`;
 }
 
-function proposal(request: AgentRequest) {
+function proposal(request: AgentRequest): {
+  href: PassageHref | `/notes/${string}`;
+  label: string;
+  impact: string;
+} {
   const { action, highlightCount, enrolmentCount, cardCount } = request;
   const highlights = formatCount(highlightCount, "Highlight", "Highlights");
   const enrolments = formatCount(
