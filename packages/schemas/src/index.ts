@@ -148,6 +148,7 @@ export * from "./notes";
 export * from "./projects";
 export * from "./reader-dual-progress";
 export * from "./reader-text";
+export * from "./removal";
 export * from "./result";
 export * from "./review";
 export * from "./routing";

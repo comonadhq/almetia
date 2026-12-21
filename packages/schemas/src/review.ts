@@ -205,6 +205,7 @@ export const ReviewEventOutcomeSchema = z.discriminatedUnion("status", [
 export type ReviewEventOutcome = z.infer<typeof ReviewEventOutcomeSchema>;
 
 export const LearningSetEnrolmentInputSchema = z.strictObject({
+  enrolmentId: z.uuid().nullable().optional(),
   subject: LearningSubjectSchema,
   status: LearningEnrolmentStatusSchema,
 });
