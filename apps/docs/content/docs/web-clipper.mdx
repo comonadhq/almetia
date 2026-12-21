@@ -29,6 +29,30 @@ bun run --filter=@almetia/extension build
 - **Offline queue**: Compresses queued HTML captures in IndexedDB and retries automatically with exponential backoff and stable idempotency keys. Expired sessions pause queued saves intact until you reconnect.
 - **Sidepanel and on-page Highlights**: Open the browser sidepanel (Chrome/Edge) or sidebar (Firefox) to view saved Highlights for the active URL, inject on-page Highlight marks on demand, or save Document and Standalone Highlights.
 
+## Find a saved passage
+
+Choose a Project in **Clip** or leave the page in Inbox.
+Select **Save page and highlight** to keep the passage with its page.
+Use **Save highlight only (Standalone)** to save the passage separately.
+Saving creates no practice cards.
+
+**Open in Almetia** takes you to the saved page or the exact passage.
+If the page already exists, open that copy.
+If a Project becomes unavailable, the result tells you when Almetia used Inbox instead.
+
+## Finish an interrupted save
+
+Open **Queue** in the popup or side panel. You can close either view while Almetia works.
+
+- **Queued** means this browser holds the request. It tries again when the connection returns.
+- **Syncing** means Almetia has work to finish. Select **Check progress** to check the current request.
+- **Failed** shows the reason. Select **Retry** to continue that save. A discarded server copy cannot restart.
+- **Reconnect** pauses delivery. Connect to the original Space on the same server to continue.
+- **Recent saves** lists completed results for the connected Space. Open the passage or page from its link.
+
+Use **Discard queued save** to remove the local request. An item that already reached the server can remain in Almetia.
+Changing Spaces hides the other Space's work. **Disconnect** removes the token, all local queued saves and recent results from this browser.
+
 ## Shortcuts and context menus
 
 - `Command+Shift+A` (`Alt+Shift+A` on Windows/Linux): Open the Almetia clipper popup with any selected text pre-filled.
@@ -56,7 +80,7 @@ The canonical Privacy Policy URL for Chrome Web Store, Microsoft Edge Add-ons, a
 - **Single purpose**: Save web pages, readable page images, highlights, notes, and visible YouTube transcript lines to the reader's personal Almetia Space on explicit user action.
 - **No background tracking**: The extension requests narrow `activeTab` permissions (zero `<all_urls>`, zero `https://*/*`, zero `tabs`, zero `offscreen`) and never collects passive browsing history.
 - **Data transmitted on user action**: Active tab URL and title, optional rendered DOM HTML (up to 5 MB UTF-8) and readable page images when `Capture page as seen` is enabled, selected Highlight text and notes, and visible YouTube transcript text. Data is sent exclusively to `https://api.almetia.com` (or a reader-configured self-hosted/local API URL).
-- **Local storage**: Compressed offline captures stay in browser-local IndexedDB and `storage.local` until synced; disconnecting removes queued captures and stored tokens immediately.
+- **Local storage**: The browser keeps pending captures in IndexedDB and `storage.local` until sync. It also keeps up to 20 recent results across connections. Results contain URLs, identifiers and destination details. They exclude page text, quotations and notes. Disconnect clears both lists and the token.
 - **Limited Use and zero data sale**: Almetia runs zero advertising trackers or third-party behavioral analytics and never sells or transfers user data to third parties or AI training pipelines.
 
 ### Permission justifications
@@ -65,7 +89,7 @@ The canonical Privacy Policy URL for Chrome Web Store, Microsoft Edge Add-ons, a
 | ------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `activeTab`                                | Active tab on user gesture    | Reads the current tab URL, title, selection, and optional `page_as_seen` DOM only when the reader clicks Save, triggers a shortcut, uses a context menu, or refreshes the Sidepanel. |
 | `scripting`                                | Active tab on user gesture    | Extracts sanitized DOM HTML, readable in-tab images, visible YouTube transcript lines, and injects on-demand page Highlight marks and the Shadow DOM highlight toolbar.              |
-| `storage`                                  | Extension local storage       | Stores the Space connection settings, scoped revocable PAT, capture preferences, cached Project list, and offline queue metadata.                                                    |
+| `storage`                                  | Extension local storage       | Stores the Space connection settings, scoped revocable PAT, capture preferences, cached Project list, pending saves and recent results.                                                    |
 | `alarms`                                   | Background service worker     | Schedules exponential-backoff offline queue retries and clears temporary toolbar badges without keeping a persistent background page open.                                           |
 | `contextMenus`                             | Page and selection menus      | Adds right-click actions to save a page, save a Highlight, save a Standalone Highlight, or open the Sidepanel.                                                                       |
 | `identity`                                 | Exact `/almetia` redirect URI | Runs S256 PKCE sign-in through `/extension/connect` (`identity.launchWebAuthFlow`) to mint a scoped 180-day revocable PAT.                                                           |

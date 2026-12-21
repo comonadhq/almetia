@@ -50,6 +50,17 @@ export const CachedProjectSchema = z.object({
 });
 export type CachedProject = z.infer<typeof CachedProjectSchema>;
 
+export function projectCache(
+  config: ExtensionConfig,
+  projects: readonly CachedProject[],
+) {
+  return {
+    apiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
+    spaceId: config.spaceId ?? null,
+    projects,
+  };
+}
+
 export const SpaceMeResponseSchema = z.object({
   id: z.string(),
   name: z.string().nullable(),
@@ -73,6 +84,9 @@ export const SaveUrlResponseSchema = z.object({
     fetchStatus: z.string(),
   }),
   jobQueued: z.boolean(),
+  captureEventId: z.string().min(1).optional(),
+  deduplicated: z.boolean().optional(),
+  resolvedToInbox: z.boolean().optional(),
 });
 export type SaveUrlResponse = z.infer<typeof SaveUrlResponseSchema>;
 
@@ -780,7 +794,10 @@ export async function createDocumentHighlight(
     fetchImpl,
   );
   if (created.highlight.documentId !== input.documentId)
-    throw new Error("The passage belongs to another Document.");
+    throw new ExtensionApiError("The passage belongs to another Document.", {
+      status: 409,
+      code: "wrong_document",
+    });
   return created;
 }
 
@@ -989,6 +1006,7 @@ export async function captureActivePage(
 }
 
 export interface ClipInput {
+  readonly idempotencyKey?: string | undefined;
   readonly url: string;
   readonly title?: string | undefined;
   readonly selectionText?: string | undefined;
@@ -998,6 +1016,7 @@ export interface ClipInput {
   readonly onProgress?:
     | ((progress: {
         readonly documentId?: string | undefined;
+        readonly saved?: SaveUrlResponse;
         readonly transcriptAttached?: boolean | undefined;
       }) => void)
     | undefined;
@@ -1009,14 +1028,15 @@ export interface ClipResult {
   readonly portalUrl: string;
   readonly highlightId: string | null;
   readonly highlightDeduplicated: boolean;
+  readonly highlightCaptureEventId?: string | undefined;
   readonly transcriptAttached?: boolean;
 }
 
-export async function clipPageAndOptionalHighlight(
+export async function saveClipUrl(
   config: ExtensionConfig,
   input: ClipInput,
   fetchImpl: FetchLike = fetch,
-): Promise<ClipResult> {
+): Promise<SaveUrlResponse> {
   const validConfig = ExtensionConfigSchema.parse(config);
   const checkedUrl = validateClippableUrl(input.url);
   if (!checkedUrl.ok) {
@@ -1030,7 +1050,9 @@ export async function clipPageAndOptionalHighlight(
     url: string;
     title?: string;
     projectId?: string;
+    idempotencyKey?: string;
   } = {
+    ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     url: checkedUrl.url,
     ...(normalizedTitle !== undefined && normalizedTitle.length > 0
       ? { title: normalizedTitle.slice(0, 500) }
@@ -1040,14 +1062,23 @@ export async function clipPageAndOptionalHighlight(
       : {}),
   };
 
-  const saved = await apiJsonRequest(
+  return apiJsonRequest(
     validConfig,
     "/v1/documents/save-url",
     { method: "POST", body: savePayload },
     SaveUrlResponseSchema,
     fetchImpl,
   );
-  input.onProgress?.({ documentId: saved.document.id });
+}
+
+export async function clipPageAndOptionalHighlight(
+  config: ExtensionConfig,
+  input: ClipInput,
+  fetchImpl: FetchLike = fetch,
+): Promise<ClipResult> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const saved = await saveClipUrl(validConfig, input, fetchImpl);
+  input.onProgress?.({ documentId: saved.document.id, saved });
 
   const trimmedTranscript = input.transcriptText?.trim() ?? "";
   let transcriptAttached = false;
@@ -1087,6 +1118,9 @@ export async function clipPageAndOptionalHighlight(
     {
       documentId: saved.document.id,
       text: trimmedSelection,
+      idempotencyKey: input.idempotencyKey
+        ? input.idempotencyKey + ":hl"
+        : undefined,
       ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
     },
     fetchImpl,
@@ -1098,6 +1132,9 @@ export async function clipPageAndOptionalHighlight(
     portalUrl: buildPortalDocumentUrl(saved.document.id, portalBase),
     highlightId: createdHighlight.highlight.id,
     highlightDeduplicated: createdHighlight.deduplicated,
+    ...(createdHighlight.captureEventId
+      ? { highlightCaptureEventId: createdHighlight.captureEventId }
+      : {}),
     ...(transcriptAttached ? { transcriptAttached: true } : {}),
   };
 }

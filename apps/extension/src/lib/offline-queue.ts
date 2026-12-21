@@ -7,12 +7,15 @@ import {
 import { z } from "zod";
 import {
   isExtensionTokenExpired,
+  readExtensionConfig,
   saveExtensionConfig,
-  updateExtensionAuthStatus,
 } from "./auth";
 import {
   attachDocumentTranscript,
   captureActivePage,
+  saveClipUrl,
+  type CaptureDetailResponse,
+  type CaptureRetryResponse,
   createDocumentHighlight,
   createStandaloneHighlight,
   ExtensionApiError,
@@ -25,6 +28,11 @@ import {
   testApiConnection,
 } from "./clipper";
 import { utf8ByteLength } from "./dom-capture";
+import {
+  type QueueReceipt,
+  queueReceiptUpdate,
+  runWithQueueLock,
+} from "./queue-receipts";
 
 export const STORAGE_KEY_OFFLINE_QUEUE = "almetia_offline_queue_v1";
 export const OFFLINE_QUEUE_DB_NAME = "almetia_extension_queue_v1";
@@ -76,6 +84,7 @@ export const OfflineQueueEntrySchema = z.object({
   ownerTokenId: z.string().min(1).nullable().default(null),
   ownerApiBaseUrl: z.string().min(1).nullable().default(null),
   kind: QueueEntryKindSchema,
+  video: z.boolean().optional(),
   status: QueueEntryStatusSchema,
   url: z.string().min(1),
   title: z.string().optional(),
@@ -92,6 +101,9 @@ export const OfflineQueueEntrySchema = z.object({
   documentId: z.string().nullable().default(null),
   captureEventId: z.string().nullable().default(null),
   serverCaptureFailed: z.boolean().default(false),
+  discarded: z.boolean().default(false),
+  duplicate: z.boolean().default(false),
+  resolvedToInbox: z.boolean().default(false),
   highlightText: z.string().optional(),
   highlightNote: z.string().optional(),
   highlightColor: z.string().optional(),
@@ -238,100 +250,67 @@ export function generateQueueIdempotencyKey(): string {
   return `ext:${crypto.randomUUID()}`;
 }
 
-const storageMutationChains = new WeakMap<WebExtStorageArea, Promise<void>>();
-const flushLockChains = new WeakMap<WebExtStorageArea, Promise<void>>();
-
-async function runWithQueueLock<T>(
-  chains: WeakMap<WebExtStorageArea, Promise<void>>,
-  storage: WebExtStorageArea,
-  lockName: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const runSerialized = (): Promise<T> => {
-    const prev = chains.get(storage) ?? Promise.resolve();
-    const resultPromise = prev.then(fn, fn);
-    chains.set(
-      storage,
-      resultPromise.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
-    return resultPromise;
-  };
-
-  const maybeNavigator = globalThis.navigator;
-  const maybeLocks: unknown =
-    typeof maybeNavigator === "object" && maybeNavigator !== null
-      ? Reflect.get(maybeNavigator, "locks")
-      : undefined;
-  const requestFn: unknown =
-    typeof maybeLocks === "object" && maybeLocks !== null
-      ? Reflect.get(maybeLocks, "request")
-      : undefined;
-
-  if (typeof requestFn === "function") {
-    const box: {
-      result: { readonly ok: true; readonly value: T } | { readonly ok: false };
-    } = { result: { ok: false } };
-    await Promise.resolve(
-      Reflect.apply(requestFn, maybeLocks, [
-        lockName,
-        async () => {
-          const value = await runSerialized();
-          box.result = { ok: true, value };
-        },
-      ]),
-    );
-    if (box.result.ok) {
-      return box.result.value;
-    }
-  }
-
-  return runSerialized();
-}
-
 async function mutateOfflineQueue<T>(
   storage: WebExtStorageArea,
   updater: (entries: readonly OfflineQueueEntry[]) => {
     readonly next: readonly OfflineQueueEntry[];
     readonly result: T;
     readonly changed?: boolean;
+    readonly completion?: {
+      readonly config: ExtensionConfig;
+      readonly receipt: QueueReceipt;
+    };
   },
 ): Promise<T> {
-  return runWithQueueLock(
-    storageMutationChains,
-    storage,
-    "almetia-offline-queue-storage",
-    async () => {
-      const current = await readOfflineQueue(storage);
-      const { next, result, changed } = updater(current);
-      if (changed !== false) {
-        await writeOfflineQueue(storage, next);
-      }
-      return result;
-    },
-  );
+  return runWithQueueLock(storage, "storage", async () => {
+    const { entries, original, unreadable } = await readQueueSnapshot(storage);
+    const { next, result, changed, completion } = updater(entries);
+    if (changed !== false) {
+      const receipts = completion
+        ? await queueReceiptUpdate(
+            storage,
+            completion.config,
+            completion.receipt,
+          )
+        : {};
+      const rows = next.map((entry) => original.get(entry) ?? entry);
+      await storage.set({
+        [STORAGE_KEY_OFFLINE_QUEUE]: [...unreadable, ...rows],
+        ...receipts,
+      });
+    }
+    return result;
+  });
+}
+
+async function readQueueSnapshot(storage: WebExtStorageArea) {
+  const data = await storage.get(STORAGE_KEY_OFFLINE_QUEUE);
+  const rows = z
+    .array(z.unknown())
+    .parse(data[STORAGE_KEY_OFFLINE_QUEUE] ?? []);
+  const entries: OfflineQueueEntry[] = [];
+  const original = new Map<OfflineQueueEntry, unknown>();
+  const unreadable: unknown[] = [];
+  for (const row of rows) {
+    const parsed = OfflineQueueEntrySchema.safeParse(row);
+    if (parsed.success) {
+      entries.push(parsed.data);
+      original.set(parsed.data, row);
+    } else {
+      unreadable.push(row);
+    }
+  }
+  return { entries, original, unreadable };
 }
 
 export async function readOfflineQueue(
   storage: WebExtStorageArea,
 ): Promise<readonly OfflineQueueEntry[]> {
-  const data = await storage.get(STORAGE_KEY_OFFLINE_QUEUE);
-  const parsed = z
-    .array(OfflineQueueEntrySchema)
-    .safeParse(data[STORAGE_KEY_OFFLINE_QUEUE]);
-  return parsed.success ? parsed.data : [];
-}
-
-async function writeOfflineQueue(
-  storage: WebExtStorageArea,
-  entries: readonly OfflineQueueEntry[],
-): Promise<void> {
-  await storage.set({ [STORAGE_KEY_OFFLINE_QUEUE]: entries });
+  return (await readQueueSnapshot(storage)).entries;
 }
 
 export interface EnqueuePageCaptureInput {
+  readonly video?: boolean;
   readonly url: string;
   readonly title?: string | undefined;
   readonly mode: "page_as_seen" | "url_only";
@@ -355,6 +334,9 @@ export interface EnqueuePageCaptureInput {
   readonly documentId?: string | null | undefined;
   readonly captureEventId?: string | null | undefined;
   readonly serverCaptureFailed?: boolean | undefined;
+  readonly discarded?: boolean | undefined;
+  readonly duplicate?: boolean | undefined;
+  readonly resolvedToInbox?: boolean | undefined;
   readonly initialStatus?: "pending" | "polling" | "failed" | undefined;
   readonly lastError?: string | null | undefined;
 }
@@ -378,6 +360,7 @@ export async function enqueuePageCapture(
   if (
     effectiveMode === "page_as_seen" &&
     (input.captureEventId ?? null) === null &&
+    (input.documentId ?? null) === null &&
     input.html !== undefined &&
     input.html !== null &&
     input.html.trim().length > 0
@@ -401,10 +384,11 @@ export async function enqueuePageCapture(
         ? normalizeBaseUrl(input.ownerApiBaseUrl)
         : null,
     kind: "page_capture",
-    status: input.initialStatus ?? "pending",
+    status: input.discarded ? "failed" : (input.initialStatus ?? "pending"),
     url: input.url,
     ...(input.title !== undefined ? { title: input.title } : {}),
     mode: effectiveMode,
+    ...(input.video ? { video: true } : {}),
     projectId: input.projectId ?? null,
     fallbackToInbox: input.fallbackToInbox ?? true,
     readingStatus: input.readingStatus ?? "inbox",
@@ -414,6 +398,9 @@ export async function enqueuePageCapture(
     documentId: input.documentId ?? null,
     captureEventId: input.captureEventId ?? null,
     serverCaptureFailed: input.serverCaptureFailed ?? false,
+    discarded: input.discarded ?? false,
+    duplicate: input.duplicate ?? false,
+    resolvedToInbox: input.resolvedToInbox ?? false,
     ...(input.highlightText !== undefined
       ? { highlightText: input.highlightText }
       : {}),
@@ -506,6 +493,9 @@ export async function enqueueDocumentHighlight(
   input: {
     readonly url: string;
     readonly documentId: string;
+    readonly projectId?: string | null | undefined;
+    readonly captureEventId?: string | undefined;
+    readonly resolvedToInbox?: boolean | undefined;
     readonly title?: string | undefined;
     readonly text: string;
     readonly note?: string | undefined;
@@ -530,14 +520,15 @@ export async function enqueueDocumentHighlight(
     status: "pending",
     url: input.url,
     ...(input.title !== undefined ? { title: input.title } : {}),
-    projectId: null,
+    projectId: input.projectId ?? null,
     fallbackToInbox: true,
     readingStatus: "inbox",
     payloadBlobKey: null,
     uploadedMedia: [],
     remoteMediaUrls: [],
     documentId: input.documentId,
-    captureEventId: null,
+    captureEventId: input.captureEventId ?? null,
+    resolvedToInbox: input.resolvedToInbox ?? false,
     highlightText: input.text,
     ...(input.note !== undefined ? { highlightNote: input.note } : {}),
     ...(input.color !== undefined ? { highlightColor: input.color } : {}),
@@ -555,113 +546,23 @@ export async function enqueueDocumentHighlight(
   return entry;
 }
 
-export async function retryOfflineQueueEntry(
-  storage: WebExtStorageArea,
-  entryId: string,
-  nowMs: () => number = Date.now,
-  ownerConfig?: ExtensionConfig,
-): Promise<boolean> {
-  const now = nowMs();
-  return mutateOfflineQueue(storage, (entries) => {
-    let found = false;
-    const updated = entries.map((entry) => {
-      if (entry.id !== entryId) return entry;
-      found = true;
-      const nextStatus: QueueEntryStatus =
-        entry.captureEventId !== null ? "polling" : "pending";
-      const normalizedOwnerApi =
-        ownerConfig !== undefined
-          ? normalizeBaseUrl(ownerConfig.apiBaseUrl)
-          : null;
-      const canClaimUnresolvedSpace =
-        entry.ownerSpaceId === null &&
-        ownerConfig !== undefined &&
-        ownerConfig.spaceId !== undefined &&
-        ownerConfig.spaceId !== null &&
-        (entry.ownerApiBaseUrl === null ||
-          entry.ownerApiBaseUrl === normalizedOwnerApi);
-      return {
-        ...entry,
-        ...(canClaimUnresolvedSpace
-          ? {
-              ownerSpaceId: ownerConfig.spaceId ?? null,
-              ownerTokenId: ownerConfig.tokenId ?? null,
-            }
-          : {}),
-        status: nextStatus,
-        attempts: 0,
-        nextAttemptAt: now,
-        lastError: null,
-        updatedAt: now,
-      };
-    });
-    return { next: updated, result: found, changed: found };
-  });
-}
-
-export async function discardOfflineQueueEntry(
-  deps: {
-    readonly storage: WebExtStorageArea;
-    readonly payloadStore: QueuePayloadStore;
-  },
-  entryId: string,
-): Promise<boolean> {
-  const removed = await mutateOfflineQueue(deps.storage, (entries) => {
-    const target = entries.find((e) => e.id === entryId);
-    if (target === undefined) {
-      return { next: entries, result: null, changed: false };
-    }
-    return {
-      next: entries.filter((e) => e.id !== entryId),
-      result: target,
-      changed: true,
-    };
-  });
-  if (removed === null) return false;
-  if (removed.payloadBlobKey !== null) {
-    await deps.payloadStore.delete(removed.payloadBlobKey).catch(() => {});
-  }
-  return true;
-}
-
 export type QueueEntryOwnership = "owned" | "foreign" | "unresolved";
 
 export function classifyQueueEntryOwnership(
   entry: OfflineQueueEntry,
   config: ExtensionConfig,
 ): QueueEntryOwnership {
-  const normalizedApi = normalizeBaseUrl(config.apiBaseUrl);
-  if (
-    entry.ownerApiBaseUrl !== null &&
-    entry.ownerApiBaseUrl !== normalizedApi
-  ) {
+  if (entry.ownerApiBaseUrl === null) return "unresolved";
+  if (entry.ownerApiBaseUrl !== normalizeBaseUrl(config.apiBaseUrl)) {
     return "foreign";
   }
-  const configSpaceId = config.spaceId ?? null;
-  if (entry.ownerSpaceId !== null && configSpaceId !== null) {
-    return entry.ownerSpaceId === configSpaceId ? "owned" : "foreign";
-  }
-  if (entry.ownerSpaceId === null && configSpaceId !== null) {
-    if (
-      entry.ownerTokenId !== null &&
-      config.tokenId !== undefined &&
-      entry.ownerTokenId === config.tokenId
-    ) {
-      return "owned";
-    }
-    return "unresolved";
-  }
+  if (!config.spaceId) return "unresolved";
   if (entry.ownerSpaceId !== null) {
-    return "unresolved";
+    return entry.ownerSpaceId === config.spaceId ? "owned" : "foreign";
   }
-  if (
-    entry.ownerTokenId !== null &&
-    config.tokenId !== undefined &&
-    entry.ownerTokenId !== config.tokenId
-  ) {
-    return "unresolved";
-  }
-  return "owned";
+  return entry.ownerTokenId !== null && entry.ownerTokenId === config.tokenId
+    ? "owned"
+    : "unresolved";
 }
 
 export function isQueueEntryOwnedByConfig(
@@ -672,142 +573,180 @@ export function isQueueEntryOwnedByConfig(
 }
 
 export async function clearOfflineQueue(deps: {
-  readonly storage: WebExtStorageArea;
-  readonly payloadStore: QueuePayloadStore;
-}): Promise<number> {
-  const removed = await mutateOfflineQueue(deps.storage, (entries) => ({
-    next: [],
-    result: entries,
-    changed: entries.length > 0,
-  }));
-  for (const entry of removed) {
-    if (entry.payloadBlobKey !== null) {
-      await deps.payloadStore.delete(entry.payloadBlobKey).catch(() => {});
+  storage: WebExtStorageArea;
+  payloadStore: QueuePayloadStore;
+}) {
+  await runWithQueueLock(deps.storage, "storage", async () => {
+    const raw = await deps.storage.get(STORAGE_KEY_OFFLINE_QUEUE);
+    const keys = z.array(z.unknown()).safeParse(raw[STORAGE_KEY_OFFLINE_QUEUE]);
+    for (const row of keys.success ? keys.data : []) {
+      const entry = z
+        .object({ payloadBlobKey: z.string().min(1) })
+        .safeParse(row);
+      if (entry.success)
+        await deps.payloadStore.delete(entry.data.payloadBlobKey);
     }
-  }
-  return removed.length;
+    await deps.storage.remove(STORAGE_KEY_OFFLINE_QUEUE);
+  });
 }
 
-export async function purgeForeignOfflineQueueEntries(
-  deps: {
-    readonly storage: WebExtStorageArea;
-    readonly payloadStore: QueuePayloadStore;
-  },
+export async function reconcileQueueOwnership(
+  storage: WebExtStorageArea,
   config: ExtensionConfig,
 ): Promise<number> {
-  if (config.spaceId === undefined || config.spaceId === null) {
+  if (
+    isExtensionTokenExpired(config) ||
+    (await connectionChanged(storage, config))
+  )
     return 0;
-  }
-  const resolvedSpaceId = config.spaceId;
-  const removed = await mutateOfflineQueue(deps.storage, (entries) => {
-    const kept: OfflineQueueEntry[] = [];
-    const foreign: OfflineQueueEntry[] = [];
-    let changed = false;
-    for (const entry of entries) {
-      const ownership = classifyQueueEntryOwnership(entry, config);
-      switch (ownership) {
-        case "foreign":
-          foreign.push(entry);
-          changed = true;
-          break;
-        case "owned":
-          if (entry.ownerSpaceId === null) {
-            kept.push({
-              ...entry,
-              ownerSpaceId: resolvedSpaceId,
-            });
-            changed = true;
-          } else {
-            kept.push(entry);
-          }
-          break;
-        case "unresolved":
-          if (entry.ownerSpaceId === null) {
-            const note =
-              "Space ownership could not be verified before reconnect. Click Retry to save to the current Space or Discard.";
-            if (entry.status !== "paused_auth" || entry.lastError !== note) {
-              kept.push({
-                ...entry,
-                status: "paused_auth",
-                lastError: note,
-              });
-              changed = true;
-            } else {
-              kept.push(entry);
-            }
-          } else {
-            kept.push(entry);
-          }
-          break;
-        default: {
-          const _exhaustive: never = ownership;
-          return _exhaustive;
-        }
-      }
-    }
-    return { next: kept, result: foreign, changed };
-  });
-  for (const entry of removed) {
-    if (entry.payloadBlobKey !== null) {
-      await deps.payloadStore.delete(entry.payloadBlobKey).catch(() => {});
-    }
-  }
-  return removed.length;
+  return bindQueueEntries(storage, config);
 }
 
-export async function resumeAuthPausedQueueEntries(
+async function bindQueueEntries(
   storage: WebExtStorageArea,
+  config: ExtensionConfig,
+  entryId?: string,
+): Promise<number> {
+  const spaceId = config.spaceId;
+  if (!spaceId) return 0;
+  return mutateOfflineQueue(storage, (entries) => {
+    let resolved = 0;
+    const next = entries.map((entry) => {
+      if (
+        (entryId !== undefined && entry.id !== entryId) ||
+        entry.ownerSpaceId !== null ||
+        !isQueueEntryOwnedByConfig(entry, config)
+      ) {
+        return entry;
+      }
+      resolved += 1;
+      return { ...entry, ownerSpaceId: spaceId };
+    });
+    return { next, result: resolved, changed: resolved > 0 };
+  });
+}
+
+export async function retryOfflineQueueEntry(
+  storage: WebExtStorageArea,
+  entryId: string,
   nowMs: () => number = Date.now,
   ownerConfig?: ExtensionConfig,
-): Promise<number> {
+): Promise<boolean> {
   const now = nowMs();
+  if (
+    !ownerConfig ||
+    isExtensionTokenExpired(ownerConfig, now) ||
+    (await connectionChanged(storage, ownerConfig))
+  )
+    return false;
   return mutateOfflineQueue(storage, (entries) => {
-    let resumed = 0;
-    const updated = entries.map((entry) => {
-      if (entry.status !== "paused_auth") return entry;
+    let found = false;
+    const next = entries.map((entry): OfflineQueueEntry => {
       if (
-        ownerConfig !== undefined &&
+        entry.id !== entryId ||
+        entry.discarded ||
         !isQueueEntryOwnedByConfig(entry, ownerConfig)
       ) {
         return entry;
       }
-      resumed += 1;
-      const nextStatus: QueueEntryStatus =
-        entry.captureEventId !== null ? "polling" : "pending";
+      found = true;
       return {
         ...entry,
-        status: nextStatus,
+        ownerSpaceId: entry.ownerSpaceId ?? ownerConfig.spaceId ?? null,
+        status: entry.captureEventId !== null ? "polling" : "pending",
+        attempts: 0,
         nextAttemptAt: now,
         lastError: null,
         updatedAt: now,
       };
     });
-    return { next: updated, result: resumed, changed: resumed > 0 };
+    return { next, result: found, changed: found };
   });
 }
 
-export async function resumeLapsedPausedQueueEntries(
+export async function discardOfflineQueueEntry(
+  deps: {
+    readonly storage: WebExtStorageArea;
+    readonly payloadStore: QueuePayloadStore;
+  },
+  entryId: string,
+  ownerConfig?: ExtensionConfig,
+): Promise<boolean> {
+  if (!ownerConfig || (await connectionChanged(deps.storage, ownerConfig)))
+    return false;
+  const removed = await mutateOfflineQueue(deps.storage, (entries) => {
+    const target = entries.find((entry) => entry.id === entryId);
+    if (!target || !isQueueEntryOwnedByConfig(target, ownerConfig)) {
+      return { next: entries, result: null, changed: false };
+    }
+    return {
+      next: entries.filter((entry) => entry !== target),
+      result: target,
+    };
+  });
+  if (removed === null) return false;
+  if (removed.payloadBlobKey !== null) {
+    await deps.payloadStore.delete(removed.payloadBlobKey);
+  }
+  return true;
+}
+
+async function resumePausedQueueEntries(
   storage: WebExtStorageArea,
-  nowMs: () => number = Date.now,
+  status: "paused_auth" | "paused_lapsed",
+  now: number,
+  ownerConfig: ExtensionConfig | undefined,
+  entryId?: string,
 ): Promise<number> {
-  const now = nowMs();
+  if (
+    !ownerConfig ||
+    isExtensionTokenExpired(ownerConfig, now) ||
+    (await connectionChanged(storage, ownerConfig))
+  )
+    return 0;
   return mutateOfflineQueue(storage, (entries) => {
     let resumed = 0;
-    const updated = entries.map((entry) => {
-      if (entry.status !== "paused_lapsed") return entry;
+    const next = entries.map((entry): OfflineQueueEntry => {
+      if (
+        entry.status !== status ||
+        entry.discarded ||
+        (entryId !== undefined && entry.id !== entryId) ||
+        !isQueueEntryOwnedByConfig(entry, ownerConfig)
+      )
+        return entry;
       resumed += 1;
-      const nextStatus: QueueEntryStatus =
-        entry.captureEventId !== null ? "polling" : "pending";
       return {
         ...entry,
-        status: nextStatus,
+        ownerSpaceId: entry.ownerSpaceId ?? ownerConfig.spaceId ?? null,
+        status: entry.captureEventId !== null ? "polling" : "pending",
         nextAttemptAt: now,
         lastError: null,
         updatedAt: now,
       };
     });
-    return { next: updated, result: resumed, changed: resumed > 0 };
+    return { next, result: resumed, changed: resumed > 0 };
   });
+}
+
+export function resumeAuthPausedQueueEntries(
+  storage: WebExtStorageArea,
+  nowMs: () => number = Date.now,
+  ownerConfig?: ExtensionConfig,
+): Promise<number> {
+  return resumePausedQueueEntries(storage, "paused_auth", nowMs(), ownerConfig);
+}
+
+export function resumeLapsedPausedQueueEntries(
+  storage: WebExtStorageArea,
+  nowMs: () => number = Date.now,
+  ownerConfig?: ExtensionConfig,
+): Promise<number> {
+  return resumePausedQueueEntries(
+    storage,
+    "paused_lapsed",
+    nowMs(),
+    ownerConfig,
+  );
 }
 
 export interface QueueFlushSummary {
@@ -834,7 +773,477 @@ function hasChainedWork(entry: OfflineQueueEntry): boolean {
   return hasHighlight || hasTranscript;
 }
 
-/** Flushes due offline queue entries, pausing intact on 401/expiry and chaining Highlights onto `resultDocumentId`. */
+function sameConnection(
+  left: ExtensionConfig,
+  right: ExtensionConfig,
+): boolean {
+  return (
+    normalizeBaseUrl(left.apiBaseUrl) === normalizeBaseUrl(right.apiBaseUrl) &&
+    left.token === right.token &&
+    left.tokenId === right.tokenId &&
+    left.spaceId === right.spaceId
+  );
+}
+
+async function connectionChanged(
+  storage: WebExtStorageArea,
+  config: ExtensionConfig,
+): Promise<boolean> {
+  const current = await readExtensionConfig(storage);
+  return current !== null && !sameConnection(current, config);
+}
+
+async function setQueueAuthStatus(
+  storage: WebExtStorageArea,
+  config: ExtensionConfig,
+  authStatus: "expired" | "lapsed" | "valid",
+): Promise<void> {
+  const current = await readExtensionConfig(storage);
+  if (
+    current &&
+    sameConnection(current, config) &&
+    current.authStatus !== authStatus
+  ) {
+    await saveExtensionConfig({ ...current, authStatus }, storage);
+  }
+}
+
+interface QueueDelivery {
+  readonly storage: WebExtStorageArea;
+  readonly payloadStore: QueuePayloadStore;
+  readonly config: ExtensionConfig;
+  readonly now: number;
+  readonly fetchImpl: FetchLike;
+  readonly stillConnected: () => Promise<boolean>;
+}
+
+type DeliveryResult =
+  | { readonly kind: "completed"; readonly receipt: QueueReceipt }
+  | {
+      readonly kind:
+        | "polling"
+        | "retried"
+        | "failed"
+        | "paused_auth"
+        | "paused_lapsed"
+        | "removed";
+    };
+
+function saveProgress(
+  { storage, config }: QueueDelivery,
+  entry: OfflineQueueEntry,
+  receipt?: QueueReceipt,
+): Promise<boolean> {
+  return mutateOfflineQueue(storage, (entries) => {
+    const current = entries.find((row) => row.id === entry.id);
+    if (
+      !current ||
+      current.discarded ||
+      !isQueueEntryOwnedByConfig(current, config)
+    ) {
+      return { next: entries, result: false, changed: false };
+    }
+    if (receipt) {
+      return {
+        next: entries.filter((row) => row !== current),
+        result: true,
+        completion: { config, receipt: { ...receipt, queueEntryId: entry.id } },
+      };
+    }
+    return {
+      next: entries.map((row) => (row === current ? entry : row)),
+      result: true,
+    };
+  });
+}
+
+function captureProgress(
+  entry: OfflineQueueEntry,
+  config: ExtensionConfig,
+  capture: CaptureDetailResponse["capture"],
+  dispatchFailed: boolean,
+): OfflineQueueEntry {
+  if (
+    capture.id !== entry.captureEventId ||
+    ("spaceId" in capture &&
+      capture.spaceId !== undefined &&
+      capture.spaceId !== config.spaceId)
+  ) {
+    return {
+      ...entry,
+      status: "failed",
+      serverCaptureFailed: false,
+      lastError: "The server returned another Capture Event.",
+    };
+  }
+  const result = {
+    ...entry,
+    serverCaptureFailed: false,
+    projectId:
+      "destinationProjectId" in capture &&
+      capture.destinationProjectId !== undefined
+        ? capture.destinationProjectId
+        : entry.projectId,
+    resolvedToInbox: entry.resolvedToInbox || capture.resolvedToInbox === true,
+  };
+  switch (capture.state) {
+    case "completed":
+      return capture.resultDocumentId
+        ? { ...result, documentId: capture.resultDocumentId }
+        : {
+            ...result,
+            status: "failed",
+            lastError: "The completed Capture Event has no Document.",
+          };
+    case "discarded":
+    case "failed":
+      return {
+        ...result,
+        status: "failed",
+        discarded: capture.state === "discarded",
+        serverCaptureFailed: capture.state === "failed",
+        lastError:
+          capture.errorMessage ?? `Capture ended with state ${capture.state}.`,
+      };
+    case "received":
+    case "processing":
+      if (dispatchFailed) {
+        return {
+          ...result,
+          status: "failed",
+          serverCaptureFailed: true,
+          lastError: "The server could not dispatch the retry.",
+        };
+      }
+      return { ...result, status: "polling" };
+    default: {
+      const unhandled: never = capture.state;
+      return unhandled;
+    }
+  }
+}
+
+async function checkpoint(
+  deps: QueueDelivery,
+  progress: OfflineQueueEntry,
+): Promise<boolean> {
+  return (await saveProgress(deps, progress)) && deps.stillConnected();
+}
+
+async function deliverEntry(
+  deps: QueueDelivery,
+  entry: OfflineQueueEntry,
+): Promise<DeliveryResult> {
+  const { config, fetchImpl, payloadStore, now } = deps;
+  let progress = { ...entry, updatedAt: now };
+  const stop = async (
+    next: OfflineQueueEntry,
+    kind: Exclude<DeliveryResult["kind"], "completed" | "removed">,
+  ): Promise<DeliveryResult> =>
+    (await saveProgress(deps, next)) ? { kind } : { kind: "removed" };
+  try {
+    if (
+      entry.kind === "page_capture" &&
+      !entry.documentId &&
+      !entry.captureEventId
+    ) {
+      if (entry.video) {
+        const saved = await saveClipUrl(config, entry, fetchImpl);
+        progress = {
+          ...progress,
+          documentId: saved.document.id,
+          captureEventId: saved.captureEventId ?? null,
+          duplicate: saved.deduplicated ?? false,
+          resolvedToInbox: saved.resolvedToInbox ?? false,
+        };
+        if (!(await checkpoint(deps, progress))) return { kind: "removed" };
+      } else {
+        const blob =
+          entry.mode === "page_as_seen" && entry.payloadBlobKey !== null
+            ? await payloadStore.get(entry.payloadBlobKey)
+            : null;
+        if (entry.payloadBlobKey !== null && blob === null) {
+          return stop(
+            {
+              ...progress,
+              status: "failed",
+              lastError: "The saved HTML is unavailable.",
+            },
+            "failed",
+          );
+        }
+        const html = blob === null ? undefined : await gzipDecompressText(blob);
+        const submit = () =>
+          captureActivePage(
+            config,
+            {
+              url: entry.url,
+              title: entry.title,
+              mode: html === undefined ? "url_only" : "page_as_seen",
+              html,
+              uploadedMedia: progress.uploadedMedia,
+              remoteMediaUrls: progress.remoteMediaUrls,
+              projectId: entry.projectId,
+              fallbackToInbox: entry.fallbackToInbox,
+              readingStatus: entry.readingStatus,
+              idempotencyKey: entry.idempotencyKey,
+            },
+            fetchImpl,
+          );
+        let submitted: Awaited<ReturnType<typeof captureActivePage>>;
+        try {
+          submitted = await submit();
+        } catch (error) {
+          if (
+            html === undefined ||
+            entry.uploadedMedia.length === 0 ||
+            !(error instanceof ExtensionApiError) ||
+            error.status !== 400
+          )
+            throw error;
+          progress = {
+            ...progress,
+            remoteMediaUrls: mergeUploadedMediaIntoRemoteUrls(
+              entry.uploadedMedia,
+              entry.remoteMediaUrls,
+            ),
+            uploadedMedia: [],
+          };
+          if (!(await checkpoint(deps, progress))) return { kind: "removed" };
+          submitted = await submit();
+        }
+        const dispatchFailed =
+          !submitted.jobQueued &&
+          !submitted.duplicate &&
+          submitted.documentId === null;
+        progress = {
+          ...progress,
+          status: dispatchFailed ? "failed" : "polling",
+          captureEventId: submitted.captureEventId,
+          documentId: submitted.documentId,
+          duplicate: submitted.duplicate,
+          resolvedToInbox: submitted.resolvedToInbox,
+          serverCaptureFailed: dispatchFailed,
+          lastError: dispatchFailed
+            ? "The server could not dispatch the capture. Select Retry."
+            : null,
+          payloadBlobKey: null,
+        };
+        if (!(await saveProgress(deps, progress))) return { kind: "removed" };
+        if (entry.payloadBlobKey !== null) {
+          await payloadStore.delete(entry.payloadBlobKey);
+        }
+        if (dispatchFailed) return { kind: "failed" };
+        if (!(await deps.stillConnected())) return { kind: "removed" };
+      }
+    }
+
+    if (
+      entry.kind === "page_capture" &&
+      progress.captureEventId &&
+      (progress.documentId === null || progress.serverCaptureFailed)
+    ) {
+      const id = progress.captureEventId;
+      let response: CaptureDetailResponse | CaptureRetryResponse | undefined;
+      if (progress.serverCaptureFailed) {
+        try {
+          response = await retryCaptureEvent(config, id, fetchImpl);
+        } catch (error) {
+          if (!(error instanceof ExtensionApiError) || error.status !== 409)
+            throw error;
+          progress = { ...progress, serverCaptureFailed: false };
+          if (!(await checkpoint(deps, progress))) return { kind: "removed" };
+        }
+      }
+      response ??= await getCaptureDetail(config, id, fetchImpl);
+      progress = captureProgress(
+        { ...progress, documentId: null },
+        config,
+        response.capture,
+        "jobQueued" in response && !response.jobQueued,
+      );
+      if (progress.status === "failed") return stop(progress, "failed");
+      if (progress.documentId === null) {
+        const attempts = progress.attempts + 1;
+        if (attempts >= progress.maxAttempts) {
+          return stop(
+            {
+              ...progress,
+              status: "failed",
+              attempts,
+              lastError:
+                "Timed out waiting for Document extraction to complete.",
+            },
+            "failed",
+          );
+        }
+        return stop(
+          {
+            ...progress,
+            status: "polling",
+            attempts,
+            nextAttemptAt: now + Math.min(60_000, 5_000 * attempts),
+            lastError: null,
+          },
+          "polling",
+        );
+      }
+      if (hasChainedWork(progress) && !(await checkpoint(deps, progress)))
+        return { kind: "removed" };
+    }
+
+    const documentId = progress.documentId;
+    let receipt: QueueReceipt = {
+      url: progress.url,
+      projectId: progress.resolvedToInbox ? null : progress.projectId,
+      documentId,
+      highlightId: null,
+      captureEventId: progress.captureEventId,
+      duplicate: progress.duplicate,
+      resolvedToInbox: progress.resolvedToInbox,
+    };
+    if (entry.kind === "standalone_highlight") {
+      const created = await createStandaloneHighlight(
+        config,
+        {
+          text: entry.highlightText ?? "",
+          note: entry.highlightNote,
+          color: entry.highlightColor,
+          attributedUrl: entry.url,
+          attributedWork: entry.title,
+          projectId: entry.projectId,
+          idempotencyKey: entry.idempotencyKey,
+        },
+        fetchImpl,
+      );
+      receipt = {
+        ...receipt,
+        documentId: null,
+        highlightId: created.highlight.id,
+        captureEventId: created.captureEventId ?? null,
+        duplicate: created.deduplicated ?? false,
+      };
+    } else {
+      if (!documentId) {
+        return stop(
+          {
+            ...progress,
+            status: "failed",
+            lastError: "The queued save has no Document ID.",
+          },
+          "failed",
+        );
+      }
+      if (progress.transcriptText?.trim()) {
+        const transcript = await attachDocumentTranscript(
+          config,
+          {
+            documentId,
+            transcript: progress.transcriptText,
+          },
+          fetchImpl,
+        );
+        if (transcript.documentId !== documentId) {
+          return stop(
+            {
+              ...progress,
+              status: "failed",
+              lastError: "The transcript belongs to another Document.",
+            },
+            "failed",
+          );
+        }
+        const { transcriptText: _attached, ...remaining } = progress;
+        progress = remaining;
+        if (!(await checkpoint(deps, progress))) return { kind: "removed" };
+      }
+      if (entry.kind === "document_highlight" || entry.highlightText?.trim()) {
+        const chained = entry.kind === "page_capture";
+        const created = await createDocumentHighlight(
+          config,
+          {
+            documentId,
+            text: entry.highlightText ?? "",
+            note: entry.highlightNote,
+            color: entry.highlightColor,
+            idempotencyKey: chained
+              ? `${entry.idempotencyKey}:hl`
+              : entry.idempotencyKey,
+          },
+          fetchImpl,
+        );
+        if (created.highlight.documentId !== documentId) {
+          return stop(
+            {
+              ...progress,
+              status: "failed",
+              lastError: "The Highlight belongs to another Document.",
+            },
+            "failed",
+          );
+        }
+        const eventId = created.captureEventId ?? null;
+        receipt = {
+          ...receipt,
+          documentId: created.highlight.documentId,
+          highlightId: created.highlight.id,
+          captureEventId: progress.captureEventId ?? eventId,
+          ...(progress.captureEventId && eventId
+            ? { highlightCaptureEventId: eventId }
+            : {}),
+          duplicate: chained ? progress.duplicate : created.deduplicated,
+        };
+      }
+    }
+    return (await saveProgress(deps, progress, receipt))
+      ? { kind: "completed", receipt }
+      : { kind: "removed" };
+  } catch (error) {
+    const lastError =
+      error instanceof Error ? error.message : "Queue delivery failed.";
+    if (
+      error instanceof ExtensionApiError &&
+      (error.isAuthError || error.isLapsedError)
+    ) {
+      const status = error.isAuthError ? "paused_auth" : "paused_lapsed";
+      await setQueueAuthStatus(
+        deps.storage,
+        config,
+        error.isAuthError ? "expired" : "lapsed",
+      );
+      return stop({ ...progress, status, lastError }, status);
+    }
+    const attempts = progress.attempts + 1;
+    if (!isRetryableCaptureError(error) || attempts >= progress.maxAttempts) {
+      return stop(
+        { ...progress, status: "failed", attempts, lastError },
+        "failed",
+      );
+    }
+    return stop(
+      {
+        ...progress,
+        status: progress.captureEventId === null ? "pending" : "polling",
+        attempts,
+        nextAttemptAt: now + computeQueueBackoffMs(attempts),
+        lastError,
+      },
+      "retried",
+    );
+  }
+}
+
+const EMPTY_SUMMARY: QueueFlushSummary = {
+  completed: 0,
+  polling: 0,
+  retried: 0,
+  failed: 0,
+  pausedAuth: false,
+  pausedLapsed: false,
+  remaining: 0,
+  completedDocuments: [],
+};
+
 export async function flushOfflineQueue(deps: {
   readonly config: ExtensionConfig | null;
   readonly storage: WebExtStorageArea;
@@ -842,693 +1251,186 @@ export async function flushOfflineQueue(deps: {
   readonly fetchImpl?: FetchLike;
   readonly nowMs?: () => number;
   readonly force?: boolean;
+  readonly entryId?: string | undefined;
 }): Promise<QueueFlushSummary> {
-  return runWithQueueLock(
-    flushLockChains,
-    deps.storage,
-    "almetia-offline-queue-flush",
-    async () => {
-      const now = (deps.nowMs ?? Date.now)();
-      const fetchImpl = deps.fetchImpl ?? fetch;
-      let entries = [...(await readOfflineQueue(deps.storage))];
+  return runWithQueueLock(deps.storage, "flush", async () => {
+    const now = (deps.nowMs ?? Date.now)();
+    const fetchImpl = deps.fetchImpl ?? fetch;
+    const { storage, config, entryId } = deps;
+    const selected = (entry: OfflineQueueEntry) =>
+      entryId === undefined || entry.id === entryId;
+    let entries = (await readOfflineQueue(storage)).filter(selected);
+    if (entries.length === 0 || config === null) return EMPTY_SUMMARY;
 
-      if (entries.length === 0) {
-        return {
-          completed: 0,
-          polling: 0,
-          retried: 0,
-          failed: 0,
-          pausedAuth: false,
-          pausedLapsed: false,
-          remaining: 0,
-          completedDocuments: [],
-        };
-      }
-
-      if (deps.config === null || isExtensionTokenExpired(deps.config, now)) {
-        const remainingCount = await mutateOfflineQueue(
-          deps.storage,
-          (current) => {
-            const paused = current.map((entry) =>
-              entry.status === "pending" || entry.status === "polling"
-                ? {
-                    ...entry,
-                    status: "paused_auth" as const,
-                    lastError: "Sign in again to resume queued saves.",
-                    updatedAt: now,
-                  }
-                : entry,
-            );
-            return { next: paused, result: paused.length };
-          },
-        );
-        if (deps.config !== null) {
-          await updateExtensionAuthStatus("expired", deps.storage);
-        }
-        return {
-          completed: 0,
-          polling: 0,
-          retried: 0,
-          failed: 0,
-          pausedAuth: true,
-          pausedLapsed: false,
-          remaining: remainingCount,
-          completedDocuments: [],
-        };
-      }
-
-      let activeConfig: ExtensionConfig = deps.config;
-      const needsSpaceCheckForForeignGuard = entries.some(
-        (entry) => entry.ownerSpaceId !== null,
-      );
+    const before = await readExtensionConfig(storage);
+    if (before && !sameConnection(before, config)) return EMPTY_SUMMARY;
+    let activeConfig = config;
+    const stillConnected = async () => {
+      const current = await readExtensionConfig(storage);
+      return current ? sameConnection(current, activeConfig) : before === null;
+    };
+    const expired = isExtensionTokenExpired(config, now);
+    const lapsed = config.authStatus === "lapsed" && deps.force !== true;
+    if (!config.spaceId) {
       if (
-        (activeConfig.spaceId === undefined || activeConfig.spaceId === null) &&
-        (needsSpaceCheckForForeignGuard ||
-          entries.some((entry) => entry.ownerTokenId !== null))
-      ) {
-        try {
-          const space = await testApiConnection(activeConfig, fetchImpl);
-          activeConfig = await saveExtensionConfig(
-            { ...activeConfig, spaceId: space.id, spaceName: space.name },
-            deps.storage,
+        expired ||
+        lapsed ||
+        !entries.some(
+          (entry) =>
+            entry.ownerApiBaseUrl === normalizeBaseUrl(config.apiBaseUrl) &&
+            (entry.ownerSpaceId !== null ||
+              entry.ownerTokenId === config.tokenId),
+        )
+      )
+        return EMPTY_SUMMARY;
+      let space;
+      try {
+        space = await testApiConnection(config, fetchImpl);
+      } catch (error) {
+        const pausedAuth =
+          error instanceof ExtensionApiError && error.isAuthError;
+        const pausedLapsed =
+          error instanceof ExtensionApiError && error.isLapsedError;
+        if (pausedAuth || pausedLapsed) {
+          await setQueueAuthStatus(
+            storage,
+            config,
+            pausedAuth ? "expired" : "lapsed",
           );
-          await purgeForeignOfflineQueueEntries(
-            { storage: deps.storage, payloadStore: deps.payloadStore },
-            activeConfig,
-          );
-          await resumeAuthPausedQueueEntries(
-            deps.storage,
-            () => now,
-            activeConfig,
-          );
-          entries = [...(await readOfflineQueue(deps.storage))];
-        } catch (spaceError) {
-          if (
-            spaceError instanceof ExtensionApiError &&
-            spaceError.isAuthError
-          ) {
-            await updateExtensionAuthStatus("expired", deps.storage);
-            const remainingCount = await mutateOfflineQueue(
-              deps.storage,
-              (current) => {
-                const paused = current.map((entry) =>
-                  entry.status === "pending" || entry.status === "polling"
-                    ? {
-                        ...entry,
-                        status: "paused_auth" as const,
-                        lastError: spaceError.message,
-                        updatedAt: now,
-                      }
-                    : entry,
-                );
-                return { next: paused, result: paused.length };
-              },
-            );
-            return {
-              completed: 0,
-              polling: 0,
-              retried: 0,
-              failed: 0,
-              pausedAuth: true,
-              pausedLapsed: false,
-              remaining: remainingCount,
-              completedDocuments: [],
-            };
-          }
-          if (needsSpaceCheckForForeignGuard) {
-            return {
-              completed: 0,
-              polling: 0,
-              retried: 0,
-              failed: 0,
-              pausedAuth: false,
-              pausedLapsed: false,
-              remaining: entries.length,
-              completedDocuments: [],
-            };
-          }
         }
+        return { ...EMPTY_SUMMARY, pausedAuth, pausedLapsed };
       }
+      const current = await readExtensionConfig(storage);
+      if (
+        !space.id ||
+        (current ? !sameConnection(current, config) : before !== null)
+      ) {
+        return EMPTY_SUMMARY;
+      }
+      activeConfig = { ...config, spaceId: space.id, spaceName: space.name };
+      if (current) await saveExtensionConfig(activeConfig, storage);
+      await resumePausedQueueEntries(
+        storage,
+        "paused_auth",
+        now,
+        activeConfig,
+        entryId,
+      );
+    }
+    const owned = (entry: OfflineQueueEntry) =>
+      isQueueEntryOwnedByConfig(entry, activeConfig);
+    if (
+      !expired &&
+      !lapsed &&
+      entries.some((entry) => entry.ownerSpaceId === null && owned(entry))
+    ) {
+      await bindQueueEntries(storage, activeConfig, entryId);
+    }
+    entries = entries.filter(owned);
+    if (entries.length === 0) return EMPTY_SUMMARY;
+    if (expired) await setQueueAuthStatus(storage, activeConfig, "expired");
 
-      let completed = 0;
-      let polling = 0;
-      let retried = 0;
-      let failed = 0;
-      let pausedAuth = false;
-      let pausedLapsed = false;
-      const completedDocuments: {
-        readonly url: string;
-        readonly documentId: string;
-        readonly title?: string | undefined;
-      }[] = [];
-      const entryUpdates = new Map<string, OfflineQueueEntry | null>();
+    let completed = 0;
+    let polling = 0;
+    let retried = 0;
+    let failed = 0;
+    let pausedAuth = expired;
+    let pausedLapsed = lapsed;
+    const completedDocuments: {
+      readonly url: string;
+      readonly documentId: string;
+      readonly title?: string | undefined;
+    }[] = [];
+    const delivery = {
+      storage,
+      payloadStore: deps.payloadStore,
+      config: activeConfig,
+      fetchImpl,
+      now,
+      stillConnected,
+    };
+    for (const snapshot of entries) {
+      if (!(await stillConnected())) return EMPTY_SUMMARY;
+      const live = await readOfflineQueue(storage);
+      const entry = live.find((candidate) => candidate.id === snapshot.id);
+      if (!entry || entry.discarded || !owned(entry)) continue;
 
-      for (let idx = 0; idx < entries.length; idx += 1) {
-        const snapshotEntry = entries[idx];
-        if (snapshotEntry === undefined) continue;
-
-        const liveEntries = await readOfflineQueue(deps.storage);
-        const entry = liveEntries.find(
-          (candidate) => candidate.id === snapshotEntry.id,
-        );
-        if (entry === undefined) continue;
-
-        if (pausedAuth) {
-          if (entry.status === "pending" || entry.status === "polling") {
-            entryUpdates.set(entry.id, {
-              ...entry,
-              status: "paused_auth",
-              lastError: "Session expired. Reconnect to resume queued saves.",
-              updatedAt: now,
-            });
-          }
-          continue;
-        }
-
-        if (pausedLapsed) {
-          if (entry.status === "pending" || entry.status === "polling") {
-            entryUpdates.set(entry.id, {
-              ...entry,
-              status: "paused_lapsed",
-              lastError:
-                "Space subscription lapsed. Update billing in Settings to resume.",
-              updatedAt: now,
-            });
-          }
-          continue;
-        }
-
-        const isRunnableStatus =
-          entry.status === "pending" ||
-          entry.status === "polling" ||
-          (deps.force === true && entry.status === "paused_lapsed");
-        const isDue = deps.force === true || entry.nextAttemptAt <= now;
-        if (!isRunnableStatus || !isDue) {
-          continue;
-        }
-        if (!isQueueEntryOwnedByConfig(entry, activeConfig)) {
-          continue;
-        }
-
-        let persistedCaptureEventId = entry.captureEventId;
-        let persistedDocumentId = entry.documentId;
-        let persistedBlobKey = entry.payloadBlobKey;
-        let persistedServerCaptureFailed = entry.serverCaptureFailed;
-        let persistedUploadedMedia = entry.uploadedMedia;
-        let persistedRemoteMediaUrls = entry.remoteMediaUrls;
-        let persistedTranscriptText = entry.transcriptText;
-
-        try {
-          if (entry.kind === "standalone_highlight") {
-            await createStandaloneHighlight(
-              activeConfig,
-              {
-                text: entry.highlightText ?? "",
-                note: entry.highlightNote,
-                color: entry.highlightColor,
-                attributedUrl: entry.url,
-                attributedWork: entry.title,
-                projectId: entry.projectId,
-                idempotencyKey: entry.idempotencyKey,
-              },
-              fetchImpl,
-            );
-            completed += 1;
-            entryUpdates.set(entry.id, null);
-            continue;
-          }
-
-          if (entry.kind === "document_highlight") {
-            if (entry.documentId === null) {
-              failed += 1;
-              entryUpdates.set(entry.id, {
-                ...entry,
-                status: "failed",
-                lastError: "Missing Document ID for queued Highlight.",
-                updatedAt: now,
-              });
-              continue;
-            }
-            await createDocumentHighlight(
-              activeConfig,
-              {
-                documentId: entry.documentId,
-                text: entry.highlightText ?? "",
-                note: entry.highlightNote,
-                color: entry.highlightColor,
-                idempotencyKey: entry.idempotencyKey,
-              },
-              fetchImpl,
-            );
-            completed += 1;
-            entryUpdates.set(entry.id, null);
-            continue;
-          }
-
-          if (
-            persistedDocumentId === null &&
-            persistedCaptureEventId === null
-          ) {
-            let html: string | undefined;
-            let effectiveMode: "page_as_seen" | "url_only" =
-              entry.mode ?? "page_as_seen";
-            if (effectiveMode === "page_as_seen" && persistedBlobKey !== null) {
-              const blob = await deps.payloadStore.get(persistedBlobKey);
-              if (blob !== null) {
-                html = await gzipDecompressText(blob);
-              } else {
-                effectiveMode = "url_only";
-              }
-            } else if (effectiveMode === "page_as_seen") {
-              effectiveMode = "url_only";
-            }
-
-            let submitted: Awaited<ReturnType<typeof captureActivePage>>;
-            try {
-              submitted = await captureActivePage(
-                activeConfig,
-                {
-                  url: entry.url,
-                  title: entry.title,
-                  mode: effectiveMode,
-                  html,
-                  uploadedMedia: persistedUploadedMedia,
-                  remoteMediaUrls: persistedRemoteMediaUrls,
-                  projectId: entry.projectId,
-                  fallbackToInbox: entry.fallbackToInbox,
-                  readingStatus: entry.readingStatus,
-                  idempotencyKey: entry.idempotencyKey,
-                },
-                fetchImpl,
-              );
-            } catch (captureError) {
-              if (
-                effectiveMode === "page_as_seen" &&
-                persistedUploadedMedia.length > 0 &&
-                captureError instanceof ExtensionApiError &&
-                captureError.status === 400
-              ) {
-                persistedRemoteMediaUrls = mergeUploadedMediaIntoRemoteUrls(
-                  persistedUploadedMedia,
-                  persistedRemoteMediaUrls,
-                );
-                persistedUploadedMedia = [];
-                submitted = await captureActivePage(
-                  activeConfig,
-                  {
-                    url: entry.url,
-                    title: entry.title,
-                    mode: effectiveMode,
-                    html,
-                    uploadedMedia: persistedUploadedMedia,
-                    remoteMediaUrls: persistedRemoteMediaUrls,
-                    projectId: entry.projectId,
-                    fallbackToInbox: entry.fallbackToInbox,
-                    readingStatus: entry.readingStatus,
-                    idempotencyKey: entry.idempotencyKey,
-                  },
-                  fetchImpl,
-                );
-              } else {
-                throw captureError;
-              }
-            }
-
-            persistedCaptureEventId = submitted.captureEventId;
-            persistedDocumentId = submitted.documentId;
-            const dispatchFailed =
-              persistedDocumentId === null &&
-              !submitted.jobQueued &&
-              !submitted.duplicate;
-
-            const blobKeyToDelete = persistedBlobKey;
-            persistedBlobKey = null;
-
-            await mutateOfflineQueue(deps.storage, (currentEntries) => {
-              let changed = false;
-              const next = currentEntries.map((current) => {
-                if (current.id !== entry.id) return current;
-                changed = true;
-                return {
-                  ...current,
-                  status: dispatchFailed
-                    ? ("failed" as const)
-                    : ("polling" as const),
-                  captureEventId: persistedCaptureEventId,
-                  serverCaptureFailed: dispatchFailed,
-                  documentId: persistedDocumentId,
-                  payloadBlobKey: null,
-                  uploadedMedia: persistedUploadedMedia,
-                  remoteMediaUrls: persistedRemoteMediaUrls,
-                  lastError: dispatchFailed
-                    ? "Capture dispatch failed on server. Click Retry to re-dispatch."
-                    : null,
-                  updatedAt: now,
-                };
-              });
-              return { next, result: undefined, changed };
-            });
-
-            if (blobKeyToDelete !== null) {
-              await deps.payloadStore.delete(blobKeyToDelete).catch(() => {});
-            }
-
-            if (dispatchFailed) {
-              failed += 1;
-              entryUpdates.set(entry.id, {
-                ...entry,
-                status: "failed",
-                captureEventId: persistedCaptureEventId,
-                serverCaptureFailed: true,
-                documentId: null,
-                payloadBlobKey: null,
-                uploadedMedia: persistedUploadedMedia,
-                remoteMediaUrls: persistedRemoteMediaUrls,
-                lastError:
-                  "Capture dispatch failed on server. Click Retry to re-dispatch.",
-                updatedAt: now,
-              });
-              continue;
-            }
-          }
-
-          if (
-            persistedDocumentId === null &&
-            persistedCaptureEventId !== null &&
-            persistedServerCaptureFailed
-          ) {
-            let retryConflictMessage: string | null = null;
-            try {
-              const retriedServer = await retryCaptureEvent(
-                activeConfig,
-                persistedCaptureEventId,
-                fetchImpl,
-              );
-              if (retriedServer.capture.resultDocumentId !== null) {
-                persistedDocumentId = retriedServer.capture.resultDocumentId;
-                persistedServerCaptureFailed = false;
-              } else if (!retriedServer.jobQueued) {
-                failed += 1;
-                entryUpdates.set(entry.id, {
-                  ...entry,
-                  status: "failed",
-                  captureEventId: persistedCaptureEventId,
-                  serverCaptureFailed: true,
-                  documentId: null,
-                  payloadBlobKey: persistedBlobKey,
-                  lastError:
-                    "Capture retry dispatch failed on server. Click Retry again.",
-                  updatedAt: now,
-                });
-                continue;
-              } else {
-                persistedServerCaptureFailed = false;
-                polling += 1;
-                entryUpdates.set(entry.id, {
-                  ...entry,
-                  status: "polling",
-                  captureEventId: persistedCaptureEventId,
-                  serverCaptureFailed: false,
-                  documentId: null,
-                  payloadBlobKey: persistedBlobKey,
-                  attempts: 1,
-                  nextAttemptAt: now + 5_000,
-                  lastError: null,
-                  updatedAt: now,
-                });
-                continue;
-              }
-            } catch (retryError) {
-              if (
-                retryError instanceof ExtensionApiError &&
-                retryError.status === 409
-              ) {
-                retryConflictMessage = retryError.message;
-                persistedServerCaptureFailed = false;
-              } else {
-                throw retryError;
-              }
-            }
-
-            if (retryConflictMessage !== null) {
-              const detail = await getCaptureDetail(
-                activeConfig,
-                persistedCaptureEventId,
-                fetchImpl,
-              );
-              if (detail.capture.resultDocumentId !== null) {
-                persistedDocumentId = detail.capture.resultDocumentId;
-              } else if (
-                detail.capture.state === "failed" ||
-                detail.capture.state === "discarded"
-              ) {
-                failed += 1;
-                entryUpdates.set(entry.id, {
-                  ...entry,
-                  status: "failed",
-                  captureEventId: persistedCaptureEventId,
-                  serverCaptureFailed: false,
-                  documentId: null,
-                  payloadBlobKey: persistedBlobKey,
-                  lastError: retryConflictMessage,
-                  updatedAt: now,
-                });
-                continue;
-              }
-            }
-          }
-
-          if (
-            persistedDocumentId === null &&
-            persistedCaptureEventId !== null
-          ) {
-            const detail = await getCaptureDetail(
-              activeConfig,
-              persistedCaptureEventId,
-              fetchImpl,
-            );
-            if (
-              detail.capture.state === "failed" ||
-              detail.capture.state === "discarded"
-            ) {
-              failed += 1;
-              entryUpdates.set(entry.id, {
-                ...entry,
-                status: "failed",
-                captureEventId: persistedCaptureEventId,
-                serverCaptureFailed: detail.capture.state === "failed",
-                documentId: persistedDocumentId,
-                payloadBlobKey: persistedBlobKey,
-                lastError:
-                  detail.capture.errorMessage ??
-                  `Capture ended with state ${detail.capture.state}.`,
-                updatedAt: now,
-              });
-              continue;
-            }
-            persistedDocumentId = detail.capture.resultDocumentId;
-          }
-
-          if (persistedDocumentId === null) {
-            const nextAttempts = entry.attempts + 1;
-            if (nextAttempts >= entry.maxAttempts) {
-              failed += 1;
-              entryUpdates.set(entry.id, {
-                ...entry,
-                status: "failed",
-                captureEventId: persistedCaptureEventId,
-                serverCaptureFailed: persistedServerCaptureFailed,
-                documentId: persistedDocumentId,
-                payloadBlobKey: persistedBlobKey,
-                attempts: nextAttempts,
-                lastError: hasChainedWork(entry)
-                  ? "Timed out waiting for Document extraction before attaching Highlight."
-                  : "Timed out waiting for Document extraction to complete.",
-                updatedAt: now,
-              });
-            } else {
-              polling += 1;
-              entryUpdates.set(entry.id, {
-                ...entry,
-                status: "polling",
-                captureEventId: persistedCaptureEventId,
-                serverCaptureFailed: persistedServerCaptureFailed,
-                documentId: persistedDocumentId,
-                payloadBlobKey: persistedBlobKey,
-                attempts: nextAttempts,
-                nextAttemptAt: now + Math.min(60_000, 5_000 * nextAttempts),
-                lastError: null,
-                updatedAt: now,
-              });
-            }
-            continue;
-          }
-
-          if (
-            persistedTranscriptText !== undefined &&
-            persistedTranscriptText.trim().length > 0
-          ) {
-            await attachDocumentTranscript(
-              activeConfig,
-              {
-                documentId: persistedDocumentId,
-                transcript: persistedTranscriptText,
-              },
-              fetchImpl,
-            );
-            persistedTranscriptText = undefined;
-            if (
-              entry.highlightText !== undefined &&
-              entry.highlightText.trim().length > 0
-            ) {
-              await mutateOfflineQueue(deps.storage, (currentEntries) => {
-                let changed = false;
-                const next = currentEntries.map((current) => {
-                  if (current.id !== entry.id) return current;
-                  changed = true;
-                  const {
-                    transcriptText: _clearedTranscript,
-                    ...withoutTranscript
-                  } = current;
-                  return {
-                    ...withoutTranscript,
-                    documentId: persistedDocumentId,
-                    updatedAt: now,
-                  };
-                });
-                return { next, result: undefined, changed };
-              });
-            }
-          }
-          if (
-            entry.highlightText !== undefined &&
-            entry.highlightText.trim().length > 0
-          ) {
-            await createDocumentHighlight(
-              activeConfig,
-              {
-                documentId: persistedDocumentId,
-                text: entry.highlightText,
-                note: entry.highlightNote,
-                color: entry.highlightColor,
-                idempotencyKey: `${entry.idempotencyKey}:hl`,
-              },
-              fetchImpl,
-            );
-          }
-          completedDocuments.push({
-            url: entry.url,
-            documentId: persistedDocumentId,
-            title: entry.title,
-          });
-          completed += 1;
-          entryUpdates.set(entry.id, null);
-        } catch (error) {
-          const {
-            transcriptText: _ignoredTranscript,
-            ...entryWithoutTranscript
-          } = entry;
-          const updatedBase = {
-            ...entryWithoutTranscript,
-            ...(persistedTranscriptText !== undefined
-              ? { transcriptText: persistedTranscriptText }
-              : {}),
-            captureEventId: persistedCaptureEventId,
-            serverCaptureFailed: persistedServerCaptureFailed,
-            documentId: persistedDocumentId,
-            payloadBlobKey: persistedBlobKey,
-            uploadedMedia: persistedUploadedMedia,
-            remoteMediaUrls: persistedRemoteMediaUrls,
+      const active = entry.status === "pending" || entry.status === "polling";
+      if (pausedAuth || pausedLapsed) {
+        if (active) {
+          await saveProgress(delivery, {
+            ...entry,
+            status: pausedAuth ? "paused_auth" : "paused_lapsed",
+            lastError: pausedAuth
+              ? "Reconnect to resume queued saves."
+              : "Update billing in Settings to resume queued saves.",
             updatedAt: now,
-          };
-          if (error instanceof ExtensionApiError && error.isAuthError) {
-            pausedAuth = true;
-            await updateExtensionAuthStatus("expired", deps.storage);
-            entryUpdates.set(entry.id, {
-              ...updatedBase,
-              status: "paused_auth",
-              lastError: error.message,
-            });
-            continue;
-          }
-          if (error instanceof ExtensionApiError && error.isLapsedError) {
-            pausedLapsed = true;
-            await updateExtensionAuthStatus("lapsed", deps.storage);
-            entryUpdates.set(entry.id, {
-              ...updatedBase,
-              status: "paused_lapsed",
-              lastError: error.message,
-            });
-            continue;
-          }
+          });
+        }
+        continue;
+      }
+      if (!active && !(deps.force && entry.status === "paused_lapsed"))
+        continue;
+      if (!deps.force && entry.nextAttemptAt > now) continue;
 
-          const nextAttempts = entry.attempts + 1;
-          const retryable =
-            isRetryableCaptureError(error) && nextAttempts < entry.maxAttempts;
-          const errMessage =
-            error instanceof Error ? error.message : "Queue delivery failed.";
-          if (retryable) {
-            retried += 1;
-            entryUpdates.set(entry.id, {
-              ...updatedBase,
-              status: persistedCaptureEventId !== null ? "polling" : "pending",
-              attempts: nextAttempts,
-              nextAttemptAt: now + computeQueueBackoffMs(nextAttempts),
-              lastError: errMessage,
-            });
-          } else {
-            failed += 1;
-            entryUpdates.set(entry.id, {
-              ...updatedBase,
-              status: "failed",
-              attempts: nextAttempts,
-              lastError: errMessage,
+      const result = await deliverEntry(delivery, entry);
+      switch (result.kind) {
+        case "completed":
+          if (
+            entry.kind === "page_capture" &&
+            result.receipt.documentId !== null
+          ) {
+            completedDocuments.push({
+              url: entry.url,
+              documentId: result.receipt.documentId,
+              title: entry.title,
             });
           }
+          completed += 1;
+          break;
+        case "polling":
+          polling += 1;
+          break;
+        case "retried":
+          retried += 1;
+          break;
+        case "failed":
+          failed += 1;
+          break;
+        case "paused_auth":
+          pausedAuth = true;
+          break;
+        case "paused_lapsed":
+          pausedLapsed = true;
+          break;
+        case "removed":
+          break;
+        default: {
+          const unhandled: never = result;
+          return unhandled;
         }
       }
+    }
 
-      if (
-        activeConfig.authStatus === "lapsed" &&
-        !pausedLapsed &&
-        !pausedAuth &&
-        (completed > 0 || polling > 0)
-      ) {
-        await updateExtensionAuthStatus("valid", deps.storage);
-      }
-
-      const remainingCount = await mutateOfflineQueue(
-        deps.storage,
-        (currentEntries) => {
-          const merged: OfflineQueueEntry[] = [];
-          for (const current of currentEntries) {
-            if (!entryUpdates.has(current.id)) {
-              merged.push(current);
-              continue;
-            }
-            const decision = entryUpdates.get(current.id);
-            if (decision !== null && decision !== undefined) {
-              merged.push(decision);
-            }
-          }
-          return {
-            next: merged,
-            result: merged.length,
-            changed: entryUpdates.size > 0,
-          };
-        },
-      );
-
-      return {
-        completed,
-        polling,
-        retried,
-        failed,
-        pausedAuth,
-        pausedLapsed,
-        remaining: remainingCount,
-        completedDocuments,
-      };
-    },
-  );
+    if (
+      activeConfig.authStatus === "lapsed" &&
+      !pausedLapsed &&
+      !pausedAuth &&
+      (completed > 0 || polling > 0)
+    ) {
+      await setQueueAuthStatus(storage, activeConfig, "valid");
+    }
+    if (!(await stillConnected())) return EMPTY_SUMMARY;
+    const remaining = (await readOfflineQueue(storage)).filter(owned).length;
+    return {
+      completed,
+      polling,
+      retried,
+      failed,
+      pausedAuth,
+      pausedLapsed,
+      remaining,
+      completedDocuments,
+    };
+  });
 }

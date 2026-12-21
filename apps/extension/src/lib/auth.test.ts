@@ -275,7 +275,24 @@ describe("extension PKCE S256 auth and token lifecycle [control:b10-extension-au
       ).kind,
     ).toBe("expired");
 
-    const lapsedConfig = await updateExtensionAuthStatus("lapsed", storage);
+    const replacement = {
+      ...baseConfig,
+      token: "replacement",
+      spaceId: "space-b",
+    };
+    await storage.set({ almetia_clipper_config_v1: replacement });
+    expect(
+      await updateExtensionAuthStatus("expired", storage, baseConfig),
+    ).toBeNull();
+    expect(await storage.get("almetia_clipper_config_v1")).toEqual({
+      almetia_clipper_config_v1: replacement,
+    });
+    await storage.set({ almetia_clipper_config_v1: baseConfig });
+    const lapsedConfig = await updateExtensionAuthStatus(
+      "lapsed",
+      storage,
+      baseConfig,
+    );
     expect(lapsedConfig?.token).toBe("alm_pat_existing_token");
     expect(lapsedConfig?.authStatus).toBe("lapsed");
     expect(

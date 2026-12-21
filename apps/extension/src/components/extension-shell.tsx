@@ -55,6 +55,13 @@ import {
   useState,
 } from "react";
 import { z } from "zod";
+import { createBackgroundController } from "../background-controller";
+import {
+  SaveReplySchema,
+  describeSave,
+  type SaveFeedback,
+  savedUrl,
+} from "../lib/save-result";
 import {
   authenticateExtension,
   clearExtensionConfig,
@@ -69,12 +76,8 @@ import {
   buildPortalTokensUrl,
   type CachedProject,
   CachedProjectSchema,
-  captureActivePage,
   cleanYouTubeTabTitle,
-  clipPageAndOptionalHighlight,
-  createDocumentHighlight,
   createProject,
-  createStandaloneHighlight,
   DEFAULT_API_BASE_URL,
   DEFAULT_PORTAL_BASE_URL,
   derivePortalBaseUrl,
@@ -88,32 +91,32 @@ import {
   findDocumentByUrl,
   formatSpaceDisplayName,
   getDocumentDetail,
-  isRetryableCaptureError,
   isYouTubeVideoUrl,
   listProjects,
   normalizeBaseUrl,
+  projectCache,
   STORAGE_KEY_CONFIG,
   STORAGE_KEY_PREFERENCES,
   STORAGE_KEY_PROJECTS_CACHE,
   testApiConnection,
   validateClippableUrl,
 } from "../lib/clipper";
+import {
+  type QueueReceipt,
+  readQueueReceipts,
+  STORAGE_KEY_RECEIPTS,
+} from "../lib/queue-receipts";
 import { SidepanelNotificationSchema } from "../lib/messages";
 import {
   clearOfflineQueue,
+  generateQueueIdempotencyKey,
+  isQueueEntryOwnedByConfig,
   createIndexedDbPayloadStore,
   createMemoryPayloadStore,
-  discardOfflineQueueEntry,
-  enqueueDocumentHighlight,
-  enqueuePageCapture,
-  enqueueStandaloneHighlight,
-  flushOfflineQueue,
-  OFFLINE_QUEUE_ALARM_NAME,
   type OfflineQueueEntry,
-  purgeForeignOfflineQueueEntries,
+  reconcileQueueOwnership,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
-  retryOfflineQueueEntry,
   STORAGE_KEY_OFFLINE_QUEUE,
 } from "../lib/offline-queue";
 import {
@@ -132,32 +135,10 @@ interface ActiveTabState {
   readonly title: string | undefined;
 }
 
-interface ClipOutcome {
-  readonly message: string;
-  readonly portalUrl: string | null;
-  readonly queuedOffline?: boolean;
-}
-
 export interface ExtensionShellProps {
   readonly surface: "popup" | "sidepanel";
   readonly fetchImpl?: FetchLike;
 }
-
-const BgClipResponseSchema = z.object({
-  ok: z.boolean(),
-  mode: z.enum(["page_as_seen", "url_only"]).optional(),
-  queuedOffline: z.boolean().optional(),
-  queuedChainedWork: z.boolean().optional(),
-  truncatedToUrlOnly: z.boolean().optional(),
-  captureEventId: z.string().optional(),
-  documentId: z.string().nullable().optional(),
-  portalUrl: z.string().nullable().optional(),
-  highlightId: z.string().nullable().optional(),
-  uploadedImageCount: z.number().optional(),
-  authExpired: z.boolean().optional(),
-  spaceLapsed: z.boolean().optional(),
-  error: z.string().optional(),
-});
 
 const BgAuthResponseSchema = z.object({
   ok: z.boolean(),
@@ -170,60 +151,6 @@ const BgAuthResponseSchema = z.object({
     ])
     .optional(),
 });
-
-const BgHighlightResponseSchema = z.object({
-  ok: z.boolean(),
-  standalone: z.boolean().optional(),
-  mode: z.enum(["page_as_seen", "url_only"]).optional(),
-  truncatedToUrlOnly: z.boolean().optional(),
-  documentId: z.string().nullable().optional(),
-  highlightId: z.string().nullable().optional(),
-  queuedOffline: z.boolean().optional(),
-  queuedChainedWork: z.boolean().optional(),
-  authExpired: z.boolean().optional(),
-  spaceLapsed: z.boolean().optional(),
-  error: z.string().optional(),
-});
-
-function formatClipOutcomeMessage(input: {
-  readonly requestedMode: "page_as_seen" | "url_only";
-  readonly actualMode: "page_as_seen" | "url_only";
-  readonly truncatedToUrlOnly: boolean;
-  readonly queuedOffline: boolean;
-  readonly queuedChainedWork: boolean;
-  readonly hasHighlight: boolean;
-}): { readonly message: string; readonly fellBackToUrlOnly: boolean } {
-  const fellBackToUrlOnly =
-    input.requestedMode === "page_as_seen" &&
-    (input.actualMode === "url_only" || input.truncatedToUrlOnly);
-  if (fellBackToUrlOnly) {
-    const prefix = input.truncatedToUrlOnly
-      ? "Page exceeded 5 MB."
-      : "Page DOM unavailable.";
-    const suffix = input.queuedOffline
-      ? "URL queued offline for server fetch."
-      : input.queuedChainedWork
-        ? "URL and highlight queued for server fetch."
-        : input.hasHighlight
-          ? "Saved URL and highlight for server fetch."
-          : "Saved URL only for server fetch.";
-    return { message: `${prefix} ${suffix}`, fellBackToUrlOnly: true };
-  }
-  const message = input.queuedOffline
-    ? "Saved to offline queue. Will sync automatically."
-    : input.queuedChainedWork
-      ? "Page and highlight queued for extraction."
-      : input.hasHighlight
-        ? "Page and highlight saved."
-        : input.actualMode === "page_as_seen"
-          ? "Page saved as seen."
-          : "URL saved to Triage Inbox.";
-  return { message, fellBackToUrlOnly: false };
-}
-
-function scheduleQueueRetryAlarm(webext: WebExtApi): void {
-  void webext.alarms?.create(OFFLINE_QUEUE_ALARM_NAME, { delayInMinutes: 1 });
-}
 
 function createDefaultPayloadStore() {
   return typeof indexedDB !== "undefined"
@@ -249,12 +176,18 @@ async function readStoredPreferences(
 
 async function readCachedProjects(
   storage: WebExtStorageArea,
+  config: ExtensionConfig | null,
 ): Promise<readonly CachedProject[]> {
+  if (!config?.spaceId) return [];
   const raw = await storage.get(STORAGE_KEY_PROJECTS_CACHE);
   const parsed = z
-    .array(CachedProjectSchema)
+    .object({
+      apiBaseUrl: z.literal(normalizeBaseUrl(config.apiBaseUrl)),
+      spaceId: z.literal(config.spaceId),
+      projects: z.array(CachedProjectSchema),
+    })
     .safeParse(raw[STORAGE_KEY_PROJECTS_CACHE]);
-  return parsed.success ? parsed.data : [];
+  return parsed.success ? parsed.data.projects : [];
 }
 
 async function queryActiveTab(api: WebExtApi): Promise<{
@@ -404,7 +337,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const [transcriptText, setTranscriptText] = useState("");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
-  const [outcome, setOutcome] = useState<ClipOutcome | null>(null);
+  const [submittedOutcome, setOutcome] = useState<SaveFeedback | null>(null);
+  const edits = useRef({ clip: 0, highlights: 0 });
+  const unconfirmed = useRef<{ signature: string; key: string } | null>(null);
+  const queueTab = useRef<HTMLButtonElement>(null);
 
   const [existingDoc, setExistingDoc] = useState<DocumentSummaryItem | null>(
     null,
@@ -414,9 +350,17 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   >([]);
   const [quickHighlightText, setQuickHighlightText] = useState("");
   const [quickHighlightNote, setQuickHighlightNote] = useState("");
-  const [queueEntries, setQueueEntries] = useState<
-    readonly OfflineQueueEntry[]
-  >([]);
+  const [allEntries, setQueueEntries] = useState<readonly OfflineQueueEntry[]>(
+    [],
+  );
+  const queueEntries =
+    activeConfig === null
+      ? []
+      : allEntries.filter((entry) =>
+          isQueueEntryOwnedByConfig(entry, activeConfig),
+        );
+  const [receipts, setReceipts] = useState<readonly QueueReceipt[]>([]);
+  const [queueError, setQueueError] = useState<string | null>(null);
   const [syncingQueue, setSyncingQueue] = useState(false);
   const tabGenRef = useRef(0);
   const activeConfigRef = useRef<ExtensionConfig | null>(null);
@@ -440,6 +384,27 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     activeWindowIdRef.current = activeTab.windowId;
   }, [activeTab.id, activeTab.windowId]);
 
+  const queueVersion = useRef(0);
+  const reloadQueue = useCallback(
+    async (webext: WebExtApi, config: ExtensionConfig | null) => {
+      const version = ++queueVersion.current;
+      const [entries, history] = await Promise.all([
+        readOfflineQueue(webext.storage.local),
+        readQueueReceipts(webext.storage.local, config),
+      ]);
+      if (
+        !mountedRef.current ||
+        version !== queueVersion.current ||
+        config?.spaceId !== activeConfigRef.current?.spaceId ||
+        config?.apiBaseUrl !== activeConfigRef.current?.apiBaseUrl
+      )
+        return;
+      setQueueEntries(entries);
+      setReceipts(history);
+    },
+    [],
+  );
+
   const hydratePageAndProjects = useCallback(
     async (
       webext: WebExtApi,
@@ -457,6 +422,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       if (options?.skipProjects !== true) {
         try {
           const fetchedProjects = await listProjects(config, effectiveFetch);
+          if (generation !== tabGenRef.current || !mountedRef.current) return;
           setProjects(fetchedProjects);
           const activeIds = new Set(
             fetchedProjects
@@ -475,15 +441,18 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             return INBOX_PROJECT_VALUE;
           });
           await webext.storage.local.set({
-            [STORAGE_KEY_PROJECTS_CACHE]: fetchedProjects,
+            [STORAGE_KEY_PROJECTS_CACHE]: projectCache(config, fetchedProjects),
           });
         } catch (error) {
+          if (generation !== tabGenRef.current || !mountedRef.current) return;
           if (error instanceof ExtensionApiError && error.isAuthError) {
             const updated = await updateExtensionAuthStatus(
               "expired",
               webext.storage.local,
+              config,
             );
-            if (updated !== null) setActiveConfig(updated);
+            if (generation === tabGenRef.current && updated !== null)
+              setActiveConfig(updated);
             return;
           }
         }
@@ -527,8 +496,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           const updated = await updateExtensionAuthStatus(
             "expired",
             webext.storage.local,
+            config,
           );
-          if (updated !== null) setActiveConfig(updated);
+          if (generation === tabGenRef.current && updated !== null)
+            setActiveConfig(updated);
         }
       }
     },
@@ -545,6 +516,14 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       tabGenRef.current = generation;
       setExistingDoc(null);
       setPageHighlights([]);
+      setSaving(false);
+      unconfirmed.current = null;
+      setActiveTab({
+        id: undefined,
+        windowId: undefined,
+        url: undefined,
+        title: undefined,
+      });
       setSelectionText("");
       setNote("");
       setQuickHighlightText("");
@@ -594,18 +573,20 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     }
 
     void (async () => {
-      const [stored, prefs, cachedProjects, queue] = await Promise.all([
+      const generation = tabGenRef.current;
+      const [stored, prefs] = await Promise.all([
         readExtensionConfig(webext.storage.local),
         readStoredPreferences(webext.storage.local),
-        readCachedProjects(webext.storage.local),
-        readOfflineQueue(webext.storage.local),
       ]);
-      if (cancelled) return;
+      const cachedProjects = await readCachedProjects(
+        webext.storage.local,
+        stored,
+      );
+      if (cancelled || generation !== tabGenRef.current) return;
 
       setPageAsSeen(prefs.pageAsSeenDefault);
       setSelectedProjectId(prefs.lastProjectId ?? INBOX_PROJECT_VALUE);
       setProjects(cachedProjects);
-      setQueueEntries(queue);
 
       if (stored === null) {
         setActiveConfig(null);
@@ -619,6 +600,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
       setActiveConfig(stored);
       activeConfigRef.current = stored;
+      await reloadQueue(webext, stored);
+      if (cancelled || generation !== tabGenRef.current) return;
       setToken(stored.token);
       setApiBaseUrl(stored.apiBaseUrl);
       setPortalBaseUrl(derivePortalBaseUrl(stored));
@@ -635,10 +618,11 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       areaName: string,
     ) => {
       if (areaName !== "local") return;
-      if (STORAGE_KEY_OFFLINE_QUEUE in changes) {
-        void readOfflineQueue(webext.storage.local).then((nextQueue) => {
-          if (!cancelled) setQueueEntries(nextQueue);
-        });
+      if (
+        STORAGE_KEY_OFFLINE_QUEUE in changes ||
+        STORAGE_KEY_RECEIPTS in changes
+      ) {
+        void reloadQueue(webext, activeConfigRef.current);
       }
       if (STORAGE_KEY_CONFIG in changes) {
         void readExtensionConfig(webext.storage.local).then((nextConfig) => {
@@ -646,6 +630,15 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           const prevConfig = activeConfigRef.current;
           setActiveConfig(nextConfig);
           activeConfigRef.current = nextConfig;
+          if (
+            prevConfig?.spaceId !== nextConfig?.spaceId ||
+            prevConfig?.apiBaseUrl !== nextConfig?.apiBaseUrl ||
+            prevConfig?.token !== nextConfig?.token
+          ) {
+            setReceipts([]);
+            setQueueError(null);
+            void reloadQueue(webext, nextConfig);
+          }
           if (nextConfig === null) {
             tabGenRef.current += 1;
             setToken("");
@@ -655,18 +648,28 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             setPageHighlights([]);
             setOutcome(null);
             setDisconnectOpen(false);
+            setReady(true);
             setView("setup");
           } else {
             setToken(nextConfig.token);
             setApiBaseUrl(nextConfig.apiBaseUrl);
             setPortalBaseUrl(derivePortalBaseUrl(nextConfig));
             if (prevConfig === null) {
+              setReady(true);
+              setProjects([]);
+              setSelectedProjectId(INBOX_PROJECT_VALUE);
               setView("main");
               void syncActiveTabState(webext, nextConfig, false);
             } else if (
+              prevConfig.apiBaseUrl !== nextConfig.apiBaseUrl ||
+              prevConfig.portalBaseUrl !== nextConfig.portalBaseUrl ||
               prevConfig.token !== nextConfig.token ||
               prevConfig.spaceId !== nextConfig.spaceId
             ) {
+              setProjects([]);
+              setNewProjectName("");
+              setNewProjectOpen(false);
+              setSelectedProjectId(INBOX_PROJECT_VALUE);
               void syncActiveTabState(webext, nextConfig, false);
             }
           }
@@ -736,7 +739,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         webext.runtime.onMessage?.removeListener?.(onRuntimeMessage);
       }
     };
-  }, [surface, syncActiveTabState]);
+  }, [surface, syncActiveTabState, reloadQueue]);
 
   const urlCheck = validateClippableUrl(activeTab.url);
   const needsTabGrant =
@@ -756,6 +759,54 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     await webext.storage.local.set({
       [STORAGE_KEY_PREFERENCES]: { ...current, ...patch },
     });
+  }
+
+  async function activateConnection(
+    webext: WebExtApi,
+    config: ExtensionConfig,
+    backgroundConnected: boolean,
+  ) {
+    const live = await readExtensionConfig(webext.storage.local);
+    if (
+      live?.token !== config.token ||
+      live.spaceId !== config.spaceId ||
+      live.apiBaseUrl !== config.apiBaseUrl
+    )
+      return;
+    const prior = activeConfigRef.current;
+    setView("main");
+    setReady(true);
+    setToken(config.token);
+    setActiveConfig(config);
+    activeConfigRef.current = config;
+    if (
+      prior?.spaceId !== config.spaceId ||
+      prior?.apiBaseUrl !== config.apiBaseUrl ||
+      prior?.token !== config.token
+    ) {
+      setReceipts([]);
+      setQueueError(null);
+      setSelectedProjectId(INBOX_PROJECT_VALUE);
+      setProjects([]);
+      setNewProjectName("");
+      setNewProjectOpen(false);
+      await syncActiveTabState(webext, config, false);
+    }
+    if (!backgroundConnected) {
+      await webext.action.setBadgeText({ text: "" });
+      await reconcileQueueOwnership(webext.storage.local, config);
+      await resumeAuthPausedQueueEntries(
+        webext.storage.local,
+        Date.now,
+        config,
+      );
+      await sendCommand(webext, { type: "almetia:flush_queue", force: true });
+    }
+    await reloadQueue(webext, config);
+    if (activeConfigRef.current?.token === config.token)
+      toast.success(
+        `Connected to ${formatSpaceDisplayName(config.spaceName ?? null)}.`,
+      );
   }
 
   async function handlePkceConnect() {
@@ -819,51 +870,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       }
 
       if (outcomeResult.kind === "connected") {
-        setActiveConfig(outcomeResult.config);
-        setToken(outcomeResult.config.token);
-        setView("main");
-        await webext.action.setBadgeText({ text: "" });
-        await purgeForeignOfflineQueueEntries(
-          {
-            storage: webext.storage.local,
-            payloadStore: createDefaultPayloadStore(),
-          },
-          outcomeResult.config,
-        );
-        const resumed = await resumeAuthPausedQueueEntries(
-          webext.storage.local,
-          Date.now,
-          outcomeResult.config,
-        );
-        if (resumed > 0) {
-          if (
-            useBackgroundTransport &&
-            webext.runtime.sendMessage !== undefined
-          ) {
-            await webext.runtime.sendMessage({
-              type: "almetia:flush_queue",
-              force: true,
-            });
-          } else {
-            await flushOfflineQueue({
-              config: outcomeResult.config,
-              storage: webext.storage.local,
-              payloadStore: createDefaultPayloadStore(),
-              fetchImpl: effectiveFetch,
-              force: true,
-            });
-          }
-        }
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        const tabResult = await queryActiveTab(webext);
-        setActiveTab(tabResult.tab);
-        void hydratePageAndProjects(
+        await activateConnection(
           webext,
           outcomeResult.config,
-          tabResult.tab.url,
-        );
-        toast.success(
-          `Connected to ${formatSpaceDisplayName(outcomeResult.config.spaceName ?? null)}.`,
+          useBackgroundTransport && webext.runtime.sendMessage !== undefined,
         );
       } else if (outcomeResult.kind === "lapsed") {
         toast.error(outcomeResult.message);
@@ -912,45 +922,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         { ...candidate, spaceId: space.id, spaceName: space.name },
         webext.storage.local,
       );
-      await webext.action.setBadgeText({ text: "" });
-      await purgeForeignOfflineQueueEntries(
-        {
-          storage: webext.storage.local,
-          payloadStore: createDefaultPayloadStore(),
-        },
-        saved,
-      );
-      const resumed = await resumeAuthPausedQueueEntries(
-        webext.storage.local,
-        Date.now,
-        saved,
-      );
-      if (resumed > 0) {
-        if (
-          useBackgroundTransport &&
-          webext.runtime.sendMessage !== undefined
-        ) {
-          await webext.runtime.sendMessage({
-            type: "almetia:flush_queue",
-            force: true,
-          });
-        } else {
-          await flushOfflineQueue({
-            config: saved,
-            storage: webext.storage.local,
-            payloadStore: createDefaultPayloadStore(),
-            fetchImpl: effectiveFetch,
-            force: true,
-          });
-        }
-      }
-      setQueueEntries(await readOfflineQueue(webext.storage.local));
-      setActiveConfig(saved);
-      setView("main");
-      const tabResult = await queryActiveTab(webext);
-      setActiveTab(tabResult.tab);
-      void hydratePageAndProjects(webext, saved, tabResult.tab.url);
-      toast.success(`Connected to ${formatSpaceDisplayName(space.name)}.`);
+      await activateConnection(webext, saved, false);
     } catch (error) {
       toast.error(
         error instanceof Error ? error.message : "Failed to connect Space.",
@@ -962,13 +934,19 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
   async function handleDisconnect() {
     const webext = tryGetWebExtApi();
+    tabGenRef.current += 1;
+    activeConfigRef.current = null;
     if (webext !== null) {
+      await clearExtensionConfig(webext.storage.local);
       await clearOfflineQueue({
         storage: webext.storage.local,
         payloadStore: createDefaultPayloadStore(),
       });
-      await webext.storage.local.remove([STORAGE_KEY_PROJECTS_CACHE]);
-      await clearExtensionConfig(webext.storage.local);
+      await webext.storage.local.remove([
+        STORAGE_KEY_PROJECTS_CACHE,
+        STORAGE_KEY_RECEIPTS,
+        STORAGE_KEY_PREFERENCES,
+      ]);
       await webext.action.setBadgeText({ text: "" });
     }
     setActiveConfig(null);
@@ -977,6 +955,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     setPortalBaseUrl(DEFAULT_PORTAL_BASE_URL);
     setProjects([]);
     setQueueEntries([]);
+    setReceipts([]);
+    setQueueError(null);
     setExistingDoc(null);
     setPageHighlights([]);
     setOutcome(null);
@@ -988,6 +968,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   async function handleCreateProject() {
     const webext = tryGetWebExtApi();
     if (activeConfig === null || newProjectName.trim().length === 0) return;
+    const generation = tabGenRef.current;
     setCreatingProject(true);
     try {
       const created = await createProject(
@@ -995,6 +976,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         { name: newProjectName.trim() },
         effectiveFetch,
       );
+      if (generation !== tabGenRef.current) return;
       const nextList = [
         created,
         ...projects.filter((p) => p.id !== created.id),
@@ -1006,7 +988,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       await persistPreferences({ lastProjectId: created.id });
       if (webext !== null) {
         await webext.storage.local.set({
-          [STORAGE_KEY_PROJECTS_CACHE]: nextList,
+          [STORAGE_KEY_PROJECTS_CACHE]: projectCache(activeConfig, nextList),
         });
       }
       toast.success(`Created Project "${created.name}".`);
@@ -1019,654 +1001,166 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     }
   }
 
-  async function handleClip(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const webext = tryGetWebExtApi();
-    if (activeConfig === null || !urlCheck.ok || webext === null) return;
+  async function sendCommand(
+    webext: WebExtApi,
+    message: unknown,
+  ): Promise<unknown> {
+    if (useBackgroundTransport && webext.runtime.sendMessage)
+      return webext.runtime.sendMessage(message);
+    return createBackgroundController({
+      api: webext,
+      payloadStore: createDefaultPayloadStore(),
+      fetchImpl: effectiveFetch,
+    }).handleMessage(message);
+  }
 
+  async function saveDraft(
+    form: "clip" | "highlights",
+    kind: "page" | "standalone" | "linked",
+  ) {
+    const webext = tryGetWebExtApi();
+    if (saving || activeConfig === null || !urlCheck.ok || webext === null)
+      return;
+    const text = (form === "clip" ? selectionText : quickHighlightText).trim();
+    const comment = (form === "clip" ? note : quickHighlightNote).trim();
+    if (!text && kind !== "page") return;
+    const generation = tabGenRef.current;
+    const draft = edits.current[form];
+    const current = () =>
+      mountedRef.current && generation === tabGenRef.current;
+    const projectId =
+      selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
+    const projectName =
+      projectId === null
+        ? null
+        : (projects.find((p) => p.id === projectId)?.name ??
+          "the selected Project");
+    const documentId = kind === "linked" ? (existingDoc?.id ?? null) : null;
+    const video = kind === "page" && isYouTubeTab;
+    const mode = pageAsSeen && !video ? "page_as_seen" : "url_only";
+    const owner = {
+      apiBaseUrl: activeConfig.apiBaseUrl,
+      spaceId: activeConfig.spaceId ?? null,
+      tokenId: activeConfig.tokenId,
+    };
+    const common = {
+      tabId: activeTab.id,
+      url: urlCheck.url,
+      title: activeTab.title,
+      mode,
+      projectId,
+      note: comment || undefined,
+      owner,
+    };
+    const request =
+      kind === "page"
+        ? {
+            ...common,
+            type: "almetia:clip_page",
+            selectionText: text || undefined,
+            video,
+            transcriptText: video
+              ? transcriptText.trim() || undefined
+              : undefined,
+          }
+        : {
+            ...common,
+            type: "almetia:create_highlight",
+            text,
+            standalone: kind === "standalone",
+            documentId,
+          };
+    const signature = JSON.stringify(request);
+    const previous = unconfirmed.current;
+    const idempotencyKey =
+      previous?.signature === signature
+        ? previous.key
+        : generateQueueIdempotencyKey();
+    const message = { ...request, idempotencyKey };
+    unconfirmed.current = { signature, key: idempotencyKey };
     setSaving(true);
     setOutcome(null);
-    const submissionGen = tabGenRef.current;
-    const chosenProjectId =
-      selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
-    let savedDocId: string | null = null;
-    let youtubeTranscriptAttached = false;
-
     try {
-      if (isYouTubeTab) {
-        const result = await clipPageAndOptionalHighlight(
-          activeConfig,
-          {
-            url: urlCheck.url,
-            title: activeTab.title,
-            selectionText,
-            note,
-            projectId: chosenProjectId,
-            ...(transcriptText.trim().length > 0 ? { transcriptText } : {}),
-            onProgress: (progress) => {
-              if (progress.documentId !== undefined) {
-                savedDocId = progress.documentId;
-              }
-              if (progress.transcriptAttached === true) {
-                youtubeTranscriptAttached = true;
-              }
-            },
-          },
-          effectiveFetch,
-        );
-        const message = result.transcriptAttached
-          ? result.highlightId !== null
-            ? "Video, transcript, and highlight saved."
-            : "Video and transcript saved."
-          : result.highlightId !== null
-            ? "Video and highlight saved."
-            : "Video saved to Almetia.";
-        if (submissionGen === tabGenRef.current) {
-          setOutcome({ message, portalUrl: result.portalUrl });
-          setSelectionText("");
-          setTranscriptText("");
-          setNote("");
-        }
-        toast.success(message);
+      const raw = await sendCommand(webext, message);
+      if (!current()) return;
+      const parsed = SaveReplySchema.safeParse(raw);
+      if (!parsed.success) {
+        setOutcome({
+          state: "failed",
+          message:
+            "Could not confirm this save. Check Almetia before you retry.",
+        });
         return;
       }
-
-      const effectiveMode = pageAsSeen ? "page_as_seen" : "url_only";
-
-      if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
-        const raw = await webext.runtime.sendMessage({
-          type: "almetia:clip_page",
-          tabId: activeTab.id,
-          url: urlCheck.url,
-          title: activeTab.title,
-          mode: effectiveMode,
-          projectId: chosenProjectId,
-          selectionText:
-            selectionText.trim().length > 0 ? selectionText : undefined,
-          note: note.trim().length > 0 ? note : undefined,
-        });
-        const parsed = BgClipResponseSchema.safeParse(raw);
-        if (!parsed.success || !parsed.data.ok) {
-          if (parsed.success && parsed.data.authExpired) {
-            const refreshed = await readExtensionConfig(webext.storage.local);
-            if (refreshed !== null) setActiveConfig(refreshed);
-          }
-          toast.error(
-            parsed.success && parsed.data.error !== undefined
-              ? parsed.data.error
-              : "Failed to save page.",
-          );
-          return;
-        }
-        const { message, fellBackToUrlOnly } = formatClipOutcomeMessage({
-          requestedMode: effectiveMode,
-          actualMode: parsed.data.mode ?? effectiveMode,
-          truncatedToUrlOnly: parsed.data.truncatedToUrlOnly === true,
-          queuedOffline: parsed.data.queuedOffline === true,
-          queuedChainedWork: parsed.data.queuedChainedWork === true,
-          hasHighlight:
-            parsed.data.highlightId !== null &&
-            parsed.data.highlightId !== undefined,
-        });
-        if (submissionGen === tabGenRef.current) {
-          setOutcome({
-            message,
-            portalUrl: parsed.data.portalUrl ?? null,
-            queuedOffline: parsed.data.queuedOffline,
-          });
-          setSelectionText("");
-          setNote("");
-        }
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        if (fellBackToUrlOnly) {
-          toast.info(message);
-        } else {
-          toast.success(message);
-        }
-        return;
-      }
-
-      const submitted = await captureActivePage(
-        activeConfig,
-        {
-          url: urlCheck.url,
-          title: activeTab.title,
-          mode: effectiveMode,
-          html:
-            effectiveMode === "page_as_seen"
-              ? `<article><h1>${activeTab.title ?? urlCheck.url}</h1><p>${selectionText || "Captured page"}</p></article>`
-              : undefined,
-          projectId: chosenProjectId,
-        },
-        effectiveFetch,
-      );
-      if (submitted.documentId !== null) {
-        savedDocId = submitted.documentId;
-      }
-
-      let highlightId: string | null = null;
-      const trimmedSel = selectionText.trim();
-      if (trimmedSel.length > 0 && submitted.documentId !== null) {
-        const createdHl = await createDocumentHighlight(
-          activeConfig,
-          {
-            documentId: submitted.documentId,
-            text: trimmedSel,
-            note: note.trim().length > 0 ? note.trim() : undefined,
-          },
-          effectiveFetch,
-        );
-        highlightId = createdHl.highlight.id;
-      } else if (trimmedSel.length > 0) {
-        await enqueuePageCapture(
-          {
-            storage: webext.storage.local,
-            payloadStore: createDefaultPayloadStore(),
-          },
-          {
-            url: urlCheck.url,
-            title: activeTab.title,
-            mode: effectiveMode,
-            projectId: chosenProjectId,
-            highlightText: trimmedSel,
-            highlightNote: note.trim().length > 0 ? note.trim() : undefined,
-            ownerSpaceId: activeConfig.spaceId ?? null,
-            ownerTokenId: activeConfig.tokenId ?? null,
-            ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-            captureEventId: submitted.captureEventId,
-            initialStatus: "polling",
-          },
-        );
-        scheduleQueueRetryAlarm(webext);
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-      }
-
-      const { message, fellBackToUrlOnly } = formatClipOutcomeMessage({
-        requestedMode: effectiveMode,
-        actualMode: submitted.mode,
-        truncatedToUrlOnly: false,
-        queuedOffline: false,
-        queuedChainedWork: highlightId === null && trimmedSel.length > 0,
-        hasHighlight: highlightId !== null,
+      const reply = parsed.data;
+      const feedback = describeSave(reply, {
+        projectName,
+        portalBase: activePortalBase,
+        standalone: kind === "standalone",
+        video,
+        linkPassage: text.length > 0,
+        pageAsSeen: mode === "page_as_seen",
+        existingDocumentId: documentId,
       });
-      if (submissionGen === tabGenRef.current) {
-        setOutcome({ message, portalUrl: submitted.portalUrl });
-        setSelectionText("");
-        setNote("");
-      }
-      if (fellBackToUrlOnly) {
-        toast.info(message);
-      } else {
-        toast.success(message);
-      }
-    } catch (error) {
-      if (error instanceof ExtensionApiError && error.isAuthError) {
-        const updated = await updateExtensionAuthStatus(
-          "expired",
-          webext.storage.local,
-        );
-        if (updated !== null) setActiveConfig(updated);
-        await webext.action.setBadgeText({ text: "KEY" });
-        toast.error(error.message);
-      } else if (error instanceof ExtensionApiError && error.isLapsedError) {
-        const updated = await updateExtensionAuthStatus(
-          "lapsed",
-          webext.storage.local,
-        );
-        if (updated !== null) setActiveConfig(updated);
-        toast.error(error.message);
-      } else if (isRetryableCaptureError(error)) {
-        const remainingTranscript =
-          !youtubeTranscriptAttached && transcriptText.trim().length > 0
-            ? transcriptText.trim()
-            : undefined;
-        const remainingHighlight =
-          selectionText.trim().length > 0 ? selectionText.trim() : undefined;
-        const remainingNote = note.trim().length > 0 ? note.trim() : undefined;
-
-        if (
-          savedDocId !== null &&
-          remainingTranscript === undefined &&
-          remainingHighlight !== undefined
-        ) {
-          await enqueueDocumentHighlight(
-            { storage: webext.storage.local },
-            {
-              url: urlCheck.url,
-              documentId: savedDocId,
-              title: activeTab.title,
-              text: remainingHighlight,
-              note: remainingNote,
-              ownerSpaceId: activeConfig.spaceId ?? null,
-              ownerTokenId: activeConfig.tokenId ?? null,
-              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-            },
-          );
-        } else {
-          await enqueuePageCapture(
-            {
-              storage: webext.storage.local,
-              payloadStore: createDefaultPayloadStore(),
-            },
-            {
-              url: urlCheck.url,
-              title: activeTab.title,
-              mode: isYouTubeTab
-                ? "url_only"
-                : pageAsSeen
-                  ? "page_as_seen"
-                  : "url_only",
-              projectId: chosenProjectId,
-              documentId: savedDocId,
-              highlightText: remainingHighlight,
-              highlightNote: remainingNote,
-              transcriptText: remainingTranscript,
-              ownerSpaceId: activeConfig.spaceId ?? null,
-              ownerTokenId: activeConfig.tokenId ?? null,
-              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-              lastError:
-                error instanceof Error ? error.message : "Queued offline",
-            },
-          );
-        }
-        scheduleQueueRetryAlarm(webext);
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        if (submissionGen === tabGenRef.current) {
-          setOutcome({
-            message: "Saved to offline queue. Will sync automatically.",
-            portalUrl: null,
-            queuedOffline: true,
-          });
-        }
-        toast.info("Offline: saved to retry queue.");
-      } else {
-        toast.error(
-          error instanceof Error ? error.message : "Failed to save page.",
-        );
-      }
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleSaveStandalone(textValue: string, noteValue: string) {
-    const webext = tryGetWebExtApi();
-    if (
-      activeConfig === null ||
-      textValue.trim().length === 0 ||
-      webext === null
-    ) {
-      return;
-    }
-    setSaving(true);
-    const submissionGen = tabGenRef.current;
-    const chosenProjectId =
-      selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
-    const trimmedText = textValue.trim();
-    const trimmedNote =
-      noteValue.trim().length > 0 ? noteValue.trim() : undefined;
-
-    try {
+      if (feedback.state !== "failed" || feedback.queueEntryId)
+        unconfirmed.current = null;
+      setOutcome(feedback);
       if (
-        useBackgroundTransport &&
-        webext.runtime.sendMessage !== undefined &&
-        urlCheck.ok
+        feedback.state === "saved" &&
+        kind !== "standalone" &&
+        reply.highlightId
       ) {
-        const raw = await webext.runtime.sendMessage({
-          type: "almetia:create_highlight",
-          tabId: activeTab.id,
-          url: urlCheck.url,
-          title: activeTab.title,
-          text: trimmedText,
-          note: trimmedNote,
-          projectId: chosenProjectId,
-          standalone: true,
-        });
-        const parsed = BgHighlightResponseSchema.safeParse(raw);
-        if (!parsed.success || !parsed.data.ok) {
-          if (
-            parsed.success &&
-            (parsed.data.authExpired || parsed.data.spaceLapsed)
-          ) {
-            const refreshed = await readExtensionConfig(webext.storage.local);
-            if (refreshed !== null) setActiveConfig(refreshed);
-          }
-          toast.error(
-            parsed.success && parsed.data.error !== undefined
-              ? parsed.data.error
-              : "Failed to save Standalone Highlight.",
-          );
-          return;
-        }
-        if (submissionGen === tabGenRef.current) {
+        const id = reply.highlightId;
+        setPageHighlights((prev) =>
+          prev.some((h) => h.id === id)
+            ? prev
+            : [
+                {
+                  id,
+                  text,
+                  note: comment || null,
+                  createdAt: new Date().toISOString(),
+                },
+                ...prev,
+              ],
+        );
+      }
+      if (feedback.state !== "failed" && draft === edits.current[form]) {
+        if (form === "clip") {
           setSelectionText("");
           setNote("");
+          if (kind === "page") setTranscriptText("");
+        } else {
           setQuickHighlightText("");
           setQuickHighlightNote("");
         }
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        toast.success(
-          parsed.data.queuedOffline
-            ? "Standalone Highlight queued offline."
-            : "Saved as Standalone Highlight.",
-        );
-        return;
       }
-
-      await createStandaloneHighlight(
-        activeConfig,
-        {
-          text: trimmedText,
-          note: trimmedNote,
-          attributedUrl: urlCheck.ok ? urlCheck.url : undefined,
-          attributedWork: activeTab.title,
-          projectId: chosenProjectId,
-        },
-        effectiveFetch,
-      );
-      if (submissionGen === tabGenRef.current) {
-        setSelectionText("");
-        setNote("");
-        setQuickHighlightText("");
-        setQuickHighlightNote("");
+      if (reply.authExpired || reply.spaceLapsed) {
+        const latest = await readExtensionConfig(webext.storage.local);
+        if (current() && latest?.token === activeConfig.token)
+          setActiveConfig(latest);
       }
-      toast.success("Saved as Standalone Highlight.");
+      if (current()) {
+        try {
+          await reloadQueue(webext, activeConfig);
+        } catch {
+          if (current())
+            setQueueError(
+              "Could not read the saved results. Reopen the queue to check them.",
+            );
+        }
+      }
     } catch (error) {
-      if (error instanceof ExtensionApiError && error.isAuthError) {
-        const updated = await updateExtensionAuthStatus(
-          "expired",
-          webext.storage.local,
-        );
-        if (updated !== null) setActiveConfig(updated);
-        await webext.action.setBadgeText({ text: "KEY" });
-        toast.error(error.message);
-      } else if (error instanceof ExtensionApiError && error.isLapsedError) {
-        const updated = await updateExtensionAuthStatus(
-          "lapsed",
-          webext.storage.local,
-        );
-        if (updated !== null) setActiveConfig(updated);
-        toast.error(error.message);
-      } else if (isRetryableCaptureError(error) && urlCheck.ok) {
-        await enqueueStandaloneHighlight(
-          { storage: webext.storage.local },
-          {
-            url: urlCheck.url,
-            title: activeTab.title,
-            text: trimmedText,
-            note: trimmedNote,
-            projectId: chosenProjectId,
-            ownerSpaceId: activeConfig.spaceId ?? null,
-            ownerTokenId: activeConfig.tokenId ?? null,
-            ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-          },
-        );
-        scheduleQueueRetryAlarm(webext);
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        toast.info("Offline: Standalone Highlight queued.");
-      } else {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : "Failed to save Standalone Highlight.",
-        );
-      }
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleAddHighlight(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const webext = tryGetWebExtApi();
-    if (
-      activeConfig === null ||
-      !urlCheck.ok ||
-      quickHighlightText.trim().length === 0 ||
-      webext === null
-    ) {
-      return;
-    }
-    setSaving(true);
-    const submissionGen = tabGenRef.current;
-    const trimmedText = quickHighlightText.trim();
-    const trimmedNote =
-      quickHighlightNote.trim().length > 0
-        ? quickHighlightNote.trim()
-        : undefined;
-    const chosenProjectId =
-      selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
-
-    try {
-      if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
-        const raw = await webext.runtime.sendMessage({
-          type: "almetia:create_highlight",
-          tabId: activeTab.id,
-          url: urlCheck.url,
-          title: activeTab.title,
-          documentId: existingDoc?.id ?? null,
-          mode: pageAsSeen ? "page_as_seen" : "url_only",
-          text: trimmedText,
-          note: trimmedNote,
-          projectId: chosenProjectId,
-          standalone: false,
+      if (current())
+        setOutcome({
+          state: "failed",
+          message:
+            error instanceof Error
+              ? error.message
+              : "Could not confirm this save. Check Almetia before you retry.",
         });
-        const parsed = BgHighlightResponseSchema.safeParse(raw);
-        if (!parsed.success || !parsed.data.ok) {
-          if (
-            parsed.success &&
-            (parsed.data.authExpired || parsed.data.spaceLapsed)
-          ) {
-            const refreshed = await readExtensionConfig(webext.storage.local);
-            if (refreshed !== null) setActiveConfig(refreshed);
-          }
-          toast.error(
-            parsed.success && parsed.data.error !== undefined
-              ? parsed.data.error
-              : "Failed to save highlight.",
-          );
-          return;
-        }
-        if (submissionGen === tabGenRef.current) {
-          if (
-            parsed.data.highlightId !== null &&
-            parsed.data.highlightId !== undefined
-          ) {
-            setPageHighlights((prev) => [
-              {
-                id: parsed.data.highlightId ?? `hl-${Date.now()}`,
-                text: trimmedText,
-                note: trimmedNote ?? null,
-                color: "amber",
-                createdAt: new Date().toISOString(),
-              },
-              ...prev,
-            ]);
-          }
-          setQuickHighlightText("");
-          setQuickHighlightNote("");
-        }
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        const highlightFallback =
-          existingDoc === null &&
-          pageAsSeen &&
-          (parsed.data.mode === "url_only" ||
-            parsed.data.truncatedToUrlOnly === true);
-        if (highlightFallback) {
-          const fallbackOutcome = formatClipOutcomeMessage({
-            requestedMode: "page_as_seen",
-            actualMode: "url_only",
-            truncatedToUrlOnly: parsed.data.truncatedToUrlOnly === true,
-            queuedOffline: parsed.data.queuedOffline === true,
-            queuedChainedWork: parsed.data.queuedChainedWork === true,
-            hasHighlight: true,
-          });
-          toast.info(fallbackOutcome.message);
-        } else {
-          toast.success(
-            parsed.data.queuedOffline
-              ? "Highlight queued offline."
-              : parsed.data.queuedChainedWork
-                ? "Page saved; highlight queued for extraction."
-                : "Highlight saved.",
-          );
-        }
-        return;
-      }
-
-      if (existingDoc !== null) {
-        const created = await createDocumentHighlight(
-          activeConfig,
-          {
-            documentId: existingDoc.id,
-            text: trimmedText,
-            note: trimmedNote,
-          },
-          effectiveFetch,
-        );
-        if (submissionGen === tabGenRef.current) {
-          setPageHighlights((prev) => [
-            {
-              id: created.highlight.id,
-              text: created.highlight.text,
-              note: created.highlight.note,
-              color: "amber",
-              createdAt: new Date().toISOString(),
-            },
-            ...prev,
-          ]);
-          setQuickHighlightText("");
-          setQuickHighlightNote("");
-        }
-        toast.success("Highlight saved.");
-      } else {
-        const effectiveMode = pageAsSeen ? "page_as_seen" : "url_only";
-        const submitted = await captureActivePage(
-          activeConfig,
-          {
-            url: urlCheck.url,
-            title: activeTab.title,
-            mode: effectiveMode,
-            html:
-              effectiveMode === "page_as_seen"
-                ? `<article><h1>${activeTab.title ?? urlCheck.url}</h1><p>${trimmedText}</p></article>`
-                : undefined,
-            projectId: chosenProjectId,
-          },
-          effectiveFetch,
-        );
-        if (submitted.documentId !== null) {
-          const created = await createDocumentHighlight(
-            activeConfig,
-            {
-              documentId: submitted.documentId,
-              text: trimmedText,
-              note: trimmedNote,
-            },
-            effectiveFetch,
-          );
-          if (submissionGen === tabGenRef.current) {
-            setPageHighlights((prev) => [
-              {
-                id: created.highlight.id,
-                text: created.highlight.text,
-                note: created.highlight.note,
-                color: "amber",
-                createdAt: new Date().toISOString(),
-              },
-              ...prev,
-            ]);
-          }
-          toast.success("Page and highlight saved.");
-        } else {
-          await enqueuePageCapture(
-            {
-              storage: webext.storage.local,
-              payloadStore: createDefaultPayloadStore(),
-            },
-            {
-              url: urlCheck.url,
-              title: activeTab.title,
-              mode: effectiveMode,
-              projectId: chosenProjectId,
-              highlightText: trimmedText,
-              highlightNote: trimmedNote,
-              ownerSpaceId: activeConfig.spaceId ?? null,
-              ownerTokenId: activeConfig.tokenId ?? null,
-              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-              captureEventId: submitted.captureEventId,
-              initialStatus: "polling",
-            },
-          );
-          scheduleQueueRetryAlarm(webext);
-          setQueueEntries(await readOfflineQueue(webext.storage.local));
-          toast.success("Page saved; highlight queued for extraction.");
-        }
-        if (submissionGen === tabGenRef.current) {
-          setQuickHighlightText("");
-          setQuickHighlightNote("");
-        }
-      }
-    } catch (error) {
-      if (error instanceof ExtensionApiError && error.isAuthError) {
-        const updated = await updateExtensionAuthStatus(
-          "expired",
-          webext.storage.local,
-        );
-        if (updated !== null) setActiveConfig(updated);
-        await webext.action.setBadgeText({ text: "KEY" });
-        toast.error(error.message);
-      } else if (error instanceof ExtensionApiError && error.isLapsedError) {
-        const updated = await updateExtensionAuthStatus(
-          "lapsed",
-          webext.storage.local,
-        );
-        if (updated !== null) setActiveConfig(updated);
-        toast.error(error.message);
-      } else if (isRetryableCaptureError(error)) {
-        if (existingDoc !== null) {
-          await enqueueDocumentHighlight(
-            { storage: webext.storage.local },
-            {
-              url: urlCheck.url,
-              documentId: existingDoc.id,
-              title: activeTab.title,
-              text: trimmedText,
-              note: trimmedNote,
-              ownerSpaceId: activeConfig.spaceId ?? null,
-              ownerTokenId: activeConfig.tokenId ?? null,
-              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-            },
-          );
-        } else {
-          await enqueuePageCapture(
-            {
-              storage: webext.storage.local,
-              payloadStore: createDefaultPayloadStore(),
-            },
-            {
-              url: urlCheck.url,
-              title: activeTab.title,
-              mode: pageAsSeen ? "page_as_seen" : "url_only",
-              projectId: chosenProjectId,
-              highlightText: trimmedText,
-              highlightNote: trimmedNote,
-              ownerSpaceId: activeConfig.spaceId ?? null,
-              ownerTokenId: activeConfig.tokenId ?? null,
-              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-            },
-          );
-        }
-        scheduleQueueRetryAlarm(webext);
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        toast.info("Offline: Highlight queued.");
-      } else {
-        toast.error(
-          error instanceof Error ? error.message : "Failed to save highlight.",
-        );
-      }
     } finally {
-      setSaving(false);
+      if (current()) setSaving(false);
     }
   }
 
@@ -1694,86 +1188,94 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     }
   }
 
-  async function handleSyncQueueNow() {
+  async function syncQueue(action?: {
+    type: "almetia:retry_queue_entry" | "almetia:discard_queue_entry";
+    entryId: string;
+  }) {
     const webext = tryGetWebExtApi();
-    if (webext === null) return;
+    if (!webext || !activeConfig || syncingQueue) return;
+    const current = () =>
+      mountedRef.current &&
+      activeConfigRef.current?.token === activeConfig.token;
     setSyncingQueue(true);
+    setQueueError(null);
     try {
-      if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
-        await webext.runtime.sendMessage({
-          type: "almetia:flush_queue",
-          force: true,
-        });
-      } else {
-        await flushOfflineQueue({
-          config: activeConfig,
-          storage: webext.storage.local,
-          payloadStore: createDefaultPayloadStore(),
-          fetchImpl: effectiveFetch,
-          force: true,
-        });
-      }
-      setQueueEntries(await readOfflineQueue(webext.storage.local));
-      const refreshedConfig = await readExtensionConfig(webext.storage.local);
-      if (refreshedConfig !== null) {
-        setActiveConfig(refreshedConfig);
-      }
-      toast.info("Queue sync finished.");
-    } finally {
-      setSyncingQueue(false);
-    }
-  }
-
-  async function handleRetryEntry(entryId: string) {
-    const webext = tryGetWebExtApi();
-    if (webext === null) return;
-    setSyncingQueue(true);
-    try {
-      if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
-        await webext.runtime.sendMessage({
-          type: "almetia:retry_queue_entry",
-          entryId,
-        });
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
-        const refreshedConfig = await readExtensionConfig(webext.storage.local);
-        if (refreshedConfig !== null) {
-          setActiveConfig(refreshedConfig);
-        }
-        toast.info("Queue sync finished.");
-      } else {
-        await retryOfflineQueueEntry(
-          webext.storage.local,
-          entryId,
-          Date.now,
-          activeConfig ?? undefined,
-        );
-        await handleSyncQueueNow();
-      }
-    } finally {
-      setSyncingQueue(false);
-    }
-  }
-
-  async function handleDiscardEntry(entryId: string) {
-    const webext = tryGetWebExtApi();
-    if (webext === null) return;
-    if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
-      await webext.runtime.sendMessage({
-        type: "almetia:discard_queue_entry",
-        entryId,
-      });
-    } else {
-      await discardOfflineQueueEntry(
-        {
-          storage: webext.storage.local,
-          payloadStore: createDefaultPayloadStore(),
-        },
-        entryId,
+      const raw = await sendCommand(
+        webext,
+        action ?? { type: "almetia:flush_queue", force: true },
       );
+      if (!current()) return;
+      if (!z.object({ ok: z.literal(true) }).safeParse(raw).success)
+        setQueueError(
+          "The queue changed. Check the current Space before you retry.",
+        );
+      else if (action?.type === "almetia:discard_queue_entry")
+        setOutcome((previous) =>
+          previous?.queueEntryId === action.entryId ? null : previous,
+        );
+      const config = await readExtensionConfig(webext.storage.local);
+      if (!current() || config?.token !== activeConfig.token) return;
+      setActiveConfig(config);
+      await reloadQueue(webext, config);
+    } catch {
+      if (current())
+        setQueueError(
+          "Could not check these saves. Check your connection and try again.",
+        );
+    } finally {
+      setSyncingQueue(false);
     }
-    setQueueEntries(await readOfflineQueue(webext.storage.local));
-    toast.info("Removed entry from offline queue.");
   }
+
+  function historyResult(receipt: QueueReceipt): SaveFeedback {
+    const project = receipt.projectId
+      ? (projects.find((item) => item.id === receipt.projectId)?.name ??
+        "the selected Project")
+      : null;
+    const onPage =
+      receipt.highlightId &&
+      receipt.documentId &&
+      !project &&
+      !receipt.resolvedToInbox;
+    const destination = receipt.resolvedToInbox
+      ? "Inbox"
+      : (project ?? (receipt.documentId === null ? "Highlights" : "Inbox"));
+    return {
+      state: "saved",
+      message: receipt.duplicate
+        ? "Already saved. Open the existing " +
+          (receipt.highlightId ? "passage." : "page.")
+        : onPage
+          ? "Passage saved on this page."
+          : "Saved to " + destination + ".",
+      detail:
+        receipt.duplicate && receipt.resolvedToInbox
+          ? "Find it in Inbox."
+          : undefined,
+      portalUrl: savedUrl(
+        activePortalBase,
+        receipt.documentId,
+        receipt.highlightId,
+      ),
+    };
+  }
+  const queued = queueEntries.find(
+    (entry) => entry.id === submittedOutcome?.queueEntryId,
+  );
+  const recovered = submittedOutcome?.queueEntryId
+    ? receipts.find(
+        (item) => item.queueEntryId === submittedOutcome.queueEntryId,
+      )
+    : undefined;
+  const outcome = recovered
+    ? historyResult(recovered)
+    : queued?.status === "failed"
+      ? {
+          ...submittedOutcome,
+          state: "failed",
+          message: queued.lastError ?? "This save failed. Check the queue.",
+        }
+      : submittedOutcome;
 
   async function handleOpenSidepanel() {
     const webext = tryGetWebExtApi();
@@ -1792,14 +1294,14 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
   const containerClass =
     surface === "popup"
-      ? "flex min-h-[280px] w-[380px] flex-col gap-3 bg-background p-4 text-foreground"
+      ? "flex min-h-[280px] w-full flex-col gap-3 bg-background p-4 text-foreground"
       : "flex min-h-screen w-full flex-col gap-3 bg-background p-4 text-foreground";
 
   return (
     <ThemePreferences>
       <div className={containerClass}>
-        <header className="flex items-center justify-between gap-2 border-b border-border pb-3">
-          <div className="flex items-center gap-2">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+          <div className="flex flex-wrap items-center gap-2">
             <AlmetiaMark className="size-4 shrink-0 text-foreground" />
             <span className="text-sm font-semibold tracking-tight text-foreground">
               Almetia
@@ -1888,7 +1390,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                   size="sm"
                   variant="secondary"
                   disabled={syncingQueue}
-                  onClick={() => void handleSyncQueueNow()}
+                  onClick={() => void syncQueue()}
                 >
                   {syncingQueue ? "Checking..." : "Retry sync"}
                 </Button>
@@ -2037,8 +1539,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                 <AlertDialogContent>
                   <AlertDialogTitle>Disconnect Almetia?</AlertDialogTitle>
                   <AlertDialogDescription>
-                    Removes the stored extension token from this browser. Revoke
-                    existing tokens anytime in Settings.
+                    This clears the token, queued saves and recent results from
+                    this browser. Sync pending saves first.
                   </AlertDialogDescription>
                   <div className="mt-3 flex justify-end gap-2">
                     <AlertDialogClose
@@ -2068,20 +1570,82 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               if (typeof next === "string") setActiveTabKey(next);
             }}
           >
-            <TabsList aria-label="Extension views" className="w-full">
-              <TabsTab value="clip" className="flex-1">
+            <TabsList
+              aria-label="Extension views"
+              className="h-auto w-full flex-wrap"
+            >
+              <TabsTab value="clip" className="h-auto flex-1 px-2 py-1">
                 Clip
               </TabsTab>
-              <TabsTab value="highlights" className="flex-1">
+              <TabsTab value="highlights" className="h-auto flex-1 px-2 py-1">
                 Highlights
                 {pageHighlights.length > 0 ? ` (${pageHighlights.length})` : ""}
               </TabsTab>
-              <TabsTab value="queue" className="flex-1">
+              <TabsTab
+                ref={queueTab}
+                value="queue"
+                className="h-auto flex-1 px-2 py-1"
+              >
                 Queue
                 {queueEntries.length > 0 ? ` (${queueEntries.length})` : ""}
               </TabsTab>
             </TabsList>
 
+            <Card
+              className={
+                !outcome || activeTabKey === "queue" ? "sr-only" : undefined
+              }
+            >
+              <CardContent className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
+                <div
+                  role="status"
+                  aria-atomic="true"
+                  aria-label="Save result"
+                  className="min-w-0 flex-1 basis-40 [overflow-wrap:anywhere]"
+                >
+                  {outcome && (
+                    <p
+                      className={
+                        outcome.state === "failed"
+                          ? "text-destructive"
+                          : "text-foreground"
+                      }
+                    >
+                      {outcome.message}
+                    </p>
+                  )}
+                  {outcome?.detail && (
+                    <p className="text-xs text-muted-foreground">
+                      {outcome.detail}
+                    </p>
+                  )}
+                </div>
+                {activeTabKey !== "queue" && outcome?.portalUrl && (
+                  <a
+                    href={outcome.portalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-foreground underline underline-offset-2"
+                  >
+                    Open in Almetia{" "}
+                    <ArrowUpRight className="size-3" aria-hidden="true" />
+                  </a>
+                )}
+                {activeTabKey !== "queue" && outcome?.queueEntryId && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setActiveTabKey("queue");
+                      queueTab.current?.focus();
+                    }}
+                  >
+                    View queue
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
             <TabsPanel value="clip">
               <div className="flex flex-col gap-3">
                 <Card>
@@ -2100,7 +1664,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                           ? "Tab access not granted yet"
                           : "No URL")}
                     </p>
-                    {existingDoc !== null && (
+                    {existingDoc !== null && !outcome?.portalUrl && (
                       <a
                         href={buildPortalDocumentUrl(
                           existingDoc.id,
@@ -2145,7 +1709,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                   </p>
                 ) : (
                   <form
-                    onSubmit={(e) => void handleClip(e)}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void saveDraft("clip", "page");
+                    }}
+                    onChange={() => {
+                      edits.current.clip += 1;
+                    }}
                     className="flex flex-col gap-3"
                   >
                     {!isYouTubeTab && (
@@ -2290,34 +1860,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                           variant="secondary"
                           size="sm"
                           disabled={saving}
-                          onClick={() =>
-                            void handleSaveStandalone(selectionText, note)
-                          }
+                          onClick={() => void saveDraft("clip", "standalone")}
                         >
                           Save highlight only (Standalone)
                         </Button>
                       )}
                     </div>
                   </form>
-                )}
-
-                {outcome !== null && (
-                  <Card>
-                    <CardContent className="flex items-center justify-between gap-2 p-3 text-xs">
-                      <span className="text-foreground">{outcome.message}</span>
-                      {outcome.portalUrl !== null && (
-                        <a
-                          href={outcome.portalUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground underline underline-offset-2"
-                        >
-                          Open in Almetia
-                          <ArrowUpRight className="size-3" aria-hidden="true" />
-                        </a>
-                      )}
-                    </CardContent>
-                  </Card>
                 )}
               </div>
             </TabsPanel>
@@ -2366,7 +1915,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
                 {urlCheck.ok && (
                   <form
-                    onSubmit={(e) => void handleAddHighlight(e)}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void saveDraft("highlights", "linked");
+                    }}
+                    onChange={() => {
+                      edits.current.highlights += 1;
+                    }}
                     className="flex flex-col gap-2"
                   >
                     <Field>
@@ -2404,10 +1959,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                           saving || quickHighlightText.trim().length === 0
                         }
                         onClick={() =>
-                          void handleSaveStandalone(
-                            quickHighlightText,
-                            quickHighlightNote,
-                          )
+                          void saveDraft("highlights", "standalone")
                         }
                       >
                         Standalone
@@ -2426,7 +1978,25 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                     {pageHighlights.map((hl) => (
                       <Card key={hl.id}>
                         <CardContent className="flex flex-col gap-1 p-3 text-xs">
-                          <p className="text-foreground">{hl.text}</p>
+                          <p className="text-foreground [overflow-wrap:anywhere]">
+                            {hl.text}
+                          </p>
+                          {existingDoc && (
+                            <a
+                              href={
+                                savedUrl(
+                                  activePortalBase,
+                                  existingDoc.id,
+                                  hl.id,
+                                ) ?? undefined
+                              }
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline underline-offset-2"
+                            >
+                              Open passage
+                            </a>
+                          )}
                           {hl.note !== null && hl.note.length > 0 && (
                             <p className="text-muted-foreground">{hl.note}</p>
                           )}
@@ -2442,24 +2012,31 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground">
-                    {queueEntries.length} pending offline
+                    {queueEntries.length} pending
                   </span>
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
                     disabled={syncingQueue || queueEntries.length === 0}
-                    onClick={() => void handleSyncQueueNow()}
+                    onClick={() => void syncQueue()}
                   >
                     <RefreshCw className="size-3.5" aria-hidden="true" />
                     {syncingQueue ? "Syncing..." : "Sync now"}
                   </Button>
                 </div>
 
+                <div
+                  role="status"
+                  aria-atomic="true"
+                  className="empty:hidden text-xs text-destructive"
+                >
+                  {queueError}
+                </div>
                 {queueEntries.length === 0 ? (
                   <EmptyState
                     title="All saves synced"
-                    description="Offline saves queue automatically and retry in the background."
+                    description="Almetia checks pending saves automatically."
                   />
                 ) : (
                   <div className="flex flex-col gap-2">
@@ -2485,21 +2062,35 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                               </p>
                             )}
                             <div className="flex items-center justify-end gap-2">
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                onClick={() => void handleRetryEntry(entry.id)}
-                              >
-                                Retry
-                              </Button>
+                              {!entry.discarded && (
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={syncingQueue}
+                                  onClick={() =>
+                                    void syncQueue({
+                                      type: "almetia:retry_queue_entry",
+                                      entryId: entry.id,
+                                    })
+                                  }
+                                >
+                                  {entry.status === "polling"
+                                    ? "Check progress"
+                                    : "Retry"}
+                                </Button>
+                              )}
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="sm"
                                 aria-label="Discard queued save"
+                                disabled={syncingQueue}
                                 onClick={() =>
-                                  void handleDiscardEntry(entry.id)
+                                  void syncQueue({
+                                    type: "almetia:discard_queue_entry",
+                                    entryId: entry.id,
+                                  })
                                 }
                               >
                                 <Trash2
@@ -2513,6 +2104,46 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                       );
                     })}
                   </div>
+                )}
+                {receipts.length > 0 && (
+                  <section
+                    aria-label="Recent saves"
+                    className="flex flex-col gap-2"
+                  >
+                    <h2 className="text-sm font-semibold">Recent saves</h2>
+                    {receipts.map((receipt) => {
+                      const result = historyResult(receipt);
+                      return (
+                        <Card
+                          key={
+                            receipt.captureEventId ??
+                            receipt.highlightId ??
+                            receipt.documentId
+                          }
+                        >
+                          <CardContent className="flex flex-col gap-1 p-3 text-xs [overflow-wrap:anywhere]">
+                            <p className="font-medium">{result.message}</p>
+                            {result.detail && <p>{result.detail}</p>}
+                            <p className="text-muted-foreground">
+                              {receipt.url}
+                            </p>
+                            {result.portalUrl && (
+                              <a
+                                className="w-fit py-1 font-medium underline underline-offset-2"
+                                href={result.portalUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                {receipt.highlightId
+                                  ? "Open saved passage"
+                                  : "Open saved page"}
+                              </a>
+                            )}
+                          </CardContent>
+                        </Card>
+                      );
+                    })}
+                  </section>
                 )}
               </div>
             </TabsPanel>

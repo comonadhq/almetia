@@ -520,6 +520,9 @@ export function mountSelectionHighlightToolbar(
   style.textContent = `
     .bar {
       display: none;
+      flex-wrap: wrap;
+      box-sizing: border-box;
+      max-width: calc(100vw - 16px);
       align-items: center;
       gap: 4px;
       padding: 4px 6px;
@@ -529,7 +532,7 @@ export function mountSelectionHighlightToolbar(
       border: 1px solid ${GEIST_TOKENS.colors["gray-400"].dark};
       box-shadow: ${GEIST_TOKENS.shadows.menu.dark};
       font-family: ${GEIST_TOKENS.fonts.sans};
-      font-size: 12px;
+      font-size: 0.875rem;
       pointer-events: auto;
     }
     .bar[data-visible="true"] { display: inline-flex; }
@@ -539,10 +542,11 @@ export function mountSelectionHighlightToolbar(
       color: ${GEIST_TOKENS.colors["gray-1000"].dark};
       padding: 4px 8px;
       border-radius: ${GEIST_TOKENS.radii.materialSmall};
-      font-size: 12px;
+      font-size: 0.875rem;
       font-weight: 500;
       cursor: pointer;
     }
+    .action:focus-visible { outline: 2px solid currentColor; }
     .action:hover {
       background: ${GEIST_TOKENS.colors["gray-200"].dark};
     }
@@ -579,7 +583,16 @@ export function mountSelectionHighlightToolbar(
   let activePrefix: string | undefined;
   let activeSuffix: string | undefined;
 
+  let returnTarget: Element | null = null;
   const hideBar = (): void => {
+    if (
+      doc.activeElement === host &&
+      returnTarget &&
+      "focus" in returnTarget &&
+      typeof returnTarget.focus === "function"
+    )
+      returnTarget.focus({ preventScroll: true });
+    returnTarget = null;
     activeSelectionText = "";
     activeSelectionRange = null;
     activePrefix = undefined;
@@ -595,6 +608,15 @@ export function mountSelectionHighlightToolbar(
     ) {
       return;
     }
+    if (
+      event?.type === "keyup" &&
+      "key" in event &&
+      (event.key === "Escape" ||
+        event.key === "Tab" ||
+        event.key === "Enter" ||
+        event.key === " ")
+    )
+      return;
     const sel = doc.defaultView?.getSelection();
     if (
       sel === null ||
@@ -618,10 +640,40 @@ export function mountSelectionHighlightToolbar(
     activeSelectionRange = clonedRange;
     activePrefix = context.prefix.length > 0 ? context.prefix : undefined;
     activeSuffix = context.suffix.length > 0 ? context.suffix : undefined;
-    const top = Math.max(8, rect.top - 42);
-    const left = Math.max(8, rect.left);
-    host.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
     bar.setAttribute("data-visible", "true");
+    const top = Math.max(8, rect.top - bar.offsetHeight - 8);
+    const left = Math.max(
+      8,
+      Math.min(
+        rect.left,
+        (doc.defaultView?.innerWidth ?? doc.documentElement.clientWidth) -
+          bar.offsetWidth -
+          8,
+      ),
+    );
+    host.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!activeSelectionText || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      if (doc.activeElement === host) event.preventDefault();
+      hideBar();
+    } else if (
+      event.key === "Tab" &&
+      !event.shiftKey &&
+      doc.activeElement !== host
+    ) {
+      event.preventDefault();
+      returnTarget = doc.activeElement;
+      highlightBtn.focus({ preventScroll: true });
+    } else if (
+      event.key === "Tab" &&
+      ((event.shiftKey && shadow.activeElement === highlightBtn) ||
+        (!event.shiftKey && shadow.activeElement === standaloneBtn))
+    ) {
+      hideBar();
+    }
   };
 
   const handleAction = (standalone: boolean) => (event: Event) => {
@@ -653,6 +705,7 @@ export function mountSelectionHighlightToolbar(
   standaloneBtn.addEventListener("mousedown", onStandaloneAction);
   standaloneBtn.addEventListener("click", onStandaloneAction);
   doc.addEventListener("mouseup", updateToolbarPosition);
+  doc.addEventListener("keydown", onKeyDown);
   doc.addEventListener("keyup", updateToolbarPosition);
   doc.defaultView?.addEventListener("scroll", onScroll, {
     capture: true,
@@ -665,6 +718,7 @@ export function mountSelectionHighlightToolbar(
     standaloneBtn.removeEventListener("mousedown", onStandaloneAction);
     standaloneBtn.removeEventListener("click", onStandaloneAction);
     doc.removeEventListener("mouseup", updateToolbarPosition);
+    doc.removeEventListener("keydown", onKeyDown);
     doc.removeEventListener("keyup", updateToolbarPosition);
     doc.defaultView?.removeEventListener("scroll", onScroll, { capture: true });
     host.remove();

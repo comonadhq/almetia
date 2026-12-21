@@ -149,12 +149,15 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
       [STORAGE_KEY_CONFIG]: {
         apiBaseUrl: "https://api.almetia.com",
         token: "alm_pat_sidepanel_token",
+        spaceId: "space-a",
         authMethod: "pkce",
         authStatus: "valid",
       },
       [STORAGE_KEY_OFFLINE_QUEUE]: [
         {
           id: "q-1",
+          ownerSpaceId: "space-a",
+          ownerApiBaseUrl: "https://api.almetia.com",
           idempotencyKey: "ext:q-1",
           kind: "page_capture",
           status: "paused_auth",

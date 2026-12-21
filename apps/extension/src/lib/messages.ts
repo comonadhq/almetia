@@ -45,6 +45,7 @@ export const ExtensionRuntimeMessageSchema = z.discriminatedUnion("type", [
     selectionText: z.string().optional(),
     note: z.string().optional(),
     transcriptText: z.string().optional(),
+    video: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("almetia:create_highlight"),

@@ -3,7 +3,7 @@ import { JSDOM } from "jsdom";
 import {
   captureTabDomAndMediaViaScripting,
   createBackgroundController,
-} from "./background";
+} from "./background-controller";
 import type { ExtensionConfig, FetchLike } from "./lib/clipper";
 import {
   createMemoryPayloadStore,
@@ -131,6 +131,7 @@ function createFakeBackgroundEnv(initialConfig?: ExtensionConfig) {
 }
 
 const VALID_CONFIG: ExtensionConfig = {
+  spaceId: "space-a",
   apiBaseUrl: "https://api.almetia.com",
   token: "alm_pat_bg_test_token",
   expiresAt: "2027-06-01T00:00:00.000Z",
@@ -1016,4 +1017,130 @@ test("a failed or discarded Capture Event cannot attach a Highlight [control:cap
       });
     else expect(queue).toEqual([]);
   }
+});
+
+test("retry targets one video and preserves the first request after a lost reply [control:capture-video-replay]", async () => {
+  const env = createFakeBackgroundEnv({
+    ...VALID_CONFIG,
+    spaceId: "video-space",
+  });
+  const submitted: { path: string; body: unknown }[] = [];
+  let offline = true;
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url, init) => {
+      submitted.push({
+        path: new URL(url).pathname,
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      });
+      if (offline) throw new TypeError("lost reply");
+      return Response.json({
+        document: {
+          id: documentId,
+          title: "Lesson",
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          fetchStatus: "ready",
+        },
+        jobQueued: false,
+        captureEventId: eventId,
+      });
+    },
+  });
+  const video = {
+    ...page,
+    video: true,
+    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    title: "Lesson - YouTube",
+  };
+  await controller.handleMessage(video);
+  const [pendingVideo] = await readOfflineQueue(env.storage);
+  await controller.handleMessage({ ...page, idempotencyKey: "ext:next" });
+  offline = false;
+  await controller.handleMessage({
+    type: "almetia:retry_queue_entry",
+    entryId: pendingVideo?.id,
+  });
+  expect(submitted).toEqual([
+    expect.objectContaining({ path: "/v1/documents/save-url" }),
+    expect.objectContaining({ path: "/v1/captures/page" }),
+    submitted[0],
+  ]);
+  expect(
+    (await readOfflineQueue(env.storage)).map((e) => e.idempotencyKey),
+  ).toEqual(["ext:next"]);
+});
+
+test("a different Space cannot retry or discard a pending save [control:capture-queue-actions]", async () => {
+  const env = createFakeBackgroundEnv({ ...VALID_CONFIG, spaceId: "A" });
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json(pending);
+    },
+  });
+  await controller.handleMessage(page);
+  const before = await readOfflineQueue(env.storage);
+  expect(before).toHaveLength(1);
+  await env.storage.set({
+    almetia_clipper_config_v1: {
+      ...VALID_CONFIG,
+      spaceId: "B",
+      token: "second",
+    },
+  });
+  for (const type of [
+    "almetia:retry_queue_entry",
+    "almetia:discard_queue_entry",
+  ]) {
+    expect(
+      await controller.handleMessage({ type, entryId: before[0]?.id }),
+    ).toMatchObject({ ok: false });
+    expect(await readOfflineQueue(env.storage)).toEqual(before);
+  }
+  expect(calls).toHaveLength(1);
+  expect(env.alarmsCleared).toContain(OFFLINE_QUEUE_ALARM_NAME);
+});
+
+test("losing a tab after the server commit never queues a second Highlight [control:capture-after-write]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: {
+      ...env.api,
+      action: {
+        ...env.api.action,
+        async setBadgeText() {
+          throw new Error("The tab is closed");
+        },
+      },
+    },
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json({
+        highlight: { id: highlightId, text: "Original", note: null },
+        captureEventId: eventId,
+        deduplicated: false,
+      });
+    },
+  });
+  const result = await controller.handleMessage({
+    type: "almetia:create_highlight",
+    standalone: true,
+    text: "Original",
+    url: page.url,
+    tabId: 7,
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    highlightId,
+    captureEventId: eventId,
+  });
+  expect(calls).toHaveLength(1);
+  expect(await readOfflineQueue(env.storage)).toEqual([]);
 });
