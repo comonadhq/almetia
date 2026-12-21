@@ -2,6 +2,8 @@
 
 import {
   allocateAvailableNoteSlug,
+  type ItemSubject,
+  isSameLearningSubject,
   remainingReview,
   type NoteLinkInput,
   NoteLinkInputSchema,
@@ -243,6 +245,7 @@ export interface OfflineStore {
     readonly events: readonly ReviewEventInput[];
     readonly expectedGeneration?: number | undefined;
   }) => Promise<void>;
+  readonly invalidateReviewPlans: (target: ItemSubject) => Promise<void>;
   readonly clear: () => Promise<void>;
   readonly flushDrafts: (params: {
     readonly spaceId: string;
@@ -269,6 +272,7 @@ interface OfflineStoreBackend {
   readonly deleteReviewEvent: (clientEventId: string) => Promise<void>;
   readonly getAllReviewCaches: () => Promise<readonly CachedDailyReview[]>;
   readonly putReviewCache: (entry: CachedDailyReview) => Promise<void>;
+  readonly deleteReviewCaches: (keys: readonly string[]) => Promise<void>;
   readonly clearAll: () => Promise<void>;
 }
 
@@ -658,6 +662,13 @@ function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
       tx.objectStore(REVIEW_CACHE_STORE).put(entry);
       await idbTransactionComplete(tx);
     },
+    async deleteReviewCaches(keys) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_CACHE_STORE, "readwrite");
+      const store = tx.objectStore(REVIEW_CACHE_STORE);
+      for (const key of keys) store.delete(key);
+      await idbTransactionComplete(tx);
+    },
     async clearAll() {
       const db = await openDb();
       const tx = db.transaction(
@@ -814,6 +825,11 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
     async putReviewCache(entry) {
       const state = loadState();
       state.reviewCaches.set(entry.cacheKey, entry);
+      persistState(state);
+    },
+    async deleteReviewCaches(keys) {
+      const state = loadState();
+      for (const key of keys) state.reviewCaches.delete(key);
       persistState(state);
     },
     async clearAll() {
@@ -1850,6 +1866,26 @@ export function createOfflineStore(options?: {
       );
     },
     pruneCachedDailyReviews,
+    invalidateReviewPlans: (target) =>
+      enqueueMutation(async () => {
+        const [spaceId, caches] = await Promise.all([
+          backend.getMeta(ACTIVE_SPACE_KEY),
+          backend.getAllReviewCaches(),
+        ]);
+        const keys = caches
+          .filter((entry) => {
+            if (entry.spaceId !== spaceId) return false;
+            const { recall, rediscover, reflect, totalDueRecall } = entry.plan;
+            if (totalDueRecall > recall.length) return true;
+            return [...recall, ...rediscover, ...reflect].some((item) =>
+              target.kind === "document"
+                ? item.documentId === target.documentId
+                : isSameLearningSubject(item.subject, target),
+            );
+          })
+          .map((entry) => entry.cacheKey);
+        if (keys.length) await backend.deleteReviewCaches(keys);
+      }),
     async clear() {
       generation += 1;
       inFlightFlushes.clear();

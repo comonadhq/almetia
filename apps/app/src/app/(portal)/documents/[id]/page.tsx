@@ -11,12 +11,6 @@ import {
 } from "@almetia/schemas";
 import {
   Badge,
-  AlertDialog,
-  AlertDialogBackdrop,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
   Button,
   buttonVariants,
   Card,
@@ -56,6 +50,7 @@ import {
 import { z } from "zod";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
+import { RemovalDialog } from "@/components/removal-dialog";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
 import {
@@ -95,21 +90,18 @@ import {
   ApiClientError,
   addProjectItems,
   createApiClient,
-  deleteDocument,
   createHighlight,
   type DocumentAssignedProject,
   type DocumentDetailResponse,
   dismissProjectSuggestion,
   getDocumentDetail,
   type HighlightItem,
-  listLearningEnrolmentsForSubjects,
   listProjects,
   type ProjectRoutingSuggestion,
   type ProjectSummary,
   refreshDocument,
   removeProjectItems,
   resolveMediaUrls,
-  setLearningEnrolment,
   suggestProjectsForItem,
   triageDocument,
 } from "@/lib/api";
@@ -462,10 +454,6 @@ function DocumentReaderView({
       ? { kind: "loading", documentId }
       : { kind: "not_found", documentId },
   );
-  const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set<string>());
-  const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
   const router = useRouter();
   const pendingProgress = useRef<Array<{
     previous: number;
@@ -477,7 +465,6 @@ function DocumentReaderView({
     action?: ArchiveUndo | { kind: "retry"; decision: ReaderDecision };
   } | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busyTriage, setBusyTriage] = useState(false);
   const [busyRefresh, setBusyRefresh] = useState(false);
   const [mediaById, setMediaById] = useState<
@@ -606,24 +593,6 @@ function DocumentReaderView({
           }
           return { kind: "ready", documentId, detail: data };
         });
-        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
-          status: "active",
-          highlightIds: data.highlights.map((hl) => hl.id),
-        }).catch(() => ({
-          enrolments: [],
-        }));
-        if (requestGuard.isCurrent(token, documentId)) {
-          const activeIds = new Set<string>();
-          for (const enrolment of enrolmentsRes.enrolments) {
-            if (
-              enrolment.highlightId !== null &&
-              enrolment.status === "active"
-            ) {
-              activeIds.add(enrolment.highlightId);
-            }
-          }
-          setEnrolledHighlightIds(activeIds);
-        }
       } catch (err) {
         if (!requestGuard.isCurrent(token, documentId)) {
           return;
@@ -1077,25 +1046,6 @@ function DocumentReaderView({
     }
   }
 
-  async function confirmDelete() {
-    if (busyTriage || !detail) return;
-    setBusyTriage(true);
-    try {
-      await deleteDocument(createApiClient(), documentId);
-      if (!requestGuard.isActive()) return;
-      setConfirmingDelete(false);
-      toast.success(
-        "Document deleted. Your highlights and notes are still available.",
-      );
-      router.replace(backHref(backOrigin));
-    } catch {
-      if (requestGuard.isActive()) {
-        setDeleteError("Could not delete the document.");
-        setBusyTriage(false);
-      }
-    }
-  }
-
   async function handleSaveSelectionHighlight(input: {
     readonly anchor: HighlightAnchor;
     readonly note?: string;
@@ -1136,42 +1086,6 @@ function DocumentReaderView({
       return false;
     } finally {
       if (requestGuard.isActive()) setSavingSelection(false);
-    }
-  }
-
-  async function handleToggleHighlightEnrolment(
-    highlightId: string,
-    nextEnrolled: boolean,
-  ) {
-    setBusyEnrolmentId(highlightId);
-    try {
-      const client = createApiClient();
-      await setLearningEnrolment(client, {
-        subject: { kind: "highlight", highlightId },
-        status: nextEnrolled ? "active" : "paused",
-      });
-      setEnrolledHighlightIds((prev) => {
-        const next = new Set(prev);
-        if (nextEnrolled) {
-          next.add(highlightId);
-        } else {
-          next.delete(highlightId);
-        }
-        return next;
-      });
-      toast.success(
-        nextEnrolled
-          ? "Highlight enrolled in daily learning."
-          : "Highlight paused from daily learning.",
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not update learning enrolment.",
-      );
-    } finally {
-      setBusyEnrolmentId((prev) => (prev === highlightId ? null : prev));
     }
   }
 
@@ -1271,10 +1185,7 @@ function DocumentReaderView({
               setInspectorOpen(true);
               setSection(section);
             }}
-            onDelete={() => {
-              setDeleteError(null);
-              setConfirmingDelete(true);
-            }}
+            onDelete={() => setConfirmingDelete(true)}
             preferences={READER_PREFERENCES}
             currentProgress={currentProgress}
             savedProgress={savedProgress}
@@ -1484,21 +1395,26 @@ function DocumentReaderView({
                     documentId={loadState.detail.document.id}
                     highlights={loadState.detail.highlights}
                     resolvedByHighlightId={byHighlightId}
-                    enrolledHighlightIds={enrolledHighlightIds}
-                    busyEnrolmentId={busyEnrolmentId}
-                    onToggleEnrolment={(highlightId, nextEnrolled) =>
-                      void handleToggleHighlightEnrolment(
-                        highlightId,
-                        nextEnrolled,
-                      )
-                    }
-                    onHighlightEnrolled={(highlightId) =>
-                      setEnrolledHighlightIds((prev) => {
-                        const next = new Set(prev);
-                        next.add(highlightId);
-                        return next;
-                      })
-                    }
+                    onDeleted={(id) => {
+                      if (id === highlightId) {
+                        router.replace(backHref(backOrigin));
+                        return;
+                      }
+                      setLoadState((previous) =>
+                        previous.kind === "ready"
+                          ? {
+                              ...previous,
+                              detail: {
+                                ...previous.detail,
+                                highlights: previous.detail.highlights.filter(
+                                  (item) => item.id !== id,
+                                ),
+                              },
+                            }
+                          : previous,
+                      );
+                      void reloadInBackground();
+                    }}
                     onLocateHighlight={(highlightId) => {
                       setInspectorOpen(false);
                       setLocateRequest((prev) => ({
@@ -1559,36 +1475,18 @@ function DocumentReaderView({
           </Button>
         </div>
       ) : null}
-      <AlertDialog open={confirmingDelete} onOpenChange={setConfirmingDelete}>
-        <AlertDialogBackdrop />
-        <AlertDialogContent
+      {confirmingDelete && detail && (
+        <RemovalDialog
+          action={{
+            kind: "delete_document",
+            documentId,
+            includeHighlights: false,
+          }}
           finalFocus="[aria-label='More document actions']"
-          className="motion-reduce:transition-none"
-        >
-          <AlertDialogTitle>
-            Delete “{detail?.document.title}”?
-          </AlertDialogTitle>
-          <AlertDialogDescription>
-            This removes the document from your library. Your highlights become
-            standalone highlights. Your notes and review cards stay available.
-          </AlertDialogDescription>
-          {deleteError && (
-            <p role="alert" className="text-sm text-destructive">
-              {deleteError}
-            </p>
-          )}
-          <div className="flex justify-end gap-2">
-            <AlertDialogClose disabled={busyTriage}>Cancel</AlertDialogClose>
-            <Button
-              variant="destructive"
-              disabled={busyTriage}
-              onClick={() => void confirmDelete()}
-            >
-              Delete document
-            </Button>
-          </div>
-        </AlertDialogContent>
-      </AlertDialog>
+          onClose={() => setConfirmingDelete(false)}
+          onApplied={() => router.replace(backHref(backOrigin))}
+        />
+      )}
     </div>
   );
 }

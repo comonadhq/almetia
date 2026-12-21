@@ -11,6 +11,10 @@ import {
 } from "@/components/notes/note-editor";
 import { usePortalSessionActive } from "@/components/portal-session";
 import { useReaderReturn } from "@/components/reader/reader-return";
+import {
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
 import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import { backHref, resolveReaderBackOrigin } from "@/lib/passage";
 import {
@@ -74,6 +78,8 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<NoteDetailResponse | null>(null);
   const [serverLoaded, setServerLoaded] = useState(false);
+  const subject = { kind: "note", noteId } as const;
+  const learning = useLearning({ subject: serverLoaded ? subject : undefined });
   const [editorGeneration, setEditorGeneration] = useState(0);
   const [offlineDraft, setOfflineDraft] = useState<OfflineNoteDraft | null>(
     null,
@@ -313,9 +319,14 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
               {offlineDraft?.title ?? detail.note.title}
             </h1>
             {serverLoaded && (
-              <MemoriseDialog
-                source={{ kind: "note", noteId: detail.note.id }}
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <MemoriseDialog source={subject} onAdded={learning.refresh} />
+                <LearningControls
+                  learning={learning}
+                  subject={subject}
+                  compact
+                />
+              </div>
             )}
           </header>
 
@@ -361,7 +372,7 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
               });
             }}
             onDeleted={() => {
-              router.push("/notes");
+              router.replace(backHref(back));
             }}
           />
         </>

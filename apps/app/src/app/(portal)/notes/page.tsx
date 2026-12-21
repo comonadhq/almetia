@@ -38,6 +38,15 @@ import {
 } from "@/components/notes/note-editor";
 import { resolveNoteLinks } from "@/components/notes/note-links";
 import { usePortalSessionActive } from "@/components/portal-session";
+import {
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
+import { RemovalButton } from "@/components/removal-dialog";
+import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
 import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import {
   createApiClient,
@@ -173,13 +182,16 @@ function NotesCardGrid({
   targetByKey,
   composerOpen,
   onOpenComposer,
+  onDeleted,
 }: {
+  readonly onDeleted: (id: string) => void;
   readonly notes: readonly NoteItem[];
   readonly loading: boolean;
   readonly targetByKey: ReadonlyMap<string, NoteMentionTarget>;
   readonly composerOpen: boolean;
   readonly onOpenComposer: () => void;
 }) {
+  const learning = useLearning({ notes });
   const resolveMediaUrl = useResolvedMarkdownMedia(
     notes.map((note) => note.bodyMarkdown),
   );
@@ -229,6 +241,7 @@ function NotesCardGrid({
             <CardContent className="flex h-full flex-col justify-between gap-3 pt-4">
               <div className="flex flex-col gap-1.5">
                 <Link
+                  data-reader-row={note.id}
                   href={`/notes/${note.id}`}
                   target={composerOpen ? "_blank" : undefined}
                   rel={composerOpen ? "noopener noreferrer" : undefined}
@@ -265,7 +278,20 @@ function NotesCardGrid({
                 <Badge variant="default">
                   {String(note.backlinkCount ?? 0)} backlinks
                 </Badge>
-                <MemoriseDialog source={{ kind: "note", noteId: note.id }} />
+                <MemoriseDialog
+                  source={{ kind: "note", noteId: note.id }}
+                  onAdded={learning.refresh}
+                />
+                <LearningControls
+                  learning={learning}
+                  subject={{ kind: "note", noteId: note.id }}
+                  compact
+                />
+                <RemovalButton
+                  action={{ kind: "delete_note", noteId: note.id }}
+                  disabled={composerOpen}
+                  onApplied={() => onDeleted(note.id)}
+                />
               </div>
             </CardContent>
           </Card>
@@ -298,8 +324,13 @@ function NotesWorkspace() {
   const [linkTargets, setLinkTargets] = useState<readonly NoteMentionTarget[]>(
     [],
   );
-  const [searchQuery, setSearchQuery] = useState("");
+  const { entry, capture } = useReaderReturn();
+  const saved = entry?.origin.page === "notes" ? entry : null;
+  const initialQuery =
+    saved?.origin.page === "notes" ? saved.origin.query : undefined;
+  const [searchQuery, setSearchQuery] = useState(initialQuery ?? "");
   const [loading, setLoading] = useState(true);
+  const restoreAfterRemoval = useRestoreReaderRow(saved, !loading);
   const [flushing, setFlushing] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [activeNewDraft, setActiveNewDraft] = useState<OfflineNoteDraft | null>(
@@ -403,8 +434,8 @@ function NotesWorkspace() {
   }, []);
 
   useEffect(() => {
-    void loadWorkspaceData();
-  }, [loadWorkspaceData]);
+    void loadWorkspaceData(initialQuery);
+  }, [loadWorkspaceData, initialQuery]);
 
   const handleFlushDrafts = useCallback(async () => {
     if (spaceId === null) return;
@@ -498,7 +529,12 @@ function NotesWorkspace() {
   }, [linkTargets]);
 
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) =>
+        capture(event, { page: "notes", query: searchQuery })
+      }
+    >
       <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -643,6 +679,11 @@ function NotesWorkspace() {
         targetByKey={targetByKey}
         composerOpen={composerOpen}
         onOpenComposer={openFreshComposer}
+        onDeleted={(id) => {
+          restoreAfterRemoval(id);
+          setNotes((previous) => previous.filter((note) => note.id !== id));
+          void loadWorkspaceData(searchQuery);
+        }}
       />
     </div>
   );

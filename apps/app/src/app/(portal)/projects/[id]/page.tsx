@@ -1,11 +1,6 @@
 "use client";
 
-import type {
-  ItemSubject,
-  LearningEnrolmentStatus,
-  LearningSubject,
-  ProjectStatus,
-} from "@almetia/schemas";
+import type { ItemSubject, ProjectStatus } from "@almetia/schemas";
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -64,6 +59,12 @@ import {
   useReaderReturn,
   useRestoreReaderRow,
 } from "@/components/reader/reader-return";
+import {
+  type Learning,
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
+import { RemovalButton } from "@/components/removal-dialog";
 import { passageHref } from "@/lib/passage";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { ProjectEmailAliasCard } from "@/components/projects/project-email-alias-card";
@@ -80,7 +81,6 @@ import {
   fetchTriageQueue,
   type HighlightItem,
   listHighlights,
-  listLearningEnrolmentsForSubjects,
   listNotes,
   loadProjectDetail,
   type NoteItem,
@@ -90,7 +90,6 @@ import {
   type ProjectDetailNote,
   removeProjectItems,
   resolveMediaUrls,
-  setLearningEnrolment,
   setProjectLearningPaused,
   updateProject,
 } from "@/lib/api";
@@ -504,11 +503,13 @@ function ProjectDocumentsSection({
   documents,
   busyKey,
   onRemove,
+  onDeleted,
 }: {
   readonly projectId: string;
   readonly documents: readonly ProjectDetailDocument[];
   readonly busyKey: string | null;
   readonly onRemove: (item: ItemSubject, key: string) => void;
+  readonly onDeleted: (key: string) => void;
 }) {
   return (
     <section
@@ -587,6 +588,15 @@ function ProjectDocumentsSection({
                       <X className="size-3.5" aria-hidden="true" />
                       <span>Remove</span>
                     </Button>
+                    <RemovalButton
+                      action={{
+                        kind: "delete_document",
+                        documentId: doc.id,
+                        includeHighlights: false,
+                      }}
+                      disabled={busyKey === key}
+                      onApplied={() => onDeleted("document:" + doc.id)}
+                    />
                   </CardContent>
                 </Card>
               </li>
@@ -601,24 +611,19 @@ function ProjectDocumentsSection({
 function ProjectHighlightsSection({
   projectId,
   highlights,
-  enrolledHighlightIds,
-  busyEnrolmentKey,
+  learning,
   busyKey,
   resolveMediaUrl,
-  onToggleEnrolment,
   onRemove,
+  onDeleted,
 }: {
   readonly projectId: string;
   readonly highlights: readonly ProjectDetailHighlight[];
-  readonly enrolledHighlightIds: ReadonlySet<string>;
-  readonly busyEnrolmentKey: string | null;
+  readonly learning: Learning;
   readonly busyKey: string | null;
   readonly resolveMediaUrl: (mediaId: string) => string | null;
-  readonly onToggleEnrolment: (
-    subject: LearningSubject,
-    enrol: boolean,
-  ) => void;
   readonly onRemove: (item: ItemSubject, key: string) => void;
+  readonly onDeleted: (key: string) => void;
 }) {
   return (
     <section
@@ -710,23 +715,20 @@ function ProjectHighlightsSection({
                       />
                     ) : null}
 
-                    <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
-                      <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
-                        Enrol in learning
-                      </FieldLabel>
-                      <Switch
-                        checked={enrolledHighlightIds.has(hl.id)}
-                        disabled={busyEnrolmentKey === `highlight:${hl.id}`}
-                        onCheckedChange={(checked) =>
-                          onToggleEnrolment(
-                            { kind: "highlight", highlightId: hl.id },
-                            checked,
-                          )
-                        }
-                      >
-                        <SwitchThumb />
-                      </Switch>
-                    </Field>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
+                      <LearningControls
+                        learning={learning}
+                        subject={{ kind: "highlight", highlightId: hl.id }}
+                      />
+                      <RemovalButton
+                        action={{
+                          kind: "delete_highlight",
+                          highlightId: hl.id,
+                        }}
+                        disabled={busyKey === key}
+                        onApplied={() => onDeleted(key)}
+                      />
+                    </div>
                   </CardContent>
                 </Card>
               </li>
@@ -740,23 +742,18 @@ function ProjectHighlightsSection({
 
 function ProjectNotesSection({
   notes,
-  enrolledNoteIds,
-  busyEnrolmentKey,
+  learning,
   busyKey,
   resolveMediaUrl,
-  onToggleEnrolment,
   onRemove,
+  onDeleted,
 }: {
   readonly notes: readonly ProjectDetailNote[];
-  readonly enrolledNoteIds: ReadonlySet<string>;
-  readonly busyEnrolmentKey: string | null;
+  readonly learning: Learning;
   readonly busyKey: string | null;
   readonly resolveMediaUrl: (mediaId: string) => string | null;
-  readonly onToggleEnrolment: (
-    subject: LearningSubject,
-    enrol: boolean,
-  ) => void;
   readonly onRemove: (item: ItemSubject, key: string) => void;
+  readonly onDeleted: (key: string) => void;
 }) {
   return (
     <section
@@ -816,23 +813,17 @@ function ProjectNotesSection({
                         <span>Remove</span>
                       </Button>
                     </div>
-                    <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
-                      <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
-                        Enrol in learning
-                      </FieldLabel>
-                      <Switch
-                        checked={enrolledNoteIds.has(note.id)}
-                        disabled={busyEnrolmentKey === `note:${note.id}`}
-                        onCheckedChange={(checked) =>
-                          onToggleEnrolment(
-                            { kind: "note", noteId: note.id },
-                            checked,
-                          )
-                        }
-                      >
-                        <SwitchThumb />
-                      </Switch>
-                    </Field>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
+                      <LearningControls
+                        learning={learning}
+                        subject={{ kind: "note", noteId: note.id }}
+                      />
+                      <RemovalButton
+                        action={{ kind: "delete_note", noteId: note.id }}
+                        disabled={busyKey === key}
+                        onApplied={() => onDeleted(key)}
+                      />
+                    </div>
                   </CardContent>
                 </Card>
               </li>
@@ -965,19 +956,6 @@ function ProjectLearningControlsCard({
   );
 }
 
-function subjectEnrolmentKey(subject: LearningSubject): string {
-  switch (subject.kind) {
-    case "highlight":
-      return `highlight:${subject.highlightId}`;
-    case "note":
-      return `note:${subject.noteId}`;
-    default: {
-      const exhaustive: never = subject;
-      return exhaustive;
-    }
-  }
-}
-
 export default function ProjectDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -986,10 +964,11 @@ export default function ProjectDetailPage() {
   const [status, setStatus] = useState<LoadStatus>("loading");
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [inboxSlug, setInboxSlug] = useState<string | null>(null);
-  const [enrolmentStatusByKey, setEnrolmentStatusByKey] = useState<
-    ReadonlyMap<string, LearningEnrolmentStatus>
-  >(() => new Map());
-  const [busyEnrolmentKey, setBusyEnrolmentKey] = useState<string | null>(null);
+  const learning = useLearning({
+    projectId,
+    highlights: detail?.highlights,
+    notes: detail?.notes,
+  });
   const [bulkPauseOpen, setBulkPauseOpen] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string>("");
   const [editOpen, setEditOpen] = useState(false);
@@ -1037,32 +1016,9 @@ export default function ProjectDetailPage() {
         if (!detailGuard.isCurrent(token, targetId)) {
           return;
         }
-        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
-          projectId: targetId,
-          highlightIds: loaded.highlights.map((hl) => hl.id),
-          noteIds: loaded.notes.map((note) => note.id),
-        }).catch(() => ({
-          enrolments: [],
-        }));
-        if (detailGuard.isCurrent(token, targetId)) {
-          setDetail(loaded);
-          if (spaceMe !== null) {
-            setInboxSlug(spaceMe.inboxSlug);
-          }
-          const nextStatuses = new Map<string, LearningEnrolmentStatus>();
-          for (const enrolment of enrolmentsRes.enrolments) {
-            if (enrolment.highlightId !== null) {
-              nextStatuses.set(
-                `highlight:${enrolment.highlightId}`,
-                enrolment.status,
-              );
-            } else if (enrolment.noteId !== null) {
-              nextStatuses.set(`note:${enrolment.noteId}`, enrolment.status);
-            }
-          }
-          setEnrolmentStatusByKey(nextStatuses);
-          setStatus("ready");
-        }
+        setDetail(loaded);
+        if (spaceMe !== null) setInboxSlug(spaceMe.inboxSlug);
+        setStatus("ready");
       } catch (err) {
         if (!detailGuard.isCurrent(token, targetId)) {
           return;
@@ -1255,40 +1211,8 @@ export default function ProjectDetailPage() {
     }
   }
 
-  async function handleToggleEnrolment(
-    subject: LearningSubject,
-    enrol: boolean,
-  ) {
-    const key = subjectEnrolmentKey(subject);
-    setBusyEnrolmentKey(key);
-    try {
-      const client = createApiClient();
-      const res = await setLearningEnrolment(client, {
-        subject,
-        status: enrol ? "active" : "paused",
-      });
-      const isActive = res.enrolment.status === "active";
-      setEnrolmentStatusByKey((prev) => {
-        const next = new Map(prev);
-        next.set(key, res.enrolment.status);
-        return next;
-      });
-      toast.success(
-        isActive ? "Item enrolled in learning." : "Item paused from learning.",
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not update learning enrolment.",
-      );
-    } finally {
-      setBusyEnrolmentKey((prev) => (prev === key ? null : prev));
-    }
-  }
-
   const { entry, capture } = useReaderReturn();
-  useRestoreReaderRow(
+  const restoreAfterRemoval = useRestoreReaderRow(
     entry?.origin.page === "project" && entry.origin.projectId === projectId
       ? entry
       : null,
@@ -1371,19 +1295,14 @@ export default function ProjectDetailPage() {
       .map((hl) => hl.id),
   );
   const existingNoteIds = new Set(detail.notes.map((note) => note.id));
-  const enrolledHighlightIds = new Set<string>();
-  const enrolledNoteIds = new Set<string>();
-  let pausedEnrolmentCount = 0;
-  for (const [key, enrolmentStatus] of enrolmentStatusByKey) {
-    if (enrolmentStatus === "active") {
-      if (key.startsWith("highlight:")) {
-        enrolledHighlightIds.add(key.slice("highlight:".length));
-      } else if (key.startsWith("note:")) {
-        enrolledNoteIds.add(key.slice("note:".length));
-      }
-    } else if (enrolmentStatus === "paused") {
-      pausedEnrolmentCount += 1;
-    }
+  const enrolments = Array.from(learning.rows?.values() ?? []);
+  const activeEnrolmentCount = enrolments.filter(
+    (row) => row.status === "active",
+  ).length;
+  const pausedEnrolmentCount = enrolments.length - activeEnrolmentCount;
+  function handleDeleted(key: string) {
+    restoreAfterRemoval(key);
+    void loadDetail();
   }
 
   return (
@@ -1536,7 +1455,7 @@ export default function ProjectDetailPage() {
 
       <ProjectLearningControlsCard
         learningPaused={detail.project.learningPaused}
-        activeEnrolmentCount={enrolledHighlightIds.size + enrolledNoteIds.size}
+        activeEnrolmentCount={activeEnrolmentCount}
         pausedEnrolmentCount={pausedEnrolmentCount}
         busyKey={busyKey}
         bulkPauseOpen={bulkPauseOpen}
@@ -1566,31 +1485,26 @@ export default function ProjectDetailPage() {
         documents={detail.documents}
         busyKey={busyKey}
         onRemove={(item, key) => void handleRemoveItem(item, key)}
+        onDeleted={handleDeleted}
       />
 
       <ProjectHighlightsSection
         projectId={detail.project.id}
         highlights={detail.highlights}
-        enrolledHighlightIds={enrolledHighlightIds}
-        busyEnrolmentKey={busyEnrolmentKey}
+        learning={learning}
         busyKey={busyKey}
         resolveMediaUrl={resolveMediaUrl}
-        onToggleEnrolment={(subject, enrol) =>
-          void handleToggleEnrolment(subject, enrol)
-        }
         onRemove={(item, key) => void handleRemoveItem(item, key)}
+        onDeleted={handleDeleted}
       />
 
       <ProjectNotesSection
         notes={detail.notes}
-        enrolledNoteIds={enrolledNoteIds}
-        busyEnrolmentKey={busyEnrolmentKey}
+        learning={learning}
         busyKey={busyKey}
         resolveMediaUrl={resolveMediaUrl}
-        onToggleEnrolment={(subject, enrol) =>
-          void handleToggleEnrolment(subject, enrol)
-        }
         onRemove={(item, key) => void handleRemoveItem(item, key)}
+        onDeleted={handleDeleted}
       />
 
       <EditProjectDialog

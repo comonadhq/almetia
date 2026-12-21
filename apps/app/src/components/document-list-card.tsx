@@ -12,6 +12,7 @@ import {
   Sprout,
 } from "lucide-react";
 import Link from "next/link";
+import { RemovalButton } from "@/components/removal-dialog";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import type { DocumentItem, ProjectRoutingSuggestion } from "@/lib/api";
 import { formatSourceLabel } from "@/lib/portal-m2";
@@ -42,11 +43,13 @@ function DocumentCardActions({
   retrying,
   onRetryCache,
   onTriage,
+  onDeleted,
 }: {
   readonly doc: DocumentItem;
   readonly showInboxAction: boolean;
   readonly retrying: boolean;
   readonly onRetryCache?: (documentId: string) => void;
+  readonly onDeleted: (id: string) => void;
   readonly onTriage: (
     documentId: string,
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
@@ -113,6 +116,15 @@ function DocumentCardActions({
           <span>Keep in Second Brain</span>
         </Button>
       ) : null}
+      <RemovalButton
+        action={{
+          kind: "delete_document",
+          documentId: doc.id,
+          includeHighlights: false,
+        }}
+        disabled={retrying}
+        onApplied={() => onDeleted(doc.id)}
+      />
     </div>
   );
 }
@@ -125,6 +137,7 @@ export function DocumentListCard({
   retrying = false,
   onRetryCache,
   onTriage,
+  onDeleted,
   suggestions,
   busySuggestionProjectId = null,
   onConfirmSuggestion,
@@ -136,6 +149,7 @@ export function DocumentListCard({
   readonly selected?: boolean;
   readonly retrying?: boolean;
   readonly onRetryCache?: (documentId: string) => void;
+  readonly onDeleted: (id: string) => void;
   readonly onTriage: (
     documentId: string,
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
@@ -208,6 +222,7 @@ export function DocumentListCard({
             retrying={retrying}
             onRetryCache={onRetryCache}
             onTriage={onTriage}
+            onDeleted={onDeleted}
           />
         </div>
         {suggestions !== undefined &&

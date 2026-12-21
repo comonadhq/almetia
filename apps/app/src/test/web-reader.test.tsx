@@ -2021,6 +2021,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       <DocumentListCard
         doc={doc}
         fromPath="/library?format=pdf"
+        onDeleted={() => {}}
         onTriage={() => {}}
       />,
     );

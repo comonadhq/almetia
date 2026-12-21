@@ -701,7 +701,12 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       await import("../components/document-list-card");
     const doc = makeDocument({ id: DOC_1_ID, title: "Styled Card" });
     const { container, rerender } = render(
-      <DocumentListCard doc={doc} selected={false} onTriage={() => {}} />,
+      <DocumentListCard
+        doc={doc}
+        onDeleted={() => {}}
+        selected={false}
+        onTriage={() => {}}
+      />,
     );
     const card = container.querySelector('[data-slot="card"]');
     expect(card).not.toBeNull();
@@ -709,7 +714,14 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     expect(card?.getAttribute("data-selected")).toBeNull();
     expect(unselectedClass).toContain("data-[selected=true]:ring-2");
 
-    rerender(<DocumentListCard doc={doc} selected onTriage={() => {}} />);
+    rerender(
+      <DocumentListCard
+        doc={doc}
+        onDeleted={() => {}}
+        selected
+        onTriage={() => {}}
+      />,
+    );
     expect(card?.getAttribute("data-selected")).toBe("true");
     expect(card?.getAttribute("class")).toBe(unselectedClass);
   });

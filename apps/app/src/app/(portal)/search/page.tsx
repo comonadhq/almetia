@@ -36,11 +36,24 @@ import {
   ToggleGroup,
   toast,
 } from "@almetia/ui";
+import {
+  type Learning,
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
+import { RemovalButton } from "@/components/removal-dialog";
 import { useProjectOptions } from "@/lib/use-project-options";
 import { BookText, Search } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { type FormEvent, Suspense, useEffect, useRef, useState } from "react";
+import {
+  type FormEvent,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ApiClientError,
   createApiClient,
@@ -226,10 +239,20 @@ function SearchResultsSkeleton() {
 function SearchHitCard({
   hit,
   from,
+  learning,
+  onDeleted,
 }: {
+  readonly learning: Learning;
+  readonly onDeleted: (key: string) => void;
   readonly hit: LibrarySearchHitItem;
   readonly from: string;
 }) {
+  const subject =
+    hit.kind === "document"
+      ? null
+      : hit.kind === "highlight"
+        ? { kind: hit.kind, highlightId: hit.id }
+        : { kind: hit.kind, noteId: hit.id };
   if (hit.appUrl === null)
     return (
       <p className="px-4 py-3 text-sm text-muted-foreground">
@@ -281,6 +304,25 @@ function SearchHitCard({
             <Badge variant="default">Source text hidden</Badge>
           ) : null}
         </p>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {subject && (
+            <LearningControls learning={learning} subject={subject} compact />
+          )}
+          <RemovalButton
+            action={
+              hit.kind === "document"
+                ? {
+                    kind: "delete_document",
+                    documentId: hit.id,
+                    includeHighlights: false,
+                  }
+                : hit.kind === "highlight"
+                  ? { kind: "delete_highlight", highlightId: hit.id }
+                  : { kind: "delete_note", noteId: hit.id }
+            }
+            onApplied={() => onDeleted(libraryRowKey(hit))}
+          />
+        </div>
       </CardContent>
     </Card>
   );
@@ -520,7 +562,9 @@ function SearchResultsSection({
   loadingMore,
   onLoadMore,
   onRerun,
+  onDeleted,
 }: {
+  readonly onDeleted: (key: string) => void;
   readonly from: string;
   readonly current: CurrentResults | null;
   readonly searching: boolean;
@@ -528,6 +572,20 @@ function SearchResultsSection({
   readonly onLoadMore: () => void;
   readonly onRerun: () => void;
 }) {
+  const hits = current?.status === "ready" ? current.response.hits : undefined;
+  const learning = useLearning(
+    useMemo(
+      () => ({
+        highlights: hits?.filter(
+          (hit) => hit.kind === "highlight" && hit.appUrl !== null,
+        ),
+        notes: hits?.filter(
+          (hit) => hit.kind === "note" && hit.appUrl !== null,
+        ),
+      }),
+      [hits],
+    ),
+  );
   if (searching) return <SearchResultsSkeleton />;
   if (current === null) return null;
   if (current.status === "error") {
@@ -552,7 +610,12 @@ function SearchResultsSection({
       <ul aria-label="Search results" className="flex flex-col gap-3">
         {response.hits.map((hit) => (
           <li key={libraryRowKey(hit)}>
-            <SearchHitCard hit={hit} from={from} />
+            <SearchHitCard
+              hit={hit}
+              from={from}
+              learning={learning}
+              onDeleted={onDeleted}
+            />
           </li>
         ))}
       </ul>
@@ -627,7 +690,7 @@ function SearchPageContent() {
     }
   }
 
-  useRestoreReaderRow(
+  const restoreAfterRemoval = useRestoreReaderRow(
     saved?.origin.page === "search" &&
       saved.origin.query === activeQuery &&
       initialFilters === filters
@@ -720,6 +783,10 @@ function SearchPageContent() {
           loadingMore={search.loadingMore}
           onLoadMore={() => void search.loadMore()}
           onRerun={() => setRunCount((count) => count + 1)}
+          onDeleted={(key) => {
+            restoreAfterRemoval(key);
+            setRunCount((count) => count + 1);
+          }}
         />
       </section>
     </div>

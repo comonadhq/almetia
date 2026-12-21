@@ -18,6 +18,7 @@ import { getOfflineStoreGeneration } from "@/lib/offline-store";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { useReaderReturn } from "../reader/reader-return";
 import { ReviewSource } from "./review-source";
+import { ReviewSubjectActions } from "./learning-controls";
 import {
   countRemainingByMode,
   recallRemainder,
@@ -87,8 +88,10 @@ function ExtraPractice({
   scope,
   offline,
   onDaily,
+  onPracticeChanged,
 }: {
   readonly onDaily?: (() => void) | undefined;
+  readonly onPracticeChanged: () => void;
   readonly session: ReviewSessionState;
   readonly ownerId: string | null;
   readonly spaceId: string;
@@ -230,6 +233,17 @@ function ExtraPractice({
                 : "Next question"}
           </Button>
         </div>
+        {!offline && (
+          <ReviewSubjectActions
+            key={question.cardId}
+            subject={question.subject}
+            disabled={false}
+            onChanged={() => {
+              setState({ kind: "ready" });
+              onPracticeChanged();
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -308,6 +322,7 @@ export function ReviewFinish({
   onContinue,
   onSkipped,
   onAll,
+  onPracticeChanged,
 }: {
   readonly session: ReviewSessionState;
   readonly spaceId: string | null;
@@ -318,6 +333,7 @@ export function ReviewFinish({
   readonly onContinue: () => void;
   readonly onSkipped: () => void;
   readonly onAll: () => void;
+  readonly onPracticeChanged: () => void;
 }) {
   const { due, unseen, skipped } = recallRemainder(session);
   const { all: available, recall } = countRemainingByMode(session);
@@ -395,6 +411,7 @@ export function ReviewFinish({
             scope={scope}
             offline={offline}
             onDaily={hasMore ? onAll : undefined}
+            onPracticeChanged={onPracticeChanged}
           />
         ) : null}
       </CardContent>

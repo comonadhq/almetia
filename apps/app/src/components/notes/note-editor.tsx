@@ -11,13 +11,6 @@ import {
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
 import {
-  AlertDialog,
-  AlertDialogBackdrop,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
-  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -41,7 +34,8 @@ import {
   SelectValue,
   toast,
 } from "@almetia/ui";
-import { CloudOff, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
+import { CloudOff, Link2, RefreshCw, Save } from "lucide-react";
+import { RemovalButton } from "@/components/removal-dialog";
 import Link from "next/link";
 import {
   useCallback,
@@ -55,7 +49,6 @@ import {
   ApiClientError,
   createApiClient,
   createNote,
-  deleteNote,
   type NoteBacklinkDto,
   type NoteDetailResponse,
   type NoteOutgoingLinkDto,
@@ -296,7 +289,7 @@ function NoteEditorActions({
   onSaveOffline,
   onFlushQueued,
   onUseServerVersion,
-  onConfirmDelete,
+  onDeleted,
 }: {
   readonly mode: "create" | "edit";
   readonly noteId: string | null;
@@ -309,7 +302,7 @@ function NoteEditorActions({
   readonly onSaveOffline: () => void;
   readonly onFlushQueued: () => void;
   readonly onUseServerVersion: () => void;
-  readonly onConfirmDelete: () => void;
+  readonly onDeleted: () => void;
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-alpha-100 pt-3">
@@ -357,36 +350,11 @@ function NoteEditorActions({
       </div>
 
       {mode === "edit" && noteId !== null ? (
-        <AlertDialog>
-          <AlertDialogTrigger
-            variant="ghost"
-            size="sm"
-            disabled={deleting}
-            className="text-destructive hover:text-destructive"
-          >
-            <Trash2 className="size-4" aria-hidden="true" />
-            <span>{deleting ? "Deleting..." : "Delete Note"}</span>
-          </AlertDialogTrigger>
-          <AlertDialogBackdrop />
-          <AlertDialogContent>
-            <AlertDialogTitle>Delete Evergreen Note?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This soft-deletes the Note along with its outgoing and incoming
-              knowledge links.
-            </AlertDialogDescription>
-            <div className="mt-4 flex justify-end gap-2">
-              <AlertDialogClose variant="outline">Cancel</AlertDialogClose>
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={deleting}
-                onClick={onConfirmDelete}
-              >
-                Confirm Delete
-              </Button>
-            </div>
-          </AlertDialogContent>
-        </AlertDialog>
+        <RemovalButton
+          action={{ kind: "delete_note", noteId }}
+          disabled={deleting || saving || flushing}
+          onApplied={onDeleted}
+        />
       ) : null}
     </div>
   );
@@ -760,27 +728,21 @@ export function NoteEditor({
     }
   }
 
-  async function handleDeleteConfirmed() {
+  async function handleDeleted() {
     if (noteId === null) return;
     setDeleting(true);
     setErrorBanner(null);
     try {
-      const client = createApiClient();
-      await deleteNote(client, noteId);
       if (effectiveActiveDraft !== null) {
-        await deleteOfflineNoteDraft(effectiveActiveDraft.draftKey).catch(
-          () => undefined,
-        );
+        await deleteOfflineNoteDraft(effectiveActiveDraft.draftKey);
       }
-      toast.success("Evergreen Note deleted.");
-      onDeleted?.();
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Could not delete Note.";
-      setErrorBanner(message);
-      toast.error(message);
+    } catch {
+      toast.error(
+        "The Note was deleted. The offline draft could not be cleared.",
+      );
     } finally {
       setDeleting(false);
+      onDeleted?.();
     }
   }
 
@@ -937,7 +899,7 @@ export function NoteEditor({
             onSaveOffline={() => void persistOfflineDraft()}
             onFlushQueued={() => void handleFlushQueued()}
             onUseServerVersion={() => void handleUseServerVersion()}
-            onConfirmDelete={() => void handleDeleteConfirmed()}
+            onDeleted={() => void handleDeleted()}
           />
         </form>
       </CardContent>

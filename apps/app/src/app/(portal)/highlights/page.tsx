@@ -1,6 +1,12 @@
 "use client";
 
 import { captureErrorMessage } from "@/components/capture-error";
+import {
+  type Learning,
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
+import { RemovalButton } from "@/components/removal-dialog";
 import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import {
   PortalOwnerContext,
@@ -12,13 +18,6 @@ import {
   type HighlightProvenance,
 } from "@almetia/schemas";
 import {
-  AlertDialog,
-  AlertDialogBackdrop,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
-  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -48,8 +47,6 @@ import {
   SelectTrigger,
   SelectValue,
   Skeleton,
-  Switch,
-  SwitchThumb,
   Textarea,
   toast,
 } from "@almetia/ui";
@@ -62,7 +59,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Trash2,
   X,
 } from "lucide-react";
 import Link from "next/link";
@@ -87,12 +83,9 @@ import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
   createApiClient,
   createStandaloneHighlight,
-  deleteHighlight,
   type HighlightItem,
   listHighlights,
-  listLearningEnrolmentsForSubjects,
   type ProjectSummary,
-  setLearningEnrolment,
   updateHighlight,
   updateStandaloneHighlight,
 } from "@/lib/api";
@@ -116,7 +109,6 @@ type ProvenanceFilter = "all" | HighlightProvenance;
 type LoadPhase = "idle" | "initial" | "more";
 
 const HIGHLIGHTS_PAGE_SIZE = 25;
-const ENROLMENT_BATCH_SIZE = 200;
 const ALL_PROJECTS_VALUE = "all";
 const EMPTY_HIGHLIGHTS: readonly HighlightItem[] = [];
 
@@ -253,37 +245,6 @@ async function fetchHighlightPages(params: {
     cursor: res.nextCursor,
     accumulated: merged,
   });
-}
-
-async function fetchActiveEnrolmentIds(
-  client: ReturnType<typeof createApiClient>,
-  highlightIds: readonly string[],
-): Promise<Set<string>> {
-  const batches: string[][] = [];
-  for (
-    let start = 0;
-    start < highlightIds.length;
-    start += ENROLMENT_BATCH_SIZE
-  ) {
-    batches.push(highlightIds.slice(start, start + ENROLMENT_BATCH_SIZE));
-  }
-  const responses = await Promise.all(
-    batches.map((batch) =>
-      listLearningEnrolmentsForSubjects(client, {
-        status: "active",
-        highlightIds: batch,
-      }),
-    ),
-  );
-  const enrolled = new Set<string>();
-  for (const res of responses) {
-    for (const enrolment of res.enrolments) {
-      if (enrolment.highlightId !== null && enrolment.status === "active") {
-        enrolled.add(enrolment.highlightId);
-      }
-    }
-  }
-  return enrolled;
 }
 
 function isSameStandaloneDraft(
@@ -468,24 +429,16 @@ function StandaloneHighlightFields({
 
 function HighlightCard({
   item,
-  enrolled,
-  enrolmentBusy,
-  deleting,
-  onToggleEnrolment,
+  learning,
   onEdit,
   onDelete,
   onAssign,
-  onEnrolled,
 }: {
   readonly item: HighlightItem;
-  readonly enrolled: boolean;
-  readonly enrolmentBusy: boolean;
-  readonly deleting: boolean;
-  readonly onToggleEnrolment: (highlightId: string, enrol: boolean) => void;
+  readonly learning: Learning;
   readonly onEdit: (item: HighlightItem) => void;
   readonly onDelete: (highlightId: string) => void;
   readonly onAssign: (item: HighlightItem) => void;
-  readonly onEnrolled: () => void;
 }) {
   const resolveMediaUrl = useResolvedMarkdownMedia([item.note]);
   return (
@@ -548,25 +501,16 @@ function HighlightCard({
 
         <HighlightAttributionMeta item={item} />
 
-        <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
-          <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
-            Enrol in learning
-          </FieldLabel>
-          <Switch
-            checked={enrolled}
-            disabled={enrolmentBusy}
-            onCheckedChange={(checked) => onToggleEnrolment(item.id, checked)}
-          >
-            <SwitchThumb />
-          </Switch>
-        </Field>
+        <LearningControls
+          learning={learning}
+          subject={{ kind: "highlight", highlightId: item.id }}
+        />
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button
             type="button"
             size="sm"
             variant="outline"
-            disabled={deleting}
             onClick={() => onEdit(item)}
           >
             <Pencil className="size-3.5" aria-hidden="true" />
@@ -577,7 +521,6 @@ function HighlightCard({
             type="button"
             size="sm"
             variant="outline"
-            disabled={deleting}
             onClick={() => onAssign(item)}
           >
             <FolderPlus className="size-3.5" aria-hidden="true" />
@@ -586,36 +529,14 @@ function HighlightCard({
 
           <MemoriseDialog
             source={{ kind: "highlight", highlightId: item.id }}
-            disabled={deleting || enrolmentBusy}
-            onAdded={onEnrolled}
+            onAdded={learning.refresh}
           />
 
-          <AlertDialog>
-            <AlertDialogTrigger variant="ghost" size="sm" disabled={deleting}>
-              <Trash2 className="size-3.5" aria-hidden="true" />
-              <span>Delete</span>
-            </AlertDialogTrigger>
-            <AlertDialogBackdrop />
-            <AlertDialogContent>
-              <AlertDialogTitle>Delete Highlight?</AlertDialogTitle>
-              <AlertDialogDescription>
-                This removes the Highlight and its linked Recall Cards. Repeat
-                imports will not bring this Highlight back.
-              </AlertDialogDescription>
-              <div className="flex justify-end gap-2">
-                <AlertDialogClose variant="outline">Cancel</AlertDialogClose>
-                <AlertDialogClose
-                  variant="destructive"
-                  value="confirm"
-                  data-agent-confirm="Soft-deletes the Highlight and cascades to its Recall Cards and Learning Enrolments"
-                  disabled={deleting}
-                  onClick={() => onDelete(item.id)}
-                >
-                  {deleting ? "Deleting..." : "Delete Highlight"}
-                </AlertDialogClose>
-              </div>
-            </AlertDialogContent>
-          </AlertDialog>
+          <RemovalButton
+            label="Delete"
+            action={{ kind: "delete_highlight", highlightId: item.id }}
+            onApplied={() => onDelete(item.id)}
+          />
         </div>
       </CardContent>
     </Card>
@@ -1117,13 +1038,6 @@ function HighlightsPageContent() {
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editSessionId, setEditSessionId] = useState(0);
   const projectList = useProjectOptions("active");
-  const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set());
-  const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
-  const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(
-    null,
-  );
   const [assignHighlight, setAssignHighlight] = useState<HighlightItem | null>(
     null,
   );
@@ -1143,6 +1057,7 @@ function HighlightsPageContent() {
     loadedPage.view === activeViewKey ? loadedPage.items : EMPTY_HIGHLIGHTS;
   const visibleNextCursor =
     loadedPage.view === activeViewKey ? loadedPage.nextCursor : null;
+  const learning = useLearning({ highlights: visibleHighlights });
   const visibleHighlightsRef = useRef<readonly HighlightItem[]>([]);
 
   useEffect(() => {
@@ -1225,35 +1140,6 @@ function HighlightsPageContent() {
                 pagesLoaded: fetched.pagesLoaded,
               },
         );
-        if (fetched.items.length === 0) {
-          if (!isAppend && requestGuard.isCurrent(token, viewKey)) {
-            setEnrolledHighlightIds(new Set());
-          }
-        } else {
-          try {
-            const activeIds = await fetchActiveEnrolmentIds(
-              client,
-              fetched.items.map((hl) => hl.id),
-            );
-            if (requestGuard.isCurrent(token, viewKey)) {
-              setEnrolledHighlightIds((prev) => {
-                const next = isAppend ? new Set(prev) : new Set<string>();
-                for (const id of activeIds) {
-                  next.add(id);
-                }
-                return next;
-              });
-            }
-          } catch (enrolmentErr) {
-            if (requestGuard.isCurrent(token, viewKey)) {
-              toast.error(
-                enrolmentErr instanceof Error
-                  ? enrolmentErr.message
-                  : "Could not load learning enrolment status.",
-              );
-            }
-          }
-        }
       } catch (err) {
         if (requestGuard.isCurrent(token, viewKey)) {
           toast.error(
@@ -1532,61 +1418,16 @@ function HighlightsPageContent() {
     }
   }
 
-  async function handleToggleEnrolment(highlightId: string, enrol: boolean) {
-    setBusyEnrolmentId(highlightId);
-    try {
-      const client = createApiClient();
-      const res = await setLearningEnrolment(client, {
-        subject: { kind: "highlight", highlightId },
-        status: enrol ? "active" : "paused",
-      });
-      setEnrolledHighlightIds((prev) => {
-        const next = new Set(prev);
-        if (res.enrolment.status === "active") {
-          next.add(highlightId);
-        } else {
-          next.delete(highlightId);
-        }
-        return next;
-      });
-      toast.success(
-        res.enrolment.status === "active"
-          ? "Highlight enrolled in learning."
-          : "Highlight paused from learning.",
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not update learning enrolment.",
-      );
-    } finally {
-      setBusyEnrolmentId((prev) => (prev === highlightId ? null : prev));
-    }
+  function handleDeleteHighlight(id: string) {
+    restoreAfterRemoval(id);
+    setLoadedPage((page) => ({
+      ...page,
+      items: page.items.filter((item) => item.id !== id),
+    }));
+    void refreshLoadedHighlightsForView(activeViewKey);
   }
 
-  async function handleDeleteHighlight(highlightId: string) {
-    setDeletingHighlightId(highlightId);
-    try {
-      await runWithViewRefresh(
-        requestGuard,
-        async () => {
-          const client = createApiClient();
-          await deleteHighlight(client, highlightId);
-          toast.success("Highlight deleted.");
-        },
-        refreshLoadedHighlightsForView,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not delete Highlight.",
-      );
-    } finally {
-      setDeletingHighlightId((prev) => (prev === highlightId ? null : prev));
-    }
-  }
-
-  useRestoreReaderRow(
+  const restoreAfterRemoval = useRestoreReaderRow(
     entry?.origin.page === "highlights" && activeViewKey === initialViewKey
       ? entry
       : null,
@@ -1722,26 +1563,16 @@ function HighlightsPageContent() {
                 <li key={item.id} id={`highlight-${item.id}`}>
                   <HighlightCard
                     item={item}
-                    enrolled={enrolledHighlightIds.has(item.id)}
-                    enrolmentBusy={busyEnrolmentId === item.id}
-                    deleting={deletingHighlightId === item.id}
-                    onToggleEnrolment={(id, enrol) =>
-                      void handleToggleEnrolment(id, enrol)
-                    }
+                    learning={learning}
                     onEdit={(target) => {
                       editLookupSeqRef.current += 1;
                       openEditSession(target);
                     }}
-                    onDelete={(id) => void handleDeleteHighlight(id)}
+                    onDelete={handleDeleteHighlight}
                     onAssign={(target) => {
                       setAssignHighlight(target);
                       setAssignDialogOpen(true);
                     }}
-                    onEnrolled={() =>
-                      setEnrolledHighlightIds((prev) =>
-                        new Set(prev).add(item.id),
-                      )
-                    }
                   />
                 </li>
               ))}
