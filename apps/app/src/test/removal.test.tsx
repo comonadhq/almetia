@@ -791,8 +791,16 @@ test("Extra Practice leaves the current questions after removal without sending 
     await screen.findByRole("button", { name: "Practise five more" }),
   );
   await screen.findByText("Extra question");
+  const more = await screen.findByRole("button", {
+    name: "More practice actions",
+  });
+  expect(screen.queryByRole("button", { name: "Delete Highlight" })).toBeNull();
+  await user.click(more);
+  expect(
+    screen.getByRole("menuitem", { name: "Delete Highlight" }),
+  ).toBeDefined();
   await user.click(
-    await screen.findByRole("button", { name: "Remove from memory" }),
+    await screen.findByRole("menuitem", { name: "Remove from memory" }),
   );
   const dialog = within(await screen.findByRole("alertdialog"));
   await dialog.findByText(/retire 3 cards/);

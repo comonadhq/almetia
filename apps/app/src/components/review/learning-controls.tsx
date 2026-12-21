@@ -1,18 +1,24 @@
 "use client";
 
-import type { LearningSubject } from "@almetia/schemas";
+import type { LearningSubject, RemovalAction } from "@almetia/schemas";
 import {
   Button,
   Field,
   FieldDescription,
   FieldLabel,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
   Switch,
   SwitchThumb,
   toast,
 } from "@almetia/ui";
+import { MoreHorizontal, Trash2 } from "lucide-react";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { PortalOwnerContext } from "@/components/portal-session";
-import { RemovalButton } from "@/components/removal-dialog";
+import { RemovalButton, RemovalDialog } from "@/components/removal-dialog";
 import {
   ApiClientError,
   createApiClient,
@@ -109,13 +115,13 @@ export function LearningControls({
   learning,
   subject,
   compact,
-  onChanged,
+  onReviewChanged,
   disabled,
 }: {
   readonly learning: Learning;
   readonly subject: LearningSubject;
   readonly compact?: boolean;
-  readonly onChanged?: () => void;
+  readonly onReviewChanged?: () => void;
   readonly disabled?: boolean;
 }) {
   const expectedOwnerId = useContext(PortalOwnerContext);
@@ -163,7 +169,7 @@ export function LearningControls({
             : "Enrolled in learning."
           : "Practice paused. Schedule kept.",
       );
-      onChanged?.();
+      onReviewChanged?.();
     } catch (error) {
       if (generation !== getOfflineStoreGeneration()) return;
       if (
@@ -172,7 +178,7 @@ export function LearningControls({
       ) {
         toast.error("Practice changed. Check the current schedule.");
         learning.refresh();
-        onChanged?.();
+        onReviewChanged?.();
       } else {
         toast.error("Could not update practice. Check your connection.");
       }
@@ -228,25 +234,93 @@ export function LearningControls({
           )}
         </Field>
       )}
-      {enrolment && (
-        <RemovalButton
-          action={{ kind: "end_learning", subject }}
-          disabled={busy || disabled}
-          onApplied={() => {
-            returnTo.current =
-              controls.current?.querySelector<HTMLElement>('[role="switch"]') ??
-              controls.current
-                ?.closest('[data-slot="card"], article, header')
-                ?.querySelector<HTMLElement>(
-                  'a[data-reader-row], [data-slot="dialog-trigger"]',
-                ) ??
-              null;
-            learning.update(key, null);
-            onChanged?.();
-          }}
+      {onReviewChanged ? (
+        <PracticeMenu
+          subject={subject}
+          disabled={busy || disabled === true}
+          onChanged={onReviewChanged}
         />
+      ) : (
+        enrolment && (
+          <RemovalButton
+            action={{ kind: "end_learning", subject }}
+            disabled={busy || disabled}
+            onApplied={() => {
+              returnTo.current =
+                controls.current?.querySelector<HTMLElement>(
+                  '[role="switch"]',
+                ) ??
+                controls.current
+                  ?.closest('[data-slot="card"], article, header')
+                  ?.querySelector<HTMLElement>(
+                    'a[data-reader-row], [data-slot="dialog-trigger"]',
+                  ) ??
+                null;
+              learning.update(key, null);
+            }}
+          />
+        )
       )}
     </div>
+  );
+}
+
+interface PracticeActions {
+  readonly subject: LearningSubject;
+  readonly disabled: boolean;
+  readonly onChanged: () => void;
+}
+
+function PracticeMenu({ subject, disabled, onChanged }: PracticeActions) {
+  const [choice, setChoice] = useState<RemovalAction | null>(null);
+  return (
+    <>
+      <Menu>
+        <MenuTrigger
+          aria-label="More practice actions"
+          data-practice-options=""
+          variant="ghost"
+          size="sm"
+          className="size-11"
+          disabled={disabled}
+        >
+          <MoreHorizontal className="size-5" aria-hidden="true" />
+        </MenuTrigger>
+        <MenuContent align="end" className="w-56 [&_[role=menuitem]]:min-h-11">
+          <MenuItem
+            value="end"
+            onSelect={() => setChoice({ kind: "end_learning", subject })}
+          >
+            Remove from memory
+          </MenuItem>
+          <MenuSeparator />
+          <MenuItem
+            value="delete"
+            onSelect={() =>
+              setChoice(
+                subject.kind === "highlight"
+                  ? {
+                      kind: "delete_highlight",
+                      highlightId: subject.highlightId,
+                    }
+                  : { kind: "delete_note", noteId: subject.noteId },
+              )
+            }
+          >
+            <Trash2 className="size-4" aria-hidden="true" />
+            {subject.kind === "highlight" ? "Delete Highlight" : "Delete Note"}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
+      {choice && (
+        <RemovalDialog
+          action={choice}
+          finalFocus="[data-practice-options]"
+          onApplied={onChanged}
+          onClose={() => setChoice(null)}
+        />
+      )}
+    </>
   );
 }
 
@@ -254,29 +328,16 @@ export function ReviewSubjectActions({
   subject,
   disabled,
   onChanged,
-}: {
-  readonly subject: LearningSubject;
-  readonly disabled: boolean;
-  readonly onChanged: () => void;
-}) {
+}: PracticeActions) {
   const learning = useLearning({ subject });
   return (
-    <div className="mx-auto flex w-full max-w-2xl flex-wrap items-center justify-center gap-2">
+    <div className="mx-auto flex w-full max-w-2xl justify-center">
       <LearningControls
         learning={learning}
         subject={subject}
         compact
         disabled={disabled}
-        onChanged={onChanged}
-      />
-      <RemovalButton
-        disabled={disabled}
-        action={
-          subject.kind === "highlight"
-            ? { kind: "delete_highlight", highlightId: subject.highlightId }
-            : { kind: "delete_note", noteId: subject.noteId }
-        }
-        onApplied={onChanged}
+        onReviewChanged={onChanged}
       />
     </div>
   );

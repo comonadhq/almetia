@@ -248,7 +248,17 @@ smokeTest(
       await paused.getByRole("button", { name: "Resume" }).click();
       await expect(button("Pause")).toBeVisible();
       expect(await cards()).toEqual(before);
-      await button("Remove from memory").click();
+      const more = button("More practice actions");
+      await more.press("Enter");
+      const remove = page.getByRole("menuitem", { name: "Remove from memory" });
+      await remove.press("Enter");
+      await expect(
+        page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }),
+      ).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(more).toBeFocused();
+      await more.click();
+      await remove.click();
       const dialog = page.getByRole("alertdialog");
       await expect(dialog.getByRole("status")).toContainText("retire 2 cards");
       await checkDialog(page, info);
