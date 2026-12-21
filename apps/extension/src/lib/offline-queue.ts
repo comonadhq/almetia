@@ -312,6 +312,26 @@ export async function readOfflineQueue(
   return (await readQueueSnapshot(storage)).entries;
 }
 
+async function appendQueueEntry(
+  storage: WebExtStorageArea,
+  entry: OfflineQueueEntry,
+): Promise<OfflineQueueEntry> {
+  return runWithQueueLock(storage, "storage", async () => {
+    if (!(await readExtensionConfig(storage))) {
+      throw new ExtensionApiError(
+        "Almetia disconnected before the browser could queue this save.",
+        { status: 409, code: "disconnected" },
+      );
+    }
+    const raw = await storage.get(STORAGE_KEY_OFFLINE_QUEUE);
+    const entries = z
+      .array(z.unknown())
+      .parse(raw[STORAGE_KEY_OFFLINE_QUEUE] ?? []);
+    await storage.set({ [STORAGE_KEY_OFFLINE_QUEUE]: [...entries, entry] });
+    return entry;
+  });
+}
+
 export interface EnqueuePageCaptureInput {
   readonly video?: boolean;
   readonly url: string;
@@ -424,11 +444,12 @@ export async function enqueuePageCapture(
     updatedAt: now,
   });
 
-  await mutateOfflineQueue(deps.storage, (existing) => ({
-    next: [...existing, entry],
-    result: undefined,
-  }));
-  return entry;
+  try {
+    return await appendQueueEntry(deps.storage, entry);
+  } catch (error) {
+    if (payloadBlobKey) await deps.payloadStore.delete(payloadBlobKey);
+    throw error;
+  }
 }
 
 export async function enqueueStandaloneHighlight(
@@ -481,11 +502,7 @@ export async function enqueueStandaloneHighlight(
     createdAt: now,
     updatedAt: now,
   });
-  await mutateOfflineQueue(deps.storage, (existing) => ({
-    next: [...existing, entry],
-    result: undefined,
-  }));
-  return entry;
+  return appendQueueEntry(deps.storage, entry);
 }
 
 export async function enqueueDocumentHighlight(
@@ -542,11 +559,7 @@ export async function enqueueDocumentHighlight(
     createdAt: now,
     updatedAt: now,
   });
-  await mutateOfflineQueue(deps.storage, (existing) => ({
-    next: [...existing, entry],
-    result: undefined,
-  }));
-  return entry;
+  return appendQueueEntry(deps.storage, entry);
 }
 
 export type QueueEntryOwnership = "owned" | "foreign" | "unresolved";

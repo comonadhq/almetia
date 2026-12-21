@@ -1337,6 +1337,19 @@ export function createBackgroundController(deps: BackgroundDeps) {
     rawMessage: unknown,
     sender?: WebExtMessageSender,
   ): Promise<Record<string, unknown> | undefined> {
+    try {
+      return await dispatchMessage(rawMessage, sender);
+    } catch (error) {
+      if (error instanceof ExtensionApiError && error.code === "disconnected")
+        return { ok: false, error: error.message };
+      throw error;
+    }
+  }
+
+  async function dispatchMessage(
+    rawMessage: unknown,
+    sender?: WebExtMessageSender,
+  ): Promise<Record<string, unknown> | undefined> {
     const parsed = ExtensionRuntimeMessageSchema.safeParse(rawMessage);
     if (!parsed.success) return undefined;
     const msg = parsed.data;

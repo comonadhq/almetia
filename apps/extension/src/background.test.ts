@@ -1350,3 +1350,21 @@ test("a closed tab cannot undo a confirmed queue entry [control:capture-queue-ba
     notice: "The browser could not update the toolbar.",
   });
 });
+
+test("a late network failure cannot recreate a disconnected queue [control:capture-late-disconnect]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async () => {
+      await env.storage.remove("almetia_clipper_config_v1");
+      throw new TypeError("Offline after Disconnect");
+    },
+  });
+  const reply = await controller.handleMessage(page);
+  expect(await readOfflineQueue(env.storage)).toEqual([]);
+  expect(reply).toMatchObject({
+    ok: false,
+    error: "Almetia disconnected before the browser could queue this save.",
+  });
+});
