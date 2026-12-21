@@ -27,6 +27,13 @@ const facts: RemovalFacts = {
 test("confirmation binds every identity, origin and revision across any row order [control:exact-impact]", () => {
   expect(decideRemoval(facts)).toBe("apply");
   expect(removalMaterial(id, action, rows.toReversed())).toEqual(key);
+  expect(
+    removalMaterial(
+      id,
+      { documentId: id, includeHighlights: true, kind: "delete_document" },
+      rows,
+    ),
+  ).toEqual(key);
   for (const actualKey of [
     removalMaterial("other", action, rows),
     removalMaterial(id, { ...action, includeHighlights: false }, rows),

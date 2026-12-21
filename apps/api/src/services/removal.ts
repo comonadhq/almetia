@@ -20,6 +20,7 @@ import {
   type RemovalReceipt,
   decideRemoval,
   removalMaterial,
+  sameRemovalAction,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -244,13 +245,6 @@ async function lockOperation(
   );
 }
 
-function sameAction(action: RemovalAction, stored: unknown) {
-  return (
-    JSON.stringify(RemovalActionSchema.parse(action)) ===
-    JSON.stringify(RemovalActionSchema.parse(stored))
-  );
-}
-
 export function confirmRemoval(
   db: SpaceDb,
   actor: SpacePrincipal,
@@ -273,7 +267,7 @@ export function confirmRemoval(
       .limit(1);
     if (receipt) {
       if (
-        !sameAction(action, receipt.action) ||
+        !sameRemovalAction(action, receipt.action) ||
         receipt.previewKey !== input.previewKey ||
         receipt.expiresAt.toISOString() !== expiresAt ||
         !receipt.decidedAt
@@ -372,7 +366,7 @@ export async function proposeRemoval(
             ),
           );
         if (prior) {
-          if (!sameAction(action, prior.action)) conflict();
+          if (!sameRemovalAction(action, prior.action)) conflict();
           return requestStatus(prior);
         }
         const [row] = await tx.execute(sql`

@@ -2,7 +2,7 @@
 
 import {
   type ApplyRemovalInput,
-  isSameLearningSubject,
+  sameRemovalAction,
   type RemovalAction,
   type RemovalPreview,
   type RemovalReceipt,
@@ -55,32 +55,6 @@ const errors = {
   retry:
     "Could not confirm the change. Check your connection and retry the same request.",
 };
-
-function sameAction(action: RemovalAction, other: RemovalAction) {
-  switch (action.kind) {
-    case "delete_document":
-      return (
-        other.kind === action.kind &&
-        other.documentId === action.documentId &&
-        other.includeHighlights === action.includeHighlights
-      );
-    case "delete_highlight":
-      return (
-        other.kind === action.kind && other.highlightId === action.highlightId
-      );
-    case "delete_note":
-      return other.kind === action.kind && other.noteId === action.noteId;
-    case "end_learning":
-      return (
-        other.kind === action.kind &&
-        isSameLearningSubject(action.subject, other.subject)
-      );
-    default: {
-      const unhandled: never = action;
-      return unhandled;
-    }
-  }
-}
 
 const labels = {
   delete_document: "Delete document",
@@ -201,7 +175,7 @@ export function RemovalDialog({
       (preview) => {
         if (current && active.current)
           setStage(
-            sameAction(action, preview.action)
+            sameRemovalAction(action, preview.action)
               ? { kind: "ready", preview }
               : { kind: "stale" },
           );
@@ -245,7 +219,7 @@ export function RemovalDialog({
       receipt = await applyRemoval(createApiClient({ expectedOwnerId }), input);
       if (
         receipt.operationId !== input.operationId ||
-        !sameAction(action, receipt.action)
+        !sameRemovalAction(action, receipt.action)
       ) {
         if (current()) setStage({ kind: "retry", preview, input });
         return;

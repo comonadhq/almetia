@@ -112,12 +112,23 @@ export interface RemovalFacts {
 export type RemovalRefusal = "revoked" | "expired" | "stale";
 export type RemovalDecision = "apply" | RemovalRefusal;
 
+function removalActionKey(action: unknown): string {
+  return JSON.stringify(RemovalActionSchema.parse(action));
+}
+
+export function sameRemovalAction(
+  action: RemovalAction,
+  other: unknown,
+): boolean {
+  return removalActionKey(action) === removalActionKey(other);
+}
+
 export function removalMaterial(
   spaceId: string,
   action: RemovalAction,
   rows: readonly string[],
 ): string {
-  return JSON.stringify([spaceId, action, rows.toSorted()]);
+  return JSON.stringify([spaceId, removalActionKey(action), rows.toSorted()]);
 }
 
 export const removalChecks = [
