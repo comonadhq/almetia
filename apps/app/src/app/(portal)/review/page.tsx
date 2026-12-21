@@ -46,7 +46,7 @@ import {
   RefreshCw,
   Undo2,
 } from "lucide-react";
-import Link from "next/link";
+import { ReviewFinish } from "@/components/review/review-finish";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
@@ -73,6 +73,7 @@ import {
   applyQueuedEventsToPlan,
   applyReviewAction,
   countRemainingByMode,
+  recallRemainder,
   createInitialReviewSessionState,
   type ReviewModeFilter,
   type ReviewSessionItem,
@@ -795,6 +796,11 @@ function ReviewPanelBody({
   quotePinDisabled,
   onToggleQuotePin,
   onRetryLoad,
+  onMore,
+  onSkipped,
+  onAll,
+  scope,
+  offline,
   onContinueRediscover,
   onRevealRecall,
   onRateRecall,
@@ -823,6 +829,11 @@ function ReviewPanelBody({
   readonly quotePinDisabled: boolean;
   readonly onToggleQuotePin: () => void;
   readonly onRetryLoad: () => void;
+  readonly onMore: () => void;
+  readonly onSkipped: () => void;
+  readonly onAll: () => void;
+  readonly scope: string;
+  readonly offline: boolean;
   readonly onContinueRediscover: () => void;
   readonly onRevealRecall: () => void;
   readonly onRateRecall: (rating: ReviewRating) => void;
@@ -851,31 +862,16 @@ function ReviewPanelBody({
   }
   if (current === null) {
     return (
-      <EmptyState
-        title={
-          session.completedCount > 0
-            ? `Session complete · ${String(session.completedCount)} reviewed`
-            : "All caught up for today"
-        }
-        description="Enrol Highlights or Evergreen Notes from Reader, Highlights, or a Project to build tomorrow's Rediscover, Recall, and Reflect deck."
-        action={
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={onRetryLoad}
-            >
-              Check Again
-            </Button>
-            <Link
-              href="/highlights"
-              className="text-sm font-medium text-accent hover:underline"
-            >
-              Browse Highlights
-            </Link>
-          </div>
-        }
+      <ReviewFinish
+        session={session}
+        ownerId={ownerId}
+        spaceId={spaceId}
+        scope={scope}
+        offline={offline}
+        disabled={loading || submitting}
+        onContinue={onMore}
+        onSkipped={onSkipped}
+        onAll={onAll}
       />
     );
   }
@@ -1122,7 +1118,14 @@ function DailyReviewWorkspace() {
   const scopedSession = scopeMatches ? session : EMPTY_SCOPED_SESSION;
   const current = scopeMatches ? selectCurrentReviewItem(session) : null;
   const counts = scopeMatches ? countRemainingByMode(session) : EMPTY_COUNTS;
-  const activeRemaining = counts[session.modeFilter];
+  const recallDue = recallRemainder(scopedSession).due;
+  const allDue = counts.all - counts.recall + recallDue;
+  const activeRemaining =
+    session.modeFilter === "all"
+      ? allDue
+      : session.modeFilter === "recall"
+        ? recallDue
+        : counts[session.modeFilter];
   const effectiveLoading = loading || (!scopeMatches && loadError === null);
 
   const { linkTargets, existingSlugs, recordSlug, resetMentions } =
@@ -1643,12 +1646,56 @@ function DailyReviewWorkspace() {
             : undefined;
         };
         if (reviewRes.status === "fulfilled") {
+          const resume = takeResume();
+          let plan = reviewRes.value;
+          if (
+            resume &&
+            resume.seed === plan.seed &&
+            resume.depth &&
+            plan.nextRecallCursor
+          ) {
+            const limit = resume.depth;
+            try {
+              while (plan.nextRecallCursor && plan.recall.length < limit) {
+                const page = await getDailyReview(
+                  createApiClient({ expectedOwnerId: resolvedOwnerId }),
+                  {
+                    projectId: projectIdParam,
+                    recallCursor: plan.nextRecallCursor,
+                    recallLimit: Math.min(50, limit - plan.recall.length),
+                    rediscoverLimit: 0,
+                    reflectLimit: 0,
+                  },
+                );
+                if (isStaleLoad()) return;
+                if (
+                  page.seed !== plan.seed ||
+                  page.projectId !== plan.projectId ||
+                  page.recall.length === 0
+                )
+                  break;
+                plan = {
+                  ...plan,
+                  recall: [...plan.recall, ...page.recall],
+                  nextRecallCursor: page.nextRecallCursor,
+                  totalDueRecall: page.totalDueRecall,
+                };
+              }
+            } catch (error) {
+              if (isStaleLoad()) return;
+              toast.error(
+                error instanceof Error
+                  ? error.message
+                  : "Could not restore the previous question.",
+              );
+            }
+          }
           if (resolvedSpaceId !== null) {
             await cacheDailyReviewPlan({
               spaceId: resolvedSpaceId,
               ownerId: resolvedOwnerId,
               projectId: projectIdParam ?? null,
-              plan: reviewRes.value,
+              plan,
               expectedGeneration: storeGeneration,
             }).catch(() => undefined);
             if (isStaleLoad()) {
@@ -1674,8 +1721,8 @@ function DailyReviewWorkspace() {
           hasLoadedOnceRef.current = true;
           dispatch({
             type: "load",
-            plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
-            resume: takeResume(),
+            plan: applyQueuedEventsToPlan(plan, queuedEvents),
+            resume,
           });
           return;
         }
@@ -1739,6 +1786,57 @@ function DailyReviewWorkspace() {
       updateOfflineMode,
     ],
   );
+
+  async function continueRecall() {
+    const plan = scopedSession.plan;
+    if (!plan || loading || hasPendingSubmission || !spaceId) return;
+    if (!plan.nextRecallCursor) {
+      await loadDailySession(activeProjectId);
+      return;
+    }
+    const seq = ++loadSeqRef.current;
+    activeLoadSeqRef.current = seq;
+    const generation = getOfflineStoreGeneration();
+    const stale = () =>
+      !mountedRef.current ||
+      seq !== loadSeqRef.current ||
+      generation !== getOfflineStoreGeneration();
+    setLoading(true);
+    try {
+      const page = await getDailyReview(
+        createApiClient({ expectedOwnerId: ownerId }),
+        {
+          projectId: activeProjectId,
+          recallCursor: plan.nextRecallCursor,
+          recallLimit: 10,
+          rediscoverLimit: 0,
+          reflectLimit: 0,
+        },
+      );
+      if (stale()) return;
+      if (
+        page.seed !== plan.seed ||
+        page.projectPaused ||
+        page.recall.length === 0
+      ) {
+        await loadDailySession(activeProjectId);
+        return;
+      }
+      const queued = await listOfflineReviewEvents(spaceId);
+      if (stale()) return;
+      dispatch({ type: "more", plan: applyQueuedEventsToPlan(page, queued) });
+    } catch (error) {
+      if (!stale())
+        toast.error(
+          error instanceof Error ? error.message : "Could not load more cards.",
+        );
+    } finally {
+      if (mountedRef.current && activeLoadSeqRef.current === seq) {
+        activeLoadSeqRef.current = null;
+        setLoading(false);
+      }
+    }
+  }
 
   const flushDeferredScopeLoad = useCallback(() => {
     if (pendingSubmissionsRef.current > 0) {
@@ -2595,7 +2693,9 @@ function DailyReviewWorkspace() {
   useRestoreReaderRow(
     saved?.origin.page === "review" &&
       saved.origin.spaceId === spaceId &&
-      saved.origin.projectId === selectedProjectId
+      saved.origin.projectId === selectedProjectId &&
+      saved.origin.resume.seed === session.plan?.seed &&
+      saved.origin.resume.key === current?.key
       ? saved
       : null,
     scopeMatches && session.plan !== null,
@@ -2619,6 +2719,7 @@ function DailyReviewWorkspace() {
           resume: {
             key: current.key,
             seed: scopedSession.plan.seed,
+            depth: scopedSession.plan.recall.length,
             completedCount,
             completedKeys,
             skippedKeys,
@@ -2634,8 +2735,7 @@ function DailyReviewWorkspace() {
             Daily Review
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Five-minute Rediscover, Recall, and Reflect session across your
-            enrolled Highlights and Evergreen Notes.
+            Only Recall grades change due dates. Skip a question to keep it due.
           </p>
         </div>
 
@@ -2752,7 +2852,7 @@ function DailyReviewWorkspace() {
         >
           <TabsTab value="all">
             <span>All</span>
-            <Badge variant="default">{counts.all}</Badge>
+            <Badge variant="default">{allDue}</Badge>
           </TabsTab>
           <TabsTab value="rediscover">
             <span>Rediscover</span>
@@ -2760,7 +2860,7 @@ function DailyReviewWorkspace() {
           </TabsTab>
           <TabsTab value="recall">
             <span>Recall</span>
-            <Badge variant="primary">{counts.recall}</Badge>
+            <Badge variant="primary">{recallDue}</Badge>
           </TabsTab>
           <TabsTab value="reflect">
             <span>Reflect</span>
@@ -2805,6 +2905,11 @@ function DailyReviewWorkspace() {
               quotePinDisabled={quoteOffline}
               onToggleQuotePin={() => void handleToggleQuotePin()}
               onRetryLoad={() => void loadDailySession(activeProjectId)}
+              scope={selectedProjectId}
+              offline={offlineMode || browserOffline}
+              onMore={() => void continueRecall()}
+              onSkipped={() => dispatch({ type: "revisit" })}
+              onAll={() => dispatch({ type: "set_mode", mode: "all" })}
               onContinueRediscover={() => void handleRediscoverContinue()}
               onRevealRecall={() => dispatch({ type: "reveal_recall" })}
               onRateRecall={(rating) => void handleRecallRate(rating)}

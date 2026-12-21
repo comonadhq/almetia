@@ -56,13 +56,17 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
   const origin =
     entry?.destination === `/notes/${noteId}` ? entry.origin : null;
   const back = resolveReaderBackOrigin(
-    origin?.page === "search"
-      ? `/search?q=${encodeURIComponent(origin.query)}`
-      : origin?.page === "project"
-        ? `/projects/${origin.projectId}`
-        : origin?.page === "today"
-          ? "/"
-          : "/notes",
+    origin?.page === "review"
+      ? origin.projectId === "__all__"
+        ? "/review"
+        : `/review?projectId=${encodeURIComponent(origin.projectId)}`
+      : origin?.page === "search"
+        ? `/search?q=${encodeURIComponent(origin.query)}`
+        : origin?.page === "project"
+          ? `/projects/${origin.projectId}`
+          : origin?.page === "today"
+            ? "/"
+            : "/notes",
   );
   const [status, setStatus] = useState<LoadStatus>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);

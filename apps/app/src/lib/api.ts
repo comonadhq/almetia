@@ -132,6 +132,8 @@ import {
   TodaySummarySchema,
   type TriageState,
   TriageStateSchema,
+  type ExtraPracticeInput,
+  ExtraPracticeResultSchema,
   type WeeklyLoopMetrics,
   WeeklyLoopMetricsSchema,
 } from "@almetia/schemas";
@@ -2315,6 +2317,7 @@ export type DailyReviewReflectItem = z.infer<
 >;
 
 export const DailyReviewPlanSchema = z.object({
+  nextRecallCursor: z.string().optional(),
   projectId: z.string().nullable(),
   projectPaused: z.boolean(),
   seed: z.number().int(),
@@ -2336,11 +2339,22 @@ export function createClientEventId(): ClientEventId {
   return ClientEventIdSchema.parse(globalThis.crypto.randomUUID());
 }
 
+export function getExtraPractice(
+  client: AlmetiaApiClient,
+  input: ExtraPracticeInput,
+) {
+  return runTrpc(
+    () => client.trpc.review.practice.query(input),
+    ExtraPracticeResultSchema,
+  );
+}
+
 export function getDailyReview(
   client: AlmetiaApiClient,
   input?: {
     readonly projectId?: string | undefined;
     readonly recallLimit?: number | undefined;
+    readonly recallCursor?: string | undefined;
     readonly rediscoverLimit?: number | undefined;
     readonly reflectLimit?: number | undefined;
     readonly seed?: number | undefined;
@@ -2352,6 +2366,7 @@ export function getDailyReview(
         ...(input?.projectId !== undefined
           ? { projectId: input.projectId }
           : {}),
+        ...(input?.recallCursor ? { recallCursor: input.recallCursor } : {}),
         recallLimit: input?.recallLimit ?? 10,
         rediscoverLimit: input?.rediscoverLimit ?? 10,
         reflectLimit: input?.reflectLimit ?? 3,

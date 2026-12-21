@@ -212,8 +212,10 @@ function DueReviewSection({
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-2">
-            <Badge variant={review.recall > 0 ? "evergreen" : "outline"}>
-              {review.recall} Recall
+            <Badge
+              variant={review.totalDueRecall > 0 ? "evergreen" : "outline"}
+            >
+              {review.totalDueRecall} Recall
             </Badge>
             <Badge variant={review.rediscover > 0 ? "primary" : "outline"}>
               {review.rediscover} Rediscover
@@ -221,11 +223,6 @@ function DueReviewSection({
             <Badge variant={review.reflect > 0 ? "primary" : "outline"}>
               {review.reflect} Reflect
             </Badge>
-            {review.totalDueRecall > review.recall ? (
-              <span className="text-xs text-muted-foreground">
-                {review.totalDueRecall} total Recall cards due
-              </span>
-            ) : null}
           </CardContent>
         </Card>
       )}

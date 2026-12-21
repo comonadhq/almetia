@@ -270,7 +270,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
         .getAttribute("href"),
     ).toBe(`/documents/${DOC_2_ID}?highlight=${HL_1_ID}&from=%2F`);
 
-    expect(screen.getByText(/1 Recall/)).toBeTruthy();
+    expect(screen.getByText(/4 Recall/)).toBeTruthy();
     expect(screen.getByText(/1 Rediscover/)).toBeTruthy();
     expect(screen.getByText(/1 Reflect/)).toBeTruthy();
     expect(screen.getByText("Attention as a Resource")).toBeTruthy();
