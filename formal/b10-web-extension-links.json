@@ -43,6 +43,7 @@
         "capture-owner",
         "capture-verify",
         "queue-disconnect",
+        "disconnect-payload",
         "queue-isolation",
         "queue-verification-limit"
       ]

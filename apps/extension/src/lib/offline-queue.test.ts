@@ -5,10 +5,13 @@ import {
   type ExtensionConfig,
   type FetchLike,
   STORAGE_KEY_CONFIG,
+  STORAGE_KEY_PREFERENCES,
+  STORAGE_KEY_PROJECTS_CACHE,
 } from "./clipper";
 import {
   computeQueueBackoffMs,
   createMemoryPayloadStore,
+  disconnectExtension,
   discardOfflineQueueEntry,
   enqueueDocumentHighlight,
   enqueuePageCapture,
@@ -2053,4 +2056,56 @@ test("Disconnect invalidates a captured config before a flush can start [control
   });
   expect(calls).toEqual([]);
   expect(await readOfflineQueue(deps.storage)).toEqual([entry]);
+});
+
+test("Disconnect removes all work and reports an undeleted page even when the first deletion fails [control:disconnect-payload]", async () => {
+  const { storage, payloadStore } = queueStores();
+  const keys: string[] = [];
+  for (const text of ["First", "Second"]) {
+    const entry = await enqueuePageCapture(
+      { storage, payloadStore },
+      { ...PAGE, mode: "page_as_seen", html: text, highlightText: text },
+    );
+    if (!entry.payloadBlobKey) throw Error("Missing page copy");
+    keys.push(entry.payloadBlobKey);
+  }
+  await storage.set({
+    [STORAGE_KEY_PROJECTS_CACHE]: { projects: [] },
+    [STORAGE_KEY_PREFERENCES]: { lastProjectId: PROJECT_ID },
+    [STORAGE_KEY_RECEIPTS]: [{ url: PAGE.url }],
+  });
+  const attempts: string[] = [];
+  const result = await disconnectExtension({
+    storage,
+    payloadStore: {
+      ...payloadStore,
+      async delete(key) {
+        attempts.push(key);
+        if (attempts.length === 1) throw Error("IndexedDB delete failed");
+        await payloadStore.delete(key);
+      },
+    },
+  });
+  expect(attempts).toEqual(keys);
+  expect(result).toEqual({ undeletedPages: 1 });
+  await recordQueueReceipt(storage, VALID_CONFIG, {
+    url: PAGE.url,
+    projectId: null,
+    documentId: DOCUMENT_ID,
+    highlightId: null,
+    captureEventId: EVENT_ID,
+    duplicate: false,
+    resolvedToInbox: true,
+  });
+  expect(
+    await storage.get([
+      STORAGE_KEY_CONFIG,
+      STORAGE_KEY_OFFLINE_QUEUE,
+      STORAGE_KEY_PROJECTS_CACHE,
+      STORAGE_KEY_PREFERENCES,
+      STORAGE_KEY_RECEIPTS,
+    ]),
+  ).toEqual({});
+  await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
+  expect(await readOfflineQueue(storage)).toEqual([]);
 });

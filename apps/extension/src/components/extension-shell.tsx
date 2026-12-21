@@ -64,7 +64,6 @@ import {
 } from "../lib/save-result";
 import {
   authenticateExtension,
-  clearExtensionConfig,
   readExtensionConfig,
   resolveExtensionAuthState,
   saveExtensionConfig,
@@ -108,7 +107,7 @@ import {
 } from "../lib/queue-receipts";
 import { SidepanelNotificationSchema } from "../lib/messages";
 import {
-  clearOfflineQueue,
+  disconnectExtension,
   generateQueueIdempotencyKey,
   isQueueEntryOwnedByConfig,
   createIndexedDbPayloadStore,
@@ -964,20 +963,21 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   async function handleDisconnect() {
     const webext = tryGetWebExtApi();
     tabGenRef.current += 1;
-    activeConfigRef.current = null;
+    let undeletedPages = 0;
     if (webext !== null) {
-      await clearExtensionConfig(webext.storage.local);
-      await clearOfflineQueue({
-        storage: webext.storage.local,
-        payloadStore: createDefaultPayloadStore(),
-      });
-      await webext.storage.local.remove([
-        STORAGE_KEY_PROJECTS_CACHE,
-        STORAGE_KEY_RECEIPTS,
-        STORAGE_KEY_PREFERENCES,
-      ]);
-      await webext.action.setBadgeText({ text: "" });
+      try {
+        const result = await disconnectExtension({
+          storage: webext.storage.local,
+          payloadStore: createDefaultPayloadStore(),
+        });
+        undeletedPages = result.undeletedPages;
+      } catch {
+        toast.error("Could not clear local saves. Try Disconnect again.");
+        return;
+      }
     }
+    activeConfigRef.current = null;
+    unconfirmed.current.clear();
     setActiveConfig(null);
     setToken("");
     setApiBaseUrl(DEFAULT_API_BASE_URL);
@@ -991,7 +991,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     setOutcome(null);
     setDisconnectOpen(false);
     setView("setup");
-    toast.info("Disconnected from Almetia.");
+    if (undeletedPages > 0) {
+      toast.error("Disconnected. Some page copies remain in browser storage.");
+    } else {
+      toast.info("Disconnected from Almetia.");
+    }
+    await webext?.action.setBadgeText({ text: "" });
   }
 
   async function handleCreateProject() {

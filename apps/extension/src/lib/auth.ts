@@ -245,12 +245,6 @@ export async function updateExtensionAuthStatus(
   return updated;
 }
 
-export async function clearExtensionConfig(
-  storage: WebExtStorageArea = getWebExtApi().storage.local,
-): Promise<void> {
-  await storage.remove(STORAGE_KEY_CONFIG);
-}
-
 export interface AuthenticateExtensionOptions {
   readonly apiBaseUrl?: string | undefined;
   readonly portalBaseUrl?: string | undefined;

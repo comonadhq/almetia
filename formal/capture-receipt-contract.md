@@ -27,7 +27,8 @@ The tests compare the result, first error and order of calls before and after a 
 Only the original host and Space can see queued work. Recovery of an unknown Space requires the same token or a previously confirmed Space.
 The browser stops after eight automatic checks of the Space or copy. The reader can try again.
 
-A change of Space hides the other queue. Disconnect deletes all local queued work and recent results.
+A change of Space hides the other queue. Disconnect removes queued work, recent results and the connection together.
+The browser then deletes each page copy. It reports any copies that remain. Reconnection cannot resume those saves.
 The browser keeps up to 20 recent results across connections. A receipt excludes text, notes and credentials.
 
 The reader can restore a failed passage on its original page. An existing draft stays intact.

@@ -26,6 +26,9 @@ import {
   isRetryableCaptureError,
   normalizeBaseUrl,
   retryCaptureEvent,
+  STORAGE_KEY_CONFIG,
+  STORAGE_KEY_PREFERENCES,
+  STORAGE_KEY_PROJECTS_CACHE,
   testApiConnection,
 } from "./clipper";
 import { utf8ByteLength } from "./dom-capture";
@@ -34,6 +37,7 @@ import {
   QueueReceiptSchema,
   queueReceiptUpdate,
   runWithQueueLock,
+  STORAGE_KEY_RECEIPTS,
 } from "./queue-receipts";
 
 export const STORAGE_KEY_OFFLINE_QUEUE = "almetia_offline_queue_v1";
@@ -588,21 +592,33 @@ export function isQueueEntryOwnedByConfig(
   return classifyQueueEntryOwnership(entry, config) === "owned";
 }
 
-export async function clearOfflineQueue(deps: {
+export async function disconnectExtension(deps: {
   storage: WebExtStorageArea;
   payloadStore: QueuePayloadStore;
 }) {
-  await runWithQueueLock(deps.storage, "storage", async () => {
+  return runWithQueueLock(deps.storage, "storage", async () => {
     const raw = await deps.storage.get(STORAGE_KEY_OFFLINE_QUEUE);
+    await deps.storage.remove([
+      STORAGE_KEY_CONFIG,
+      STORAGE_KEY_OFFLINE_QUEUE,
+      STORAGE_KEY_PROJECTS_CACHE,
+      STORAGE_KEY_RECEIPTS,
+      STORAGE_KEY_PREFERENCES,
+    ]);
     const keys = z.array(z.unknown()).safeParse(raw[STORAGE_KEY_OFFLINE_QUEUE]);
+    let undeletedPages = 0;
     for (const row of keys.success ? keys.data : []) {
       const entry = z
         .object({ payloadBlobKey: z.string().min(1) })
         .safeParse(row);
-      if (entry.success)
+      if (!entry.success) continue;
+      try {
         await deps.payloadStore.delete(entry.data.payloadBlobKey);
+      } catch {
+        undeletedPages++;
+      }
     }
-    await deps.storage.remove(STORAGE_KEY_OFFLINE_QUEUE);
+    return { undeletedPages };
   });
 }
 

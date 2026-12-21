@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { readExtensionConfig } from "./auth";
 import { type ExtensionConfig, normalizeBaseUrl } from "./clipper";
 
 export const STORAGE_KEY_RECEIPTS = "almetia_queue_receipts_v1";
@@ -121,9 +122,12 @@ export async function recordQueueReceipt(
   storage: WebExtStorageArea,
   config: ExtensionConfig,
   receipt: QueueReceipt,
-): Promise<void> {
-  if (!config.spaceId) return;
-  await runWithQueueLock(storage, "storage", async () => {
+): Promise<ExtensionConfig | null> {
+  if (!config.spaceId) return null;
+  return runWithQueueLock(storage, "storage", async () => {
+    const live = await readExtensionConfig(storage);
+    if (!live) return null;
     await storage.set(await queueReceiptUpdate(storage, config, receipt));
+    return live;
   });
 }

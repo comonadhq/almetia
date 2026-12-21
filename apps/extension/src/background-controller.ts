@@ -495,10 +495,13 @@ export function createBackgroundController(deps: BackgroundDeps) {
   ) {
     let notice = "The browser could not update recent saves.";
     try {
-      const live = await readExtensionConfig(deps.api.storage.local);
-      if (!live) return;
-      await recordQueueReceipt(deps.api.storage.local, config, receipt);
+      const live = await recordQueueReceipt(
+        deps.api.storage.local,
+        config,
+        receipt,
+      );
       if (
+        !live ||
         live.token !== config.token ||
         live.spaceId !== config.spaceId ||
         live.apiBaseUrl !== config.apiBaseUrl

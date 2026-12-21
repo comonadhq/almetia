@@ -84,6 +84,7 @@
         "receipt-linked-model",
         "queue-isolation",
         "queue-disconnect",
+        "disconnect-payload",
         "capture-late-disconnect",
         "capture-owner",
         "capture-verify",
