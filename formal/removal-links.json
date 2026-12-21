@@ -17,6 +17,9 @@
       "criterion": "PAUSE",
       "controls": [
         "pause-resume",
+        "paused-attribution",
+        "project-resume",
+        "sync-lock-order",
         "model-retirement",
         "removal-pause",
         "removal-resume",
@@ -27,6 +30,9 @@
       "criterion": "END",
       "controls": [
         "retired-learning",
+        "pause-retired",
+        "project-resume",
+        "pending-retirement",
         "retired-grade",
         "removal-replay",
         "model-retirement",
@@ -48,6 +54,7 @@
       "criterion": "DELETE",
       "controls": [
         "model-deletion",
+        "edit-after-deletion",
         "delete-passages",
         "keep-passages",
         "removal-inspector",
@@ -59,6 +66,7 @@
       "criterion": "IMPACT",
       "controls": [
         "exact-impact",
+        "snapshot-impact",
         "swap-impact",
         "removal-composition",
         "owner-once",
@@ -74,6 +82,9 @@
       "criterion": "REQUEST",
       "controls": [
         "owner-once",
+        "pending-rollback",
+        "request-rotation",
+        "request-parent",
         "request-access",
         "revocation-race",
         "model-request",
@@ -91,6 +102,9 @@
       "criterion": "ACCESS",
       "controls": [
         "request-isolation",
+        "proposal-scopes",
+        "request-rotation",
+        "request-parent",
         "request-access",
         "request-sdk",
         "revocation-race",

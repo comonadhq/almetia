@@ -101,7 +101,7 @@
     },
     {
       "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
-      "obligation": "DELETE"
+      "obligation": "PAUSE"
     },
     {
       "path": "apps/app/src/app/(portal)/review/page.tsx",
@@ -185,7 +185,7 @@
     },
     {
       "path": "apps/app/src/test/learning-controls.test.tsx",
-      "obligation": "END"
+      "obligation": "PAUSE"
     },
     {
       "path": "apps/app/src/test/portal-polish.test.tsx",
@@ -284,6 +284,10 @@
       "obligation": "END"
     },
     {
+      "path": "packages/schemas/src/sync.ts",
+      "obligation": "END"
+    },
+    {
       "path": "packages/supabase/supabase/migrations/20261221000000_removal_requests.sql",
       "obligation": "REQUEST"
     },
@@ -298,6 +302,10 @@
     {
       "path": "packages/supabase/supabase/tests/spaces.test.sql",
       "obligation": "ACCESS"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "IMPACT"
     },
     {
       "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
