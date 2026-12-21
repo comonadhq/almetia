@@ -752,6 +752,17 @@ test("a write scope includes the matching read for a proposal but a read cannot 
   await q`update private.api_tokens set scopes=array['highlights:read'] where id=${tokenId}`;
   await expect(ask()).rejects.toMatchObject({ code: "FORBIDDEN" });
   await q`update private.api_tokens set scopes=array['highlights:write'] where id=${tokenId}`;
+  const narrower = await ask();
+  await q`update private.api_tokens set scopes=array['highlights:read'] where id=${tokenId}`;
+  expect(
+    (
+      await resolveAgentRequest(db, owner, {
+        id: narrower.id,
+        decision: "approve",
+      })
+    ).status,
+  ).toBe("revoked");
+  await q`update private.api_tokens set scopes=array['highlights:write'] where id=${tokenId}`;
   const { id } = await ask();
   expect(
     (await resolveAgentRequest(db, owner, { id, decision: "approve" })).status,
