@@ -720,3 +720,24 @@ test("Project Resume skips replaced enrolments until the reader selects the new 
   });
   expect(await resume([freshId])).toEqual(unchanged);
 });
+
+test("a write scope includes the matching read for a proposal but a read cannot delete [control:proposal-scopes]", async () => {
+  const { first } = await documentFixture();
+  const agent = await assistant();
+  const q = db.client;
+  const tokenId = z.uuid().parse(agent.tokenId);
+  const grantId = z.uuid().parse(agent.grantId);
+  const ask = () =>
+    proposeRemoval(db, agent, {
+      action: { kind: "delete_highlight", highlightId: first },
+      operationId: randomUUID(),
+    });
+  await q`update public.agent_grants set operations=array['highlights:read','highlights:write'] where id=${grantId}`;
+  await q`update private.api_tokens set scopes=array['highlights:read'] where id=${tokenId}`;
+  await expect(ask()).rejects.toMatchObject({ code: "FORBIDDEN" });
+  await q`update private.api_tokens set scopes=array['highlights:write'] where id=${tokenId}`;
+  const { id } = await ask();
+  expect(
+    (await resolveAgentRequest(db, owner, { id, decision: "approve" })).status,
+  ).toBe("approved");
+});

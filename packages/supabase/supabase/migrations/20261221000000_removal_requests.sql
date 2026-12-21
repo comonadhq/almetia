@@ -142,7 +142,12 @@ begin
         and not exists (select 1 from private.oauth_refresh_tokens r where r.access_token_id=t.id
           and (r.consumed_at is not null or r.grant_id<>agent)) for share;
   end if;
-  if not found or not required <@ scopes then return false; end if;
+  if not found then return false; end if;
+  if 'documents:archive'=any(scopes) then scopes:=array_append(scopes,'documents:read'); end if;
+  if 'highlights:write'=any(scopes) then scopes:=array_append(scopes,'highlights:read'); end if;
+  if 'brain:write'=any(scopes) then scopes:=array_append(scopes,'brain:read'); end if;
+  if 'recall:write'=any(scopes) then scopes:=array_append(scopes,'recall:read'); end if;
+  if not required <@ scopes then return false; end if;
   if passage is not null then
     select document_id into parent from public.highlights where space_id=tenant and id=passage and deleted_at is null;
     if not found then return false; end if;
