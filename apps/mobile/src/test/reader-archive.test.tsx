@@ -185,6 +185,7 @@ test.each(["Archive Document", "Mark as read"])(
     mountReader(store);
     const before = readDocument(store);
     expect(before.reading_status).toBe("later");
+    if (action === "Archive Document") press("Document actions");
     press(action);
     const [archive] = store.listOutbox();
     if (archive === undefined) throw new Error("Missing Archive");
@@ -643,4 +644,16 @@ test("[criterion:FINISH] Back keeps a pending Archive and iOS announces each res
     "Archive cancelled.",
     "Moved to Archive. Pending sync.",
   ]);
+});
+
+test("Document actions cancel deletion without changing the Reader [control:reader-cancel-removal]", async () => {
+  const { store } = await openReaderStore();
+  mountReader(store);
+  const before = readDocument(store);
+  press("Document actions");
+  press("Delete Document");
+  press("Cancel removal");
+  expect(readDocument(store)).toEqual(before);
+  expect(store.listOutbox()).toEqual([]);
+  expect(screen.getByRole("button", { name: "Mark as read" })).toBeTruthy();
 });

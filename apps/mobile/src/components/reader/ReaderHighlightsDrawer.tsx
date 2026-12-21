@@ -18,6 +18,7 @@ export interface ResolvedMobileHighlightItem {
   readonly locator?: string | null | undefined;
   readonly attributedTo?: string | null | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
   readonly isLocalDraft?: boolean | undefined;
   readonly status: "exact" | "reanchored" | "unanchored";
@@ -167,9 +168,9 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
                           ? "Reanchored"
                           : "Unanchored"}
                     </Text>
-                    {item.enrolled === true ? (
+                    {item.enrolled || item.paused ? (
                       <Text style={[styles.badge, { color: palette.accent }]}>
-                        In Review
+                        {item.paused ? "Paused" : "In Review"}
                       </Text>
                     ) : null}
                   </View>

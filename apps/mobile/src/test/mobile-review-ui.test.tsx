@@ -57,7 +57,7 @@ function cardId(n: number) {
 async function openReview(
   cardCount: number,
   noteQuestion?: number,
-  enrolment: "confirmed" | "pending" = "confirmed",
+  enrolment: "confirmed" | "paused" | "pending" = "confirmed",
 ) {
   setSystemTime(new Date(now));
   const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
@@ -100,14 +100,17 @@ async function openReview(
       },
     ],
     learningEnrolments: [
-      ...(enrolment === "confirmed"
+      ...(enrolment !== "pending"
         ? [
             {
               id: firstId,
               spaceId,
               highlightId,
               noteId: null,
-              status: "active" as const,
+              status:
+                enrolment === "paused"
+                  ? ("paused" as const)
+                  : ("active" as const),
               enrolledAt: due,
               syncSeq: 2,
               updatedAt: due,
@@ -439,4 +442,50 @@ test("Extra Practice starts with the recent miss, explains short sets and leaves
     "Session complete · 6 reviewed",
   );
   expect(snapshot()).toEqual(before);
+});
+
+test.each(["confirmed", "paused"] as const)(
+  "remove %s practice after preview and keep the other subject due [control:mobile-review-end]",
+  async (status) => {
+    const store = await openReview(3, 3, status);
+    const before = store.listRecallCards();
+    if (status === "paused") press("Paused subjects (1)");
+    const action =
+      status === "paused"
+        ? "Remove from memory A passage about birds"
+        : "Remove from memory";
+    press(action);
+    expect(screen.getByText(/Retire 2 cards/)).toBeTruthy();
+    press("Cancel removal");
+    expect(store.listOutbox()).toHaveLength(0);
+    expect(store.listRecallCards()).toEqual(before);
+    press(action);
+    press("Confirm Remove from memory");
+    expect(screen.getByText("Question 3")).toBeTruthy();
+    expect(store.listRecallCards()).toEqual(
+      before.filter((c) => c.note_id === noteId),
+    );
+    expect(store.getHighlightById(highlightId, spaceId)?.text).toBe(
+      "A passage about birds",
+    );
+    expect(store.listReviewEvents()).toEqual([]);
+    expect(store.listOutbox().map((row) => row.kind)).toEqual([
+      "removal.confirm",
+    ]);
+    expect(
+      readVerifiedMobileTodayView({
+        sessionUserId: user,
+        getStore: () => store,
+        nowIso: now,
+      }).reviewCounts.totalDueRecall,
+    ).toBe(1);
+  },
+);
+
+test("pending Pause must sync before the reader can retire that enrolment", async () => {
+  await openReview(1);
+  press("Pause");
+  press("Paused subjects (1)");
+  expect(screen.queryByLabelText(/Remove from memory/)).toBeNull();
+  expect(screen.getByLabelText("Resume A passage about birds")).toBeTruthy();
 });

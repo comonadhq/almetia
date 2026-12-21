@@ -83,6 +83,7 @@ export interface MobileHighlightItem {
   readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
   readonly enrolled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
   readonly syncSeq: number;
   readonly updatedAt?: string | undefined;
@@ -356,9 +357,12 @@ function listOverlayHighlights(
 ): MobileHighlightItem[] {
   return store.readSnapshot(() => {
     const activeEnrolledIds = new Set<string>();
-    for (const enrolment of store.listLearningEnrolments("active")) {
+    const pausedIds = new Set<string>();
+    for (const enrolment of store.listLearningEnrolments()) {
       if (enrolment.highlight_id !== null) {
-        activeEnrolledIds.add(enrolment.highlight_id);
+        (enrolment.status === "active" ? activeEnrolledIds : pausedIds).add(
+          enrolment.highlight_id,
+        );
       }
     }
     const projectIdsByHighlight = new Map<string, Set<string>>();
@@ -550,9 +554,13 @@ function listOverlayHighlights(
             if (parsed.data.status === "active") {
               activeEnrolledIds.add(parsed.data.subject.highlightId);
               activeEnrolledIds.add(targetId);
+              pausedIds.delete(targetId);
+              pausedIds.delete(parsed.data.subject.highlightId);
             } else {
               activeEnrolledIds.delete(parsed.data.subject.highlightId);
               activeEnrolledIds.delete(targetId);
+              pausedIds.add(targetId);
+              pausedIds.add(parsed.data.subject.highlightId);
             }
           }
         } else if (item.kind === "project.items.add") {
@@ -606,6 +614,7 @@ function listOverlayHighlights(
       result.push({
         ...entry,
         enrolled: activeEnrolledIds.has(entry.id),
+        paused: pausedIds.has(entry.id),
         projectIds: [...(projectIdsByHighlight.get(entry.id) ?? [])],
       });
     };

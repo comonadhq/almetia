@@ -992,6 +992,7 @@ export default function MobileHighlightsScreen() {
                     author: item.sourceAuthor,
                     locator: item.locationStart ?? item.attributedLocator,
                     enrolled: item.enrolled,
+                    paused: item.paused,
                     projectIds: item.projectIds,
                     isStandalone: item.isStandalone,
                   }}
@@ -1067,6 +1068,7 @@ export default function MobileHighlightsScreen() {
                 selectedHighlight.locationStart ??
                 selectedHighlight.attributedLocator,
               enrolled: selectedHighlight.enrolled,
+              paused: selectedHighlight.paused,
               projectIds: selectedHighlight.projectIds,
               isStandalone: selectedHighlight.isStandalone,
             }}

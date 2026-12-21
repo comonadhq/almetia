@@ -16,6 +16,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { MobileRemovalSheet } from "@/components/MobileRemovalSheet";
 import { MobileExtraPractice } from "@/components/MobileExtraPractice";
 import { MobileReviewPinQuoteButton } from "@/components/MobileReviewPinQuoteButton";
 import { MobileReviewQuestion } from "@/components/MobileReviewQuestion";
@@ -139,8 +140,10 @@ function ReviewFilter({
 function ReviewLearningActions({
   entry,
   onChange,
+  onEnd,
 }: {
   readonly entry: MobileReviewEnrolment;
+  readonly onEnd: (entry: MobileReviewEnrolment) => void;
   readonly onChange: (entry: MobileReviewEnrolment) => void;
 }) {
   const { tokens } = useMobileTheme();
@@ -152,6 +155,15 @@ function ReviewLearningActions({
           label={paused ? "Resume" : "Pause"}
           accessibilityLabel={paused ? `Resume ${entry.label}` : "Pause"}
           onPress={() => onChange(entry)}
+        />
+      ) : null}
+      {entry.canChange && entry.pendingOpId === null ? (
+        <NativeActionButton
+          label="Remove from memory"
+          accessibilityLabel={
+            paused ? "Remove from memory " + entry.label : "Remove from memory"
+          }
+          onPress={() => onEnd(entry)}
         />
       ) : null}
       {entry.pendingOpId || !entry.canChange ? (
@@ -188,6 +200,10 @@ export default function MobileReviewScreen() {
   const [panel, setPanel] = useState<"options" | "paused" | null>(null);
   const [reviewSession, setReviewSession] =
     useState<VerifiedMobileReviewSession>(EMPTY_SESSION);
+  const [ending, setEnding] = useState<{
+    entry: MobileReviewEnrolment;
+    endRound?: () => void;
+  } | null>(null);
   const [revealedCardKey, setRevealedCardKey] = useState<string | null>(null);
   const [reflectDraft, setReflectDraft] = useState<MobileReflectDraftState>(
     EMPTY_MOBILE_REFLECT_DRAFT,
@@ -223,6 +239,7 @@ export default function MobileReviewScreen() {
     setStatusMessage(null);
     setErrorMessage(null);
     setPanel(null);
+    setEnding(null);
     if (activeOwnerKey === null || previousOwnerKey !== null) {
       setSelectedProjectId(null);
       setWidgetTracker(EMPTY_WIDGET_EXPOSURE_TRACKER_STATE);
@@ -633,6 +650,30 @@ export default function MobileReviewScreen() {
         />
       }
     >
+      {ending &&
+      sessionUserId &&
+      ending.entry.row.space_id === reviewSession.spaceId ? (
+        <MobileRemovalSheet
+          action={{ kind: "end_learning", subject: ending.entry.subject }}
+          enrolment={ending.entry.row}
+          sessionUserId={sessionUserId}
+          onClose={() => setEnding(null)}
+          onSaved={(_, status) => {
+            setEnding(null);
+            todayQuote.clearFeedback();
+            setErrorMessage(null);
+            if (status === "review") {
+              setStatusMessage("Sync and review this change in Today.");
+              return;
+            }
+            ending.endRound?.();
+            setRevealedCardKey(null);
+            if (ending.entry.status === "paused" && paused.length === 1)
+              setPanel(null);
+            setStatusMessage("Practice ended on this device. Pending sync.");
+          }}
+        />
+      ) : null}
       <View style={styles.headerRow}>
         <View style={styles.headerText}>
           <Text
@@ -771,6 +812,7 @@ export default function MobileReviewScreen() {
                   </Text>
                   <ReviewLearningActions
                     entry={entry}
+                    onEnd={(entry) => setEnding({ entry })}
                     onChange={handleToggleEnrolment}
                   />
                 </View>
@@ -860,6 +902,7 @@ export default function MobileReviewScreen() {
               renderActions={(entry, end) => (
                 <ReviewLearningActions
                   entry={entry}
+                  onEnd={(entry) => setEnding({ entry, endRound: end })}
                   onChange={(selection) => {
                     end();
                     handleToggleEnrolment(selection);
@@ -1182,6 +1225,7 @@ export default function MobileReviewScreen() {
             {currentEnrolment ? (
               <ReviewLearningActions
                 entry={currentEnrolment}
+                onEnd={(entry) => setEnding({ entry })}
                 onChange={handleToggleEnrolment}
               />
             ) : currentItem.kind !== "recall" ? (

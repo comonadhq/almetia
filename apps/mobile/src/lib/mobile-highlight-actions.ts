@@ -25,6 +25,7 @@ import {
   notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { removalFromOutbox } from "./removal-outbox";
 import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
 export const HIGHLIGHT_COLORS = [
@@ -214,6 +215,7 @@ export type HighlightActionPlan =
       readonly clientOpId: string;
       readonly target: ResolvedHighlightTarget;
       readonly status: LearningEnrolmentStatus;
+      readonly enrolmentId?: string | undefined;
       readonly baseSyncSeq?: number | undefined;
       readonly baseUpdatedAt?: string | undefined;
     }
@@ -751,6 +753,30 @@ export function verifyHighlightContextLink(
   });
 }
 
+function matchesPendingDelete(
+  row: OutboxItem,
+  spaceId: string,
+  highlightId: string,
+) {
+  if (row.space_id !== spaceId) return false;
+  const action = removalFromOutbox(row);
+  if (action?.kind === "delete_highlight")
+    return action.highlightId === highlightId;
+  if (row.kind !== "highlight.delete") return false;
+  try {
+    const parsed = DraftHighlightDeleteOverlaySchema.safeParse(
+      JSON.parse(row.payload_json),
+    );
+    return (
+      parsed.success &&
+      (parsed.data.id === highlightId ||
+        row.pending_highlight_id === highlightId)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolveHighlightAction(
   env: HighlightActionEnv,
   intent: HighlightActionIntent,
@@ -808,7 +834,10 @@ export function resolveHighlightAction(
       };
     }
     const existing = store.getOutboxItem(intent.outboxOpId);
-    if (existing === null || existing.kind !== "highlight.delete") {
+    if (
+      existing === null ||
+      !matchesPendingDelete(existing, spaceId, intent.highlightId)
+    ) {
       return {
         ok: false,
         error: {
@@ -915,15 +944,6 @@ export function resolveHighlightAction(
             },
           };
         }
-        if (target.documentId === null) {
-          return {
-            ok: false,
-            error: {
-              kind: "invalid_input",
-              message: "Standalone Highlights cannot use Document delete.",
-            },
-          };
-        }
         return {
           ok: true,
           value: {
@@ -1014,6 +1034,9 @@ export function resolveHighlightAction(
             ...(existing !== undefined &&
             (existing.sync_seq > 0 || existing.sync_xid > 0)
               ? {
+                  ...(existing.sync_seq > 0
+                    ? { enrolmentId: existing.id }
+                    : {}),
                   baseSyncSeq: existing.sync_seq,
                   baseUpdatedAt: existing.updated_at,
                 }
@@ -1067,6 +1090,23 @@ export async function applyHighlightAction(
 ): Promise<Result<MobileHighlightSession, HighlightActionApplyError>> {
   const store = env.getStore();
   const createdAtIso = env.nowIso ? env.nowIso() : new Date().toISOString();
+  if (
+    resolveAuthorizedMobileSpaceId({
+      sessionUserId: env.sessionUserId,
+      getStore: () => store,
+      ...(env.verification ? { verification: env.verification } : {}),
+      ...(env.currentSyncEpoch !== undefined
+        ? { currentSyncEpoch: env.currentSyncEpoch }
+        : {}),
+    }) !== plan.spaceId
+  )
+    return {
+      ok: false,
+      error: {
+        kind: "conflict",
+        message: "Open the original Space to continue.",
+      },
+    };
 
   switch (plan.kind) {
     case "update_document_highlight": {
@@ -1225,6 +1265,16 @@ export async function applyHighlightAction(
             clientOpId: plan.clientOpId,
             kind: "highlight.delete",
             id: plan.target.id,
+            ...(plan.target.syncSeq > 0
+              ? {
+                  origin: {
+                    documentId: plan.target.documentId,
+                    convertedFromDocumentId:
+                      plan.target.convertedFromDocumentId,
+                  },
+                  baseSyncSeq: plan.target.syncSeq,
+                }
+              : {}),
           },
           {
             spaceId: plan.spaceId,
@@ -1268,6 +1318,7 @@ export async function applyHighlightAction(
       const existing = store.getOutboxItem(plan.outboxOpId);
       if (
         existing === null ||
+        !matchesPendingDelete(existing, plan.spaceId, plan.highlightId) ||
         existing.status !== "queued" ||
         existing.dispatched !== 0 ||
         existing.attempt_count !== 0 ||
@@ -1359,6 +1410,7 @@ export async function applyHighlightAction(
             kind: "learning.enrolment.set",
             subject: { kind: "highlight", highlightId: plan.target.id },
             status: plan.status,
+            ...(plan.enrolmentId ? { enrolmentId: plan.enrolmentId } : {}),
             ...(plan.baseSyncSeq !== undefined
               ? { baseSyncSeq: plan.baseSyncSeq }
               : {}),

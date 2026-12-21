@@ -373,6 +373,14 @@ describe("mounted Highlight actions menu, card share, enrolment, and Undo UI", (
     // 8. Delete Highlight + Undo bar restores cleanly
     openMenu();
     fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    expect(pendingUndo).toBeNull();
+    fireEvent.click(screen.getByLabelText("Cancel removal"));
+    expect(
+      store.listOutbox().filter((item) => item.kind === "removal.confirm"),
+    ).toHaveLength(0);
+    openMenu();
+    fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    fireEvent.click(screen.getByLabelText("Confirm Delete Highlight"));
     await waitFor(() => {
       expect(pendingUndo).not.toBeNull();
     });
@@ -399,7 +407,10 @@ describe("mounted Highlight actions menu, card share, enrolment, and Undo UI", (
     expect(
       store
         .listOutbox({ spaceId: SPACE_ID, status: "queued" })
-        .some((row) => row.kind === "highlight.delete"),
+        .some(
+          (row) =>
+            row.kind === "highlight.delete" || row.kind === "removal.confirm",
+        ),
     ).toBe(false);
     expect(
       store.listDueRecallCards("2026-12-18T12:00:00.000Z", 15).map((c) => c.id),
@@ -2729,7 +2740,7 @@ for (const withSnapshot of [true, false]) {
     await flushAck(store, SERVER_ID, P1, true);
     fireEvent.click(screen.getByLabelText("Delete Highlight"));
     await new Promise((r) => setTimeout(r, 50));
-    const deletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+    const deletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
     if (deletes.length !== 0) {
       throw new Error(mode + ": dedup menu delete bypassed OPS-9 guard and queued highlight.delete");
     }
@@ -2742,16 +2753,17 @@ for (const withSnapshot of [true, false]) {
     // Control: opening the menu directly on S deletes S and Undo restores it.
     clickRowMenu(SERVER_ID, P1);
     fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    fireEvent.click(screen.getByLabelText("Confirm Delete Highlight"));
     await waitFor(() => {
       if (screen.queryByLabelText("Undo delete Highlight") === null) throw new Error("waiting undo");
     });
-    const serverDeletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+    const serverDeletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
     if (serverDeletes.length !== 1) {
       throw new Error(mode + ": expected direct S delete to queue 1 op");
     }
     fireEvent.click(screen.getByLabelText("Undo delete Highlight"));
     await waitFor(() => {
-      const remaining = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+      const remaining = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
       if (remaining.length !== 0) throw new Error("waiting undo cleanup");
     });
   } finally {
@@ -2789,16 +2801,17 @@ for (const withSnapshot of [true, false]) {
     clickRowMenu(draftIds[0], P2);
     await flushAck(store, SERVER_ID_2, P2, false);
     fireEvent.click(screen.getByLabelText("Delete Highlight"));
+    fireEvent.click(screen.getByLabelText("Confirm Delete Highlight"));
     await waitFor(() => {
       if (screen.queryByLabelText("Undo delete Highlight") === null) throw new Error("waiting undo");
     });
-    const deletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
-    if (deletes.length !== 1 || JSON.parse(deletes[0].payload_json).id !== SERVER_ID_2) {
+    const deletes = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
+    if (deletes.length !== 1 || JSON.parse(deletes[0].payload_json).action.highlightId !== SERVER_ID_2) {
       throw new Error("expected promoted delete to target S2");
     }
     fireEvent.click(screen.getByLabelText("Undo delete Highlight"));
     await waitFor(() => {
-      const remaining = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+      const remaining = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
       if (remaining.length !== 0) throw new Error("waiting undo cleanup for S2");
     });
   } finally {
@@ -4366,6 +4379,20 @@ async function runSurface(surface, opts) {
                     kind: op.kind,
                     status: "applied",
                     replayed: false,
+                    ...(op.kind === "project.items.add" ? {serverRecord: {
+                      projectItems: [{
+                        id: "77777777-7777-4777-8777-777777777950",
+                        projectId: PROJECT_ID,
+                        spaceId: SPACE_ID,
+                        highlightId: targetServerId,
+                        documentId: null,
+                        noteId: null,
+                        syncSeq: 41,
+                        syncXid: 41,
+                        updatedAt: NOW,
+                        deletedAt: null,
+                      }],
+                    }} : {}),
                   },
             ),
           }),
@@ -4387,8 +4414,9 @@ async function runSurface(surface, opts) {
       const freshTriggers = screen.getAllByLabelText(actionLabel);
       fireEvent.click(freshTriggers[freshTriggers.length - 1]);
       fireEvent.click(screen.getByLabelText("Delete Highlight"));
+      fireEvent.click(screen.getByLabelText("Confirm Delete Highlight"));
       await waitFor(() => {
-        const dels = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
+        const dels = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
         if (dels.length !== 1) throw new Error(surface + ": expected explicit S menu delete to queue 1 op");
       });
     } else {
@@ -4396,9 +4424,10 @@ async function runSurface(surface, opts) {
         throw new Error(surface + ": normal promotion unexpectedly closed iOS ContextMenu");
       }
       fireEvent.click(screen.getByLabelText("Delete Highlight"));
+      fireEvent.click(screen.getByLabelText("Confirm Delete Highlight"));
       await waitFor(() => {
-        const dels = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "highlight.delete");
-        if (dels.length !== 1 || JSON.parse(dels[0].payload_json).id !== SERVER_ID_2) {
+        const dels = store.listOutbox({ spaceId: SPACE_ID, status: "queued" }).filter((r) => r.kind === "removal.confirm" || r.kind === "highlight.delete");
+        if (dels.length !== 1 || JSON.parse(dels[0].payload_json).action.highlightId !== SERVER_ID_2) {
           throw new Error(surface + ": expected normal promotion delete to target S2");
         }
       });
@@ -4978,4 +5007,178 @@ console.log("READER_SHARE_CARD_META_OK");
       stderr: expect.any(String),
     });
   });
+});
+
+test("preview shows retained passages and always resets the delete option [control:mobile-impact-sheet]", async () => {
+  const store = await createSeededStore();
+  const { MobileRemovalSheet } =
+    await import("../components/MobileRemovalSheet");
+  const action = {
+    kind: "delete_document",
+    documentId: DOC_ID,
+    includeHighlights: true,
+  } as const;
+  const saved: string[] = [];
+  let cancelled = 0;
+  const props = {
+    sessionUserId: USER_ID,
+    action,
+    onSaved: (id: string) => saved.push(id),
+    onClose: () => {
+      cancelled += 1;
+    },
+  };
+  const sheet = render(<MobileRemovalSheet {...props} />);
+  const toggle = () => screen.getByLabelText("Also delete Highlights");
+  expect(
+    screen.getByText("Keep 1 Highlight as a standalone passage. Keep 1 card."),
+  ).toBeTruthy();
+  fireEvent.click(toggle());
+  expect(
+    screen.getByText("Delete 1 Highlight and retire 1 card."),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Cancel removal"));
+  expect(cancelled).toBe(1);
+  expect(store.listOutbox()).toHaveLength(0);
+  sheet.unmount();
+  render(<MobileRemovalSheet {...props} />);
+  expect(
+    screen.getByText("Keep 1 Highlight as a standalone passage. Keep 1 card."),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Confirm Delete Document"));
+  expect(saved).toHaveLength(1);
+  const item = store.getOutboxItem(saved[0] ?? "");
+  expect(JSON.parse(item?.payload_json ?? "{}")).toMatchObject({
+    action: { ...action, includeHighlights: false },
+    spaceId: SPACE_ID,
+  });
+});
+test("a rejected removal needs a current preview and another confirmation [control:mobile-review-change]", async () => {
+  const store = await createSeededStore();
+  const { listFailedOutboxEntries, retryFailedOutboxEntry } =
+    await import("../lib/failed-outbox");
+  const key = "earlier-change";
+  const action = {
+    kind: "delete_document",
+    documentId: DOC_ID,
+    includeHighlights: true,
+  } as const;
+  store.enqueueSyncOp({
+    clientOpId: key,
+    kind: "removal.confirm",
+    spaceId: SPACE_ID,
+    action,
+    basis: {
+      kind: "preview",
+      expiresAt: "2026-01-01T08:01:00.000Z",
+      previewKey: "f".repeat(64),
+    },
+  });
+  store.markFailed(key, "stale_base: changed");
+  await retryFailedOutboxEntry({ store, id: key });
+  expect(store.getOutboxItem(key)?.status).toBe("failed");
+  const original = globalThis.fetch;
+  const requests: unknown[] = [];
+  const next = { ...action, includeHighlights: false };
+  try {
+    globalThis.fetch = Object.assign(
+      async (_: unknown, options?: RequestInit) => {
+        requests.push(JSON.parse(String(options?.body)));
+        return Response.json({
+          action: next,
+          title: "Updated source",
+          highlightCount: 2,
+          cardCount: 4,
+          enrolmentCount: 1,
+          previewKey: "e".repeat(64),
+          expiresAt: "2030-01-01T08:00:00.000Z",
+        });
+      },
+      { preconnect: original.preconnect },
+    );
+    render(
+      <FailedSyncBanner
+        items={listFailedOutboxEntries(store)}
+        busyId={null}
+        onRetry={() => {
+          throw new Error("Unexpected Retry");
+        }}
+        onDiscard={() => {
+          throw new Error("Unexpected Discard");
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Review change"));
+    fireEvent.click(screen.getByLabelText("Check current details"));
+    await waitFor(() =>
+      expect(screen.getByText("Updated source")).toBeTruthy(),
+    );
+    expect(
+      screen.getByText(
+        "Keep 2 Highlights as standalone passages. Keep 4 cards.",
+      ),
+    ).toBeTruthy();
+    expect(requests).toEqual([{ action: next }]);
+    expect(store.listOutbox({ status: "queued" })).toHaveLength(0);
+    fireEvent.click(screen.getByLabelText("Confirm Delete Document"));
+    expect(store.getOutboxItem(key)).toBeNull();
+    const queued = store.listOutbox();
+    expect(queued).toHaveLength(1);
+    expect(JSON.parse(queued[0]?.payload_json ?? "{}")).toMatchObject({
+      action: next,
+      basis: { kind: "preview", previewKey: "e".repeat(64) },
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+test("a Note keeps editable text when its source is missing [control:mobile-note-source]", async () => {
+  const store = await createSeededStore();
+  const id = "22222222-2222-4222-8222-222222222295";
+  const lost = "22222222-2222-4222-8222-222222222299";
+  const bodyMarkdown =
+    "Read [Original](almetia://document/" + lost + "?rel=supports).";
+  store.applyDelta({
+    cursorXid: 20,
+    cursorSeq: 20,
+    hasMore: false,
+    documents: [],
+    snapshots: [],
+    highlights: [],
+    recallCards: [],
+    notes: [
+      {
+        id,
+        spaceId: SPACE_ID,
+        title: "Keep the text",
+        slug: "keep-text",
+        bodyMarkdown,
+        syncSeq: 19,
+        syncXid: 20,
+        updatedAt: "2026-12-01T08:01:00.000Z",
+        deletedAt: null,
+      },
+    ],
+  });
+  const { setMockRouteParams } = await import("./native");
+  setMockRouteParams({ id });
+  const { default: Note } = await import("../../app/notes/[id]");
+  render(<Note />);
+  await waitFor(() =>
+    expect(
+      screen.getByText("Source unavailable on this device · Original"),
+    ).toBeTruthy(),
+  );
+  fireEvent.click(screen.getByLabelText("Note actions"));
+  expect(screen.getByLabelText("Memorise")).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Delete Note"));
+  fireEvent.click(screen.getByLabelText("Cancel removal"));
+  fireEvent.change(screen.getByLabelText("Note title"), {
+    target: { value: "I can still edit" },
+  });
+  fireEvent.click(screen.getByLabelText("Save draft offline"));
+  expect(store.listOutbox().map((item) => item.kind)).toEqual(["note.upsert"]);
+  expect(JSON.parse(store.listOutbox()[0]?.payload_json ?? "{}")).toMatchObject(
+    { title: "I can still edit", bodyMarkdown },
+  );
 });

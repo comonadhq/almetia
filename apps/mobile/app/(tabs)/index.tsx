@@ -9,7 +9,10 @@ import {
   View,
 } from "react-native";
 import { DocumentRow } from "@/components/DocumentRow";
-import { FailedSyncBanner } from "@/components/FailedSyncBanner";
+import {
+  FailedSyncBanner,
+  PendingRemovals,
+} from "@/components/FailedSyncBanner";
 import {
   HighlightActionsMenu,
   HighlightUndoBar,
@@ -387,6 +390,7 @@ export default function MobileTodayScreen() {
         </Text>
       ) : null}
 
+      <PendingRemovals sessionUserId={sessionUserId} />
       <FailedSyncBanner
         items={today?.failedItems ?? []}
         busyId={busyOutboxId}
@@ -657,6 +661,7 @@ export default function MobileTodayScreen() {
                       author: hl.sourceAuthor,
                       locator: hl.locationStart ?? hl.attributedLocator,
                       enrolled: hl.enrolled,
+                      paused: hl.paused,
                       projectIds: hl.projectIds,
                       isStandalone: hl.isStandalone,
                     }}

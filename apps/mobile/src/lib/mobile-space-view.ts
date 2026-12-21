@@ -103,6 +103,7 @@ export interface DocumentReaderHighlightRow {
   readonly updated_at?: string | undefined;
   readonly is_local_draft?: boolean | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
   readonly project_ids?: readonly string[] | undefined;
 }
 
@@ -611,9 +612,13 @@ export function readVerifiedDocumentReaderView(params: {
         }
       }
       const activeEnrolmentHighlightIds = new Set<string>();
-      for (const enrolment of store.listLearningEnrolments("active")) {
+      const pausedIds = new Set<string>();
+      for (const enrolment of store.listLearningEnrolments()) {
         if (enrolment.highlight_id !== null) {
-          activeEnrolmentHighlightIds.add(enrolment.highlight_id);
+          (enrolment.status === "active"
+            ? activeEnrolmentHighlightIds
+            : pausedIds
+          ).add(enrolment.highlight_id);
         }
       }
       const highlightsById = new Map<string, DocumentReaderHighlightRow>();
@@ -709,8 +714,10 @@ export function readVerifiedDocumentReaderView(params: {
               const hlId = parsed.data.subject.highlightId;
               if (parsed.data.status === "active") {
                 activeEnrolmentHighlightIds.add(hlId);
+                pausedIds.delete(hlId);
               } else {
                 activeEnrolmentHighlightIds.delete(hlId);
+                pausedIds.add(hlId);
               }
               const existing = highlightsById.get(hlId);
               if (existing !== undefined) {
@@ -785,6 +792,7 @@ export function readVerifiedDocumentReaderView(params: {
           highlights.push({
             ...row,
             enrolled: activeEnrolmentHighlightIds.has(row.id),
+            paused: pausedIds.has(row.id),
             project_ids: [...(projectIdsByHighlight.get(row.id) ?? [])].filter(
               (projectId) => !deletedProjectIds.has(projectId),
             ),
@@ -798,6 +806,7 @@ export function readVerifiedDocumentReaderView(params: {
         highlights.push({
           ...row,
           enrolled: activeEnrolmentHighlightIds.has(row.id),
+          paused: pausedIds.has(row.id),
           project_ids: [...(projectIdsByHighlight.get(row.id) ?? [])].filter(
             (projectId) => !deletedProjectIds.has(projectId),
           ),

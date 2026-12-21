@@ -1,3 +1,7 @@
+import { NativeContextMenu } from "@/ui/native/controls";
+import { MobileRemovalSheet } from "@/components/MobileRemovalSheet";
+import { focusAccessibilityNode } from "@/components/TabletShell";
+import { type ComponentRef } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
   AccessibilityInfo,
@@ -13,6 +17,7 @@ import { canUndoArchive, changeReaderArchive } from "@/lib/reader-archive";
 import type { GeistMobilePalette } from "./geist-theme";
 
 interface ReaderArchiveProps {
+  readonly onDeleted: () => void;
   readonly triage: ReaderTriage;
   readonly palette: GeistMobilePalette;
   readonly sessionUserId: string | null;
@@ -47,7 +52,10 @@ export function ReaderArchiveControls({
   triage,
   palette,
   sessionUserId,
+  onDeleted,
 }: ReaderArchiveProps) {
+  const [removing, setRemoving] = useState(false);
+  const trigger = useRef<ComponentRef<typeof Pressable> | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const message = archiveStatus(triage, notice);
   const previousMessage = useRef(message);
@@ -114,21 +122,37 @@ export function ReaderArchiveControls({
           </Text>
         </Pressable>
       ) : null}
-      {canArchive ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Archive Document"
-          onPress={() => change("archive")}
-          style={[
-            styles.button,
-            {
-              backgroundColor: palette.surfaceSubtle,
-              borderColor: palette.border,
-            },
-          ]}
-        >
-          <Text style={[styles.label, { color: palette.text }]}>Archive</Text>
-        </Pressable>
+      <NativeContextMenu
+        label="More"
+        accessibilityLabel="Document actions"
+        triggerRef={trigger}
+        menuKey={triage.documentId}
+        actions={[
+          ...(canArchive ? [{ id: "archive", title: "Archive Document" }] : []),
+          { id: "delete", title: "Delete Document", destructive: true },
+        ]}
+        onAction={(id) => {
+          if (id === "archive") change("archive");
+          if (id === "delete") setRemoving(true);
+        }}
+      />
+      {removing && sessionUserId ? (
+        <MobileRemovalSheet
+          action={{
+            kind: "delete_document",
+            documentId: triage.documentId,
+            includeHighlights: false,
+          }}
+          sessionUserId={sessionUserId}
+          onClose={() => {
+            setRemoving(false);
+            focusAccessibilityNode(trigger.current);
+          }}
+          onSaved={() => {
+            setRemoving(false);
+            onDeleted();
+          }}
+        />
       ) : null}
     </>
   );

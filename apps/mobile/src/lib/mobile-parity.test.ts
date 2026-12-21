@@ -782,7 +782,8 @@ mock.module("expo-router", () => ({
   useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
 }));
 mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/auth/supabase",()=>({DEFAULT_MOBILE_API_URL:"https://api.almetia.test"}));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
 mock.module("@/components/markdown/MobileMarkdownContent", () => ({ MobileMarkdownContent: () => null }));
 mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));

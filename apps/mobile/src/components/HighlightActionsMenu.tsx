@@ -1,3 +1,7 @@
+import type { RemovalAction } from "@almetia/schemas";
+import { MobileMemoriseSheet } from "./MobileMemoriseSheet";
+import { syncActiveMobileSpace } from "@/lib/sync-active-space";
+import { MobileRemovalSheet } from "./MobileRemovalSheet";
 import {
   type ComponentRef,
   useCallback,
@@ -30,6 +34,8 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   captureHighlightEditSessionBase,
   type HighlightActionEnv,
+  type HighlightActionPlan,
+  resolveHighlightAction,
   type HighlightContextLinkResolution,
   type HighlightEditRevisionAnchor,
   type HighlightEditSessionBase,
@@ -62,6 +68,7 @@ export interface HighlightActionSubject {
   readonly author?: string | null | undefined;
   readonly locator?: string | null | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
   readonly isStandalone?: boolean | undefined;
 }
@@ -375,6 +382,11 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     onModalActiveChange,
   } = props;
   const { tokens } = useMobileTheme();
+  const [memoriseId, setMemoriseId] = useState<string | null>(null);
+  const [removal, setRemoval] = useState<{
+    action: RemovalAction;
+    draft?: Extract<HighlightActionPlan, { kind: "delete_highlight" }>;
+  } | null>(null);
   const reduceMotion = useReducedMotion();
   const modalAnimationType = resolveModalAnimationType(reduceMotion);
   const cardRef = useRef<ComponentRef<typeof View> | null>(null);
@@ -427,13 +439,15 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const notifyModalActive = useCallback(
     (highlightId: string) => {
       const isOpen =
+        memoriseId !== null ||
+        removal !== null ||
         menuOpenRef.current ||
         activeEditDraftRef.current?.open === true ||
         projectsOpenRef.current ||
         cardShareOpenRef.current;
       syncReportedActive(isOpen ? highlightId : null);
     },
-    [syncReportedActive],
+    [syncReportedActive, removal, memoriseId],
   );
   const setActiveEditDraft = useCallback(
     (
@@ -536,7 +550,12 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     restoreMenuFocus();
   }, [restoreMenuFocus, setProjectsOpen]);
 
-  const anyModalOpen = editOpen || projectsOpen || cardShareOpen;
+  const anyModalOpen =
+    editOpen ||
+    projectsOpen ||
+    cardShareOpen ||
+    removal !== null ||
+    memoriseId !== null;
 
   useEffect(() => {
     if (!menuOpenRef.current) {
@@ -586,8 +605,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
     anyModalOpen,
   );
 
-  const isStandalone =
-    highlight.isStandalone === true || highlight.documentId === null;
+  const paused = highlight.paused === true;
   const isEnrolled = highlight.enrolled === true;
 
   const buildEnv = useCallback(
@@ -603,6 +621,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
 
   const actions = useMemo<readonly ContextMenuAction[]>(() => {
     const items: ContextMenuAction[] = [
+      { id: "memorise", title: "Memorise" },
       { id: "edit", title: "Edit note & color" },
       { id: "copy", title: "Copy with attribution" },
       { id: "share_text", title: "Share text" },
@@ -610,21 +629,25 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       { id: "assign_project", title: "Assign to Project" },
       {
         id: "toggle_enrolment",
-        title: isEnrolled ? "Pause Daily Review" : "Enrol in Daily Review",
+        title: isEnrolled
+          ? "Pause Daily Review"
+          : paused
+            ? "Resume Daily Review"
+            : "Enrol in Daily Review",
       },
     ];
     if (showOpenContext === true && onOpenContext !== undefined) {
       items.push({ id: "open_context", title: "Open in context" });
     }
-    if (!isStandalone) {
-      items.push({
-        id: "delete",
-        title: "Delete Highlight",
-        destructive: true,
-      });
-    }
+    if (isEnrolled || paused)
+      items.push({ id: "end", title: "Remove from memory" });
+    items.push({
+      id: "delete",
+      title: "Delete Highlight",
+      destructive: true,
+    });
     return items;
-  }, [isEnrolled, isStandalone, onOpenContext, showOpenContext]);
+  }, [isEnrolled, paused, onOpenContext, showOpenContext]);
 
   const handleAction = useCallback(
     async (actionId: string) => {
@@ -724,20 +747,44 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
           }
           return;
         }
+        case "memorise":
+        case "end":
         case "delete": {
-          const res = await highlightFlow(buildEnv(), {
+          const resolved = resolveHighlightAction(buildEnv(), {
             kind: "delete",
             highlightId: actionHighlightId,
           });
-          if (res.ok && res.value.event.kind === "deleted") {
-            onDeleted?.({
-              outboxOpId: res.value.event.clientOpId,
-              highlightId: res.value.event.highlightId,
-              message: "Highlight deleted.",
+          if (!resolved.ok) {
+            onNotice?.(resolved.error.message);
+            return;
+          }
+          if (resolved.value.kind !== "delete_highlight") return;
+          const { target } = resolved.value;
+          if (
+            target.documentId !== highlight.documentId ||
+            target.text !== highlight.text
+          ) {
+            onNotice?.("The passage changed. Open its actions again.");
+            return;
+          }
+          if (actionId === "memorise") {
+            if (target.isLocalDraft || target.awaitingServerRevision) {
+              onNotice?.("Sync the passage before you create a card.");
+              return;
+            }
+            setMemoriseId(target.id);
+          } else if (actionId === "end") {
+            setRemoval({
+              action: {
+                kind: "end_learning",
+                subject: { kind: "highlight", highlightId: target.id },
+              },
             });
-            onChanged?.();
-          } else if (!res.ok) {
-            onNotice?.(res.error.message);
+          } else {
+            setRemoval({
+              action: { kind: "delete_highlight", highlightId: target.id },
+              ...(target.isLocalDraft ? { draft: resolved.value } : {}),
+            });
           }
           return;
         }
@@ -751,10 +798,10 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       highlight.documentId,
       highlight.id,
       highlight.note,
+      highlight.text,
       isEnrolled,
       nextShareCardRequestId,
       onChanged,
-      onDeleted,
       onNotice,
       onOpenContext,
       setActiveEditDraft,
@@ -1044,6 +1091,49 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
         onOpenChange={handleContextMenuOpenChange}
       />
 
+      {memoriseId && sessionUserId ? (
+        <MobileMemoriseSheet
+          source={{ kind: "highlight", highlightId: memoriseId }}
+          sessionUserId={sessionUserId}
+          onClose={() => {
+            setMemoriseId(null);
+            restoreMenuFocus();
+          }}
+          onSaved={() => {
+            setMemoriseId(null);
+            restoreMenuFocus();
+            void syncActiveMobileSpace().then(
+              () => onChanged?.(),
+              () =>
+                onNotice?.("Card saved. Sync to update Review on this device."),
+            );
+          }}
+        />
+      ) : null}
+      {removal && sessionUserId ? (
+        <MobileRemovalSheet
+          {...removal}
+          sessionUserId={sessionUserId}
+          onClose={() => {
+            setRemoval(null);
+            restoreMenuFocus();
+          }}
+          onSaved={(id, status) => {
+            setRemoval(null);
+            if (status === "review")
+              onNotice?.("Sync and review this change in Today.");
+            else if (removal.action.kind === "delete_highlight") {
+              onDeleted?.({
+                outboxOpId: id,
+                highlightId: removal.action.highlightId,
+                message: "Deletion pending sync.",
+              });
+            } else onNotice?.("Practice ended on this device. Pending sync.");
+            onChanged?.();
+            restoreMenuFocus();
+          }}
+        />
+      ) : null}
       <Modal
         transparent
         visible={editOpen}

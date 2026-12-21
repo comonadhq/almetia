@@ -5,6 +5,7 @@ import {
   type OutboxKind,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
+import { removalFromOutbox, removalLabel } from "./removal-outbox";
 
 const OutboxPayloadSummarySchema = z.object({
   url: z.string().min(1).optional(),
@@ -37,6 +38,13 @@ export interface FailedOutboxEntry {
 }
 
 export function isFailedOutboxEntryRetryable(item: OutboxItem): boolean {
+  if (
+    item.kind === "removal.confirm" ||
+    ((item.kind === "highlight.delete" ||
+      item.kind === "learning.enrolment.set") &&
+      item.error_reason?.includes("stale_base"))
+  )
+    return false;
   return !(
     item.error_reason !== null &&
     item.error_reason.startsWith(DEDUPLICATED_HIGHLIGHT_PROTECTED_PREFIX)
@@ -101,6 +109,18 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         retryable,
         createdAt: item.created_at,
       };
+    case "removal.confirm": {
+      const action = removalFromOutbox(item);
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: action ? removalLabel(action) : "Removal",
+        detail: "Review the current details before you confirm again.",
+        reason,
+        retryable,
+        createdAt: item.created_at,
+      };
+    }
     case "highlight.delete":
       return {
         id: item.id,
@@ -281,7 +301,13 @@ export async function retryFailedOutboxEntry(options: {
   readonly spaceId?: string;
   readonly sync?: () => Promise<void>;
 }): Promise<readonly FailedOutboxEntry[]> {
-  if (options.store.isDeduplicatedDeleteProtected(options.id)) {
+  const row = options.store.getOutboxItem(options.id);
+  if (
+    !row ||
+    row.space_id !== (options.spaceId ?? options.store.getActiveSpaceId()) ||
+    !isFailedOutboxEntryRetryable(row) ||
+    options.store.isDeduplicatedDeleteProtected(options.id)
+  ) {
     return listFailedOutboxEntries(options.store, options.spaceId);
   }
   options.store.retry(options.id);

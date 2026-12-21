@@ -152,16 +152,11 @@ function resolveCardSubject(
   return null;
 }
 
-const MobileEnrolmentOpSchema = z.strictObject({
-  ...LearningEnrolmentSetSyncOpSchema.shape,
-  enrolmentId: UuidSchema.optional(),
-});
-
 type PendingEnrolmentMutation =
   | {
       readonly kind: "single";
       readonly subjectKey: string;
-      readonly op: z.infer<typeof MobileEnrolmentOpSchema>;
+      readonly op: z.infer<typeof LearningEnrolmentSetSyncOpSchema>;
       readonly canReplace: boolean;
     }
   | {
@@ -320,7 +315,7 @@ function readPendingReviewOverlay(
     }
 
     if (item.kind === "learning.enrolment.set") {
-      const parsed = MobileEnrolmentOpSchema.safeParse(raw);
+      const parsed = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
       if (!parsed.success) continue;
       enrolmentMutations.push({
         kind: "single",

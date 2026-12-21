@@ -90,6 +90,18 @@ let mockRouteParams: Record<string, string | undefined> = {};
 let mockPathname = "/";
 let mockScreenFocused = true;
 const mockScreenFocusListeners = new Set<() => void>();
+const mockRouter = {
+  push: (target: unknown) => {
+    recordedRouterPushes.push(target);
+  },
+  replace: (target: unknown) => {
+    recordedRouterPushes.push(target);
+  },
+  back: () => {
+    mockRouterBackCount += 1;
+  },
+  canGoBack: () => mockRouterCanGoBack,
+};
 let mockRouterCanGoBack = true;
 let mockRouterBackCount = 0;
 const recordedRouterPushes: unknown[] = [];
@@ -1368,18 +1380,7 @@ export function installMobileAppTestMocks(): void {
       },
       { Screen: () => null },
     ),
-    useRouter: () => ({
-      push: (target: unknown) => {
-        recordedRouterPushes.push(target);
-      },
-      replace: (target: unknown) => {
-        recordedRouterPushes.push(target);
-      },
-      back: () => {
-        mockRouterBackCount += 1;
-      },
-      canGoBack: () => mockRouterCanGoBack,
-    }),
+    useRouter: () => mockRouter,
     usePathname: () => mockPathname,
     useLocalSearchParams: () => mockRouteParams,
     useFocusEffect: (cb: () => void | (() => void)) => {

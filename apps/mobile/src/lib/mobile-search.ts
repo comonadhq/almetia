@@ -361,6 +361,7 @@ function overlayFor(
     }
     const deleted = new Set<string>();
     const deletedHighlights = new Set<string>();
+    const deletedNotes = new Set<string>();
     const triage = new Map<string, { reading?: string; brain?: string }>();
     const anchors = new Map<string, HighlightAnchor>();
     const addedByHighlight = new Map<string, Set<string>>();
@@ -377,6 +378,13 @@ function overlayFor(
       }
     }
     for (const op of ops) {
+      if (op.kind === "removal.confirm" && op.spaceId === spaceId) {
+        const { action } = op;
+        if (action.kind === "delete_document") deleted.add(action.documentId);
+        if (action.kind === "delete_note") deletedNotes.add(action.noteId);
+        if (action.kind === "delete_highlight")
+          deletedHighlights.add(action.highlightId);
+      }
       if (op.kind === "document.delete") deleted.add(op.documentId);
       if (op.kind === "highlight.delete") deletedHighlights.add(op.id);
       if (op.kind === "document.triage") {
@@ -584,6 +592,7 @@ function overlayFor(
     }
 
     function visible(hit: Candidate) {
+      if (hit.kind === "note" && deletedNotes.has(hit.id)) return false;
       if (input.types && input.types.includes(hit.kind) === false) return false;
       if (hit.kind === "highlight") {
         if (deletedHighlights.has(hit.id)) return false;

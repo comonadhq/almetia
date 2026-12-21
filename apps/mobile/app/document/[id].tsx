@@ -1,3 +1,5 @@
+import { MobileMemoriseSheet } from "@/components/MobileMemoriseSheet";
+import { mapNativeSelection } from "@/lib/reader-anchors";
 import {
   createHighlightResolutionIndex,
   createInitialDualProgressState,
@@ -7,6 +9,7 @@ import {
   HighlightAnchorSchema,
   projectMarkdownToReaderText,
   type ReadingProgressUnit,
+  type MemoriseSource,
 } from "@almetia/schemas";
 import {
   Stack,
@@ -223,6 +226,7 @@ export default function MobileDocumentReaderScreen() {
     useState<BoundReaderSelection | null>(null);
   const [selectedColor, setSelectedColor] =
     useState<HighlightColorName>("amber");
+  const [memorise, setMemorise] = useState<MemoriseSource | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [pendingHighlightUndo, setPendingHighlightUndo] =
@@ -864,6 +868,7 @@ export default function MobileDocumentReaderScreen() {
         locator: hl.location_start ?? hl.attributed_locator ?? null,
         attributedTo: hl.attributed_to ?? null,
         enrolled: hl.enrolled,
+        paused: hl.paused,
         projectIds: hl.project_ids ?? [],
         isLocalDraft: hl.is_local_draft,
         status,
@@ -921,6 +926,7 @@ export default function MobileDocumentReaderScreen() {
 
   useEffect(() => {
     setBoundSelection(null);
+    setMemorise(null);
     setNoteDraft("");
     setFocusedHighlightId(null);
   }, [activeDocumentId, activeSnapshotId]);
@@ -1710,6 +1716,10 @@ export default function MobileDocumentReaderScreen() {
               <ReaderArchiveControls
                 key={`${view.triage.spaceId}:${documentId}`}
                 triage={view.triage}
+                onDeleted={() => {
+                  if (router.canGoBack?.()) router.back();
+                  else router.replace("/(tabs)/library");
+                }}
                 sessionUserId={sessionUserId}
                 palette={palette}
               />
@@ -1851,6 +1861,7 @@ export default function MobileDocumentReaderScreen() {
                 author: view.document?.author ?? item.attributedTo ?? null,
                 locator: item.locator ?? null,
                 enrolled: item.enrolled,
+                paused: item.paused,
                 projectIds: item.projectIds,
                 isStandalone: false,
               }}
@@ -2037,6 +2048,7 @@ export default function MobileDocumentReaderScreen() {
                   author: view.document?.author ?? item.attributedTo ?? null,
                   locator: item.locator ?? null,
                   enrolled: item.enrolled,
+                  paused: item.paused,
                   projectIds: item.projectIds,
                   isStandalone: false,
                 }}
@@ -2093,6 +2105,44 @@ export default function MobileDocumentReaderScreen() {
             })}
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="Memorise selection"
+              onPress={() => {
+                if (
+                  !projection ||
+                  activeDocumentId !== activeDocumentIdRef.current ||
+                  activeSnapshotId !== activeSnapshotIdRef.current
+                )
+                  return;
+                const anchor = mapNativeSelection({
+                  snapshotId: activeSnapshotId,
+                  plainText: projection.plainText,
+                  startOffset: selection.startOffset,
+                  endOffset: selection.endOffset,
+                  exact: selection.exact,
+                });
+                if (!anchor.ok) {
+                  setStatusNotice("Select the passage again.");
+                  return;
+                }
+                setMemorise({
+                  kind: "selection",
+                  documentId: activeDocumentId,
+                  anchor: anchor.value,
+                  color: selectedColor,
+                  note: noteDraft.trim() || null,
+                });
+              }}
+              style={[
+                styles.saveHighlightButton,
+                { backgroundColor: palette.surfaceSubtle },
+              ]}
+            >
+              <Text style={[styles.saveHighlightText, { color: palette.text }]}>
+                Memorise
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
               accessibilityLabel="Save Highlight"
               onPress={() =>
                 handleSaveSelection(selection, selectedColor, noteDraft, {
@@ -2122,6 +2172,25 @@ export default function MobileDocumentReaderScreen() {
             accessibilityLabel="Highlight note editor"
           />
         </View>
+      ) : null}
+      {memorise && sessionUserId ? (
+        <MobileMemoriseSheet
+          source={memorise}
+          sessionUserId={sessionUserId}
+          onClose={() => setMemorise(null)}
+          onSaved={() => {
+            setMemorise(null);
+            setBoundSelection(null);
+            setNoteDraft("");
+            void syncActiveMobileSpace().then(
+              () => reloadView(),
+              () =>
+                setStatusNotice(
+                  "Card saved. Sync to update Review on this device.",
+                ),
+            );
+          }}
+        />
       ) : null}
     </SafeAreaView>
   );
@@ -2245,6 +2314,7 @@ const styles = StyleSheet.create({
     fontStyle: "italic",
   },
   swatchRow: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,

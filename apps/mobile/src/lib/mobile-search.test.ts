@@ -1835,7 +1835,7 @@ mock.module("@/lib/auth/auth-context", () => ({
     userEmail: "reader@example.test",
   }),
 }));
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 mock.module("@/theme/theme-context", () => ({
   useMobileTheme: () => ({
     scheme: "light",
@@ -2127,7 +2127,7 @@ mock.module("@/lib/auth/auth-context", () => ({
     userEmail: "reader@example.test",
   }),
 }));
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => activeStore }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => activeStore, getOpenMobileSpaceStore: () => activeStore }));
 mock.module("@/theme/theme-context", () => ({
   useMobileTheme: () => ({
     scheme: "light",
@@ -2532,7 +2532,7 @@ mock.module("@/lib/auth/auth-context", () => ({
     userEmail: "reader@example.test",
   }),
 }));
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => activeStore }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => activeStore, getOpenMobileSpaceStore: () => activeStore }));
 mock.module("@/theme/theme-context", () => ({
   useMobileTheme: () => ({
     scheme: "light",
