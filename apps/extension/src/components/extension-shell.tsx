@@ -300,6 +300,19 @@ function browserDisplayName(browser: "chrome" | "edge" | "firefox"): string {
   return "Chrome";
 }
 
+function sameDraftOwner(
+  previous: ExtensionConfig | null,
+  next: ExtensionConfig,
+): boolean {
+  if (
+    !previous ||
+    normalizeBaseUrl(previous.apiBaseUrl) !== normalizeBaseUrl(next.apiBaseUrl)
+  )
+    return false;
+  if (previous.spaceId) return previous.spaceId === next.spaceId;
+  return previous.token === next.token;
+}
+
 export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const effectiveFetch = fetchImpl ?? fetch;
   const useBackgroundTransport = fetchImpl === undefined;
@@ -366,6 +379,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const [syncingQueue, setSyncingQueue] = useState(false);
   const tabGenRef = useRef(0);
   const activeConfigRef = useRef<ExtensionConfig | null>(null);
+  const activeUrlRef = useRef<string | undefined>(undefined);
   const activeTabIdRef = useRef<number | undefined>(undefined);
   const activeWindowIdRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
@@ -536,6 +550,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       const tabResult = await queryActiveTab(webext);
       if (!mountedRef.current || generation !== tabGenRef.current) return null;
       setActiveTab(tabResult.tab);
+      activeUrlRef.current = tabResult.tab.url;
       activeTabIdRef.current = tabResult.tab.id;
       activeWindowIdRef.current = tabResult.tab.windowId;
       if (tabResult.selection.length > 0) {
@@ -662,17 +677,21 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               setSelectedProjectId(INBOX_PROJECT_VALUE);
               setView("main");
               void syncActiveTabState(webext, nextConfig, false);
-            } else if (
-              prevConfig.apiBaseUrl !== nextConfig.apiBaseUrl ||
-              prevConfig.portalBaseUrl !== nextConfig.portalBaseUrl ||
-              prevConfig.token !== nextConfig.token ||
-              prevConfig.spaceId !== nextConfig.spaceId
-            ) {
+            } else if (!sameDraftOwner(prevConfig, nextConfig)) {
               setProjects([]);
               setNewProjectName("");
               setNewProjectOpen(false);
               setSelectedProjectId(INBOX_PROJECT_VALUE);
               void syncActiveTabState(webext, nextConfig, false);
+            } else if (
+              prevConfig.token !== nextConfig.token ||
+              prevConfig.spaceId !== nextConfig.spaceId
+            ) {
+              void hydratePageAndProjects(
+                webext,
+                nextConfig,
+                activeUrlRef.current,
+              );
             }
           }
         });
@@ -703,6 +722,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     const onTabUpdated = (
       tabId: number,
       changeInfo: { readonly status?: string; readonly url?: string },
+      tab: WebExtTab,
     ) => {
       const cfg = activeConfigRef.current;
       if (cfg === null) return;
@@ -713,6 +733,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         return;
       }
       if (changeInfo.url !== undefined || changeInfo.status === "complete") {
+        const url = changeInfo.url ?? tab.url;
+        if (url && url === activeUrlRef.current) return;
         void syncActiveTabState(webext, cfg, true);
       }
     };
@@ -741,7 +763,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         webext.runtime.onMessage?.removeListener?.(onRuntimeMessage);
       }
     };
-  }, [surface, syncActiveTabState, reloadQueue]);
+  }, [surface, syncActiveTabState, reloadQueue, hydratePageAndProjects]);
 
   const urlCheck = validateClippableUrl(activeTab.url);
   const needsTabGrant =
@@ -788,11 +810,15 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     ) {
       setReceipts([]);
       setQueueError(null);
-      setSelectedProjectId(INBOX_PROJECT_VALUE);
-      setProjects([]);
-      setNewProjectName("");
-      setNewProjectOpen(false);
-      await syncActiveTabState(webext, config, false);
+      if (sameDraftOwner(prior, config)) {
+        await hydratePageAndProjects(webext, config, activeUrlRef.current);
+      } else {
+        setSelectedProjectId(INBOX_PROJECT_VALUE);
+        setProjects([]);
+        setNewProjectName("");
+        setNewProjectOpen(false);
+        await syncActiveTabState(webext, config, false);
+      }
     }
     if (!backgroundConnected) {
       await webext.action.setBadgeText({ text: "" });
@@ -1079,7 +1105,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             standalone: kind === "standalone",
             documentId,
           };
-    const signature = JSON.stringify(request);
+    const signature = JSON.stringify({ ...request, owner: undefined });
     const slot = form + ":" + kind;
     const previous = unconfirmed.current.get(slot);
     const idempotencyKey =

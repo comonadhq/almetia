@@ -126,6 +126,16 @@ function installSidepanelMock(stored: Record<string, unknown>) {
         fn({ tabId, windowId });
       }
     },
+    reconnect(config: unknown) {
+      const prev = store.get(STORAGE_KEY_CONFIG);
+      store.set(STORAGE_KEY_CONFIG, config);
+      for (const fn of storageChangedListeners) {
+        fn(
+          { [STORAGE_KEY_CONFIG]: { oldValue: prev, newValue: config } },
+          "local",
+        );
+      }
+    },
     removeConfig() {
       const prev = store.get(STORAGE_KEY_CONFIG);
       store.delete(STORAGE_KEY_CONFIG);
@@ -746,4 +756,49 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
       ).toBeTruthy();
     });
   });
+});
+
+test("resolving a Space and finishing the same tab keep both drafts [control:capture-keep-drafts]", async () => {
+  const config = {
+    token: "alm_pat_original",
+    apiBaseUrl: "https://api.almetia.com",
+  };
+  const env = installSidepanelMock({ [STORAGE_KEY_CONFIG]: config });
+  const user = userEvent.setup();
+  const fetchImpl: FetchLike = async (url) =>
+    Response.json(
+      url.includes("/projects")
+        ? { projects: [] }
+        : { documents: [], nextCursor: null },
+    );
+  render(<ClipperSidepanel fetchImpl={fetchImpl} />);
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "Clip draft",
+  );
+  await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+  await user.type(screen.getByLabelText("New highlight"), "Highlight draft");
+  for (const update of [
+    () => env.reconnect({ ...config, spaceId: "first" }),
+    () => env.reconnect({ ...config, spaceId: "first", token: "alm_pat_next" }),
+    () =>
+      env.navigateTab({
+        id: 99,
+        windowId: 2,
+        title: "Deep Work Essay",
+        url: "https://example.invalid/deep-work/",
+      }),
+  ]) {
+    update();
+    await user.click(screen.getByRole("tab", { name: "Clip" }));
+    expect(screen.getByDisplayValue("Clip draft")).toBeTruthy();
+    await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+    expect(screen.getByDisplayValue("Highlight draft")).toBeTruthy();
+  }
+  env.reconnect({ ...config, spaceId: "second", token: "alm_pat_other" });
+  await waitFor(() =>
+    expect(screen.queryByDisplayValue("Highlight draft")).toBeNull(),
+  );
+  await user.click(screen.getByRole("tab", { name: "Clip" }));
+  expect(screen.queryByDisplayValue("Clip draft")).toBeNull();
 });
