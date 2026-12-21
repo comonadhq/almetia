@@ -976,6 +976,73 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
     expect(freshPush.results[0]?.status).toBe("applied");
   });
 
+  test("an old Resume cannot create an enrolment after removal [control:retired-learning]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const noteId = randomUUID();
+    const subject = { kind: "note", noteId };
+    const enrolmentId = randomUUID();
+    const sql = spaceDb.client;
+    await sql`insert into public.notes (space_id,id,slug,title,body_markdown)
+      values (${spaceId},${noteId},${noteId},'Keep this','Saved text')`;
+    await sql`insert into public.learning_enrolments (id,space_id,note_id,status,deleted_at)
+      values (${enrolmentId},${spaceId},${noteId},'paused',now())`;
+    const set = (input: object) =>
+      app.request("/v1/learning/enrolment", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ subject, status: "active", ...input }),
+      });
+    expect((await set({})).status).toBe(404);
+    expect((await set({ enrolmentId })).status).toBe(404);
+    expect(
+      await sql`select id from public.learning_enrolments where note_id=${noteId} and deleted_at is null`,
+    ).toHaveLength(0);
+    const sync = await pushSpaceOps(
+      spaceDb,
+      {
+        kind: "jwt",
+        userId: USER_ID,
+        spaceId,
+        scopes: [...API_SCOPES],
+        plan: "beta",
+        trialEndsAt: null,
+      },
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: randomUUID(),
+            kind: "learning.enrolment.set",
+            subject,
+            status: "active",
+            baseSyncSeq: 1,
+          },
+        ],
+      }),
+    );
+    expect(sync.results[0]?.status).toBe("rejected");
+    const freshId = randomUUID();
+    await sql`insert into public.learning_enrolments (space_id,id,note_id,status)
+      values (${spaceId},${freshId},${noteId},'paused')`;
+    expect((await set({ enrolmentId })).status).toBe(404);
+    expect((await set({})).status).toBe(404);
+    expect(
+      z
+        .array(z.object({ id: z.uuid(), status: z.string() }))
+        .parse(
+          await sql`select id,status from public.learning_enrolments where note_id=${noteId} and deleted_at is null`,
+        ),
+    ).toEqual([{ id: freshId, status: "paused" }]);
+    expect((await set({ enrolmentId: freshId })).status).toBe(200);
+  });
+
   test("filters learning.listEnrolments by highlightIds and noteIds past the 200-row cap", async () => {
     const app = createApiApp({
       spaceDb,

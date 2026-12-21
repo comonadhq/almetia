@@ -8,6 +8,7 @@ import {
   documents,
   highlights,
   knowledgeLinks,
+  learningEnrolments,
   notes,
   projectItems,
   projects,
@@ -376,6 +377,9 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
           projectId: proj.id,
           noteId: rootNoteId,
         });
+        await tx
+          .insert(learningEnrolments)
+          .values({ spaceId: spaceA, noteId: rootNoteId });
         await tx.insert(recallCards).values({
           spaceId: spaceA,
           noteId: rootNoteId,
@@ -416,6 +420,9 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
     expect(deleted.value.deletedChunkCount).toBe(1);
     expect(deleted.value.deletedProjectItemCount).toBe(1);
     expect(deleted.value.deletedRecallCardCount).toBe(1);
+    expect(
+      await spaceDb.client`select id from public.learning_enrolments where note_id=${rootNoteId} and deleted_at is null`,
+    ).toHaveLength(0);
 
     const remainingActiveDependents = await withSpaceTransaction(
       spaceDb,

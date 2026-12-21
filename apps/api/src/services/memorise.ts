@@ -33,7 +33,7 @@ import {
   computeCapturePayloadDigest,
   recordCaptureEventInTx,
 } from "./captures";
-import { createRecallCard } from "./learning";
+import { createRecallCard, lastRetirement } from "./learning";
 
 export function requireMemoriseAccess(
   principal: SpacePrincipal,
@@ -260,6 +260,9 @@ export async function loadMemoriseSource(
     source,
     detail,
     paused,
+    retirement: subject
+      ? await lastRetirement(tx, spaceId, subject)
+      : undefined,
   });
   return { version, text, title, author, eligible, paused };
 }

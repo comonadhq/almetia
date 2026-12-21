@@ -6,10 +6,10 @@ import {
   knowledgeLinks,
   notes,
   projectItems,
-  recallCards,
 } from "@almetia/db";
 import { embedTextsWithFallback } from "@almetia/domain-ai";
 import { chunkMarkdown } from "@almetia/domain-ingestion";
+import { retireLearning } from "./learning";
 import { clearDailyQuoteForSubject } from "./daily-quote";
 import {
   collectUniqueNoteLinks,
@@ -1420,17 +1420,12 @@ export async function deleteNoteById(
     )
     .returning({ id: projectItems.id });
 
-  const deletedRecallCards = await tx
-    .update(recallCards)
-    .set({ deletedAt: now })
-    .where(
-      and(
-        eq(recallCards.spaceId, spaceId),
-        eq(recallCards.noteId, existing.id),
-        isNull(recallCards.deletedAt),
-      ),
-    )
-    .returning({ id: recallCards.id });
+  const retired = await retireLearning(
+    tx,
+    spaceId,
+    { kind: "note", noteId: existing.id },
+    now,
+  );
 
   await tx
     .update(notes)
@@ -1450,7 +1445,7 @@ export async function deleteNoteById(
       deletedLinkCount: deletedLinks.length,
       deletedChunkCount: deletedChunks.length,
       deletedProjectItemCount: deletedProjectItems.length,
-      deletedRecallCardCount: deletedRecallCards.length,
+      deletedRecallCardCount: retired.cardCount,
     },
   };
 }

@@ -2411,6 +2411,11 @@ async function executeOnePushOp(
         };
       }
       const outcome = await setLearningEnrolment(sp, spaceId, {
+        ...(existing &&
+        op.baseSyncSeq !== undefined &&
+        op.baseSyncSeq <= existing.syncSeq
+          ? { enrolmentId: existing.id }
+          : {}),
         subject: op.subject,
         status: op.status,
       });
