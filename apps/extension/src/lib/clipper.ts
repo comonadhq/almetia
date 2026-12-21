@@ -81,10 +81,10 @@ export const SaveUrlResponseSchema = z.object({
     title: z.string(),
     canonicalUrl: z.string().nullable(),
     readingStatus: z.string(),
-    fetchStatus: z.string(),
+    fetchStatus: z.enum(["pending", "fetching", "ready", "failed"]),
   }),
   jobQueued: z.boolean(),
-  captureEventId: z.string().min(1).optional(),
+  captureEventId: z.uuid(),
   deduplicated: z.boolean().optional(),
   resolvedToInbox: z.boolean().optional(),
 });
@@ -1071,13 +1071,46 @@ export async function saveClipUrl(
   );
 }
 
+export function resolveVideoCapture(saved: SaveUrlResponse): CaptureReceipt {
+  const identity = {
+    captureEventId: saved.captureEventId,
+    duplicate: saved.deduplicated ?? false,
+    resolvedToInbox: saved.resolvedToInbox ?? false,
+  };
+  const status = saved.document.fetchStatus;
+  switch (status) {
+    case "ready":
+      return { ...identity, state: "completed", documentId: saved.document.id };
+    case "failed":
+      return {
+        ...identity,
+        state: "failed",
+        documentId: null,
+        error: "The video copy failed. Select Retry.",
+      };
+    case "pending":
+    case "fetching":
+      return { ...identity, state: "pending", documentId: null };
+    default: {
+      const unhandled: never = status;
+      return unhandled;
+    }
+  }
+}
+
 export async function clipPageAndOptionalHighlight(
   config: ExtensionConfig,
   input: ClipInput,
   fetchImpl: FetchLike = fetch,
-): Promise<ClipResult> {
+): Promise<
+  | ClipResult
+  | { unfinished: Extract<CaptureReceipt, { state: "pending" | "failed" }> }
+> {
   const validConfig = ExtensionConfigSchema.parse(config);
   const saved = await saveClipUrl(validConfig, input, fetchImpl);
+  const receipt = resolveVideoCapture(saved);
+  if (receipt.state === "pending" || receipt.state === "failed")
+    return { unfinished: receipt };
   input.onProgress?.({ documentId: saved.document.id, saved });
 
   const trimmedTranscript = input.transcriptText?.trim() ?? "";

@@ -1144,3 +1144,86 @@ test("losing a tab after the server commit never queues a second Highlight [cont
   expect(calls).toHaveLength(1);
   expect(await readOfflineQueue(env.storage)).toEqual([]);
 });
+
+test("video saves wait for extraction and retry dispatch by event ID before adding a passage [control:capture-video-status]", async () => {
+  for (const offline of [false, true]) {
+    for (const fetchStatus of ["pending", "failed"]) {
+      const config = {
+        ...VALID_CONFIG,
+        spaceId: "75691876-1111-4111-8111-111111111123",
+      };
+      const env = createFakeBackgroundEnv(config);
+      const requests: string[] = [];
+      let connected = !offline;
+      const controller = createBackgroundController({
+        api: env.api,
+        payloadStore: createMemoryPayloadStore(),
+        fetchImpl: async (url) => {
+          if (!connected) throw new TypeError("Lost reply");
+          requests.push(new URL(url).pathname);
+          if (url.endsWith("/save-url"))
+            return Response.json({
+              document: {
+                id: documentId,
+                title: "Lesson",
+                canonicalUrl: null,
+                readingStatus: "inbox",
+                fetchStatus,
+              },
+              jobQueued: fetchStatus === "pending",
+              captureEventId: eventId,
+            });
+          if (url.endsWith("/highlights"))
+            return Response.json({
+              highlight: {
+                id: highlightId,
+                documentId,
+                text: "A clip",
+                note: null,
+              },
+              deduplicated: false,
+              recallCardCreated: false,
+            });
+          return Response.json({
+            capture: {
+              id: eventId,
+              spaceId: config.spaceId,
+              state: "completed",
+              resultDocumentId: documentId,
+            },
+            jobQueued: false,
+          });
+        },
+      });
+      const result = await controller.handleMessage({
+        ...page,
+        video: true,
+        url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        selectionText: "A clip",
+      });
+      connected = true;
+      const [initial] = await readOfflineQueue(env.storage);
+      const retry = { type: "almetia:retry_queue_entry", entryId: initial?.id };
+      if (offline) await controller.handleMessage(retry);
+      else
+        expect(result).toMatchObject({
+          ok: fetchStatus === "pending",
+          documentId: null,
+          queueEntryId: initial?.id,
+        });
+      expect(requests).toEqual(["/v1/documents/save-url"]);
+      expect((await readOfflineQueue(env.storage))[0]).toMatchObject({
+        captureEventId: eventId,
+        documentId: null,
+        status: fetchStatus === "failed" ? "failed" : "polling",
+      });
+      await controller.handleMessage(retry);
+      expect(requests).toEqual([
+        "/v1/documents/save-url",
+        fetchStatus === "failed" ? "/v1/captures/retry" : "/v1/captures/detail",
+        "/v1/highlights",
+      ]);
+      expect(await readOfflineQueue(env.storage)).toEqual([]);
+    }
+  }
+});

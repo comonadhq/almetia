@@ -13,6 +13,7 @@ import {
 import {
   attachDocumentTranscript,
   captureActivePage,
+  resolveVideoCapture,
   saveClipUrl,
   type CaptureDetailResponse,
   type CaptureRetryResponse,
@@ -955,14 +956,38 @@ async function deliverEntry(
       !entry.captureEventId
     ) {
       if (entry.video) {
-        const saved = await saveClipUrl(config, entry, fetchImpl);
+        const saved = resolveVideoCapture(
+          await saveClipUrl(config, entry, fetchImpl),
+        );
         progress = {
           ...progress,
-          documentId: saved.document.id,
-          captureEventId: saved.captureEventId ?? null,
-          duplicate: saved.deduplicated ?? false,
-          resolvedToInbox: saved.resolvedToInbox ?? false,
+          documentId: saved.documentId,
+          captureEventId: saved.captureEventId,
+          duplicate: saved.duplicate,
+          resolvedToInbox: saved.resolvedToInbox,
         };
+        if (saved.state === "failed") {
+          return stop(
+            {
+              ...progress,
+              status: "failed",
+              serverCaptureFailed: true,
+              lastError: saved.error,
+            },
+            "failed",
+          );
+        }
+        if (saved.state === "pending") {
+          return stop(
+            {
+              ...progress,
+              status: "polling",
+              nextAttemptAt: now + 5_000,
+              lastError: null,
+            },
+            "polling",
+          );
+        }
         if (!(await checkpoint(deps, progress))) return { kind: "removed" };
       } else {
         const blob =

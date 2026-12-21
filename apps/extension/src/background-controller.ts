@@ -739,10 +739,25 @@ export function createBackgroundController(deps: BackgroundDeps) {
           },
           fetchImpl,
         );
+        if ("unfinished" in result) {
+          receipt = result.unfinished;
+          networkComplete = true;
+          const error = receipt.state === "failed" ? receipt.error : undefined;
+          const queueEntryId = await queuePage(
+            error ? "failed" : "polling",
+            error,
+          );
+          return {
+            ...receipt,
+            ok: !error,
+            queueEntryId,
+            queuedChainedWork: !error && (hasHighlight || hasTranscript),
+          };
+        }
         networkComplete = true;
         const notice = await complete(config, msg.tabId, {
           url: validUrl.url,
-          projectId: msg.projectId ?? null,
+          projectId: video?.resolvedToInbox ? null : (msg.projectId ?? null),
           documentId: result.documentId,
           highlightId: result.highlightId,
           captureEventId: video?.captureEventId ?? null,
