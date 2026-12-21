@@ -22,12 +22,16 @@ export type RemovalAction = z.infer<typeof RemovalActionSchema>;
 export const PreviewRemovalInputSchema = z.strictObject({
   action: RemovalActionSchema,
 });
-const RemovalCountsSchema = z.strictObject({
+export const RemovalCountsSchema = z.strictObject({
   highlightCount: z.int().nonnegative(),
   cardCount: z.int().nonnegative(),
   enrolmentCount: z.int().nonnegative(),
 });
 export type RemovalCounts = z.infer<typeof RemovalCountsSchema>;
+export const RemovalImpactSchema = RemovalCountsSchema.extend({
+  rows: z.array(z.string().regex(/^[a-f0-9]{64}$/)).length(1),
+});
+export type RemovalImpact = z.infer<typeof RemovalImpactSchema>;
 const ConfirmationSchema = PreviewRemovalInputSchema.extend({
   previewKey: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.iso.datetime(),

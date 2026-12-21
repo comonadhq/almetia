@@ -1754,6 +1754,8 @@ begin
       values (s_id, proj_id, doc_id);
     insert into public.daily_quotes (space_id, pinned_date, highlight_id)
       values (s_id, '2026-12-03', hl_id);
+    insert into public.removal_requests (space_id,operation_id,action,impact,preview_key,status,decided_at)
+      values (s_id,gen_random_uuid(),jsonb_build_object('kind','delete_note','noteId',gen_random_uuid()),'{}',repeat('0',64),'approved',now());
   end loop;
 end $seed_b17$;
 
@@ -1818,6 +1820,7 @@ select is(
       + (select count(*) from public.document_media where space_id = s.d_space)
       + (select count(*) from public.document_media_links where space_id = s.d_space)
       + (select count(*) from public.daily_quotes where space_id = s.d_space)
+      + (select count(*) from public.removal_requests where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
@@ -1889,6 +1892,7 @@ select is(
       + (select count(*) from public.document_media where space_id = s.f_space)
       + (select count(*) from public.document_media_links where space_id = s.f_space)
       + (select count(*) from public.daily_quotes where space_id = s.f_space)
+      + (select count(*) from public.removal_requests where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
@@ -1948,10 +1952,11 @@ select is(
       + (select count(*) from public.document_media where space_id = s.e_space)
       + (select count(*) from public.document_media_links where space_id = s.e_space)
       + (select count(*) from public.daily_quotes where space_id = s.e_space)
+      + (select count(*) from public.removal_requests where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  39,
-  'sibling Space E preserves all 39 rows including both grants and the refresh token'
+  40,
+  'sibling Space E preserves all 40 rows including the removal receipt'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1962,8 +1967,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  35,
-  'exact count of space_id tables across public and private is 35 so cascade coverage cannot drift silently'
+  36,
+  'exact count of space_id tables across public and private is 36 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
