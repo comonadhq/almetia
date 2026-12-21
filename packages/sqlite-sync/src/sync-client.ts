@@ -1,6 +1,7 @@
 import {
   CLIENT_OP_ID_MAX_LENGTH,
   HighlightCreateSyncOpSchema,
+  HighlightDeleteSyncOpSchema,
   LearningEnrolmentBulkPauseSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentStatusSchema,
@@ -8,6 +9,9 @@ import {
   ProjectDeleteSyncOpSchema,
   ProjectItemsAddSyncOpSchema,
   ProjectItemsRemoveSyncOpSchema,
+  RemovalConfirmSyncOpSchema,
+  RemovalReceiptSchema,
+  sameRemovalAction,
   StandaloneHighlightCreateSyncOpSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
@@ -15,6 +19,7 @@ import {
   SyncPushOpSchema,
 } from "@almetia/schemas";
 import { z } from "zod";
+import { removalTarget } from "./removals";
 import { type SyncCursor, SyncDeltaPayloadSchema } from "./schema";
 import {
   type AcknowledgedEntityRevision,
@@ -321,6 +326,19 @@ function rebaseQueuedOutboxEntries(
     if (key === null) continue;
     const chain = chains.get(key);
     if (chain === undefined) continue;
+    if (
+      op.kind === "learning.enrolment.set" &&
+      (op.enrolmentId === undefined ||
+        !store
+          .listLearningEnrolments()
+          .some(
+            (row) =>
+              row.space_id === spaceId &&
+              row.id === op.enrolmentId &&
+              row.sync_seq === chain.latestSyncSeq,
+          ))
+    )
+      continue;
 
     let changed = false;
     let nextBaseSyncSeq = op.baseSyncSeq;
@@ -554,6 +572,18 @@ export function translateOutboxItemToSyncPushOp(
       });
     }
 
+    case "removal.confirm":
+      if (
+        raw.spaceId !== item.space_id ||
+        raw.kind !== item.kind ||
+        raw.clientOpId !== clientOpId
+      ) {
+        return {
+          ok: false,
+          reason: "invalid_payload: Removal identity does not match the outbox",
+        };
+      }
+      return validateTranslatedPushOp(raw);
     case "project.create":
     case "project.update":
     case "project.delete":
@@ -630,6 +660,69 @@ function extractReviewAckFromOpResult(
       : {}),
   };
   return Object.keys(response).length > 0 ? response : undefined;
+}
+
+const RemovalRecordSchema = RemovalReceiptSchema.omit({
+  operationId: true,
+}).extend({ spaceId: z.uuid() });
+
+function matchesHighlightReceipt(
+  op: TranslatedSyncPushOp,
+  result: z.infer<typeof SyncPushResponseItemSchema>,
+  spaceId: string,
+): boolean {
+  if (
+    result.status !== "applied" ||
+    (op.kind !== "highlight.create" &&
+      op.kind !== "highlight.standalone.create" &&
+      op.kind !== "highlight.delete")
+  )
+    return true;
+  if (result.kind !== undefined && result.kind !== op.kind) return false;
+  if (op.kind === "highlight.delete")
+    return result.entityId == null || result.entityId === op.id;
+  const record = result.serverRecord;
+  if (record === undefined) return true;
+  if (
+    (record.id !== undefined && record.id !== result.entityId) ||
+    (record.spaceId !== undefined && record.spaceId !== spaceId)
+  )
+    return false;
+  const documentId = op.kind === "highlight.create" ? op.documentId : null;
+  return (
+    (record.documentId === undefined || record.documentId === documentId) &&
+    (record.convertedFromDocumentId == null || result.deduplicated === true)
+  );
+}
+
+function acceptedRemoval(
+  op: TranslatedSyncPushOp,
+  result: z.infer<typeof SyncPushResponseItemSchema>,
+): string | null {
+  if (result.status !== "applied" || result.kind !== "removal.confirm")
+    return null;
+  const record = RemovalRecordSchema.safeParse(result.serverRecord);
+  const request = RemovalConfirmSyncOpSchema.parse(op);
+  if (
+    !record.success ||
+    record.data.spaceId !== request.spaceId ||
+    result.entityId !== removalTarget(request.action).id ||
+    !sameRemovalAction(request.action, record.data.action)
+  )
+    return null;
+  if (request.basis.kind === "cached") {
+    const rows = request.basis.rows;
+    if (
+      rows.filter((row) => row.kind === "highlight").length !==
+        record.data.highlightCount ||
+      rows.filter((row) => row.kind === "card").length !==
+        record.data.cardCount ||
+      rows.filter((row) => row.kind === "enrolment").length !==
+        record.data.enrolmentCount
+    )
+      return null;
+  }
+  return record.data.appliedAt;
 }
 
 const CreatedHighlightServerRecordSchema = z.object({
@@ -922,19 +1015,17 @@ function finalizeSucceededOutboxItem(params: {
     }
   }
   if (params.op?.kind === "highlight.delete") {
-    const deletedHighlightId =
-      typeof params.op.id === "string" && params.op.id.length > 0
-        ? params.op.id
-        : params.entityId;
-    if (deletedHighlightId !== undefined && deletedHighlightId.length > 0) {
-      params.store.acknowledgeDeletedHighlightOutboxItem({
-        outboxId: params.item.id,
-        spaceId,
-        entityId: deletedHighlightId,
-        deletedAtIso: params.nowIso,
-      });
-      return null;
-    }
+    const deleted = HighlightDeleteSyncOpSchema.parse(params.op);
+    params.store.acknowledgeDeletedHighlightOutboxItem({
+      outboxId: params.item.id,
+      spaceId,
+      entityId: deleted.id,
+      ...(deleted.origin !== undefined && deleted.baseSyncSeq !== undefined
+        ? { version: { origin: deleted.origin, syncSeq: deleted.baseSyncSeq } }
+        : {}),
+      deletedAtIso: params.nowIso,
+    });
+    return null;
   }
   if (
     params.op?.kind === "project.create" &&
@@ -1068,6 +1159,7 @@ function finalizeSucceededOutboxItem(params: {
           : undefined);
       return params.store.acknowledgeLearningEnrolmentOutboxItem({
         outboxId: params.item.id,
+        enrolmentId: parsedOp.data.enrolmentId,
         spaceId,
         ...(resolvedEntityId !== undefined
           ? { entityId: resolvedEntityId }
@@ -1474,8 +1566,21 @@ export async function flushOutbox(
   const fetchFn: SyncFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
-  const activeSpaceId =
-    options.spaceId ?? options.store.getActiveSpaceId() ?? "";
+  const initialSpaceId = options.store.getActiveSpaceId();
+  const activeSpaceId = options.spaceId ?? initialSpaceId ?? "";
+  const owner = options.store.getVerifiedUserId();
+  const sessionChanged = () =>
+    options.store.isClosed?.() === true ||
+    options.store.getActiveSpaceId() !== initialSpaceId ||
+    options.store.getVerifiedUserId() !== owner;
+  if (initialSpaceId !== null && activeSpaceId !== initialSpaceId) {
+    return {
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: options.store.countPendingOutbox(activeSpaceId),
+      requiresSignIn: false,
+    };
+  }
   if (activeSpaceId.length > 0) {
     options.store.assignUnassignedOutboxSpace(activeSpaceId);
   }
@@ -1627,7 +1732,7 @@ export async function flushOutbox(
 
   let offset = 0;
   while (offset < readyEntries.length) {
-    if (options.signal?.aborted) {
+    if (options.signal?.aborted || sessionChanged()) {
       break;
     }
     const chunk: {
@@ -1714,6 +1819,16 @@ export async function flushOutbox(
       } else {
         activeEntry = { item: refreshed, op: candidate.op };
       }
+      if (
+        activeEntry.op.kind === "removal.confirm" &&
+        (owner === null ||
+          initialSpaceId === null ||
+          activeEntry.op.spaceId !== activeSpaceId)
+      ) {
+        queuedCount += 1;
+        consumed += 1;
+        continue;
+      }
       if (options.store.isDeduplicatedDeleteProtected(activeEntry.item.id)) {
         const protectedReason =
           activeEntry.item.error_reason !== null &&
@@ -1779,7 +1894,8 @@ export async function flushOutbox(
         }),
         options.signal,
       );
-      if (options.signal?.aborted) {
+      if (options.signal?.aborted || sessionChanged()) {
+        queuedCount += chunk.length;
         break;
       }
 
@@ -1787,7 +1903,7 @@ export async function flushOutbox(
         const rawText = (
           await raceWithAbortSignal(resp.text(), options.signal)
         ).trim();
-        if (options.signal?.aborted) {
+        if (options.signal?.aborted || sessionChanged()) {
           break;
         }
         let parsedPush: z.infer<typeof SyncPushResponseSchema> | null = null;
@@ -1829,7 +1945,16 @@ export async function flushOutbox(
             break;
           }
           const opResult = resultsByOpId.get(entry.op.clientOpId);
-          if (opResult === undefined) {
+          if (
+            opResult === undefined ||
+            !matchesHighlightReceipt(entry.op, opResult, activeSpaceId) ||
+            (entry.op.kind === "removal.confirm" &&
+              ((opResult.kind !== undefined &&
+                opResult.kind !== entry.op.kind) ||
+                parsedPush.results.filter(
+                  (result) => result.clientOpId === entry.op.clientOpId,
+                ).length !== 1))
+          ) {
             const nextAttempt = computeNextAttemptIso(
               nowIso,
               entry.item.attempt_count,
@@ -1837,7 +1962,9 @@ export async function flushOutbox(
             options.store.scheduleRetry(
               entry.item.id,
               nextAttempt,
-              "Missing op result in sync.push response",
+              opResult === undefined
+                ? "Missing op result in sync.push response"
+                : "Mismatched sync.push receipt",
             );
             const missingKey = lwwEntityKeyForTranslatedOp(entry.op);
             if (missingKey !== null) {
@@ -1849,6 +1976,27 @@ export async function flushOutbox(
 
           switch (opResult.status) {
             case "applied": {
+              if (entry.op.kind === "removal.confirm") {
+                const appliedAt = acceptedRemoval(entry.op, opResult);
+                if (appliedAt === null) {
+                  options.store.scheduleRetry(
+                    entry.item.id,
+                    computeNextAttemptIso(nowIso, entry.item.attempt_count),
+                    "Invalid removal receipt",
+                  );
+                  queuedCount += 1;
+                } else if (
+                  options.store.acknowledgeRemovalOutboxItem(
+                    entry.item,
+                    appliedAt,
+                  )
+                ) {
+                  flushedCount += 1;
+                } else {
+                  queuedCount += 1;
+                }
+                break;
+              }
               const reviewAck =
                 entry.item.kind === "submit_review" ||
                 entry.item.kind === "recall.review" ||
@@ -1999,7 +2147,7 @@ export async function flushOutbox(
         readResponseReason(resp),
         options.signal,
       );
-      if (options.signal?.aborted) {
+      if (options.signal?.aborted || sessionChanged()) {
         break;
       }
       const action = classifyOutboxReply(resp.status, reason);
@@ -2065,13 +2213,24 @@ export async function flushOutbox(
         }
       }
     } catch (error) {
-      if (options.signal?.aborted || error instanceof SyncClientAbortedError) {
+      if (
+        options.signal?.aborted ||
+        error instanceof SyncClientAbortedError ||
+        sessionChanged()
+      ) {
         break;
       }
       const reason =
         error instanceof Error ? error.message : "Network request failed";
       for (const entry of chunk) {
         if (options.signal?.aborted) break;
+        const pending = options.store.getOutboxItem(entry.item.id);
+        if (
+          pending?.status !== "queued" ||
+          pending.client_op_id !== entry.item.client_op_id ||
+          pending.attempt_count !== entry.item.attempt_count
+        )
+          continue;
         const nextAttempt = computeNextAttemptIso(
           nowIso,
           entry.item.attempt_count,

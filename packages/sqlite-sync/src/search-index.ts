@@ -113,7 +113,7 @@ export function refreshSearchIndexInTx(
         coalesce(attributed_to,'') || ' ' || coalesce(attributed_work,'') || ' ' ||
         coalesce(attributed_url,'') || ' ' || coalesce(attributed_locator,'') || ' ' ||
         h.text || ' ' || coalesce(h.note,'')
-      from highlights h where h.deleted_at is null ${clause}
+      from indexed_highlights h where h.deleted_at is null ${clause}
         and (h.document_id is null or exists (
           select 1 from documents d where d.id=h.document_id and d.space_id=h.space_id and d.deleted_at is null
         ))`,
@@ -229,6 +229,8 @@ export function searchLocalLibrary(
   const built = buildLocalFtsMatchQuery(filters.query);
   if (built === null) return [];
   const { terms, match } = built;
+  const documentId =
+    "case when f.kind='highlight' then h.document_id else f.document_id end";
   const predicates = ["library_search_fts match ?", "f.space_id = ?"];
   const params: SqliteParam[] = [match, filters.spaceId];
   if (filters.types !== undefined) {
@@ -240,7 +242,7 @@ export function searchLocalLibrary(
     (filters.includeDiscarded ? undefined : DEFAULT_LIBRARY_READING_STATUSES);
   if (statuses !== undefined) {
     predicates.push(
-      "(f.document_id is null or d.reading_status in (select value from json_each(?)))",
+      `(${documentId} is null or d.reading_status in (select value from json_each(?)))`,
     );
     params.push(JSON.stringify(statuses));
   }
@@ -251,27 +253,27 @@ export function searchLocalLibrary(
     params.push(JSON.stringify(filters.brainStatuses));
   }
   if (filters.projectIds !== undefined) {
-    predicates.push(`exists (select 1 from project_items i
+    predicates.push(`exists (select 1 from retained_project_items i
       join projects p on p.id=i.project_id and p.space_id=i.space_id and p.deleted_at is null
       where i.space_id=f.space_id and i.deleted_at is null and i.project_id in (select value from json_each(?))
-        and (i.document_id=f.document_id or (f.kind='highlight' and i.highlight_id=f.id)
+        and (i.document_id=${documentId} or (f.kind='highlight' and i.highlight_id=f.id)
           or (f.kind='note' and i.note_id=f.id)))`);
     params.push(JSON.stringify(filters.projectIds));
   }
   predicates.push(
-    "(f.document_id is null or d.id is not null)",
-    "(f.kind <> 'highlight' or (h.id is not null and not exists (select 1 from sync_outbox o where o.space_id = f.space_id and o.kind = 'highlight.delete' and o.status in ('queued', 'in_flight') and (json_extract(o.payload_json, '$.id') = f.id or o.pending_highlight_id = f.id))))",
+    `(${documentId} is null or d.id is not null)`,
+    "(f.kind <> 'highlight' or (h.id is not null and not exists (select 1 from queued_highlight_deletes q where q.space_id=f.space_id and q.id=f.id)))",
     "(f.kind <> 'note' or n.id is not null)",
   );
   const matches = new Set(terms.map(normalizeToken));
   return driver
     .all(
-      `select f.rowid as searchRow, f.kind, f.id, f.document_id as documentId, coalesce(d.title,n.title,h.attributed_work) as title,
+      `select f.rowid as searchRow, f.kind, f.id, ${documentId} as documentId, coalesce(d.title,n.title,h.attributed_work) as title,
        substr(f.search_text, max(1, instr(lower(f.search_text), lower(?)) - 80), 240) as snippet, -f.rank as score
      from library_search_fts f
-     left join documents d on d.id=f.document_id and d.space_id=f.space_id and d.deleted_at is null
-     left join notes n on f.kind='note' and n.id=f.id and n.space_id=f.space_id and n.deleted_at is null
-     left join highlights h on f.kind='highlight' and h.id=f.id and h.space_id=f.space_id and h.deleted_at is null
+     left join retained_highlights h on f.kind='highlight' and h.id=f.id and h.space_id=f.space_id and h.deleted_at is null
+     left join retained_documents d on d.id=${documentId} and d.space_id=f.space_id and d.deleted_at is null
+     left join retained_notes n on f.kind='note' and n.id=f.id and n.space_id=f.space_id and n.deleted_at is null
      where ${predicates.join(" and ")}
      order by f.rank, f.kind, f.id limit ? offset ?`,
       [terms[0] ?? "", ...params, filters.limit, filters.offset],
