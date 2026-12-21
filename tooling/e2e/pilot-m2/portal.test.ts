@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, documents, type SpaceDb, spaces } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
+import type { LearningSubject } from "@almetia/schemas";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import {
@@ -22,13 +23,14 @@ import {
   listHighlights,
   listProjects,
   loadProjectDetail,
+  memorise,
+  previewRecall,
   removeProjectItems,
   saveUrl,
   searchLibrary,
   triageDocument,
   updateProject,
   updateStandaloneHighlight,
-  upgradeRecallCard,
 } from "../../../apps/app/src/lib/api";
 import {
   createLatestRequestGuard,
@@ -308,12 +310,31 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
       standalone.highlight.id,
     ]);
 
-    await upgradeRecallCard(client, {
+    const source: LearningSubject = {
+      kind: "highlight",
       highlightId: standalone.highlight.id,
-      mode: "cloze",
+    };
+    const preview = await previewRecall(client, { source, mode: "cloze" });
+    expect(preview.text).toBe(standalone.highlight.text);
+    expect((await fetchDailyRecall(client, 5)).cards).toEqual([]);
+    const front =
+      "Commonplace books preserve {{c1::passages}} independent of their original container.";
+    const receipt = await memorise(client, {
+      operationId: randomUUID(),
+      source,
+      version: preview.version,
+      draft: { mode: "cloze", front },
     });
 
     const todayRecall = await fetchDailyRecall(client, 5);
+    expect(todayRecall.cards).toMatchObject([
+      {
+        id: receipt.cardId,
+        front,
+        back: "passages",
+        highlightId: standalone.highlight.id,
+      },
+    ]);
     expect(todayRecall.cards.length).toBeGreaterThanOrEqual(1);
     expect(todayRecall.totalDue).toBeGreaterThanOrEqual(
       todayRecall.cards.length,
