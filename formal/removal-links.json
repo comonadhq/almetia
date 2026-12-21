@@ -40,7 +40,9 @@
         "model-retirement",
         "removal-rollback",
         "removal-extra",
-        "end-browser"
+        "end-browser",
+        "capture-continue",
+        "capture-offline-retirement"
       ]
     },
     {
@@ -113,7 +115,29 @@
         "request-access",
         "request-sdk",
         "revocation-race",
-        "model-request"
+        "model-request",
+        "capture-explicit-learning",
+        "capture-linked-identity",
+        "capture-scoped-citation"
+      ]
+    },
+    {
+      "criterion": "END-1",
+      "controls": [
+        "pause-retired",
+        "pending-retirement",
+        "retired-grade",
+        "retired-learning"
+      ]
+    },
+    {
+      "criterion": "REQUEST-1",
+      "controls": [
+        "agent-request-impact",
+        "owner-once",
+        "agent-request-expiry",
+        "request-access",
+        "revocation-race"
       ]
     }
   ],

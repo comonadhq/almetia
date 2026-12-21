@@ -8,7 +8,11 @@
   "links": [
     {
       "criterion": "B20-CITATIONS-1",
-      "controls": ["b20-cited-scoped-reads"]
+      "controls": [
+        "b20-cited-scoped-reads",
+        "capture-linked-identity",
+        "capture-scoped-citation"
+      ]
     },
     {
       "criterion": "B20-REDACT-1",
@@ -16,12 +20,35 @@
     },
     {
       "criterion": "B20-CAPTURE-1",
-      "controls": ["b20-agent-capture-routing"]
+      "controls": [
+        "b20-agent-capture-routing",
+        "agent-receipt",
+        "agent-receipt-scope",
+        "private-duplicate",
+        "renewal-capture"
+      ]
     },
     {
       "criterion": "B20-MCP-SDK-1",
-      "controls": ["b20-mcp-sdk-client", "parity-doors"]
+      "controls": [
+        "b20-mcp-sdk-client",
+        "parity-doors",
+        "capture-continue",
+        "library-client",
+        "request-sdk"
+      ]
     }
   ],
-  "exemptions": []
+  "exemptions": [
+    {
+      "control": "capture-explicit-learning",
+      "kind": "shared",
+      "reason": "The same MCP journey checks explicit card creation and offline retirement in the capture contract."
+    },
+    {
+      "control": "capture-offline-retirement",
+      "kind": "shared",
+      "reason": "The same MCP journey checks explicit card creation and offline retirement in the capture contract."
+    }
+  ]
 }

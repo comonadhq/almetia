@@ -5,6 +5,17 @@ description: Local SQLite mirror, Kindle USB clippings watcher, and on-device Ki
 
 The Almetia macOS Desktop app (`apps/desktop`) wraps the Web Portal in Electron alongside an authenticated loopback companion server backed by local SQLite (`node:sqlite`).
 
+## Save from another app
+
+While Almetia runs, press `Command+Shift+K` on macOS or `Ctrl+Shift+K` on other platforms.
+Almetia opens **Save** in the main window. If you closed that window, Almetia opens a new one.
+
+Choose **Save link** to open the form in Inbox or **Save passage** to open the form in Highlights.
+The shortcut does not read the clipboard. Almetia saves only when you submit the form.
+
+To cancel, press `Escape` before you choose a form.
+Almetia keeps your draft and returns focus to the previous control.
+
 ## Run or package
 
 ```bash
@@ -25,4 +36,3 @@ bun run --cwd apps/desktop package:mac
 - **Loopback companion security**: Generates a random per-launch Bearer token for local IPC and companion routes (`/status`, `/sync/now`, `/local/documents`, `/local/highlights`, `/quick-capture`).
 - **Kindle USB watcher**: Detects changes in `/Volumes/Kindle/documents/My Clippings.txt` by SHA-256 hash and uploads new highlights idempotently.
 - **Kindle Cloud Sync**: Opens an isolated on-device `persist:kindle` Electron session at `https://read.amazon.com/notebook` without ever transmitting Amazon credentials to Almetia servers.
-- **Global focus shortcut**: Press `Command+Shift+K` to bring Almetia to the front.

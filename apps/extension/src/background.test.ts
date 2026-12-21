@@ -1,9 +1,10 @@
+import { readQueueReceipts } from "./lib/queue-receipts";
 import { describe, expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import {
   captureTabDomAndMediaViaScripting,
   createBackgroundController,
-} from "./background";
+} from "./background-controller";
 import type { ExtensionConfig, FetchLike } from "./lib/clipper";
 import {
   createMemoryPayloadStore,
@@ -131,6 +132,7 @@ function createFakeBackgroundEnv(initialConfig?: ExtensionConfig) {
 }
 
 const VALID_CONFIG: ExtensionConfig = {
+  spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
   apiBaseUrl: "https://api.almetia.com",
   token: "alm_pat_bg_test_token",
   expiresAt: "2027-06-01T00:00:00.000Z",
@@ -324,6 +326,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
       apiBaseUrl: "https://api.almetia.com",
       portalBaseUrl: "https://app.almetia.com",
       token: "alm_pat_bg_f13",
+      spaceId: VALID_CONFIG.spaceId,
     });
     const payloadStore = createMemoryPayloadStore();
 
@@ -347,6 +350,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "completed",
@@ -427,6 +431,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
     const env = createFakeBackgroundEnv({
       apiBaseUrl: "https://api.almetia.com",
       token: "alm_pat_space_a",
+      spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
       spaceName: "Space A",
     });
     const payloadStore = createMemoryPayloadStore();
@@ -755,6 +760,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
         apiBaseUrl: "https://api.almetia.com",
         portalBaseUrl: "https://app.almetia.com",
         token: "alm_pat_nav_check",
+        spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
       });
       const apiWithEval: WebExtApi = {
         ...env.api,
@@ -831,5 +837,678 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
       Reflect.set(globalThis, "Element", prevElement);
       Reflect.set(globalThis, "fetch", prevFetch);
     }
+  });
+});
+
+const projectId = "afc18ecc-5713-414b-b43c-374ed23306ee";
+const eventId = "75691876-1111-4111-8111-111111111111";
+const documentId = "ac712234-1111-4111-8111-111111111111";
+const highlightId = "aa881199-1111-4111-8111-111111111111";
+const page = {
+  type: "almetia:clip_page",
+  url: "https://example.invalid/passage",
+  mode: "url_only",
+  idempotencyKey: "ext:reader-choice",
+  projectId,
+};
+const pending = {
+  mode: "url_only",
+  documentId: null,
+  uploadId: null,
+  captureEventId: eventId,
+  duplicate: false,
+  resolvedToInbox: false,
+  jobQueued: true,
+};
+
+test("retry after a lost worker reply finds the original page and passage across restarts [control:capture-page-replay]", async () => {
+  for (const stage of ["offline", "processing", "completed"]) {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const payloadStore = createMemoryPayloadStore();
+    let captures = 0;
+    let passages = 0;
+    let online = stage !== "offline";
+    let ready = stage === "completed";
+    const bodies: string[] = [];
+    const request = {
+      ...page,
+      tabId: 7,
+      mode: "page_as_seen",
+      selectionText: "First line",
+    };
+    const worker = () =>
+      createBackgroundController({
+        api: env.api,
+        payloadStore,
+        captureTabDomAndMedia: async () => {
+          captures++;
+          const html = captures === 1 ? "<p>First line</p>" : "<p>New page</p>";
+          return {
+            snapshot: {
+              mode: "page_as_seen",
+              html,
+              htmlByteSize: html.length,
+              candidateImageUrls: ["https://example.invalid/image-" + captures],
+              truncatedToUrlOnly: false,
+            },
+            fetchedImages: [],
+          };
+        },
+        fetchImpl: async (url, init) => {
+          if (url.endsWith("/captures/page")) {
+            const body = String(init?.body);
+            bodies.push(body);
+            if (!online) throw new TypeError("Offline");
+            if (body !== bodies[0])
+              return Response.json(
+                { error: { message: "Changed page" } },
+                { status: 409 },
+              );
+            return Response.json({
+              ...pending,
+              mode: "page_as_seen",
+              documentId: ready ? documentId : null,
+            });
+          }
+          if (url.includes("/captures/detail"))
+            return Response.json({
+              capture: {
+                spaceId: VALID_CONFIG.spaceId,
+                id: eventId,
+                state: ready ? "completed" : "processing",
+                resultDocumentId: ready ? documentId : null,
+              },
+            });
+          if (url.endsWith("/highlights")) {
+            passages++;
+            return Response.json({
+              highlight: {
+                id: highlightId,
+                documentId,
+                text: request.selectionText,
+                note: null,
+              },
+              deduplicated: false,
+              recallCardCreated: false,
+            });
+          }
+          throw Error("Unexpected request");
+        },
+      });
+    const current = worker();
+    const [original, overlapping] = await Promise.all([
+      current.handleMessage(request),
+      current.handleMessage(request),
+    ]);
+    expect(original?.ok).toBe(true);
+    expect(overlapping).toEqual(original);
+    online = true;
+    const repeated = await worker().handleMessage(request);
+    expect(captures).toBe(1);
+    expect(bodies).toHaveLength(1);
+    if (!ready) {
+      expect(repeated).toMatchObject({
+        ok: true,
+        queueEntryId: original?.queueEntryId,
+        queuedOffline: stage === "offline",
+      });
+      expect(await readOfflineQueue(env.storage)).toHaveLength(1);
+      ready = true;
+      await worker().handleFlushQueue(true);
+    }
+    expect(await worker().handleMessage(request)).toMatchObject({
+      ok: true,
+      captureEventId: eventId,
+      documentId,
+      highlightId,
+    });
+    expect(captures).toBe(1);
+    expect(bodies).toHaveLength(stage === "offline" ? 2 : 1);
+    expect(new Set(bodies).size).toBe(1);
+    expect(passages).toBe(1);
+    expect(await readOfflineQueue(env.storage)).toEqual([]);
+  }
+});
+
+test("retains a pending page even without a Highlight and reports the real destination [control:capture-background]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async () => Response.json(pending),
+  });
+  const result = await controller.handleMessage(page);
+  const [queued] = await readOfflineQueue(env.storage);
+  expect(queued).toMatchObject({
+    status: "polling",
+    projectId,
+    captureEventId: eventId,
+    idempotencyKey: page.idempotencyKey,
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    queuedOffline: false,
+    queueEntryId: queued?.id,
+    captureEventId: eventId,
+    duplicate: false,
+    resolvedToInbox: false,
+    documentId: null,
+  });
+  expect(env.badgeTexts).toEqual(["..."]);
+  expect(env.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
+});
+
+test("returns duplicate, fallback and Highlight capture IDs without replacing the page event [control:capture-background-ids]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const highlightEventId = "ab439551-1111-4111-8111-111111111111";
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) =>
+      url.endsWith("/captures/page")
+        ? Response.json({
+            ...pending,
+            documentId,
+            duplicate: true,
+            resolvedToInbox: true,
+            jobQueued: false,
+          })
+        : Response.json({
+            highlight: {
+              id: highlightId,
+              documentId,
+              text: "One line",
+              note: null,
+            },
+            captureEventId: highlightEventId,
+            deduplicated: true,
+            recallCardCreated: false,
+          }),
+  });
+  expect(
+    await controller.handleMessage({ ...page, selectionText: "One line" }),
+  ).toMatchObject({
+    ok: true,
+    duplicate: true,
+    resolvedToInbox: true,
+    captureEventId: eventId,
+    documentId,
+    highlightId,
+    highlightCaptureEventId: highlightEventId,
+    deduplicated: true,
+  });
+  expect(
+    await controller.handleMessage({
+      ...page,
+      type: "almetia:create_highlight",
+      text: "One line",
+      standalone: true,
+    }),
+  ).toMatchObject({
+    ok: true,
+    standalone: true,
+    highlightId,
+    captureEventId: highlightEventId,
+    deduplicated: true,
+  });
+  expect(await readOfflineQueue(env.storage)).toEqual([]);
+});
+
+test("a mismatched capture cannot receive a passage and a stale Space cannot start a save [control:capture-owner]", async () => {
+  const env = createFakeBackgroundEnv({
+    ...VALID_CONFIG,
+    spaceId: VALID_CONFIG.spaceId,
+  });
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (url.endsWith("/captures/page")) return Response.json(pending);
+      return Response.json({
+        capture: {
+          spaceId: VALID_CONFIG.spaceId,
+          id: "4da99a56-176d-433c-ba46-fdc321d54b2c",
+          state: "completed",
+          resultDocumentId: documentId,
+        },
+      });
+    },
+  });
+  const request = { ...page, selectionText: "Private" };
+  const rejected = await controller.handleMessage({
+    ...request,
+    owner: { spaceId: "space-b", apiBaseUrl: VALID_CONFIG.apiBaseUrl },
+  });
+  expect(rejected?.ok).toBe(false);
+  expect(calls).toEqual([]);
+  await controller.handleMessage(request);
+  expect(calls).toEqual([
+    VALID_CONFIG.apiBaseUrl + "/v1/captures/page",
+    VALID_CONFIG.apiBaseUrl + "/v1/captures/detail?id=" + eventId,
+  ]);
+  expect((await readOfflineQueue(env.storage))[0]).toMatchObject({
+    documentId: null,
+    captureEventId: eventId,
+    ownerSpaceId: VALID_CONFIG.spaceId,
+  });
+});
+
+test("a failed or discarded Capture Event cannot attach a Highlight [control:capture-terminal]", async () => {
+  for (const state of ["failed", "discarded"]) {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const calls: string[] = [];
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore: createMemoryPayloadStore(),
+      fetchImpl: async (url) => {
+        calls.push(url);
+        return url.endsWith("/captures/page")
+          ? Response.json({ ...pending, duplicate: true, jobQueued: false })
+          : Response.json({
+              capture: {
+                spaceId: VALID_CONFIG.spaceId,
+                id: eventId,
+                state,
+                resultDocumentId: documentId,
+                errorMessage: "No page.",
+              },
+            });
+      },
+    });
+    const result = await controller.handleMessage({
+      ...page,
+      selectionText: "My passage",
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      captureEventId: eventId,
+      error: "No page.",
+    });
+    expect(calls).toHaveLength(2);
+    const queue = await readOfflineQueue(env.storage);
+    if (state === "failed")
+      expect(queue[0]).toMatchObject({
+        serverCaptureFailed: true,
+        status: "failed",
+        captureEventId: eventId,
+      });
+    else expect(queue).toEqual([]);
+  }
+});
+
+test("retry targets one video and preserves the first request after a lost reply [control:capture-video-replay]", async () => {
+  const env = createFakeBackgroundEnv({
+    ...VALID_CONFIG,
+    spaceId: "video-space",
+  });
+  const submitted: { path: string; body: unknown }[] = [];
+  let offline = true;
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url, init) => {
+      submitted.push({
+        path: new URL(url).pathname,
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      });
+      if (offline) throw new TypeError("lost reply");
+      return Response.json({
+        document: {
+          id: documentId,
+          title: "Lesson",
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          fetchStatus: "ready",
+        },
+        jobQueued: false,
+        captureEventId: eventId,
+      });
+    },
+  });
+  const video = {
+    ...page,
+    video: true,
+    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    title: "Lesson - YouTube",
+  };
+  await controller.handleMessage(video);
+  const [pendingVideo] = await readOfflineQueue(env.storage);
+  await controller.handleMessage({ ...page, idempotencyKey: "ext:next" });
+  offline = false;
+  await controller.handleMessage({
+    type: "almetia:retry_queue_entry",
+    entryId: pendingVideo?.id,
+  });
+  expect(submitted).toEqual([
+    expect.objectContaining({ path: "/v1/documents/save-url" }),
+    expect.objectContaining({ path: "/v1/captures/page" }),
+    submitted[0],
+  ]);
+  expect(
+    (await readOfflineQueue(env.storage)).map((e) => e.idempotencyKey),
+  ).toEqual(["ext:next"]);
+});
+
+test("a different Space cannot retry or discard a pending save [control:capture-queue-actions]", async () => {
+  const env = createFakeBackgroundEnv({ ...VALID_CONFIG, spaceId: "A" });
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json(pending);
+    },
+  });
+  await controller.handleMessage(page);
+  const before = await readOfflineQueue(env.storage);
+  expect(before).toHaveLength(1);
+  await env.storage.set({
+    almetia_clipper_config_v1: {
+      ...VALID_CONFIG,
+      spaceId: "B",
+      token: "second",
+    },
+  });
+  for (const type of [
+    "almetia:retry_queue_entry",
+    "almetia:discard_queue_entry",
+  ]) {
+    expect(
+      await controller.handleMessage({ type, entryId: before[0]?.id }),
+    ).toMatchObject({ ok: false });
+    expect(await readOfflineQueue(env.storage)).toEqual(before);
+  }
+  expect(calls).toHaveLength(1);
+  expect(env.alarmsCleared).toContain(OFFLINE_QUEUE_ALARM_NAME);
+});
+
+test("losing a tab after the server commit never queues a second Highlight [control:capture-after-write]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: {
+      ...env.api,
+      action: {
+        ...env.api.action,
+        async setBadgeText() {
+          throw new Error("The tab is closed");
+        },
+      },
+    },
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json({
+        highlight: { id: highlightId, text: "Original", note: null },
+        captureEventId: eventId,
+        deduplicated: false,
+      });
+    },
+  });
+  const result = await controller.handleMessage({
+    type: "almetia:create_highlight",
+    standalone: true,
+    text: "Original",
+    url: page.url,
+    tabId: 7,
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    highlightId,
+    captureEventId: eventId,
+  });
+  expect(calls).toHaveLength(1);
+  expect(await readOfflineQueue(env.storage)).toEqual([]);
+});
+
+test("video saves wait for extraction and retry dispatch by event ID before adding a passage [control:capture-video-status]", async () => {
+  for (const offline of [false, true]) {
+    for (const fetchStatus of ["pending", "failed"]) {
+      const config = {
+        ...VALID_CONFIG,
+        spaceId: "75691876-1111-4111-8111-111111111123",
+      };
+      const env = createFakeBackgroundEnv(config);
+      const requests: string[] = [];
+      let connected = !offline;
+      const controller = createBackgroundController({
+        api: env.api,
+        payloadStore: createMemoryPayloadStore(),
+        fetchImpl: async (url) => {
+          if (!connected) throw new TypeError("Lost reply");
+          requests.push(new URL(url).pathname);
+          if (url.endsWith("/save-url"))
+            return Response.json({
+              document: {
+                id: documentId,
+                title: "Lesson",
+                canonicalUrl: null,
+                readingStatus: "inbox",
+                fetchStatus,
+              },
+              jobQueued: fetchStatus === "pending",
+              captureEventId: eventId,
+            });
+          if (url.endsWith("/highlights"))
+            return Response.json({
+              highlight: {
+                id: highlightId,
+                documentId,
+                text: "A clip",
+                note: null,
+              },
+              deduplicated: false,
+              recallCardCreated: false,
+            });
+          return Response.json({
+            capture: {
+              id: eventId,
+              spaceId: config.spaceId,
+              state: "completed",
+              resultDocumentId: documentId,
+            },
+            jobQueued: false,
+          });
+        },
+      });
+      const result = await controller.handleMessage({
+        ...page,
+        video: true,
+        url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        selectionText: "A clip",
+      });
+      connected = true;
+      const [initial] = await readOfflineQueue(env.storage);
+      const retry = { type: "almetia:retry_queue_entry", entryId: initial?.id };
+      if (offline) await controller.handleMessage(retry);
+      else
+        expect(result).toMatchObject({
+          ok: fetchStatus === "pending",
+          documentId: null,
+          queueEntryId: initial?.id,
+        });
+      expect(requests).toEqual(["/v1/documents/save-url"]);
+      expect((await readOfflineQueue(env.storage))[0]).toMatchObject({
+        captureEventId: eventId,
+        documentId: null,
+        status: fetchStatus === "failed" ? "failed" : "polling",
+      });
+      await controller.handleMessage(retry);
+      expect(requests).toEqual([
+        "/v1/documents/save-url",
+        fetchStatus === "failed" ? "/v1/captures/retry" : "/v1/captures/detail",
+        "/v1/highlights",
+      ]);
+      expect(await readOfflineQueue(env.storage)).toEqual([]);
+    }
+  }
+});
+
+test("an unverified Space cannot lose a Standalone receipt on restart [control:capture-verify]", async () => {
+  const env = createFakeBackgroundEnv({
+    ...VALID_CONFIG,
+    spaceId: null,
+    tokenId: "waiting",
+  });
+  const calls: string[] = [];
+  let available = false;
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      if (url.endsWith("/space/me"))
+        return available
+          ? Response.json({
+              id: VALID_CONFIG.spaceId,
+              name: null,
+              inboxSlug: "me",
+              plan: "trial",
+            })
+          : Response.json({}, { status: 503 });
+      return Response.json({
+        highlight: { id: highlightId, text: "One passage", note: null },
+        captureEventId: eventId,
+      });
+    },
+  });
+  const message = {
+    type: "almetia:create_highlight",
+    standalone: true,
+    text: "One passage",
+    url: page.url,
+  };
+  expect(await controller.handleMessage(message)).toMatchObject({ ok: false });
+  expect(calls).toEqual(["/v1/space/me"]);
+  available = true;
+  expect(await controller.handleMessage(message)).toMatchObject({
+    ok: true,
+    highlightId,
+  });
+  expect(calls).toEqual([
+    "/v1/space/me",
+    "/v1/space/me",
+    "/v1/highlights/standalone",
+  ]);
+  expect(await readQueueReceipts(env.storage, VALID_CONFIG)).toMatchObject([
+    { highlightId, captureEventId: eventId },
+  ]);
+});
+
+test("automatic Space checks stop at the limit and a manual check resumes delivery [control:queue-verification-limit]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  let available = false;
+  let probes = 0;
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/space/me")) {
+        probes++;
+        if (available)
+          return Response.json({
+            id: VALID_CONFIG.spaceId,
+            name: null,
+            inboxSlug: "reader",
+            plan: "trial",
+          });
+        return Response.json({}, { status: 503 });
+      }
+      if (!available) throw new TypeError("Offline");
+      return Response.json({ ...pending, documentId });
+    },
+  });
+  await controller.handleMessage(page);
+  await env.storage.set({
+    almetia_clipper_config_v1: { ...VALID_CONFIG, spaceId: null },
+  });
+  for (let step = 0; step < 10; step++)
+    await controller.handleFlushQueue(false);
+  expect(probes).toBe(8);
+  expect(env.alarmsCleared).toContain(OFFLINE_QUEUE_ALARM_NAME);
+  expect(await readOfflineQueue(env.storage)).toHaveLength(1);
+  available = true;
+  expect((await controller.handleFlushQueue(true)).completed).toBe(1);
+  expect(probes).toBe(9);
+});
+
+test("a closed tab cannot undo a confirmed queue entry [control:capture-queue-badge]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const controller = createBackgroundController({
+    api: {
+      ...env.api,
+      action: {
+        ...env.api.action,
+        async setBadgeText() {
+          throw Error("closed");
+        },
+      },
+    },
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async () => Response.json(pending),
+  });
+  const reply = await controller.handleMessage(page);
+  const entries = await readOfflineQueue(env.storage);
+  expect(entries).toHaveLength(1);
+  expect(reply).toMatchObject({
+    ok: true,
+    queueEntryId: entries[0]?.id,
+    notice: "The browser could not update the toolbar.",
+  });
+});
+
+test("a late network failure cannot recreate a disconnected queue [control:capture-late-disconnect]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async () => {
+      await env.storage.remove("almetia_clipper_config_v1");
+      throw new TypeError("Offline after Disconnect");
+    },
+  });
+  const reply = await controller.handleMessage(page);
+  expect(await readOfflineQueue(env.storage)).toEqual([]);
+  expect(reply).toMatchObject({
+    ok: false,
+    error: "Almetia disconnected before the browser could queue this save.",
+  });
+});
+
+test("a transcript receipt for another page stops the Highlight [control:capture-transcript]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      if (url.endsWith("/page"))
+        return Response.json({ ...pending, documentId });
+      return Response.json({
+        documentId: "another",
+        snapshotId: "snapshot",
+        format: "txt",
+        cueCount: 1,
+        wordCount: 3,
+        chunksCreated: 1,
+      });
+    },
+  });
+  const result = await controller.handleMessage({
+    ...page,
+    transcriptText: "A saved transcript",
+    selectionText: "A quote",
+  });
+  expect(calls).toEqual([
+    "/v1/captures/page",
+    "/v1/documents/attach-transcript",
+  ]);
+  expect(result).toMatchObject({
+    ok: false,
+    error: "The transcript belongs to another Document.",
   });
 });

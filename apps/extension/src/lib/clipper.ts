@@ -1,6 +1,5 @@
 import {
   CaptureEventDetailSchema,
-  CaptureEventStateSchema,
   type ExtensionBrowser,
   ExtensionTokenExchangeSuccessSchema,
   HttpUrlSchema,
@@ -13,6 +12,7 @@ import {
   type PageCaptureUploadedMedia,
 } from "@almetia/schemas";
 import { z } from "zod";
+import type { CaptureReceipt } from "./capture-receipt";
 
 export const DEFAULT_API_BASE_URL = "https://api.almetia.com";
 export const DEFAULT_PORTAL_BASE_URL = "https://app.almetia.com";
@@ -30,6 +30,7 @@ export const ExtensionConfigSchema = z.object({
   browser: z.enum(["chrome", "edge", "firefox"]).optional(),
   scopes: z.array(z.string()).optional(),
   spaceId: z.string().min(1).nullable().optional(),
+  spaceCheckFailures: z.number().int().nonnegative().optional(),
   spaceName: z.string().nullable().optional(),
   authStatus: z.enum(["valid", "expired", "lapsed"]).optional(),
 });
@@ -48,6 +49,17 @@ export const CachedProjectSchema = z.object({
   status: z.enum(["active", "archived"]).default("active"),
 });
 export type CachedProject = z.infer<typeof CachedProjectSchema>;
+
+export function projectCache(
+  config: ExtensionConfig,
+  projects: readonly CachedProject[],
+) {
+  return {
+    apiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
+    spaceId: config.spaceId ?? null,
+    projects,
+  };
+}
 
 export const SpaceMeResponseSchema = z.object({
   id: z.string(),
@@ -69,9 +81,12 @@ export const SaveUrlResponseSchema = z.object({
     title: z.string(),
     canonicalUrl: z.string().nullable(),
     readingStatus: z.string(),
-    fetchStatus: z.string(),
+    fetchStatus: z.enum(["pending", "fetching", "ready", "failed"]),
   }),
   jobQueued: z.boolean(),
+  captureEventId: z.uuid(),
+  deduplicated: z.boolean().optional(),
+  resolvedToInbox: z.boolean().optional(),
 });
 export type SaveUrlResponse = z.infer<typeof SaveUrlResponseSchema>;
 
@@ -147,15 +162,23 @@ export const CreateProjectResponseSchema = z.object({
 });
 
 export const CaptureDetailResponseSchema = z.object({
-  capture: CaptureEventDetailSchema.or(
-    z.object({
-      id: z.string(),
-      state: CaptureEventStateSchema,
-      resultDocumentId: z.string().nullable(),
-      errorCode: z.string().nullable().optional(),
-      errorMessage: z.string().nullable().optional(),
-    }),
-  ),
+  capture: CaptureEventDetailSchema.pick({
+    id: true,
+    spaceId: true,
+    state: true,
+    resultDocumentId: true,
+    destinationProjectId: true,
+    resolvedToInbox: true,
+    errorMessage: true,
+    errorCode: true,
+  })
+    .partial({
+      destinationProjectId: true,
+      resolvedToInbox: true,
+      errorMessage: true,
+      errorCode: true,
+    })
+    .strip(),
 });
 export type CaptureDetailResponse = z.infer<typeof CaptureDetailResponseSchema>;
 
@@ -174,6 +197,7 @@ export const CreateHighlightResponseSchema = z.object({
   }),
   deduplicated: z.boolean(),
   recallCardCreated: z.boolean(),
+  captureEventId: z.string().min(1).optional(),
 });
 export type CreateHighlightResponse = z.infer<
   typeof CreateHighlightResponseSchema
@@ -642,9 +666,11 @@ export async function finalizeMediaUpload(
   );
 }
 
-export async function submitPageCapture(
+export type CaptureIntent = PageCaptureInput;
+
+export async function submitCapture(
   config: ExtensionConfig,
-  input: PageCaptureInput,
+  input: CaptureIntent,
   fetchImpl: FetchLike = fetch,
 ): Promise<PageCaptureResult> {
   const validConfig = ExtensionConfigSchema.parse(config);
@@ -670,6 +696,60 @@ export async function getCaptureDetail(
     CaptureDetailResponseSchema,
     fetchImpl,
   );
+}
+
+export async function checkCapture(
+  config: ExtensionConfig,
+  receipt: CaptureReceipt,
+  fetchImpl: FetchLike = fetch,
+): Promise<CaptureReceipt> {
+  if (receipt.state !== "pending") return receipt;
+  const { capture } = await getCaptureDetail(
+    config,
+    receipt.captureEventId,
+    fetchImpl,
+  );
+  if (
+    capture.id !== receipt.captureEventId ||
+    capture.spaceId !== config.spaceId
+  ) {
+    throw new Error("The reply belongs to another save.");
+  }
+  const identity = {
+    captureEventId: receipt.captureEventId,
+    duplicate: receipt.duplicate,
+    resolvedToInbox:
+      receipt.resolvedToInbox || capture.resolvedToInbox === true,
+  };
+  switch (capture.state) {
+    case "received":
+    case "processing":
+      return { ...identity, state: "pending", documentId: null };
+    case "completed":
+      if (capture.resultDocumentId === null)
+        throw new Error("The server returned no Document for this save.");
+      return {
+        ...identity,
+        state: "completed",
+        documentId: capture.resultDocumentId,
+      };
+    case "failed":
+    case "discarded":
+      return {
+        ...identity,
+        state: capture.state,
+        documentId: null,
+        error:
+          capture.errorMessage ??
+          (capture.state === "discarded"
+            ? "The server discarded this save."
+            : "The server could not save this page."),
+      };
+    default: {
+      const exhaustive: never = capture.state;
+      return exhaustive;
+    }
+  }
 }
 
 export async function retryCaptureEvent(
@@ -712,13 +792,19 @@ export async function createDocumentHighlight(
   if (input.idempotencyKey !== undefined) {
     body.idempotencyKey = input.idempotencyKey;
   }
-  return apiJsonRequest(
+  const created = await apiJsonRequest(
     validConfig,
     "/v1/highlights",
     { method: "POST", body },
     CreateHighlightResponseSchema,
     fetchImpl,
   );
+  if (created.highlight.documentId !== input.documentId)
+    throw new ExtensionApiError("The passage belongs to another Document.", {
+      status: 409,
+      code: "wrong_document",
+    });
+  return created;
 }
 
 export async function createStandaloneHighlight(
@@ -781,7 +867,7 @@ export async function attachDocumentTranscript(
   fetchImpl: FetchLike = fetch,
 ): Promise<AttachTranscriptResponse> {
   const validConfig = ExtensionConfigSchema.parse(config);
-  return apiJsonRequest(
+  const attached = await apiJsonRequest(
     validConfig,
     "/v1/documents/attach-transcript",
     {
@@ -796,6 +882,12 @@ export async function attachDocumentTranscript(
     AttachTranscriptResponseSchema,
     fetchImpl,
   );
+  if (attached.documentId !== input.documentId)
+    throw new ExtensionApiError("The transcript belongs to another Document.", {
+      status: 409,
+      code: "wrong_document",
+    });
+  return attached;
 }
 
 export async function exchangeExtensionToken(
@@ -908,7 +1000,7 @@ export async function captureActivePage(
           mode: "url_only",
         };
 
-  const res = await submitPageCapture(validConfig, payload, fetchImpl);
+  const res = await submitCapture(validConfig, payload, fetchImpl);
   const portalBase = derivePortalBaseUrl(validConfig);
   return {
     captureEventId: res.captureEventId,
@@ -926,6 +1018,7 @@ export async function captureActivePage(
 }
 
 export interface ClipInput {
+  readonly idempotencyKey?: string | undefined;
   readonly url: string;
   readonly title?: string | undefined;
   readonly selectionText?: string | undefined;
@@ -935,6 +1028,7 @@ export interface ClipInput {
   readonly onProgress?:
     | ((progress: {
         readonly documentId?: string | undefined;
+        readonly saved?: SaveUrlResponse;
         readonly transcriptAttached?: boolean | undefined;
       }) => void)
     | undefined;
@@ -946,14 +1040,15 @@ export interface ClipResult {
   readonly portalUrl: string;
   readonly highlightId: string | null;
   readonly highlightDeduplicated: boolean;
+  readonly highlightCaptureEventId?: string | undefined;
   readonly transcriptAttached?: boolean;
 }
 
-export async function clipPageAndOptionalHighlight(
+export async function saveClipUrl(
   config: ExtensionConfig,
   input: ClipInput,
   fetchImpl: FetchLike = fetch,
-): Promise<ClipResult> {
+): Promise<SaveUrlResponse> {
   const validConfig = ExtensionConfigSchema.parse(config);
   const checkedUrl = validateClippableUrl(input.url);
   if (!checkedUrl.ok) {
@@ -967,7 +1062,9 @@ export async function clipPageAndOptionalHighlight(
     url: string;
     title?: string;
     projectId?: string;
+    idempotencyKey?: string;
   } = {
+    ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     url: checkedUrl.url,
     ...(normalizedTitle !== undefined && normalizedTitle.length > 0
       ? { title: normalizedTitle.slice(0, 500) }
@@ -977,14 +1074,56 @@ export async function clipPageAndOptionalHighlight(
       : {}),
   };
 
-  const saved = await apiJsonRequest(
+  return apiJsonRequest(
     validConfig,
     "/v1/documents/save-url",
     { method: "POST", body: savePayload },
     SaveUrlResponseSchema,
     fetchImpl,
   );
-  input.onProgress?.({ documentId: saved.document.id });
+}
+
+export function resolveVideoCapture(saved: SaveUrlResponse): CaptureReceipt {
+  const identity = {
+    captureEventId: saved.captureEventId,
+    duplicate: saved.deduplicated ?? false,
+    resolvedToInbox: saved.resolvedToInbox ?? false,
+  };
+  const status = saved.document.fetchStatus;
+  switch (status) {
+    case "ready":
+      return { ...identity, state: "completed", documentId: saved.document.id };
+    case "failed":
+      return {
+        ...identity,
+        state: "failed",
+        documentId: null,
+        error: "The video copy failed. Select Retry.",
+      };
+    case "pending":
+    case "fetching":
+      return { ...identity, state: "pending", documentId: null };
+    default: {
+      const unhandled: never = status;
+      return unhandled;
+    }
+  }
+}
+
+export async function clipPageAndOptionalHighlight(
+  config: ExtensionConfig,
+  input: ClipInput,
+  fetchImpl: FetchLike = fetch,
+): Promise<
+  | ClipResult
+  | { unfinished: Extract<CaptureReceipt, { state: "pending" | "failed" }> }
+> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const saved = await saveClipUrl(validConfig, input, fetchImpl);
+  const receipt = resolveVideoCapture(saved);
+  if (receipt.state === "pending" || receipt.state === "failed")
+    return { unfinished: receipt };
+  input.onProgress?.({ documentId: saved.document.id, saved });
 
   const trimmedTranscript = input.transcriptText?.trim() ?? "";
   let transcriptAttached = false;
@@ -1024,6 +1163,9 @@ export async function clipPageAndOptionalHighlight(
     {
       documentId: saved.document.id,
       text: trimmedSelection,
+      idempotencyKey: input.idempotencyKey
+        ? input.idempotencyKey + ":hl"
+        : undefined,
       ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
     },
     fetchImpl,
@@ -1035,6 +1177,9 @@ export async function clipPageAndOptionalHighlight(
     portalUrl: buildPortalDocumentUrl(saved.document.id, portalBase),
     highlightId: createdHighlight.highlight.id,
     highlightDeduplicated: createdHighlight.deduplicated,
+    ...(createdHighlight.captureEventId
+      ? { highlightCaptureEventId: createdHighlight.captureEventId }
+      : {}),
     ...(transcriptAttached ? { transcriptAttached: true } : {}),
   };
 }

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { PageCaptureInputSchema } from "@almetia/schemas";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   type FetchLike,
@@ -10,6 +12,7 @@ import {
 } from "./lib/offline-queue";
 import { cleanup, render, screen, userEvent, waitFor } from "./test/setup";
 
+const testSpaceId = "29c41eff-c271-4b00-9bf2-51072f2183b7";
 const { ClipperPopup } = await import("./popup");
 
 afterEach(cleanup);
@@ -78,7 +81,23 @@ function installMockChrome(options: MockChromeOptions = {}): {
       },
     },
     scripting: {
-      async executeScript() {
+      async executeScript(injection) {
+        if ("args" in injection && injection.args?.length) {
+          return [
+            {
+              result: {
+                snapshot: {
+                  mode: "page_as_seen",
+                  html: "<article>Test page</article>",
+                  htmlByteSize: 28,
+                  candidateImageUrls: [],
+                  truncatedToUrlOnly: false,
+                },
+                encodedImages: [],
+              },
+            },
+          ];
+        }
         const result =
           options.scriptResult !== undefined ? options.scriptResult : selection;
         return [{ result }];
@@ -137,6 +156,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
+          spaceId: testSpaceId,
         },
       },
     });
@@ -183,6 +203,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
+          spaceId: testSpaceId,
         },
       },
     });
@@ -229,7 +250,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
               note: "Matches D1",
             },
             deduplicated: false,
-            recallCardCreated: true,
+            recallCardCreated: false,
           }),
           { status: 201, headers: { "Content-Type": "application/json" } },
         );
@@ -260,7 +281,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
     await waitFor(() => {
       const link = screen.getByRole("link", { name: "Open in Almetia" });
       expect(link.getAttribute("href")).toBe(
-        "https://app.almetia.com/documents/bbbbbbbb-2222-4222-8222-222222222222",
+        "https://app.almetia.com/documents/bbbbbbbb-2222-4222-8222-222222222222?highlight=hl_geist_1",
       );
     });
 
@@ -274,7 +295,10 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
     const highlightCall = requests.find((entry) =>
       entry.url.endsWith("/v1/highlights"),
     );
+    const key = PageCaptureInputSchema.parse(captureCall?.body).idempotencyKey;
+    expect(key).toMatch(/^ext:/);
     expect(highlightCall?.body).toEqual({
+      idempotencyKey: key + ":hl",
       documentId: "bbbbbbbb-2222-4222-8222-222222222222",
       text: "Design tokens stay in one source file.",
       note: "Matches D1",
@@ -287,6 +311,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
+          spaceId: testSpaceId,
         },
       },
     });
@@ -329,6 +354,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
+          spaceId: testSpaceId,
         },
       },
       tab: {
@@ -368,9 +394,10 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
               title: "Spaced Repetition Talk",
               canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
               readingStatus: "inbox",
-              fetchStatus: "pending",
+              fetchStatus: "ready",
             },
-            jobQueued: true,
+            captureEventId: "75691876-1111-4111-8111-111111111111",
+            jobQueued: false,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -535,6 +562,12 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
       expect(mock.badgeTexts).toContain("");
       expect(captureCalls).toEqual(["http://127.0.0.1:3601/v1/captures/page"]);
     });
+    await user.click(await screen.findByRole("tab", { name: /Queue/ }));
+    expect(screen.queryByText("Foreign Secret")).toBeNull();
+    expect(screen.queryByText("1 queued")).toBeNull();
+    expect(mock.store.get(STORAGE_KEY_OFFLINE_QUEUE)).toEqual([
+      expect.objectContaining({ id: "q-foreign-space" }),
+    ]);
   });
 
   test("preserves YouTube transcript and schedules alarm on offline clip failure, and auto-saves unsaved page on Highlight submit", async () => {
@@ -543,6 +576,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_yt_offline_test",
+          spaceId: testSpaceId,
         },
       },
       tab: {
@@ -672,12 +706,14 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
   });
 
   test("queues only the remaining Document Highlight when YouTube save and transcript succeed before Highlight fails", async () => {
+    const operationKeys: string[] = [];
     const docId = "dddddddd-1111-4111-8111-111111111111";
     const mock = installMockChrome({
       stored: {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_yt_partial_retry",
+          spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
         },
       },
       tab: {
@@ -695,7 +731,21 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
     const user = userEvent.setup();
     render(
       <ClipperPopup
-        fetchImpl={async (url) => {
+        fetchImpl={async (url, init) => {
+          if (
+            (url.endsWith("/v1/documents/save-url") ||
+              url.endsWith("/v1/highlights")) &&
+            typeof init?.body === "string"
+          ) {
+            const raw: unknown = JSON.parse(init.body);
+            if (
+              typeof raw === "object" &&
+              raw !== null &&
+              "idempotencyKey" in raw &&
+              typeof raw.idempotencyKey === "string"
+            )
+              operationKeys.push(raw.idempotencyKey);
+          }
           if (url.includes("/v1/projects")) {
             return new Response(JSON.stringify({ projects: [] }), {
               status: 200,
@@ -718,6 +768,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
                   readingStatus: "inbox",
                   fetchStatus: "ready",
                 },
+                captureEventId: "75691876-1111-4111-8111-111111111111",
                 jobQueued: false,
               }),
               { status: 200, headers: { "Content-Type": "application/json" } },
@@ -756,8 +807,11 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
       const queued = mock.store.get(STORAGE_KEY_OFFLINE_QUEUE);
       expect(Array.isArray(queued)).toBe(true);
       const first = Array.isArray(queued) ? queued[0] : undefined;
+      expect(operationKeys).toHaveLength(2);
+      expect(operationKeys[1]).toBe(operationKeys[0] + ":hl");
       expect(first).toMatchObject({
         kind: "document_highlight",
+        idempotencyKey: operationKeys[1],
         documentId: docId,
         highlightText: "Important quote from talk",
       });
@@ -848,4 +902,447 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
       Reflect.set(globalThis, "fetch", prevFetch);
     }
   });
+});
+
+const projectId = "11111111-1111-4111-8111-111111111111";
+const highlightId = "53686966-1111-4111-8111-111111111111";
+const captureEventId = "ce000000-1111-4111-8111-111111111111";
+const project = { id: projectId, name: "Field notes", status: "active" };
+
+function mountCapture(reply: unknown, override?: FetchLike) {
+  installMockChrome({
+    stored: {
+      [STORAGE_KEY_CONFIG]: {
+        spaceId: testSpaceId,
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_local_fixture",
+      },
+      [STORAGE_KEY_PREFERENCES]: {
+        lastProjectId: projectId,
+        pageAsSeenDefault: false,
+        defaultReadingStatus: "inbox",
+      },
+    },
+  });
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url.includes("/v1/projects"))
+      return Response.json({ projects: [project] });
+    if (url.includes("/v1/documents?url="))
+      return Response.json({ documents: [], nextCursor: null });
+    if (override) return override(url, init);
+    if (
+      url.endsWith("/v1/highlights/standalone") ||
+      url.endsWith("/v1/captures/page")
+    )
+      return Response.json(reply);
+    return new Response("Not Found", { status: 404 });
+  };
+  render(<ClipperPopup fetchImpl={fetchImpl} />);
+  return userEvent.setup();
+}
+
+test("selects the saved passage from its receipt [control:capture-standalone]", async () => {
+  const user = mountCapture({
+    highlight: { id: highlightId, text: "One sentence.", note: null },
+    deduplicated: false,
+    captureEventId,
+  });
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "One sentence.",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  const hrefs = screen
+    .queryAllByRole("link")
+    .map((link) => link.getAttribute("href"));
+  expect(hrefs).toContain("https://app.almetia.com/highlights/" + highlightId);
+  cleanup();
+  render(
+    <ClipperPopup
+      fetchImpl={async () => Response.json({ projects: [project] })}
+    />,
+  );
+  await user.click(await screen.findByRole("tab", { name: /Queue/ }));
+  const link = await screen.findByRole("link", { name: "Open saved passage" });
+  expect(link.getAttribute("href")).toBe(
+    "https://app.almetia.com/highlights/" + highlightId,
+  );
+  expect(screen.getByText("Saved to Field notes.")).toBeTruthy();
+});
+
+test("shows a pending server copy in the selected Project [control:capture-pending]", async () => {
+  const user = mountCapture({
+    captureEventId,
+    documentId: null,
+    uploadId: null,
+    mode: "url_only",
+    duplicate: false,
+    jobQueued: true,
+    resolvedToInbox: false,
+  });
+  await user.click(
+    await screen.findByRole("button", { name: "Save page to Almetia" }),
+  );
+  expect(screen.getByRole("status", { name: "Save result" }).textContent).toBe(
+    "Saving to Field notes.",
+  );
+  expect(screen.getAllByText("Saving to Field notes.")).toHaveLength(1);
+  expect(screen.queryByText(/saved to Triage Inbox/i)).toBeNull();
+  expect(screen.queryByRole("link")).toBeNull();
+  const queue = screen.getByRole("button", { name: "View queue" });
+  await user.click(queue);
+  expect(document.activeElement).toBe(
+    screen.getByRole("tab", { name: /Queue/ }),
+  );
+  expect(screen.getByRole("button", { name: "Check progress" })).toBeTruthy();
+});
+
+test("an older Standalone reply cannot erase either draft [control:capture-draft]", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  const user = mountCapture(null, async () => {
+    sent.resolve();
+    return pending.promise;
+  });
+  const excerpt = await screen.findByLabelText("Highlight excerpt (optional)");
+  await user.type(excerpt, "One sentence.");
+  await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+  await user.type(screen.getByLabelText("New highlight"), "Other passage");
+  await user.click(screen.getByRole("tab", { name: "Clip" }));
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  await sent.promise;
+  await user.type(screen.getByLabelText("Note (optional)"), "The next draft");
+  pending.resolve(
+    Response.json({
+      highlight: { id: highlightId, text: "One sentence.", note: null },
+      captureEventId,
+      deduplicated: false,
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("button", { name: "Save page and highlight" })
+        .hasAttribute("disabled"),
+    ).toBe(false),
+  );
+  expect(screen.getByDisplayValue("The next draft")).toBeTruthy();
+  expect(screen.getByDisplayValue("One sentence.")).toBeTruthy();
+  await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+  expect(screen.getByDisplayValue("Other passage")).toBeTruthy();
+});
+
+test("a rejected save keeps the draft and announces one recovery message [control:capture-rejection]", async () => {
+  const user = mountCapture(null, async () =>
+    Response.json({ message: "Choose a different Project." }, { status: 400 }),
+  );
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "Still here",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  expect(screen.getByDisplayValue("Still here")).toBeTruthy();
+  expect(screen.getAllByText("Choose a different Project.")).toHaveLength(1);
+  expect(
+    screen.getByText("Choose a different Project.").closest('[role="status"]'),
+  ).toBeTruthy();
+});
+
+test("a completed fallback names Inbox once, a duplicate opens the existing page [control:capture-fallback]", async () => {
+  const documentId = "ce111111-1111-4111-8111-111111111111";
+  const user = mountCapture({
+    captureEventId,
+    documentId,
+    uploadId: null,
+    mode: "url_only",
+    duplicate: true,
+    jobQueued: false,
+    resolvedToInbox: true,
+  });
+  await user.click(
+    await screen.findByRole("button", { name: "Save page to Almetia" }),
+  );
+  const status = screen.getByText(/Already saved.*Inbox/);
+  expect(status.closest('[role="status"]')).toBeTruthy();
+  expect(
+    screen.getByRole("link", { name: "Open in Almetia" }).getAttribute("href"),
+  ).toBe("https://app.almetia.com/documents/" + documentId);
+});
+
+test("a malformed reply preserves the draft and retry key [control:capture-lost-reply]", async () => {
+  const previous = globalThis.fetch;
+  const messages: unknown[] = [];
+  const apiBaseUrl = "https://api.almetia.com";
+  const config = { apiBaseUrl, token: "alm_pat_test", spaceId: "space-b" };
+  installMockChrome({
+    stored: {
+      [STORAGE_KEY_CONFIG]: config,
+      almetia_clipper_projects_v1: [{ ...project, name: "First Space only" }],
+    },
+    onSendMessage: async (message) => {
+      messages.push(message);
+      return messages.length === 1
+        ? { ok: true, queuedOffline: true, queueEntryId: null }
+        : { ok: true, highlightId, captureEventId };
+    },
+  });
+  Reflect.set(globalThis, "fetch", async () => {
+    throw new TypeError("Network unavailable");
+  });
+  try {
+    const user = userEvent.setup();
+    render(<ClipperPopup />);
+    const field = await screen.findByLabelText("Highlight excerpt (optional)");
+    await user.type(field, "Same draft");
+    const submit = screen.getByRole("button", {
+      name: "Save highlight only (Standalone)",
+    });
+    await user.click(submit);
+    expect(screen.getByText(/Could not confirm/)).toBeTruthy();
+    expect(screen.getByDisplayValue("Same draft")).toBeTruthy();
+    await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+    await user.type(screen.getByLabelText("New highlight"), "Other draft");
+    await user.click(screen.getByRole("button", { name: "Standalone" }));
+    await user.click(screen.getByRole("tab", { name: "Clip" }));
+    await user.click(
+      screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+    );
+    expect(messages).toEqual([
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+      expect.objectContaining({ text: "Other draft" }),
+      messages[0],
+    ]);
+    expect(
+      screen
+        .getByRole("link", { name: "Open in Almetia" })
+        .getAttribute("href"),
+    ).toBe("https://app.almetia.com/highlights/" + highlightId);
+    await user.click(screen.getByRole("combobox"));
+    expect(screen.queryByText("First Space only")).toBeNull();
+  } finally {
+    Reflect.set(globalThis, "fetch", previous);
+  }
+});
+
+test("check progress and retry follow the original page through Inbox recovery [control:capture-recover]", async () => {
+  const documentId = "80647852-15ce-49e8-91b3-966a1c0c1473";
+  const effects: string[] = [];
+  const user = mountCapture(null, async (url, init) => {
+    const path = new URL(url).pathname;
+    effects.push(path);
+    if (path.endsWith("/page"))
+      return Response.json({
+        mode: "url_only",
+        documentId: null,
+        uploadId: null,
+        captureEventId,
+        jobQueued: true,
+        duplicate: false,
+        resolvedToInbox: false,
+      });
+    if (path.endsWith("/detail"))
+      return Response.json({
+        capture: {
+          spaceId: testSpaceId,
+          id: captureEventId,
+          state: "failed",
+          resultDocumentId: null,
+          errorMessage: "The copy failed.",
+        },
+      });
+    if (
+      path.endsWith("/retry") &&
+      typeof init?.body === "string" &&
+      z
+        .object({ id: z.literal(captureEventId) })
+        .safeParse(JSON.parse(init.body)).success
+    )
+      return Response.json({
+        capture: {
+          spaceId: testSpaceId,
+          id: captureEventId,
+          state: "completed",
+          resultDocumentId: documentId,
+          resolvedToInbox: true,
+        },
+        jobQueued: false,
+      });
+    return new Response("Unexpected request", { status: 400 });
+  });
+  const status = await screen.findByRole("status", { name: "Save result" });
+  expect(status.textContent).toBe("");
+  await user.click(
+    screen.getByRole("button", { name: "Save page to Almetia" }),
+  );
+  expect(status.textContent).toBe("Saving to Field notes.");
+  await user.click(screen.getByRole("button", { name: "View queue" }));
+  await user.click(screen.getByRole("button", { name: "Check progress" }));
+  expect(screen.getByRole("tabpanel", { name: /Queue/ }).textContent).toContain(
+    "The copy failed.",
+  );
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  const link = await screen.findByRole("link", { name: "Open saved page" });
+  expect(link.getAttribute("href")).toBe(
+    "https://app.almetia.com/documents/" + documentId,
+  );
+  await user.click(screen.getByRole("tab", { name: "Clip" }));
+  expect(status.textContent).toBe("Saved to Inbox.");
+  expect(screen.queryByText("Saving to Field notes.")).toBeNull();
+  expect(effects).toEqual([
+    "/v1/captures/page",
+    "/v1/captures/detail",
+    "/v1/captures/retry",
+  ]);
+});
+
+test("a note needs a passage before a page save [control:capture-note]", async () => {
+  const requests: string[] = [];
+  const user = mountCapture(null, async (url) => {
+    requests.push(url);
+    return Response.json({
+      mode: "url_only",
+      captureEventId,
+      jobQueued: true,
+      duplicate: false,
+      resolvedToInbox: false,
+      uploadId: null,
+      documentId: null,
+    });
+  });
+  await user.type(
+    await screen.findByLabelText("Note (optional)"),
+    "Keep this thought",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Save page to Almetia" }),
+  );
+  expect(requests).toEqual([]);
+  expect(screen.getByDisplayValue("Keep this thought")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "Save result" }).textContent).toBe(
+    "Add a Highlight excerpt to save this note.",
+  );
+});
+
+test("a pending acknowledgement without a queue entry keeps the draft [control:capture-incomplete]", async () => {
+  installMockChrome({
+    stored: {
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_test",
+        spaceId: "space-b",
+      },
+    },
+    onSendMessage: async () => ({ ok: true, captureEventId }),
+  });
+  const previous = globalThis.fetch;
+  Reflect.set(
+    globalThis,
+    "fetch",
+    async () => new Response("{}", { status: 404 }),
+  );
+  try {
+    const user = userEvent.setup();
+    render(<ClipperPopup />);
+    await user.type(
+      await screen.findByLabelText("Highlight excerpt (optional)"),
+      "Preserve me",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save page and highlight" }),
+    );
+    expect(
+      screen.getByRole("status", { name: "Save result" }).textContent,
+    ).toContain("Could not confirm");
+    expect(screen.getByDisplayValue("Preserve me")).toBeTruthy();
+  } finally {
+    Reflect.set(globalThis, "fetch", previous);
+  }
+});
+
+test("a rejected offline passage can return to Clip with its note [control:capture-restore]", async () => {
+  let offline = true;
+  const requests: string[] = [];
+  const user = mountCapture(null, async (url) => {
+    requests.push(new URL(url).pathname);
+    if (offline) throw new TypeError("Offline");
+    return Response.json(
+      { message: "Project no longer exists" },
+      { status: 404 },
+    );
+  });
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "Original excerpt",
+  );
+  await user.type(screen.getByLabelText("Note (optional)"), "My note");
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  offline = false;
+  await user.click(screen.getByRole("button", { name: "View queue" }));
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  await user.click(screen.getByRole("button", { name: "Restore draft" }));
+  expect(screen.getByDisplayValue("Original excerpt")).toBeTruthy();
+  expect(screen.getByDisplayValue("My note")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("tab", { name: "Clip" }),
+  );
+  expect(requests).toEqual([
+    "/v1/highlights/standalone",
+    "/v1/highlights/standalone",
+  ]);
+  await user.click(screen.getByRole("tab", { name: /Queue/ }));
+  expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Show draft" }));
+  expect(screen.getByText("Original excerpt")).toBeTruthy();
+  expect(screen.getByText("My note")).toBeTruthy();
+});
+
+test("a reopened queue announces rejection and recovery once [control:capture-announce]", async () => {
+  const user = mountCapture(null, async () => {
+    throw new TypeError("offline");
+  });
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "Saved offline",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  cleanup();
+  let valid = false;
+  const fetchImpl: FetchLike = async (url) => {
+    if (url.includes("/projects"))
+      return Response.json({ projects: [project] });
+    if (!url.endsWith("/standalone"))
+      return Response.json({ documents: [], nextCursor: null });
+    if (!valid)
+      return Response.json(
+        { message: "Project unavailable." },
+        { status: 404 },
+      );
+    return Response.json({
+      highlight: { id: highlightId, text: "Saved offline", note: null },
+      captureEventId,
+    });
+  };
+  render(<ClipperPopup fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("tab", { name: /Queue/ }));
+  const status = screen.getByRole("status", { name: "Save result" });
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(status.textContent).toBe("Project unavailable.");
+  valid = true;
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(status.textContent).toBe("Saved to Field notes.");
+  expect(
+    screen
+      .getAllByRole("status")
+      .filter((node) => node.textContent?.includes("Saved to Field notes.")),
+  ).toHaveLength(1);
 });

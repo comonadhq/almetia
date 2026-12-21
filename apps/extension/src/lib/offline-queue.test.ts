@@ -1,25 +1,40 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { readExtensionConfig } from "./auth";
-import type { ExtensionConfig, FetchLike } from "./clipper";
+import {
+  type ExtensionConfig,
+  type FetchLike,
+  STORAGE_KEY_CONFIG,
+  STORAGE_KEY_PREFERENCES,
+  STORAGE_KEY_PROJECTS_CACHE,
+} from "./clipper";
 import {
   computeQueueBackoffMs,
   createMemoryPayloadStore,
+  disconnectExtension,
   discardOfflineQueueEntry,
+  enqueueDocumentHighlight,
   enqueuePageCapture,
   enqueueStandaloneHighlight,
   flushOfflineQueue,
   gzipCompressText,
   gzipDecompressText,
   type QueuePayloadStore,
-  purgeForeignOfflineQueueEntries,
+  reconcileQueueOwnership,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
+  resumeLapsedPausedQueueEntries,
   retryOfflineQueueEntry,
+  STORAGE_KEY_OFFLINE_QUEUE,
 } from "./offline-queue";
+import {
+  readQueueReceipts,
+  recordQueueReceipt,
+  STORAGE_KEY_RECEIPTS,
+} from "./queue-receipts";
 
 function createMemoryStorage(): WebExtStorageArea {
-  const store = new Map<string, unknown>();
+  const store = new Map<string, unknown>([[STORAGE_KEY_CONFIG, VALID_CONFIG]]);
   return {
     async get(keys) {
       const out: Record<string, unknown> = {};
@@ -44,12 +59,50 @@ function createMemoryStorage(): WebExtStorageArea {
   };
 }
 
-const VALID_CONFIG: ExtensionConfig = {
+function failFirstReceiptWrite(): WebExtStorageArea {
+  const memory = createMemoryStorage();
+  let fail = true;
+  return {
+    ...memory,
+    async set(items) {
+      if (fail && STORAGE_KEY_RECEIPTS in items) {
+        fail = false;
+        throw new Error("Storage full");
+      }
+      await memory.set(items);
+    },
+  };
+}
+
+function queueStores() {
+  return {
+    storage: createMemoryStorage(),
+    payloadStore: createMemoryPayloadStore(),
+  };
+}
+
+const VALID_CONFIG = {
   apiBaseUrl: "https://api.almetia.com",
   token: "alm_pat_queue_test_token",
-  expiresAt: "2027-06-01T00:00:00.000Z",
+  tokenId: "token-a",
+  spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
+  expiresAt: null,
   authStatus: "valid",
+} satisfies ExtensionConfig;
+
+const OWNER = {
+  ownerApiBaseUrl: VALID_CONFIG.apiBaseUrl,
+  ownerSpaceId: VALID_CONFIG.spaceId,
+  ownerTokenId: VALID_CONFIG.tokenId,
 };
+const PROJECT_ID = "77777777-1111-4111-8111-111111111111";
+const EVENT_ID = "aaaaaaaa-1111-4111-8111-111111111111";
+const DOCUMENT_ID = "bbbbbbbb-2222-4222-8222-222222222222";
+const PAGE = {
+  ...OWNER,
+  mode: "url_only",
+  url: "https://example.invalid/clip",
+} as const;
 
 describe("offline capture queue with gzip IndexedDB payloads and chained highlights [control:b10-offline-queue] [criterion:B10-QUEUE-1]", () => {
   test("compresses HTML into payloadStore, preserves stable idempotencyKey across retries, and chains highlight onto resultDocumentId", async () => {
@@ -65,6 +118,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const queued = await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => now },
       {
+        ...OWNER,
         url: "https://example.invalid/offline-essay/",
         title: "Offline Resilience",
         mode: "page_as_seen",
@@ -120,6 +174,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
           return new Response(
             JSON.stringify({
               capture: {
+                spaceId: VALID_CONFIG.spaceId,
                 id: "aaaaaaaa-1111-4111-8111-111111111111",
                 state: "processing",
                 resultDocumentId: null,
@@ -131,6 +186,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: "aaaaaaaa-1111-4111-8111-111111111111",
               state: "completed",
               resultDocumentId: "cccccccc-3333-4333-8333-333333333333",
@@ -220,6 +276,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const entry = await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/auth-pause",
         mode: "page_as_seen",
         html: "<article><p>Must survive 401</p></article>",
@@ -246,7 +303,11 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     }
 
     expect(
-      await resumeAuthPausedQueueEntries(storage, () => 1_700_000_000_500),
+      await resumeAuthPausedQueueEntries(
+        storage,
+        () => 1_700_000_000_500,
+        VALID_CONFIG,
+      ),
     ).toBe(1);
     expect((await readOfflineQueue(storage))[0]?.status).toBe("pending");
 
@@ -267,11 +328,17 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     );
     expect((await readExtensionConfig(storage))?.authStatus).toBe("lapsed");
 
-    expect(await retryOfflineQueueEntry(storage, entry.id)).toBe(true);
+    expect(
+      await retryOfflineQueueEntry(storage, entry.id, Date.now, VALID_CONFIG),
+    ).toBe(true);
     expect((await readOfflineQueue(storage))[0]?.status).toBe("pending");
 
     expect(
-      await discardOfflineQueueEntry({ storage, payloadStore }, entry.id),
+      await discardOfflineQueueEntry(
+        { storage, payloadStore },
+        entry.id,
+        VALID_CONFIG,
+      ),
     ).toBe(true);
     expect(await readOfflineQueue(storage)).toEqual([]);
     if (entry.payloadBlobKey !== null) {
@@ -308,6 +375,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const first = await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/slow-article",
         mode: "page_as_seen",
         html: "<article><p>First clip</p></article>",
@@ -386,6 +454,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const second = await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/second-article",
         mode: "page_as_seen",
         html: "<article><p>Second clip</p></article>",
@@ -413,6 +482,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/lapsed-recovery",
         mode: "page_as_seen",
         html: "<article><p>Survives 402</p></article>",
@@ -469,6 +539,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/dispatch-failed",
         mode: "page_as_seen",
         html: "<article><p>Dispatch fails</p></article>",
@@ -518,6 +589,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const entry = await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/server-failed",
         mode: "page_as_seen",
         captureEventId: captureId,
@@ -533,6 +605,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: serverState,
@@ -553,6 +626,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "processing",
@@ -578,7 +652,12 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(failRun.failed).toBe(1);
     expect((await readOfflineQueue(storage))[0]?.status).toBe("failed");
 
-    await retryOfflineQueueEntry(storage, entry.id, () => 1_700_000_005_000);
+    await retryOfflineQueueEntry(
+      storage,
+      entry.id,
+      () => 1_700_000_005_000,
+      VALID_CONFIG,
+    );
     const retryRun = await flushOfflineQueue({
       config: VALID_CONFIG,
       storage,
@@ -619,6 +698,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => createdAt },
       {
+        ...OWNER,
         url: "https://example.invalid/lost-response-after-ttl",
         title: "Lost Response Page",
         mode: "page_as_seen",
@@ -711,6 +791,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => createdAt },
       {
+        ...OWNER,
         url: "https://example.invalid/swept-after-ttl",
         title: "Swept After TTL Page",
         mode: "page_as_seen",
@@ -809,6 +890,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         nowMs: () => 1_700_000_000_000,
       },
       {
+        ...OWNER,
         url: "https://example.invalid/crash-window",
         title: "Crash Window Page",
         mode: "page_as_seen",
@@ -835,6 +917,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "completed",
@@ -868,6 +951,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     await enqueueStandaloneHighlight(
       { storage, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://example.invalid/one",
         text: "First standalone quote",
       },
@@ -875,6 +959,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const second = await enqueueStandaloneHighlight(
       { storage, nowMs: () => 1_700_000_000_001 },
       {
+        ...OWNER,
         url: "https://example.invalid/two",
         text: "Second discarded quote",
       },
@@ -890,7 +975,11 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
           );
         postedTexts.push(parsed.text);
         if (postedTexts.length === 1) {
-          await discardOfflineQueueEntry({ storage, payloadStore }, second.id);
+          await discardOfflineQueueEntry(
+            { storage, payloadStore },
+            second.id,
+            VALID_CONFIG,
+          );
         }
         return new Response(
           JSON.stringify({
@@ -920,7 +1009,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(result.remaining).toBe(0);
   });
 
-  test("checkpoints successful transcript attachment so retrying a transient Highlight failure does not re-attach transcript", async () => {
+  test("[control:queue-passage-result] checkpoints successful transcript attachment so retrying a transient Highlight failure does not re-attach transcript", async () => {
     const storage = createMemoryStorage();
     const payloadStore = createMemoryPayloadStore();
     await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
@@ -928,13 +1017,16 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const captureId = "aaaaaaaa-7777-4777-8777-777777777777";
     const docId = "bbbbbbbb-8888-4888-8888-888888888888";
 
-    await enqueuePageCapture(
+    const queued = await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
       {
+        ...OWNER,
         url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         title: "Lecture Video",
         mode: "url_only",
         captureEventId: captureId,
+        projectId: PROJECT_ID,
+        duplicate: true,
         initialStatus: "polling",
         transcriptText: "00:00 Welcome to the lecture on memory.",
         highlightText: "Welcome to the lecture on memory.",
@@ -943,11 +1035,15 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
 
     let transcriptCalls = 0;
     let highlightCalls = 0;
-    const fakeFetch: FetchLike = async (url) => {
+    const keys: string[] = [];
+    const requests: string[] = [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      requests.push(new URL(url).pathname);
       if (url.includes("/v1/captures/detail")) {
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "completed",
@@ -975,12 +1071,12 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       }
       if (url.endsWith("/v1/highlights")) {
         highlightCalls += 1;
-        if (highlightCalls === 1) {
-          return new Response(
-            JSON.stringify({ error: { message: "Temporary 503" } }),
-            { status: 503, headers: { "content-type": "application/json" } },
-          );
-        }
+        keys.push(
+          z
+            .object({ idempotencyKey: z.string() })
+            .parse(JSON.parse(String(init?.body))).idempotencyKey,
+        );
+        if (highlightCalls === 1) throw new TypeError("Lost Highlight reply");
         return new Response(
           JSON.stringify({
             highlight: {
@@ -1026,154 +1122,993 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(secondRun.remaining).toBe(0);
     expect(transcriptCalls).toBe(1);
     expect(highlightCalls).toBe(2);
+    expect(keys).toEqual([
+      `${queued.idempotencyKey}:hl`,
+      `${queued.idempotencyKey}:hl`,
+    ]);
+    expect(requests).toEqual([
+      "/v1/captures/detail",
+      "/v1/documents/attach-transcript",
+      "/v1/highlights",
+      "/v1/highlights",
+    ]);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([
+      {
+        url: queued.url,
+        queueEntryId: queued.id,
+        pageRequest: { key: queued.idempotencyKey, mode: "url_only" },
+        projectId: PROJECT_ID,
+        documentId: docId,
+        highlightId: "hl-retry-ok",
+        captureEventId: captureId,
+        duplicate: false,
+        resolvedToInbox: false,
+      },
+    ]);
   });
 
-  test("retains unresolved-space queued entries on reconnect without cross-Space auto-flush and backfills same-token ownership", async () => {
-    const storage = createMemoryStorage();
-    const payloadStore = createMemoryPayloadStore();
-    const reconnectedConfig: ExtensionConfig = {
-      ...VALID_CONFIG,
-      tokenId: "tok-reconnected",
-      spaceId: "space-a",
-      spaceName: "Space A",
-    };
-
-    const unresolvedFromPriorToken = await enqueuePageCapture(
-      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
-      {
-        url: "https://example.invalid/unresolved-prior-token",
-        title: "Unresolved Prior Token Page",
-        mode: "page_as_seen",
-        html: "<article><p>Saved before /v1/space/me succeeded</p></article>",
-        ownerSpaceId: null,
-        ownerTokenId: "tok-prior",
-        ownerApiBaseUrl: "https://api.almetia.com",
-      },
-    );
-    const unresolvedFromSameToken = await enqueuePageCapture(
-      { storage, payloadStore, nowMs: () => 1_700_000_000_001 },
-      {
-        url: "https://example.invalid/unresolved-same-token",
-        title: "Unresolved Same Token Page",
-        mode: "page_as_seen",
-        html: "<article><p>Saved under same token</p></article>",
-        ownerSpaceId: null,
-        ownerTokenId: "tok-reconnected",
-        ownerApiBaseUrl: "https://api.almetia.com",
-      },
-    );
-    const foreignSpace = await enqueuePageCapture(
-      { storage, payloadStore, nowMs: () => 1_700_000_000_002 },
-      {
-        url: "https://example.invalid/foreign-space",
-        title: "Foreign Space Page",
-        mode: "page_as_seen",
-        html: "<article><p>Space B private</p></article>",
-        ownerSpaceId: "space-b",
-        ownerApiBaseUrl: "https://api.almetia.com",
-      },
-    );
-    const foreignOrigin = await enqueuePageCapture(
-      { storage, payloadStore, nowMs: () => 1_700_000_000_003 },
-      {
-        url: "https://example.invalid/foreign-origin",
-        title: "Foreign Origin Page",
-        mode: "page_as_seen",
-        html: "<article><p>Other server private</p></article>",
-        ownerSpaceId: null,
-        ownerApiBaseUrl: "https://other.almetia.com",
-      },
-    );
-
-    const purgedCount = await purgeForeignOfflineQueueEntries(
-      { storage, payloadStore },
-      reconnectedConfig,
-    );
-    expect(purgedCount).toBe(2);
-
-    const remaining = await readOfflineQueue(storage);
-    expect(remaining.map((entry) => entry.id)).toEqual([
-      unresolvedFromPriorToken.id,
-      unresolvedFromSameToken.id,
+  test("[control:queue-isolation] reconnect keeps foreign payloads and resolves only the same token and host", async () => {
+    const deps = queueStores();
+    const { storage, payloadStore } = deps;
+    const clip = {
+      ...PAGE,
+      mode: "page_as_seen",
+      html: "<p>Private</p>",
+    } as const;
+    const privateEntries = [];
+    for (const owner of [
+      { ownerSpaceId: "space-b" },
+      { ownerApiBaseUrl: "https://other.invalid" },
+      { ownerSpaceId: null, ownerTokenId: "token-b" },
+      { ownerSpaceId: null, ownerApiBaseUrl: "https://other.invalid" },
+      { ownerSpaceId: null, ownerApiBaseUrl: null },
+      { ownerSpaceId: null, ownerTokenId: null },
+      { ownerApiBaseUrl: null },
+    ]) {
+      privateEntries.push(
+        await enqueuePageCapture(deps, { ...clip, ...owner }),
+      );
+    }
+    const same = await enqueuePageCapture(deps, {
+      ...clip,
+      ownerSpaceId: null,
+      url: "https://example.invalid/mine",
+    });
+    expect(await reconcileQueueOwnership(storage, VALID_CONFIG)).toBe(1);
+    expect(await reconcileQueueOwnership(storage, VALID_CONFIG)).toBe(0);
+    expect(await readOfflineQueue(storage)).toEqual([
+      ...privateEntries,
+      { ...same, ownerSpaceId: VALID_CONFIG.spaceId },
     ]);
-    expect(remaining[0]?.status).toBe("paused_auth");
-    expect(remaining[1]?.ownerSpaceId).toBe("space-a");
-    expect(
-      unresolvedFromPriorToken.payloadBlobKey !== null
-        ? await payloadStore.get(unresolvedFromPriorToken.payloadBlobKey)
-        : null,
-    ).not.toBeNull();
-    expect(
-      foreignSpace.payloadBlobKey !== null
-        ? await payloadStore.get(foreignSpace.payloadBlobKey)
-        : null,
-    ).toBeNull();
-    expect(
-      foreignOrigin.payloadBlobKey !== null
-        ? await payloadStore.get(foreignOrigin.payloadBlobKey)
-        : null,
-    ).toBeNull();
+    const posts: unknown[] = [];
+    const summary = await flushOfflineQueue({
+      ...deps,
+      config: VALID_CONFIG,
+      fetchImpl: async (_url, init) => {
+        posts.push(
+          z.object({ url: z.string() }).parse(JSON.parse(String(init?.body))),
+        );
+        return Response.json({
+          captureEventId: EVENT_ID,
+          documentId: DOCUMENT_ID,
+          uploadId: null,
+          mode: "page_as_seen",
+          duplicate: true,
+          jobQueued: false,
+          resolvedToInbox: false,
+        });
+      },
+    });
+    expect(posts).toEqual([{ url: same.url }]);
+    expect(summary.completed).toBe(1);
+    expect(summary.remaining).toBe(0);
+    expect(await readOfflineQueue(storage)).toEqual(privateEntries);
+    for (const entry of privateEntries) {
+      const bytes = await payloadStore.get(entry.payloadBlobKey ?? "");
+      expect(bytes === null ? null : await gzipDecompressText(bytes)).toBe(
+        clip.html,
+      );
+    }
+  });
 
-    const docId = "dddddddd-1111-4111-8111-111111111111";
-    const deliveredUrls: string[] = [];
-    const fakeFetch: FetchLike = async (url, init) => {
-      if (url.endsWith("/v1/captures/page")) {
-        const parsed = z
-          .object({ url: z.string() })
-          .parse(
-            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
-          );
-        deliveredUrls.push(parsed.url);
-        return new Response(
-          JSON.stringify({
-            captureEventId: "eeeeeeee-2222-4222-8222-222222222222",
-            documentId: docId,
+  test("Retry and Discard cannot transfer private work or claim unverified legacy work", async () => {
+    const deps = queueStores();
+    const { storage } = deps;
+    for (const owner of [
+      { ownerSpaceId: null, ownerTokenId: "token-b" },
+      { ownerSpaceId: "space-b" },
+      { ownerApiBaseUrl: "https://other.invalid" },
+      { ownerSpaceId: null, ownerApiBaseUrl: null, ownerTokenId: null },
+    ]) {
+      const entry = await enqueuePageCapture(deps, {
+        ...PAGE,
+        ...owner,
+        initialStatus: "failed",
+      });
+      expect(
+        await retryOfflineQueueEntry(storage, entry.id, Date.now, VALID_CONFIG),
+      ).toBe(false);
+      expect(await discardOfflineQueueEntry(deps, entry.id, VALID_CONFIG)).toBe(
+        false,
+      );
+      expect((await readOfflineQueue(storage)).at(-1)).toEqual(entry);
+    }
+    const mine = await enqueuePageCapture(deps, {
+      ...PAGE,
+      initialStatus: "failed",
+    });
+    expect(await retryOfflineQueueEntry(storage, mine.id)).toBe(false);
+    expect(await discardOfflineQueueEntry(deps, mine.id)).toBe(false);
+    const renewed = { ...VALID_CONFIG, tokenId: "new-token" };
+    await storage.set({ [STORAGE_KEY_CONFIG]: renewed });
+    expect(
+      await retryOfflineQueueEntry(storage, mine.id, Date.now, renewed),
+    ).toBe(true);
+    expect(await discardOfflineQueueEntry(deps, mine.id, renewed)).toBe(true);
+  });
+
+  test("[control:queue-retry] a forced retry handles only the selected Capture Event", async () => {
+    const deps = queueStores();
+    const other = await enqueuePageCapture(deps, {
+      ...PAGE,
+      captureEventId: "other",
+    });
+    const selected = await enqueuePageCapture(deps, {
+      ...PAGE,
+      captureEventId: EVENT_ID,
+      initialStatus: "failed",
+      serverCaptureFailed: true,
+    });
+    const requests: string[] = [];
+    await retryOfflineQueueEntry(
+      deps.storage,
+      selected.id,
+      Date.now,
+      VALID_CONFIG,
+    );
+    const summary = await flushOfflineQueue({
+      ...deps,
+      config: VALID_CONFIG,
+      entryId: selected.id,
+      force: true,
+      fetchImpl: async (url) => {
+        requests.push(url);
+        return Response.json({
+          capture: {
+            spaceId: VALID_CONFIG.spaceId,
+            id: EVENT_ID,
+            state: "completed",
+            resultDocumentId: DOCUMENT_ID,
+          },
+          jobQueued: false,
+        });
+      },
+    });
+    expect(requests).toEqual([`${VALID_CONFIG.apiBaseUrl}/v1/captures/retry`]);
+    expect(summary.completed).toBe(1);
+    expect(await readOfflineQueue(deps.storage)).toEqual([other]);
+  });
+
+  test("[control:queue-result] a completed page keeps the submitted duplicate and Inbox result", async () => {
+    const deps = queueStores();
+    const pending = await enqueuePageCapture(deps, {
+      ...PAGE,
+      projectId: PROJECT_ID,
+      captureEventId: EVENT_ID,
+      initialStatus: "polling",
+      duplicate: true,
+      resolvedToInbox: true,
+    });
+    const summary = await flushOfflineQueue({
+      ...deps,
+      config: VALID_CONFIG,
+      fetchImpl: async () =>
+        Response.json({
+          capture: {
+            spaceId: VALID_CONFIG.spaceId,
+            id: EVENT_ID,
+            state: "completed",
+            resultDocumentId: DOCUMENT_ID,
+          },
+        }),
+    });
+    expect(summary.completed).toBe(1);
+    expect(await readQueueReceipts(deps.storage, VALID_CONFIG)).toEqual([
+      {
+        url: PAGE.url,
+        queueEntryId: pending.id,
+        pageRequest: { key: pending.idempotencyKey, mode: "url_only" },
+        projectId: null,
+        documentId: DOCUMENT_ID,
+        highlightId: null,
+        captureEventId: EVENT_ID,
+        duplicate: true,
+        resolvedToInbox: true,
+      },
+    ]);
+  });
+
+  test("pause and resume affect only the active host and Space", async () => {
+    for (const status of [401, 402]) {
+      const deps = queueStores();
+      const { storage } = deps;
+      const mine = await enqueuePageCapture(deps, PAGE);
+      const foreign = await enqueuePageCapture(deps, {
+        ...PAGE,
+        ownerSpaceId: "space-b",
+      });
+      const other = await enqueuePageCapture(deps, {
+        ...PAGE,
+        ownerApiBaseUrl: "https://other.invalid",
+      });
+      const second = await enqueuePageCapture(deps, PAGE);
+      const configB = { ...VALID_CONFIG, spaceId: "space-b" };
+      const requests: string[] = [];
+      const fetchImpl: FetchLike = async (url) => {
+        requests.push(url);
+        return Response.json({}, { status });
+      };
+      const pausedStatus = status === 401 ? "paused_auth" : "paused_lapsed";
+      const resume =
+        status === 401
+          ? resumeAuthPausedQueueEntries
+          : resumeLapsedPausedQueueEntries;
+      await flushOfflineQueue({ ...deps, config: VALID_CONFIG, fetchImpl });
+      expect(await readOfflineQueue(storage)).toEqual([
+        expect.objectContaining({ id: mine.id, status: pausedStatus }),
+        foreign,
+        other,
+        expect.objectContaining({ id: second.id, status: pausedStatus }),
+      ]);
+      await deps.storage.set({ [STORAGE_KEY_CONFIG]: configB });
+      await flushOfflineQueue({ ...deps, config: configB, fetchImpl });
+      expect(requests).toEqual(
+        Array(2).fill(`${VALID_CONFIG.apiBaseUrl}/v1/captures/page`),
+      );
+      await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
+      expect(await resume(storage, Date.now, VALID_CONFIG)).toBe(2);
+      expect(
+        (await readOfflineQueue(storage)).map((entry) => entry.status),
+      ).toEqual(["pending", pausedStatus, "pending", "pending"]);
+    }
+  });
+
+  test("disconnection and token expiry leave unrelated entries intact", async () => {
+    const deps = queueStores();
+    const foreign = await enqueuePageCapture(deps, {
+      ...PAGE,
+      ownerSpaceId: "space-b",
+    });
+    const mine = await enqueuePageCapture(deps, PAGE);
+    await flushOfflineQueue({ ...deps, config: null });
+    expect(await readOfflineQueue(deps.storage)).toEqual([foreign, mine]);
+    await flushOfflineQueue({
+      ...deps,
+      config: { ...VALID_CONFIG, authStatus: "expired" },
+    });
+    expect(await readOfflineQueue(deps.storage)).toEqual([
+      foreign,
+      expect.objectContaining({ id: mine.id, status: "paused_auth" }),
+    ]);
+  });
+
+  test("an unsuccessful Space lookup never sends unresolved work", async () => {
+    const deps = queueStores();
+    const entry = await enqueuePageCapture(deps, {
+      ...PAGE,
+      ownerSpaceId: null,
+    });
+    const config = { ...VALID_CONFIG, spaceId: null };
+    await deps.storage.set({ [STORAGE_KEY_CONFIG]: config });
+    const requests: string[] = [];
+    await flushOfflineQueue({
+      ...deps,
+      config,
+      force: true,
+      fetchImpl: async (url) => {
+        requests.push(url);
+        return Response.json({}, { status: 503 });
+      },
+    });
+    expect(requests).toEqual([`${VALID_CONFIG.apiBaseUrl}/v1/space/me`]);
+    expect(await readOfflineQueue(deps.storage)).toEqual([entry]);
+    await flushOfflineQueue({
+      ...deps,
+      config,
+      fetchImpl: async (url) => {
+        requests.push(url);
+        return url.endsWith("/space/me")
+          ? Response.json({
+              id: VALID_CONFIG.spaceId,
+              name: null,
+              plan: "trial",
+              inboxSlug: "inbox",
+            })
+          : Response.json({}, { status: 503 });
+      },
+    });
+    expect(requests.map((url) => new URL(url).pathname)).toEqual([
+      "/v1/space/me",
+      "/v1/space/me",
+      "/v1/captures/page",
+    ]);
+    expect((await readOfflineQueue(deps.storage))[0]?.ownerSpaceId).toBe(
+      VALID_CONFIG.spaceId,
+    );
+  });
+
+  test("an old Space lookup cannot replace the new connection or send a stale request", async () => {
+    const deps = queueStores();
+    const { storage } = deps;
+    const entry = await enqueuePageCapture(deps, PAGE);
+    const config = { ...VALID_CONFIG, spaceId: null };
+    const newConfig = {
+      ...VALID_CONFIG,
+      tokenId: "token-b",
+      token: "token-b",
+      spaceId: "space-b",
+    };
+    await storage.set({ [STORAGE_KEY_CONFIG]: config });
+    const requests: string[] = [];
+    await flushOfflineQueue({
+      ...deps,
+      config,
+      fetchImpl: async (url) => {
+        requests.push(url);
+        await storage.set({ [STORAGE_KEY_CONFIG]: newConfig });
+        return Response.json({
+          id: VALID_CONFIG.spaceId,
+          name: null,
+          plan: "trial",
+          inboxSlug: "inbox",
+        });
+      },
+    });
+    expect(requests).toEqual([`${VALID_CONFIG.apiBaseUrl}/v1/space/me`]);
+    expect(await readExtensionConfig(storage)).toEqual(newConfig);
+    expect(await readOfflineQueue(storage)).toEqual([entry]);
+  });
+
+  test("detail, retry and retry conflict reject another Capture Event and stop on discard", async () => {
+    for (const source of ["detail", "retry", "conflict"]) {
+      for (const state of ["completed", "discarded", "processing", "failed"]) {
+        const deps = queueStores();
+        const entry = await enqueuePageCapture(deps, {
+          ...PAGE,
+          captureEventId: EVENT_ID,
+          initialStatus: "polling",
+          serverCaptureFailed: source !== "detail",
+          highlightText: "Only this passage",
+        });
+        const requests: string[] = [];
+        const flush = () =>
+          flushOfflineQueue({
+            ...deps,
+            config: VALID_CONFIG,
+            force: true,
+            fetchImpl: async (url) => {
+              requests.push(new URL(url).pathname);
+              if (source === "conflict" && url.endsWith("/retry"))
+                return Response.json({}, { status: 409 });
+              return Response.json({
+                capture: {
+                  spaceId: VALID_CONFIG.spaceId,
+                  id:
+                    state === "completed"
+                      ? "4da99a56-176d-433c-ba46-fdc321d54b2c"
+                      : EVENT_ID,
+                  state,
+                  resultDocumentId: DOCUMENT_ID,
+                },
+                jobQueued: true,
+              });
+            },
+          });
+        await flush();
+        const retry = "/v1/captures/retry";
+        const detail = "/v1/captures/detail";
+        const expected =
+          source === "conflict"
+            ? [retry, detail]
+            : [source === "retry" ? retry : detail];
+        expect(requests).toEqual(expected);
+        const [pending] = await readOfflineQueue(deps.storage);
+        expect(pending).toMatchObject({
+          captureEventId: EVENT_ID,
+          documentId: null,
+          status: state === "processing" ? "polling" : "failed",
+          serverCaptureFailed: state === "failed",
+          discarded: state === "discarded",
+        });
+        if (state === "discarded") {
+          expect(
+            await retryOfflineQueueEntry(
+              deps.storage,
+              entry.id,
+              Date.now,
+              VALID_CONFIG,
+            ),
+          ).toBe(false);
+          await flush();
+          expect(requests).toEqual(expected);
+          expect(
+            await discardOfflineQueueEntry(deps, entry.id, VALID_CONFIG),
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("polls pending work once per flush up to the attempt limit and resumes by ID", async () => {
+    const deps = queueStores();
+    const entry = await enqueuePageCapture(deps, {
+      ...PAGE,
+      captureEventId: EVENT_ID,
+      initialStatus: "polling",
+    });
+    const requests: string[] = [];
+    const flush = () =>
+      flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        force: true,
+        fetchImpl: async (url) => {
+          requests.push(url);
+          return Response.json({
+            capture: {
+              spaceId: VALID_CONFIG.spaceId,
+              id: EVENT_ID,
+              state:
+                requests.length > entry.maxAttempts
+                  ? "completed"
+                  : "processing",
+              resultDocumentId: DOCUMENT_ID,
+            },
+          });
+        },
+      });
+    for (let i = 0; i <= entry.maxAttempts; i++) await flush();
+    const detailUrl = `${VALID_CONFIG.apiBaseUrl}/v1/captures/detail?id=${EVENT_ID}`;
+    expect(requests).toEqual(Array(entry.maxAttempts).fill(detailUrl));
+    expect((await readOfflineQueue(deps.storage))[0]).toMatchObject({
+      status: "failed",
+      attempts: entry.maxAttempts,
+      documentId: null,
+      serverCaptureFailed: false,
+    });
+    expect(
+      await retryOfflineQueueEntry(
+        deps.storage,
+        entry.id,
+        Date.now,
+        VALID_CONFIG,
+      ),
+    ).toBe(true);
+    expect((await flush()).completed).toBe(1);
+    expect(requests).toEqual(Array(entry.maxAttempts + 1).fill(detailUrl));
+  });
+
+  test("a local discard during a detail request stops the linked Highlight", async () => {
+    const deps = queueStores();
+    const entry = await enqueuePageCapture(deps, {
+      ...PAGE,
+      captureEventId: EVENT_ID,
+      highlightText: "Do not send",
+    });
+    const requests: string[] = [];
+    await flushOfflineQueue({
+      ...deps,
+      config: VALID_CONFIG,
+      fetchImpl: async (url) => {
+        requests.push(new URL(url).pathname);
+        await discardOfflineQueueEntry(deps, entry.id, VALID_CONFIG);
+        return Response.json({
+          capture: {
+            spaceId: VALID_CONFIG.spaceId,
+            id: EVENT_ID,
+            state: "completed",
+            resultDocumentId: DOCUMENT_ID,
+          },
+        });
+      },
+    });
+    expect(requests).toEqual(["/v1/captures/detail"]);
+    expect(await readOfflineQueue(deps.storage)).toEqual([]);
+  });
+
+  test("a linked Highlight on another Document cannot complete a queued save", async () => {
+    for (const chained of [true, false]) {
+      const deps = queueStores();
+      const text = "Same text on two pages";
+      const input = { ...PAGE, documentId: DOCUMENT_ID };
+      const entry = chained
+        ? await enqueuePageCapture(deps, {
+            ...input,
+            captureEventId: EVENT_ID,
+            highlightText: text,
+          })
+        : await enqueueDocumentHighlight(deps, { ...input, text });
+      const run = await flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        fetchImpl: async () =>
+          Response.json({
+            highlight: {
+              id: "different",
+              documentId: "another",
+              text,
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+      });
+      expect(run.failed).toBe(1);
+      expect(run.completedDocuments).toEqual([]);
+      expect((await readOfflineQueue(deps.storage))[0]).toMatchObject({
+        id: entry.id,
+        documentId: DOCUMENT_ID,
+        status: "failed",
+        highlightText: text,
+      });
+    }
+  });
+
+  test("receipt history survives concurrent writers and keeps one result per event with only public fields", async () => {
+    const storage = createMemoryStorage();
+    const otherSpace = { ...VALID_CONFIG, spaceId: "space-b" };
+    const otherHost = { ...VALID_CONFIG, apiBaseUrl: "https://other.invalid" };
+    const receipt = {
+      url: PAGE.url,
+      projectId: PROJECT_ID,
+      documentId: DOCUMENT_ID,
+      highlightId: "linked",
+      captureEventId: EVENT_ID,
+      highlightCaptureEventId: "highlight-event",
+      duplicate: false,
+      resolvedToInbox: false,
+    };
+    const extra = {
+      ...receipt,
+      token: VALID_CONFIG.token,
+      text: "private draft",
+      note: "private note",
+    };
+    await Promise.all([
+      recordQueueReceipt(storage, VALID_CONFIG, extra),
+      recordQueueReceipt(storage, otherSpace, {
+        ...receipt,
+        highlightId: "foreign",
+      }),
+      recordQueueReceipt(storage, otherHost, {
+        ...receipt,
+        highlightId: "other-host",
+      }),
+      recordQueueReceipt(storage, VALID_CONFIG, extra),
+    ]);
+    expect(
+      await readQueueReceipts(storage, {
+        ...VALID_CONFIG,
+        apiBaseUrl: VALID_CONFIG.apiBaseUrl + "/",
+        tokenId: "new-token",
+      }),
+    ).toEqual([receipt]);
+    expect(await readQueueReceipts(storage, otherSpace)).toEqual([
+      { ...receipt, highlightId: "foreign" },
+    ]);
+    expect(await readQueueReceipts(storage, otherHost)).toEqual([
+      { ...receipt, highlightId: "other-host" },
+    ]);
+    const before = await storage.get(STORAGE_KEY_RECEIPTS);
+    const raw = JSON.stringify(before);
+    for (const value of [
+      VALID_CONFIG.token,
+      "token-a",
+      extra.text,
+      extra.note,
+    ]) {
+      expect(raw).not.toContain(value);
+    }
+    const unresolved = { ...VALID_CONFIG, spaceId: null };
+    await recordQueueReceipt(storage, unresolved, extra);
+    expect(await readQueueReceipts(storage, unresolved)).toEqual([]);
+    expect(await storage.get(STORAGE_KEY_RECEIPTS)).toEqual(before);
+    for (let i = 0; i < 21; i++) {
+      await recordQueueReceipt(storage, VALID_CONFIG, {
+        ...receipt,
+        captureEventId: String(i),
+      });
+    }
+    expect(
+      (await readQueueReceipts(storage, VALID_CONFIG)).map(
+        (item) => item.captureEventId,
+      ),
+    ).toEqual(Array.from({ length: 20 }, (_, index) => String(20 - index)));
+  });
+
+  test("standalone and linked results keep the returned Highlight IDs for the same words", async () => {
+    const deps = queueStores();
+    const text = "One passage";
+    const note = "Never copy this note";
+    const standalone = await enqueueStandaloneHighlight(deps, {
+      ...PAGE,
+      text,
+      note,
+      projectId: PROJECT_ID,
+    });
+    const linked = await enqueueDocumentHighlight(deps, {
+      ...PAGE,
+      text,
+      note,
+      documentId: DOCUMENT_ID,
+    });
+    const result = await flushOfflineQueue({
+      ...deps,
+      config: VALID_CONFIG,
+      fetchImpl: async (url) =>
+        url.endsWith("/standalone")
+          ? Response.json({
+              highlight: { id: "standalone", text, note },
+              deduplicated: true,
+              captureEventId: EVENT_ID,
+            })
+          : Response.json({
+              highlight: { id: "linked", documentId: DOCUMENT_ID, text, note },
+              deduplicated: false,
+              recallCardCreated: false,
+            }),
+    });
+    expect(result.completed).toBe(2);
+    expect(await readQueueReceipts(deps.storage, VALID_CONFIG)).toEqual([
+      {
+        url: PAGE.url,
+        projectId: null,
+        documentId: DOCUMENT_ID,
+        highlightId: "linked",
+        queueEntryId: linked.id,
+        captureEventId: null,
+        duplicate: false,
+        resolvedToInbox: false,
+      },
+      {
+        url: PAGE.url,
+        projectId: PROJECT_ID,
+        documentId: null,
+        highlightId: "standalone",
+        queueEntryId: standalone.id,
+        captureEventId: EVENT_ID,
+        duplicate: true,
+        resolvedToInbox: false,
+      },
+    ]);
+    expect(
+      JSON.stringify(await deps.storage.get(STORAGE_KEY_RECEIPTS)),
+    ).not.toContain(note);
+  });
+
+  test("[control:queue-local-retry] a receipt storage failure repeats only the local write for a saved Highlight", async () => {
+    const storage = failFirstReceiptWrite();
+    const deps = { storage, payloadStore: createMemoryPayloadStore() };
+    const text = "One submission";
+    const queued = await enqueueStandaloneHighlight(deps, { ...PAGE, text });
+    const requests: string[] = [];
+    const flush = () =>
+      flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        force: true,
+        fetchImpl: async (url) => {
+          requests.push(new URL(url).pathname);
+          return Response.json({
+            highlight: { id: "saved", text, note: null },
+            captureEventId: EVENT_ID,
+            deduplicated: false,
+          });
+        },
+      });
+    expect((await flush()).retried).toBe(1);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([]);
+    expect((await flush()).completed).toBe(1);
+    expect(requests).toEqual(["/v1/highlights/standalone"]);
+    expect(await readOfflineQueue(storage)).toEqual([]);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([
+      {
+        url: PAGE.url,
+        queueEntryId: queued.id,
+        documentId: null,
+        captureEventId: EVENT_ID,
+        projectId: null,
+        highlightId: "saved",
+        duplicate: false,
+        resolvedToInbox: false,
+      },
+    ]);
+  });
+
+  test("a receipt write failure leaves the event ready for recovery with the original destination", async () => {
+    const storage = failFirstReceiptWrite();
+    const deps = { storage, payloadStore: createMemoryPayloadStore() };
+    const queued = await enqueuePageCapture(deps, {
+      ...PAGE,
+      projectId: PROJECT_ID,
+    });
+    const requests: string[] = [];
+    const flush = () =>
+      flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        force: true,
+        fetchImpl: async (url) => {
+          requests.push(new URL(url).pathname);
+          return Response.json({
+            captureEventId: EVENT_ID,
+            documentId: DOCUMENT_ID,
+            uploadId: null,
+            mode: "url_only",
+            duplicate: true,
+            jobQueued: false,
+            resolvedToInbox: true,
+          });
+        },
+      });
+    expect((await flush()).retried).toBe(1);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([]);
+    expect((await readOfflineQueue(storage))[0]).toMatchObject({
+      documentId: DOCUMENT_ID,
+      captureEventId: EVENT_ID,
+      duplicate: true,
+      resolvedToInbox: true,
+      lastError: "Storage full",
+    });
+    expect((await flush()).completed).toBe(1);
+    expect(requests).toEqual(["/v1/captures/page"]);
+    expect(await readOfflineQueue(storage)).toEqual([]);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([
+      {
+        url: PAGE.url,
+        queueEntryId: queued.id,
+        pageRequest: { key: queued.idempotencyKey, mode: "url_only" },
+        documentId: DOCUMENT_ID,
+        captureEventId: EVENT_ID,
+        projectId: null,
+        highlightId: null,
+        duplicate: true,
+        resolvedToInbox: true,
+      },
+    ]);
+  });
+
+  test("switching Spaces during extraction stops further delivery and keeps progress for the original Space", async () => {
+    const deps = queueStores();
+    const { storage } = deps;
+    const next = {
+      ...VALID_CONFIG,
+      token: "new-token",
+      tokenId: "id-b",
+      spaceId: "space-b",
+    };
+    await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
+    const entry = await enqueuePageCapture(deps, {
+      ...PAGE,
+      captureEventId: EVENT_ID,
+      highlightText: "Share only with A",
+    });
+    const requests: string[] = [];
+    const flush = () =>
+      flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        force: true,
+        fetchImpl: async (url) => {
+          requests.push(new URL(url).pathname);
+          if (url.endsWith("/highlights")) {
+            return Response.json({
+              highlight: {
+                id: "linked",
+                documentId: DOCUMENT_ID,
+                text: "Share only with A",
+                note: null,
+              },
+              deduplicated: false,
+              recallCardCreated: false,
+            });
+          }
+          await storage.set({ [STORAGE_KEY_CONFIG]: next });
+          return Response.json({
+            capture: {
+              spaceId: VALID_CONFIG.spaceId,
+              id: EVENT_ID,
+              state: "completed",
+              resultDocumentId: DOCUMENT_ID,
+            },
+          });
+        },
+      });
+    expect((await flush()).completed).toBe(0);
+    expect((await flush()).completed).toBe(0);
+    expect(requests).toEqual(["/v1/captures/detail"]);
+    expect((await readOfflineQueue(storage))[0]).toMatchObject({
+      id: entry.id,
+      ownerSpaceId: VALID_CONFIG.spaceId,
+      documentId: DOCUMENT_ID,
+    });
+    await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
+    expect((await flush()).completed).toBe(1);
+    expect(requests).toEqual(["/v1/captures/detail", "/v1/highlights"]);
+    expect(await readQueueReceipts(storage, next)).toEqual([]);
+    expect(
+      (await readQueueReceipts(storage, VALID_CONFIG))[0]?.highlightId,
+    ).toBe("linked");
+  });
+
+  test("an unreadable legacy row cannot erase another owner's valid queue or lose its own payload", async () => {
+    const deps = queueStores();
+    const foreign = await enqueuePageCapture(deps, {
+      ...PAGE,
+      ownerSpaceId: "space-b",
+    });
+    const legacy = {
+      id: "legacy",
+      payloadBlobKey: "html:old",
+      status: "unknown",
+    };
+    await deps.storage.set({ [STORAGE_KEY_OFFLINE_QUEUE]: [legacy, foreign] });
+    const mine = await enqueuePageCapture(deps, PAGE);
+    expect(await readOfflineQueue(deps.storage)).toEqual([foreign, mine]);
+    expect(await discardOfflineQueueEntry(deps, mine.id, VALID_CONFIG)).toBe(
+      true,
+    );
+    expect(await deps.storage.get(STORAGE_KEY_OFFLINE_QUEUE)).toEqual({
+      [STORAGE_KEY_OFFLINE_QUEUE]: [legacy, foreign],
+    });
+  });
+
+  test("a missing HTML payload cannot change a retry to a URL-only request", async () => {
+    const deps = queueStores();
+    const entry = await enqueuePageCapture(deps, {
+      ...PAGE,
+      mode: "page_as_seen",
+      html: "<p>private</p>",
+    });
+    const key = entry.payloadBlobKey;
+    if (!key) throw new Error("The clip must have an HTML payload.");
+    const html = await deps.payloadStore.get(key);
+    if (!html) throw new Error("The HTML payload must exist.");
+    await deps.payloadStore.delete(key);
+    const sent: unknown[] = [];
+    const flush = () =>
+      flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        fetchImpl: async (_url, init) => {
+          sent.push(JSON.parse(String(init?.body)));
+          return Response.json({
+            captureEventId: EVENT_ID,
+            documentId: DOCUMENT_ID,
             uploadId: null,
             mode: "page_as_seen",
-            duplicate: false,
-            jobQueued: true,
+            duplicate: true,
+            jobQueued: false,
             resolvedToInbox: false,
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected ${url}`);
-    };
-
-    const autoFlush = await flushOfflineQueue({
-      config: reconnectedConfig,
-      storage,
-      payloadStore,
-      fetchImpl: fakeFetch,
-      nowMs: () => 1_700_000_005_000,
-    });
-    expect(autoFlush.completed).toBe(1);
-    expect(autoFlush.remaining).toBe(1);
-    expect(deliveredUrls).toEqual([
-      "https://example.invalid/unresolved-same-token",
-    ]);
-
-    const retried = await retryOfflineQueueEntry(
-      storage,
-      unresolvedFromPriorToken.id,
-      () => 1_700_000_006_000,
-      reconnectedConfig,
+          });
+        },
+      });
+    expect((await flush()).failed).toBe(1);
+    expect(sent).toEqual([]);
+    await deps.payloadStore.put(key, html);
+    await retryOfflineQueueEntry(
+      deps.storage,
+      entry.id,
+      Date.now,
+      VALID_CONFIG,
     );
-    expect(retried).toBe(true);
-
-    const manualFlush = await flushOfflineQueue({
-      config: reconnectedConfig,
-      storage,
-      payloadStore,
-      fetchImpl: fakeFetch,
-      force: true,
-      nowMs: () => 1_700_000_006_000,
-    });
-    expect(manualFlush.completed).toBe(1);
-    expect(manualFlush.remaining).toBe(0);
-    expect(deliveredUrls).toEqual([
-      "https://example.invalid/unresolved-same-token",
-      "https://example.invalid/unresolved-prior-token",
+    expect((await flush()).completed).toBe(1);
+    expect(sent).toEqual([
+      expect.objectContaining({
+        mode: "page_as_seen",
+        html: "<p>private</p>",
+        idempotencyKey: entry.idempotencyKey,
+      }),
     ]);
   });
+
+  test("a stale owner cannot retry or discard after another connection takes over", async () => {
+    const deps = queueStores();
+    const { storage } = deps;
+    const entry = await enqueuePageCapture(deps, {
+      ...PAGE,
+      initialStatus: "failed",
+    });
+    await storage.set({
+      [STORAGE_KEY_CONFIG]: {
+        ...VALID_CONFIG,
+        spaceId: "space-b",
+        tokenId: "token-b",
+        token: "token-b",
+      },
+    });
+    expect(
+      await retryOfflineQueueEntry(storage, entry.id, Date.now, VALID_CONFIG),
+    ).toBe(false);
+    expect(await discardOfflineQueueEntry(deps, entry.id, VALID_CONFIG)).toBe(
+      false,
+    );
+    expect(await readOfflineQueue(storage)).toEqual([entry]);
+    await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
+    expect(
+      await retryOfflineQueueEntry(storage, entry.id, Date.now, VALID_CONFIG),
+    ).toBe(true);
+    expect(await discardOfflineQueueEntry(deps, entry.id, VALID_CONFIG)).toBe(
+      true,
+    );
+  });
+});
+
+test("Disconnect invalidates a captured config before a flush can start [control:queue-disconnect]", async () => {
+  const deps = queueStores();
+  const entry = await enqueuePageCapture(deps, PAGE);
+  await deps.storage.remove(STORAGE_KEY_CONFIG);
+  const calls: string[] = [];
+  await flushOfflineQueue({
+    ...deps,
+    config: VALID_CONFIG,
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json({}, { status: 503 });
+    },
+  });
+  expect(calls).toEqual([]);
+  expect(await readOfflineQueue(deps.storage)).toEqual([entry]);
+});
+
+test("Disconnect removes all work and reports an undeleted page even when the first deletion fails [control:disconnect-payload]", async () => {
+  const { storage, payloadStore } = queueStores();
+  const keys: string[] = [];
+  for (const text of ["First", "Second"]) {
+    const entry = await enqueuePageCapture(
+      { storage, payloadStore },
+      { ...PAGE, mode: "page_as_seen", html: text, highlightText: text },
+    );
+    if (!entry.payloadBlobKey) throw Error("Missing page copy");
+    keys.push(entry.payloadBlobKey);
+  }
+  await storage.set({
+    [STORAGE_KEY_PROJECTS_CACHE]: { projects: [] },
+    [STORAGE_KEY_PREFERENCES]: { lastProjectId: PROJECT_ID },
+    [STORAGE_KEY_RECEIPTS]: [{ url: PAGE.url }],
+  });
+  const attempts: string[] = [];
+  const result = await disconnectExtension({
+    storage,
+    payloadStore: {
+      ...payloadStore,
+      async delete(key) {
+        attempts.push(key);
+        if (attempts.length === 1) throw Error("IndexedDB delete failed");
+        await payloadStore.delete(key);
+      },
+    },
+  });
+  expect(attempts).toEqual(keys);
+  expect(result).toEqual({ undeletedPages: 1 });
+  await recordQueueReceipt(storage, VALID_CONFIG, {
+    url: PAGE.url,
+    projectId: null,
+    documentId: DOCUMENT_ID,
+    highlightId: null,
+    captureEventId: EVENT_ID,
+    duplicate: false,
+    resolvedToInbox: true,
+  });
+  expect(
+    await storage.get([
+      STORAGE_KEY_CONFIG,
+      STORAGE_KEY_OFFLINE_QUEUE,
+      STORAGE_KEY_PROJECTS_CACHE,
+      STORAGE_KEY_PREFERENCES,
+      STORAGE_KEY_RECEIPTS,
+    ]),
+  ).toEqual({});
+  await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
+  expect(await readOfflineQueue(storage)).toEqual([]);
 });

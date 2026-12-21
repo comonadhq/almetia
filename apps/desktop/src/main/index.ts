@@ -10,11 +10,7 @@ import {
   type SyncCursorState,
   wipe,
 } from "@almetia/sqlite-sync";
-import type {
-  App as ElectronApp,
-  BrowserWindow as ElectronBrowserWindow,
-  BrowserWindowConstructorOptions,
-} from "electron";
+import type { App as ElectronApp } from "electron";
 import { z } from "zod";
 import type { OpenReadOnlySqliteFn } from "../companion/apple-books-local";
 import { startKindleUsbWatcher } from "../companion/kindle-usb";
@@ -24,6 +20,7 @@ import {
   generateLaunchToken,
   pullDelta,
 } from "../companion/server";
+import { startPortal } from "./portal";
 
 const DEFAULT_WEB_URL =
   process.env.ALMETIA_WEB_URL ?? "https://app.almetia.com";
@@ -420,29 +417,6 @@ async function startLoopbackServer(
   };
 }
 
-function createMainWindow(
-  BrowserWindowCtor: new (
-    options?: BrowserWindowConstructorOptions,
-  ) => ElectronBrowserWindow,
-  preloadPath: string,
-  iconPath: string,
-): ElectronBrowserWindow {
-  const win = new BrowserWindowCtor({
-    width: 1280,
-    height: 860,
-    title: "Almetia",
-    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
-    webPreferences: {
-      preload: preloadPath,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
-  });
-  void win.loadURL(DEFAULT_WEB_URL);
-  return win;
-}
-
 async function bootDesktop() {
   const electron = await import("electron");
   const { app, BrowserWindow, dialog, globalShortcut, ipcMain } = electron;
@@ -520,29 +494,26 @@ async function bootDesktop() {
     token: launchToken,
   }));
 
-  let mainWindow = createMainWindow(BrowserWindow, preloadPath, iconPath);
-
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createMainWindow(BrowserWindow, preloadPath, iconPath);
-    } else {
-      mainWindow.show();
-    }
+  const activatePortal = startPortal({
+    createWindow: (options) => new BrowserWindow(options),
+    shortcutUnavailable: () => {
+      void dialog.showMessageBox({
+        type: "info",
+        message: "The global Save shortcut is unavailable.",
+        detail: "Open Almetia and choose Save to add a link or passage.",
+      });
+    },
+    registerShortcut: (key, callback) => globalShortcut.register(key, callback),
+    webUrl: DEFAULT_WEB_URL,
+    preloadPath,
+    ...(existsSync(iconPath) ? { iconPath } : {}),
   });
+  app.on("activate", activatePortal);
 
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") {
       app.quit();
     }
-  });
-
-  globalShortcut.register("CommandOrControl+Shift+K", () => {
-    if (mainWindow.isDestroyed()) {
-      mainWindow = createMainWindow(BrowserWindow, preloadPath, iconPath);
-      return;
-    }
-    mainWindow.show();
-    mainWindow.focus();
   });
 
   app.on("before-quit", () => {

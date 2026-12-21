@@ -8,10 +8,14 @@ import {
   test,
 } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { WebFetchService } from "@almetia/domain-ingestion";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, JOB_SCHEMAS } from "@almetia/jobs";
+import { syncMobileSpace } from "@almetia/mobile/sync";
 import {
   AGENT_FULL_OPERATIONS,
   AgentRequestStatusSchema,
@@ -19,15 +23,29 @@ import {
   AgentCaptureSubmissionSchema,
   CaptureEventDetailSchema,
   CitationSchema,
+  type HighlightCitation,
   LibrarySearchOutputSchema,
 } from "@almetia/schemas";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { connectMcpClient } from "./sdk-client";
 import { Layer } from "effect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
+import {
+  captureActivePage,
+  createDocumentHighlight,
+  createProject,
+  getCaptureDetail,
+  testApiConnection,
+} from "../../../apps/extension/src/lib/clipper";
+import {
+  planRemoval,
+  queueRemoval,
+  readRemoval,
+} from "../../../apps/mobile/src/lib/mobile-removal";
 import { executeCaptureReplay } from "../../../apps/tasks/src/trigger/captures";
+import { waitForSyncVisibility } from "../sync-visibility";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -54,69 +72,6 @@ const TextContentSchema = z.array(
     text: z.string(),
   }),
 );
-
-async function connectMcpClient(mcpUrl: string, accessToken: string) {
-  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
-    requestInit: {
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-      },
-    },
-  });
-  const client = new Client({
-    name: "almetia-b20-e2e-client",
-    version: "1.0.0",
-  });
-  const adapter: Transport = {
-    start: () => transport.start(),
-    send: (message, options) => transport.send(message, options),
-    close: () => transport.close(),
-    setProtocolVersion: (version) => transport.setProtocolVersion(version),
-  };
-  Object.defineProperties(adapter, {
-    onclose: {
-      enumerable: true,
-      get: () => transport.onclose,
-      set: (fn: StreamableHTTPClientTransport["onclose"]) => {
-        if (fn === undefined) {
-          delete transport.onclose;
-        } else {
-          transport.onclose = fn;
-        }
-      },
-    },
-    onerror: {
-      enumerable: true,
-      get: () => transport.onerror,
-      set: (fn: StreamableHTTPClientTransport["onerror"]) => {
-        if (fn === undefined) {
-          delete transport.onerror;
-        } else {
-          transport.onerror = fn;
-        }
-      },
-    },
-    onmessage: {
-      enumerable: true,
-      get: () => transport.onmessage,
-      set: (fn: StreamableHTTPClientTransport["onmessage"]) => {
-        if (fn === undefined) {
-          delete transport.onmessage;
-        } else {
-          transport.onmessage = fn;
-        }
-      },
-    },
-  });
-  await client.connect(adapter);
-  return {
-    client,
-    close: async () => {
-      await client.close();
-      await transport.close();
-    },
-  };
-}
 
 describe("B20 live @modelcontextprotocol/sdk client harness", () => {
   const userId = randomUUID();
@@ -1621,6 +1576,314 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     } finally {
       await db.client`delete from public.highlights where id=${other}`;
       await db.client`delete from auth.users where id=${person}`;
+    }
+  });
+
+  test("a browser clip keeps its source and Project after offline removal from memory [control:capture-continue] [control:capture-linked-identity] [control:capture-explicit-learning] [control:capture-offline-retirement] [control:capture-scoped-citation]", async () => {
+    const reader = randomUUID();
+    const token = await signOwner(reader);
+    const portalBaseUrl = `${baseUrl}/portal`;
+    const config = { apiBaseUrl: baseUrl, portalBaseUrl, token };
+    const text =
+      "Mariners measure the altitude of Polaris to estimate latitude.";
+    async function owner(path: string, body?: object): Promise<unknown> {
+      const response = await fetch(`${baseUrl}/v1/${path}`, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    }
+    const passageList = z.strictObject({
+      highlights: z.array(
+        z.object({
+          id: z.uuid(),
+          text: z.string(),
+          citation: CitationSchema,
+          appUrl: z.url(),
+        }),
+      ),
+      nextCursor: z.null(),
+    });
+    const practiceRow = z
+      .object({
+        id: z.uuid(),
+        highlightId: z.uuid(),
+        deletedAt: z.iso.datetime().nullable(),
+      })
+      .transform(({ id, highlightId, deletedAt }) => ({
+        id,
+        highlightId,
+        retired: deletedAt !== null,
+      }));
+    async function practice() {
+      await waitForSyncVisibility(db);
+      const { recallCards, learningEnrolments } = z
+        .object({
+          hasMore: z.literal(false),
+          recallCards: z.array(practiceRow),
+          learningEnrolments: z.array(practiceRow),
+        })
+        .parse(await owner("sync/pull"));
+      return {
+        cards: recallCards.sort((a, b) => a.id.localeCompare(b.id)),
+        enrolments: learningEnrolments,
+      };
+    }
+    async function clip(title: string, author: string, url: string) {
+      const project = await createProject(config, { name: title });
+      const idempotencyKey = randomUUID();
+      const page = await captureActivePage(config, {
+        mode: "page_as_seen",
+        url,
+        title,
+        projectId: project.id,
+        idempotencyKey,
+        html: `<html><head><title>${title}</title><meta name="author" content="${author}"></head>
+          <body><article><h1>${title}</h1><p>${text}</p></article></body></html>`,
+      });
+      expect(page).toMatchObject({ jobQueued: true, resolvedToInbox: false });
+      const job = jobTransport.runs.find(
+        (run) =>
+          run.taskId === "capture.replay" &&
+          run.payload.captureEventId === page.captureEventId,
+      );
+      const payload = JOB_SCHEMAS["capture.replay"].parse(job?.payload);
+      const replay = await executeCaptureReplay(payload, { spaceDb: db });
+      expect(replay.outcome).toBe("completed");
+      const { capture } = await getCaptureDetail(config, page.captureEventId);
+      const documentId = z.uuid().parse(capture.resultDocumentId);
+      expect(replay).toMatchObject({ resultDocumentId: documentId });
+      expect(capture).toMatchObject({
+        id: page.captureEventId,
+        state: "completed",
+        destinationProjectId: project.id,
+      });
+      const { highlight, recallCardCreated } = await createDocumentHighlight(
+        config,
+        {
+          documentId,
+          text,
+          idempotencyKey: `${idempotencyKey}:hl`,
+        },
+      );
+      expect(highlight).toMatchObject({ documentId, text });
+      expect(recallCardCreated).toBe(false);
+      const citation = {
+        kind: "highlight",
+        highlightId: highlight.id,
+        documentId,
+        documentTitle: title,
+        documentAuthor: author,
+        canonicalUrl: url,
+        projectIds: [project.id],
+        locationStart: null,
+        locationEnd: null,
+        chapter: null,
+        anchor: null,
+        provenance: null,
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+      } satisfies HighlightCitation;
+      return {
+        id: highlight.id,
+        citation,
+        appUrl: `${portalBaseUrl}/documents/${documentId}?highlight=${highlight.id}`,
+      };
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), "passage-"));
+    async function openPhone() {
+      const store = createLocalSpaceStore(
+        await openAutoSqlite(join(dir, "phone.sqlite")),
+      );
+      store.initSchema();
+      return store;
+    }
+    try {
+      await db.client`insert into auth.users (id, email) values (${reader}, ${reader + "@clip.test"})`;
+      const { id: library } = await testApiConnection(config);
+      const chosen = await clip(
+        "Field notes",
+        "Jo Ellis",
+        "https://example.test/notes",
+      );
+      const other = await clip(
+        "Star charts",
+        "Lin Young",
+        "https://example.test/charts",
+      );
+      expect(chosen.id).not.toBe(other.id);
+      expect(await practice()).toEqual({ cards: [], enrolments: [] });
+
+      const operations = [
+        "brain:read",
+        "documents:read",
+        "highlights:read",
+        "projects:read",
+      ];
+      const clients = [chosen, other].map((visible) => ({
+        visible,
+        accessToken: `alm_pat_${randomUUID()}`,
+      }));
+      for (const { visible, accessToken } of clients) {
+        const apiTokenId = randomUUID();
+        const label = visible.citation.documentTitle;
+        await db.client`insert into private.api_tokens (id,space_id,name,token_hash,scopes)
+          values (${apiTokenId},${library},${label},${sha256Hex(accessToken)},${operations})`;
+        await owner("grants", {
+          credential: { kind: "pat", apiTokenId },
+          label,
+          operations,
+          expiresAt: liveExpiry(),
+          scopeKind: "selected_projects",
+          projectIds: visible.citation.projectIds,
+        });
+      }
+
+      const subject = { kind: "highlight", highlightId: chosen.id } as const;
+      async function addCard(front: string, back: string) {
+        const record = z.object({
+          id: z.uuid(),
+          highlightId: z.literal(chosen.id),
+        });
+        return z
+          .object({ card: record, enrolment: record })
+          .parse(
+            await owner("recall/cards", { subject, mode: "qa", front, back }),
+          );
+      }
+      const first = await addCard(
+        "What do mariners measure?",
+        "The altitude of Polaris",
+      );
+      const second = await addCard("What do mariners estimate?", "Latitude");
+      const cardIds = [first.card.id, second.card.id].sort();
+      const enrolmentId = first.enrolment.id;
+      expect(first.card.id).not.toBe(second.card.id);
+      expect(second.enrolment.id).toBe(enrolmentId);
+      function expectedPractice(retired: boolean) {
+        const row = (id: string) => ({ id, highlightId: chosen.id, retired });
+        return { cards: cardIds.map(row), enrolments: [row(enrolmentId)] };
+      }
+      const sync = {
+        apiBaseUrl: baseUrl,
+        authToken: token,
+        userId: reader,
+        spaceId: library,
+      };
+      const clientOpId = randomUUID();
+      const saved = {
+        id: chosen.id,
+        document_id: chosen.citation.documentId,
+        text,
+      };
+      const phone = await openPhone();
+      try {
+        await waitForSyncVisibility(db);
+        await syncMobileSpace({ ...sync, store: phone });
+        expect(phone.getHighlightById(chosen.id, library)).toMatchObject(saved);
+        expect(
+          phone
+            .listRecallCards()
+            .map((card) => card.id)
+            .sort(),
+        ).toEqual(cardIds);
+        expect(phone.listLearningEnrolments()).toMatchObject([
+          { id: enrolmentId, highlight_id: chosen.id, status: "active" },
+        ]);
+        const scope = { sessionUserId: reader, getStore: () => phone };
+        const facts = readRemoval(scope, {
+          action: { kind: "end_learning", subject },
+          clientOpId,
+        });
+        if (!facts.ok) throw new Error(facts.error.message);
+        const choice = planRemoval(facts.value);
+        expect(choice.counts).toEqual({
+          highlightCount: 1,
+          cardCount: 2,
+          enrolmentCount: 1,
+        });
+        expect(queueRemoval(scope, choice)).toEqual({
+          ok: true,
+          value: { kind: "queued", clientOpId },
+        });
+      } finally {
+        phone.close();
+      }
+      const reopened = await openPhone();
+      try {
+        expect(reopened.listOutbox()).toMatchObject([
+          { id: clientOpId, kind: "removal.confirm", status: "queued" },
+        ]);
+        expect(reopened.listRecallCards()).toEqual([]);
+        expect(reopened.listLearningEnrolments()).toEqual([]);
+        expect(reopened.getHighlightById(chosen.id, library)).toMatchObject(
+          saved,
+        );
+        expect(await practice()).toEqual(expectedPractice(false));
+        expect(
+          await syncMobileSpace({ ...sync, store: reopened }),
+        ).toMatchObject({
+          flushedCount: 1,
+          queuedCount: 0,
+          failedCount: 0,
+          requiresSignIn: false,
+        });
+        expect(reopened.listOutbox()).toEqual([]);
+        expect(reopened.listRecallCards()).toEqual([]);
+        expect(reopened.listLearningEnrolments()).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+      expect(await practice()).toEqual(expectedPractice(true));
+      const web = passageList.parse(
+        await owner(`highlights?highlightId=${chosen.id}`),
+      );
+      expect(web.highlights).toEqual([{ ...chosen, text }]);
+
+      for (const { visible, accessToken } of clients) {
+        const session = await connectMcpClient(`${baseUrl}/mcp`, accessToken);
+        try {
+          const search = await session.client.callTool({
+            name: "library_search",
+            arguments: {
+              query: "Polaris",
+              types: ["highlight"],
+              mode: "lexical",
+            },
+          });
+          const { hits, nextCursor } = LibrarySearchOutputSchema.parse(
+            search.structuredContent,
+          );
+          expect(
+            hits.map(({ id, citation, appUrl }) => ({ id, citation, appUrl })),
+          ).toEqual([visible]);
+          expect(nextCursor).toBeNull();
+          const lookup = await session.client.callTool({
+            name: "highlights_list",
+            arguments: { highlightId: chosen.id },
+          });
+          const { highlights } = passageList.parse(lookup.structuredContent);
+          expect(highlights).toEqual(visible === chosen ? web.highlights : []);
+          for (const result of [search, lookup]) {
+            const content = TextContentSchema.parse(result.content);
+            expect(
+              content.map((item): unknown => JSON.parse(item.text)),
+            ).toEqual([result.structuredContent]);
+          }
+        } finally {
+          await session.close();
+        }
+      }
+    } finally {
+      await db.client`delete from auth.users where id=${reader}`;
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

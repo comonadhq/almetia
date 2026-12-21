@@ -19,7 +19,7 @@
   "links": [
     {
       "criterion": "B10-BUILD-1",
-      "controls": ["b10-multi-browser-build"]
+      "controls": ["b10-multi-browser-build", "b11-extension-icons"]
     },
     {
       "criterion": "B10-BUILD-2",
@@ -36,7 +36,17 @@
     },
     {
       "criterion": "B10-AUTH-2",
-      "controls": ["b10-extension-auth", "b10-offline-queue"]
+      "controls": [
+        "b10-extension-auth",
+        "b10-offline-queue",
+        "capture-late-disconnect",
+        "capture-owner",
+        "capture-verify",
+        "queue-disconnect",
+        "disconnect-payload",
+        "queue-isolation",
+        "queue-verification-limit"
+      ]
     },
     {
       "criterion": "B10-LOOKUP-1",
@@ -48,11 +58,35 @@
     },
     {
       "criterion": "B10-QUEUE-1",
-      "controls": ["b10-offline-queue", "b10-background-controller"]
+      "controls": [
+        "b10-offline-queue",
+        "b10-background-controller",
+        "capture-after-write",
+        "capture-background",
+        "capture-lost-reply",
+        "capture-page-replay",
+        "capture-queue-actions",
+        "capture-queue-badge",
+        "capture-recover",
+        "capture-terminal",
+        "capture-transcript",
+        "capture-video-replay",
+        "capture-video-status",
+        "queue-local-retry",
+        "queue-result",
+        "queue-retry"
+      ]
     },
     {
       "criterion": "B10-HIGHLIGHT-1",
-      "controls": ["b10-page-highlights", "b10-background-controller"]
+      "controls": [
+        "b10-page-highlights",
+        "b10-background-controller",
+        "capture-background-ids",
+        "capture-keyboard",
+        "capture-mark",
+        "queue-passage-result"
+      ]
     },
     {
       "criterion": "B10-UI-1",
@@ -60,7 +94,17 @@
         "b10-popup-ui",
         "b10-sidepanel-ui",
         "raw-controls",
-        "token-drift"
+        "token-drift",
+        "capture-announce",
+        "capture-draft",
+        "capture-fallback",
+        "capture-incomplete",
+        "capture-keep-drafts",
+        "capture-note",
+        "capture-pending",
+        "capture-rejection",
+        "capture-restore",
+        "capture-standalone"
       ]
     },
     {
@@ -118,6 +162,51 @@
       "control": "b26-youtube-transcript",
       "kind": "regression",
       "reason": "Preserves existing B26 YouTube transcript attach check in tooling/e2e/pilot-m7/youtube.test.ts."
+    },
+    {
+      "control": "agent-archive",
+      "kind": "shared",
+      "reason": "The API tests also cover the separate archive permission."
+    },
+    {
+      "control": "agent-citation",
+      "kind": "shared",
+      "reason": "The API tests also check the visibility of agent citations."
+    },
+    {
+      "control": "b12-hsl-to-hex",
+      "kind": "shared",
+      "reason": "The token tests also check colour conversion for shared styles."
+    },
+    {
+      "control": "b12-mobile-tokens",
+      "kind": "shared",
+      "reason": "The token tests also check the mobile theme."
+    },
+    {
+      "control": "consent-discovery",
+      "kind": "shared",
+      "reason": "The API tests also check which tools a grant exposes."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "shared",
+      "reason": "The API tests also cover the daily quotation and its access policy."
+    },
+    {
+      "control": "library-search-list-subset",
+      "kind": "shared",
+      "reason": "The API tests also compare the search results of list filters."
+    },
+    {
+      "control": "memorise-doors",
+      "kind": "shared",
+      "reason": "The API tests also cover explicit learning across all three API surfaces."
+    },
+    {
+      "control": "reader-archive",
+      "kind": "shared",
+      "reason": "The API tests also cover the Reader archive operation."
     }
   ]
 }

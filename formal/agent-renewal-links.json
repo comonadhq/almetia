@@ -96,7 +96,10 @@
         "library-search-hnsw-isolation",
         "library-search-owner-pat-scopes",
         "library-search-list-subset",
-        "model-cite"
+        "model-cite",
+        "capture-continue",
+        "capture-linked-identity",
+        "capture-scoped-citation"
       ]
     },
     {
@@ -305,6 +308,26 @@
       "control": "token-rotation",
       "kind": "regression",
       "reason": "These controls cover the existing token editor and Project picker. This change tests OAuth registration and expiry."
+    },
+    {
+      "control": "capture-explicit-learning",
+      "kind": "shared",
+      "reason": "The same MCP journey checks explicit card creation and offline retirement in the capture contract."
+    },
+    {
+      "control": "capture-offline-retirement",
+      "kind": "shared",
+      "reason": "The same MCP journey checks explicit card creation and offline retirement in the capture contract."
+    },
+    {
+      "control": "memorise-doors",
+      "kind": "shared",
+      "reason": "The API tests also cover explicit learning across all three API surfaces."
+    },
+    {
+      "control": "request-sdk",
+      "kind": "shared",
+      "reason": "The SDK suite also checks owner approval for agent deletion requests."
     }
   ]
 }

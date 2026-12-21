@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { ContentScriptMessageSchema } from "./lib/messages";
 import {
   applyPageHighlight,
@@ -26,18 +27,17 @@ function bootContentHighlights(): void {
         text,
         standalone,
       });
-      if (
-        typeof response === "object" &&
-        response !== null &&
-        "ok" in response &&
-        response.ok === true
-      ) {
-        const highlightId =
-          "highlightId" in response && typeof response.highlightId === "string"
-            ? response.highlightId
-            : `local-${Date.now()}`;
+      const confirmed = z
+        .object({
+          ok: z.literal(true),
+          highlightId: z.string().trim().min(1),
+          queuedOffline: z.literal(false).optional(),
+          queuedChainedWork: z.literal(false).optional(),
+        })
+        .safeParse(response);
+      if (confirmed.success) {
         applyPageHighlight(document, {
-          id: highlightId,
+          id: confirmed.data.highlightId,
           text,
           prefix,
           suffix,

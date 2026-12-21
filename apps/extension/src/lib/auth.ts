@@ -227,19 +227,22 @@ export async function saveExtensionConfig(
 
 export async function updateExtensionAuthStatus(
   status: "valid" | "expired" | "lapsed",
-  storage: WebExtStorageArea = getWebExtApi().storage.local,
+  storage: WebExtStorageArea,
+  expected?: ExtensionConfig,
 ): Promise<ExtensionConfig | null> {
   const existing = await readExtensionConfig(storage);
-  if (existing === null) return null;
+  if (
+    existing === null ||
+    (expected &&
+      (expected.token !== existing.token ||
+        normalizeBaseUrl(expected.apiBaseUrl) !==
+          normalizeBaseUrl(existing.apiBaseUrl) ||
+        (expected.spaceId ?? null) !== (existing.spaceId ?? null)))
+  )
+    return null;
   const updated: ExtensionConfig = { ...existing, authStatus: status };
   await storage.set({ [STORAGE_KEY_CONFIG]: updated });
   return updated;
-}
-
-export async function clearExtensionConfig(
-  storage: WebExtStorageArea = getWebExtApi().storage.local,
-): Promise<void> {
-  await storage.remove(STORAGE_KEY_CONFIG);
 }
 
 export interface AuthenticateExtensionOptions {

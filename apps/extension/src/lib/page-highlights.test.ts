@@ -102,7 +102,7 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
     expect(brDoc.querySelector("br")).not.toBeNull();
   });
 
-  test("mounts Shadow DOM selection toolbar with Geist tokens and fires highlight/standalone callbacks cleanly", () => {
+  test("opens the selection toolbar by keyboard and cancels without saving [control:capture-keyboard]", () => {
     const dom = new JSDOM(
       `<!doctype html><html><body><p id="p1">Spaced repetition turns highlights into durable recall.</p></body></html>`,
     );
@@ -140,6 +140,21 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
       const buttons = host?.shadowRoot?.querySelectorAll("button");
       const bar = host?.shadowRoot?.querySelector(".bar");
       expect(buttons?.length).toBe(2);
+      doc.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Tab" }),
+      );
+      expect(host?.shadowRoot?.activeElement).toBe(buttons?.[0]);
+      doc.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Escape" }),
+      );
+      doc.dispatchEvent(
+        new dom.window.KeyboardEvent("keyup", { key: "Escape" }),
+      );
+      expect(bar?.getAttribute("data-visible")).toBe("false");
+      expect(saved).toEqual([]);
+      doc.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", { bubbles: true }),
+      );
       buttons?.[0]?.dispatchEvent(
         new dom.window.MouseEvent("mousedown", { bubbles: true }),
       );
@@ -179,7 +194,7 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
     expect(doc.querySelector(`[${HIGHLIGHT_HOST_ATTR}="true"]`)).toBeNull();
   });
 
-  test("boots content-highlights runtime listener in real content scripts without chrome.tabs", async () => {
+  test("waits for a confirmed Highlight identity before marking a selection [control:capture-mark]", async () => {
     const dom = new JSDOM(
       "<!doctype html><html><body><p>Alpha content highlight target</p></body></html>",
       { url: "https://example.invalid/article" },
@@ -214,7 +229,7 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
         },
         sendMessage: async (msg: unknown) => {
           sent.push(msg);
-          return { ok: true, highlightId: "hl-1" };
+          return { ok: true, queuedOffline: true, queueEntryId: "pending" };
         },
       },
       storage: {
@@ -229,6 +244,27 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
     try {
       await import(`../content-highlights.ts?f1=${Date.now()}`);
       expect(listeners.length).toBe(1);
+      const doc = dom.window.document;
+      const range = doc.createRange();
+      const target = doc.querySelector("p");
+      if (!target) throw new Error("Missing paragraph");
+      range.selectNodeContents(target);
+      Reflect.set(range, "getBoundingClientRect", () => ({
+        top: 150,
+        left: 10,
+      }));
+      doc.defaultView?.getSelection()?.addRange(range);
+      doc.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", { bubbles: true }),
+      );
+      doc
+        .querySelector(`[${HIGHLIGHT_HOST_ATTR}]`)
+        ?.shadowRoot?.querySelector("button")
+        ?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sent).toHaveLength(1);
+      expect(doc.querySelector(`mark[${HIGHLIGHT_MARK_ATTR}]`)).toBeNull();
       let reply: unknown = null;
       listeners[0]?.(
         {

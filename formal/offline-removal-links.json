@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "specs": ["docs/plans/reading-memory/B07.md"],
+  "specs": ["formal/offline-removal-contract.md"],
   "tests": [
     "formal/OfflineRemoval.tla",
     "packages/schemas/src/sync.test.ts",

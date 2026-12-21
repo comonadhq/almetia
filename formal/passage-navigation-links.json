@@ -21,7 +21,9 @@
         "passage-link-browser",
         "passage-capture-browser",
         "conflict-page-limit",
-        "conflict-page-composition"
+        "conflict-page-composition",
+        "desktop-save",
+        "desktop-save-actions"
       ]
     },
     {

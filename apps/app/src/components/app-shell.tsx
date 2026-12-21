@@ -22,6 +22,7 @@ import {
   colorScheme,
   Dialog,
   DialogBackdrop,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogTitle,
@@ -111,6 +112,14 @@ import {
 } from "@/lib/search-snippet";
 
 export type NavBadgeKey = "inbox" | "review";
+
+declare global {
+  interface Window {
+    readonly almetiaDesktop?: {
+      readonly onQuickCapture?: (listener: () => void) => () => void;
+    };
+  }
+}
 
 const ShortcutHelpTriggerContext = createContext<(() => void) | null>(null);
 
@@ -614,6 +623,38 @@ const saveActions = [
     icon: Highlighter,
   },
 ] as const;
+
+function DesktopSaveDialog() {
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+
+  useEffect(
+    () => window.almetiaDesktop?.onQuickCapture?.(() => setOpen(true)),
+    [],
+  );
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogBackdrop className="motion-reduce:transition-none" />
+      <DialogContent className="max-h-[90dvh] max-w-sm gap-3 overflow-y-auto p-4 motion-reduce:transition-none sm:p-6">
+        <DialogTitle>Save</DialogTitle>
+        {saveActions.map(({ value, href, label, icon: Icon }) => (
+          <DialogClose
+            key={value}
+            className="h-auto min-h-11 justify-start gap-2 text-left whitespace-normal motion-reduce:transition-none"
+            action={() => router.push(href)}
+          >
+            <Icon aria-hidden="true" />
+            {label}
+          </DialogClose>
+        ))}
+        <DialogClose className="h-auto min-h-11 self-end bg-transparent motion-reduce:transition-none">
+          Cancel
+        </DialogClose>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 function SaveMenu({ compact = false }: { readonly compact?: boolean }) {
   const router = useRouter();
@@ -1490,6 +1531,7 @@ export function AppShell({
         </ReaderReturnProvider>
       </PortalOwnerContext.Provider>
 
+      <DesktopSaveDialog />
       <ShortcutHelpDialog
         open={helpOpen}
         onOpenChange={handleHelpOpenChange}

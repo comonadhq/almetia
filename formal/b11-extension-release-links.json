@@ -52,11 +52,16 @@
     },
     {
       "criterion": "B11-E2E-2",
-      "controls": ["b11-e2e-m3"]
+      "controls": ["b11-e2e-m3", "capture-device-browser"]
     },
     {
       "criterion": "B11-E2E-3",
-      "controls": ["b11-e2e-m3", "raw-controls", "token-drift"]
+      "controls": [
+        "b11-e2e-m3",
+        "raw-controls",
+        "token-drift",
+        "capture-browser"
+      ]
     }
   ],
   "exemptions": [
@@ -99,6 +104,26 @@
       "control": "token-idempotent",
       "kind": "regression",
       "reason": "Preserves existing token CSS writer idempotency check in tooling/ui-tokens.test.ts."
+    },
+    {
+      "control": "b12-hsl-to-hex",
+      "kind": "shared",
+      "reason": "The token tests also check colour conversion for shared styles."
+    },
+    {
+      "control": "b12-mobile-tokens",
+      "kind": "shared",
+      "reason": "The token tests also check the mobile theme."
+    },
+    {
+      "control": "legal-published-copy",
+      "kind": "shared",
+      "reason": "The site tests also cover the published privacy policy."
+    },
+    {
+      "control": "legal-terms-published",
+      "kind": "shared",
+      "reason": "The site tests also cover the terms of service."
     }
   ]
 }

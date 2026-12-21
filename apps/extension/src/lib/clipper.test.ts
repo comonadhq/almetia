@@ -130,9 +130,10 @@ describe("clipPageAndOptionalHighlight", () => {
             title: "Calm Reading",
             canonicalUrl: "https://example.com/calm",
             readingStatus: "inbox",
-            fetchStatus: "pending",
+            fetchStatus: "ready",
           },
-          jobQueued: true,
+          captureEventId: "75691876-1111-4111-8111-111111111111",
+          jobQueued: false,
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
@@ -173,9 +174,10 @@ describe("clipPageAndOptionalHighlight", () => {
               title: "Second Brain Notes",
               canonicalUrl: "https://example.com/notes",
               readingStatus: "inbox",
-              fetchStatus: "pending",
+              fetchStatus: "ready",
             },
-            jobQueued: true,
+            captureEventId: "75691876-1111-4111-8111-111111111111",
+            jobQueued: false,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -258,9 +260,10 @@ describe("clipPageAndOptionalHighlight", () => {
               title: "Memory Systems",
               canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
               readingStatus: "inbox",
-              fetchStatus: "pending",
+              fetchStatus: "ready",
             },
-            jobQueued: true,
+            captureEventId: "75691876-1111-4111-8111-111111111111",
+            jobQueued: false,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -307,7 +310,7 @@ describe("clipPageAndOptionalHighlight", () => {
         },
       },
     ]);
-    expect(result.transcriptAttached).toBe(true);
+    expect(result).toMatchObject({ transcriptAttached: true });
   });
 
   test("submits page_as_seen via /v1/captures/page, looks up saved URLs, manages Projects, creates Standalone Highlights, and classifies 401/402 errors", async () => {
@@ -500,9 +503,10 @@ describe("clipPageAndOptionalHighlight", () => {
             title: "Talk",
             canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             readingStatus: "inbox",
-            fetchStatus: "pending",
+            fetchStatus: "ready",
           },
-          jobQueued: true,
+          captureEventId: "75691876-1111-4111-8111-111111111111",
+          jobQueued: false,
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
