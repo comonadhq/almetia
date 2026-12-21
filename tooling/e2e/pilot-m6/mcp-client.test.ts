@@ -14,6 +14,7 @@ import { WebFetchService } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import {
   AGENT_FULL_OPERATIONS,
+  AgentRequestStatusSchema,
   AgentCaptureReceiptSchema,
   AgentCaptureSubmissionSchema,
   CaptureEventDetailSchema,
@@ -1059,7 +1060,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
     }
   });
 
-  test("two clients search, save, archive and disconnect independently [control:library-client] [control:private-duplicate] [control:agent-receipt-scope]", async () => {
+  test("two clients search, save, archive and disconnect independently [control:library-client] [control:private-duplicate] [control:agent-receipt-scope] [control:request-sdk]", async () => {
     const person = randomUUID();
     const privatePassage = randomUUID();
     const sharedPassage = randomUUID();
@@ -1217,6 +1218,64 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       try {
         expect(await search(assistant.client)).toEqual([privatePassage]);
         const { tools } = await assistant.client.listTools();
+        const available = tools.map((tool) => tool.name);
+        expect(available).toContain("agent_requests_propose");
+        for (const name of [
+          "agent_requests_resolve",
+          "agent_requests_list",
+          "removal_confirm",
+          "removal_preview",
+          "documents_delete",
+          "learning_paused",
+        ]) {
+          expect(available).not.toContain(name);
+        }
+        const proposedId = randomUUID();
+        await db.client`insert into public.documents(id,space_id,kind,title) values (${proposedId},${library},'web','Agent request document')`;
+        const proposal = {
+          name: "agent_requests_propose",
+          arguments: {
+            operationId: randomUUID(),
+            action: {
+              kind: "delete_document",
+              documentId: proposedId,
+              includeHighlights: false,
+            },
+          },
+        };
+        const proposed = await assistant.client.callTool(proposal);
+        const request = AgentRequestStatusSchema.parse(
+          proposed.structuredContent,
+        );
+        expect(request.status).toBe("pending");
+        expect(JSON.stringify(proposed)).not.toContain("cardCount");
+        expect(
+          await db.client`select id from public.documents where id=${proposedId} and deleted_at is null`,
+        ).toHaveLength(1);
+        const decision = { id: request.id, decision: "approve" };
+        const blocked = await fetch(`${baseUrl}/v1/agent-requests/resolve`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${assistantToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(decision),
+        });
+        expect(blocked.status).toBe(403);
+        const approved = await owner("agent-requests/resolve", decision);
+        expect(approved.status).toBe(200);
+        expect(AgentRequestStatusSchema.parse(await approved.json())).toEqual({
+          ...request,
+          status: "approved",
+        });
+        const resolved = await assistant.client.callTool(proposal);
+        expect(resolved.structuredContent).toEqual({
+          ...request,
+          status: "approved",
+        });
+        expect(
+          await db.client`select id from public.documents where id=${proposedId} and deleted_at is null`,
+        ).toHaveLength(0);
         for (const name of [
           "documents_save_url",
           "highlights_create_standalone",

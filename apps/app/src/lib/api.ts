@@ -1,5 +1,13 @@
 import type { AppRouter } from "@almetia/api/trpc";
 import {
+  type ApplyRemovalInput,
+  type ResolveAgentRequestInput,
+  type RemovalAction,
+  AgentRequestsSchema,
+  AgentRequestStatusSchema,
+  PausedSubjectsSchema,
+  RemovalPreviewSchema,
+  RemovalReceiptSchema,
   type AgentConsentChoice,
   type AgentConsentPreview,
   type AgentGrantId,
@@ -1304,6 +1312,46 @@ export function submitRecallReview(
       eventId: z.string().optional(),
       deduplicated: z.boolean().optional(),
     }),
+  );
+}
+
+export function previewRemoval(
+  client: AlmetiaApiClient,
+  action: RemovalAction,
+) {
+  return runTrpc(
+    () => client.trpc.removal.preview.mutate({ action }),
+    RemovalPreviewSchema,
+  );
+}
+export function applyRemoval(
+  client: AlmetiaApiClient,
+  input: ApplyRemovalInput,
+) {
+  return runTrpc(
+    () => client.trpc.removal.confirm.mutate(input),
+    RemovalReceiptSchema,
+  );
+}
+export function listPausedSubjects(client: AlmetiaApiClient) {
+  return runTrpc(
+    () => client.trpc.learning.paused.query({}),
+    PausedSubjectsSchema,
+  );
+}
+export function listAgentRequests(client: AlmetiaApiClient) {
+  return runTrpc(
+    () => client.trpc.agentRequests.list.query({}),
+    AgentRequestsSchema,
+  );
+}
+export function resolveAgentRequest(
+  client: AlmetiaApiClient,
+  input: ResolveAgentRequestInput,
+) {
+  return runTrpc(
+    () => client.trpc.agentRequests.resolve.mutate(input),
+    AgentRequestStatusSchema,
   );
 }
 

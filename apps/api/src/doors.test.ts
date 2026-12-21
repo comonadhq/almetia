@@ -221,6 +221,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       paths: Record<string, unknown>;
     };
     expect(Object.keys(openApi.paths).sort()).toEqual([
+      "/agent-requests",
+      "/agent-requests/propose",
+      "/agent-requests/resolve",
       "/billing/checkout",
       "/billing/portal",
       "/billing/status",
@@ -270,6 +273,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/learning/bulk-pause-project",
       "/learning/enrolment",
       "/learning/enrolments",
+      "/learning/paused",
       "/library/search",
       "/media/finalize",
       "/media/resolve",
@@ -293,6 +297,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/recall/preview",
       "/recall/review",
       "/recall/upgrade",
+      "/removal/confirm",
+      "/removal/preview",
       "/review/daily",
       "/review/events",
       "/review/pending-agent-reviews",

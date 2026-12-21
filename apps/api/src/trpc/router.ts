@@ -72,6 +72,10 @@ import {
   withSpaceTxEffect,
 } from "@almetia/runtime";
 import {
+  ApplyRemovalInputSchema,
+  PreviewRemovalInputSchema,
+  ProposeRemovalInputSchema,
+  ResolveAgentRequestInputSchema,
   type AgentCaptureSubmission,
   AgentGrantCreateInputSchema,
   AgentGrantEventsInputSchema,
@@ -358,6 +362,14 @@ import {
 } from "../services/daily-quote";
 import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
 import { fetchTodaySummary } from "../services/today";
+import {
+  previewRemoval,
+  confirmRemoval,
+  proposeRemoval,
+  listAgentRequests,
+  resolveAgentRequest,
+  listPausedSubjects,
+} from "../services/removal";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
 
 function resolveLibraryAiLayer(ctx: {
@@ -1262,7 +1274,124 @@ const RotatedInboxRowSchema = z.object({
   inbox_slug_rotated_at: z.string(),
 });
 
+const ProposalScope = {
+  anyOf: [
+    "documents:archive",
+    "highlights:write",
+    "brain:write",
+    "recall:write",
+  ],
+} as const;
+
 export const appRouter = createTRPCRouter({
+  removal: createTRPCRouter({
+    preview: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/removal/preview" },
+        mcp: {
+          tool: "removal_preview",
+          access: "hidden",
+          title: "Preview removal",
+          description: "Show the owner the impact without changing content.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "block",
+        inputSchema: PreviewRemovalInputSchema,
+      })
+      .input(PreviewRemovalInputSchema)
+      .mutation(({ ctx, input }) =>
+        previewRemoval(ctx.spaceDb, ctx.principal, input.action),
+      ),
+    confirm: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/removal/confirm" },
+        mcp: {
+          tool: "removal_confirm",
+          access: "hidden",
+          title: "Confirm removal",
+          description: "Apply one current preview in the owner session.",
+          readOnly: false,
+          destructive: true,
+          idempotent: true,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+        inputSchema: ApplyRemovalInputSchema,
+      })
+      .input(ApplyRemovalInputSchema)
+      .mutation(({ ctx, input }) =>
+        confirmRemoval(ctx.spaceDb, ctx.principal, input),
+      ),
+  }),
+  agentRequests: createTRPCRouter({
+    propose: scopedProcedure(ProposalScope)
+      .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: ProposalScope,
+          projectTarget: "rls",
+        },
+        rest: { method: "POST", path: "/agent-requests/propose" },
+        mcp: {
+          tool: "agent_requests_propose",
+          access: "grant",
+          title: "Ask the reader to remove one item",
+          description:
+            "Propose one deletion or end practice for a saved Highlight or Note. Requires read and matching write or archive access. Set includeHighlights to false to keep passages. The reader decides in Almetia Settings. Reuse the same operationId and action to retrieve the decision.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: ProposalScope,
+        lapsedAccess: "block",
+        inputSchema: ProposeRemovalInputSchema,
+      })
+      .input(ProposeRemovalInputSchema)
+      .mutation(({ ctx, input }) =>
+        proposeRemoval(ctx.spaceDb, ctx.principal, input),
+      ),
+    list: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/agent-requests" },
+        mcp: {
+          tool: "agent_requests_list",
+          access: "hidden",
+          title: "Review Agent Requests",
+          description: "Show pending and recent proposals in Settings.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: EmptyInputSchema,
+      })
+      .input(EmptyInputSchema)
+      .query(({ ctx }) => listAgentRequests(ctx.spaceDb, ctx.principal)),
+    resolve: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/agent-requests/resolve" },
+        mcp: {
+          tool: "agent_requests_resolve",
+          access: "hidden",
+          title: "Decide an Agent Request",
+          description: "Accept or decline one request in the owner session.",
+          readOnly: false,
+          destructive: true,
+          idempotent: true,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+        inputSchema: ResolveAgentRequestInputSchema,
+      })
+      .input(ResolveAgentRequestInputSchema)
+      .mutation(({ ctx, input }) =>
+        resolveAgentRequest(ctx.spaceDb, ctx.principal, input),
+      ),
+  }),
   space: createTRPCRouter({
     me: scopedProcedure("space:read")
       .meta({
@@ -6261,6 +6390,23 @@ export const appRouter = createTRPCRouter({
   }),
 
   learning: createTRPCRouter({
+    paused: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/learning/paused" },
+        mcp: {
+          tool: "learning_paused",
+          access: "hidden",
+          title: "Paused practice",
+          description: "List paused passages and Notes in Review.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: EmptyInputSchema,
+      })
+      .input(EmptyInputSchema)
+      .query(({ ctx }) => listPausedSubjects(ctx.spaceDb, ctx.principal)),
     setEnrolment: scopedProcedure("recall:write")
       .meta({
         agentPolicy: { access: "owner_only" },
