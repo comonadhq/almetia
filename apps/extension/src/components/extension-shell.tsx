@@ -339,7 +339,9 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const [saving, setSaving] = useState(false);
   const [submittedOutcome, setOutcome] = useState<SaveFeedback | null>(null);
   const edits = useRef({ clip: 0, highlights: 0 });
-  const unconfirmed = useRef<{ signature: string; key: string } | null>(null);
+  const unconfirmed = useRef(
+    new Map<string, { signature: string; key: string }>(),
+  );
   const queueTab = useRef<HTMLButtonElement>(null);
 
   const [existingDoc, setExistingDoc] = useState<DocumentSummaryItem | null>(
@@ -517,7 +519,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       setExistingDoc(null);
       setPageHighlights([]);
       setSaving(false);
-      unconfirmed.current = null;
+      unconfirmed.current.clear();
       setActiveTab({
         id: undefined,
         windowId: undefined,
@@ -1071,13 +1073,14 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             documentId,
           };
     const signature = JSON.stringify(request);
-    const previous = unconfirmed.current;
+    const slot = form + ":" + kind;
+    const previous = unconfirmed.current.get(slot);
     const idempotencyKey =
       previous?.signature === signature
         ? previous.key
         : generateQueueIdempotencyKey();
     const message = { ...request, idempotencyKey };
-    unconfirmed.current = { signature, key: idempotencyKey };
+    unconfirmed.current.set(slot, { signature, key: idempotencyKey });
     setSaving(true);
     setOutcome(null);
     try {
@@ -1103,7 +1106,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         existingDocumentId: documentId,
       });
       if (feedback.state !== "failed" || feedback.queueEntryId)
-        unconfirmed.current = null;
+        unconfirmed.current.delete(slot);
       setOutcome(feedback);
       if (
         feedback.state === "saved" &&

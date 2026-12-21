@@ -1104,9 +1104,16 @@ test("a malformed reply preserves the draft and retry key [control:capture-lost-
     await user.click(submit);
     expect(screen.getByText(/Could not confirm/)).toBeTruthy();
     expect(screen.getByDisplayValue("Same draft")).toBeTruthy();
-    await user.click(submit);
+    await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+    await user.type(screen.getByLabelText("New highlight"), "Other draft");
+    await user.click(screen.getByRole("button", { name: "Standalone" }));
+    await user.click(screen.getByRole("tab", { name: "Clip" }));
+    await user.click(
+      screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+    );
     expect(messages).toEqual([
       expect.objectContaining({ idempotencyKey: expect.any(String) }),
+      expect.objectContaining({ text: "Other draft" }),
       messages[0],
     ]);
     expect(
