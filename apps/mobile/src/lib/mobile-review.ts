@@ -1,23 +1,26 @@
 import {
-  type DailyRecallCandidate,
   type DailyRediscoverCandidate,
   type DailyReflectCandidate,
+  eligibleRecall,
   foldRecallCard,
   planDailyReview,
+  type PracticeCandidate,
   type RecallCardState,
   type RecallEvent,
   scheduleRecallCard,
+  selectExtraPractice,
 } from "@almetia/domain-recall";
 import {
   ClientEventIdSchema,
+  DocumentTriageSyncOpSchema,
   fromSubjectColumns,
-  HighlightDeleteSyncOpSchema,
   type ItemSubject,
   LearningEnrolmentBulkPauseSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   type LearningEnrolmentStatus,
   type LearningSubject,
   parseNoteReferences,
+  type PracticeQuestion,
   ProjectItemsAddSyncOpSchema,
   ProjectItemsRemoveSyncOpSchema,
   ProjectLearningPauseSetSyncOpSchema,
@@ -33,9 +36,11 @@ import {
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
 import {
+  compareSyncCursor,
   createClientOpId,
   createReviewEventId,
   type EnqueuedNoteDraft,
+  type LocalLearningEnrolmentRow,
   type LocalRecallCardRow,
   type LocalSpaceStore,
 } from "@almetia/sqlite-sync";
@@ -47,6 +52,8 @@ import {
 import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
+  matchesDocumentTriage,
+  matchesEnrolmentRevision,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
@@ -134,7 +141,9 @@ function parseDateOr(iso: string | null | undefined, fallback: Date): Date {
   return Number.isFinite(ms) ? new Date(ms) : fallback;
 }
 
-function resolveCardSubject(card: LocalRecallCardRow): LearningSubject | null {
+function resolveCardSubject(
+  card: Pick<LocalRecallCardRow, "highlight_id" | "note_id">,
+): LearningSubject | null {
   if (card.highlight_id !== null && card.note_id === null) {
     return { kind: "highlight", highlightId: card.highlight_id };
   }
@@ -148,11 +157,13 @@ type PendingEnrolmentMutation =
   | {
       readonly kind: "single";
       readonly subjectKey: string;
-      readonly status: LearningEnrolmentStatus;
+      readonly op: z.infer<typeof LearningEnrolmentSetSyncOpSchema>;
+      readonly canReplace: boolean;
     }
   | {
       readonly kind: "bulk";
       readonly projectId: string;
+      readonly enrolmentIds: ReadonlySet<string> | null;
       readonly status: LearningEnrolmentStatus;
     };
 
@@ -177,6 +188,9 @@ interface PendingReviewOverlay {
   readonly enrolmentMutations: readonly PendingEnrolmentMutation[];
   readonly projectPauseOverrides: ReadonlyMap<string, boolean>;
   readonly projectItemMutations: readonly PendingProjectItemMutation[];
+  readonly documentTriage: readonly z.infer<
+    typeof DocumentTriageSyncOpSchema
+  >[];
   readonly deletedHighlightIds: ReadonlySet<string>;
   readonly pendingReviewEventCount: number;
 }
@@ -216,7 +230,8 @@ function readPendingReviewOverlay(
   const enrolmentMutations: PendingEnrolmentMutation[] = [];
   const projectPauseOverrides = new Map<string, boolean>();
   const projectItemMutations: PendingProjectItemMutation[] = [];
-  const deletedHighlightIds = new Set<string>();
+  const documentTriage: z.infer<typeof DocumentTriageSyncOpSchema>[] = [];
+  const deletedHighlightIds = store.removalOverlay(spaceId).highlight;
   let pendingReviewEventCount = 0;
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -306,11 +321,21 @@ function readPendingReviewOverlay(
       enrolmentMutations.push({
         kind: "single",
         subjectKey: mobileLearningSubjectKey(parsed.data.subject),
-        status: parsed.data.status,
+        op: parsed.data,
+        canReplace:
+          item.attempt_count === 0 &&
+          item.dispatched === 0 &&
+          item.depends_on_op_id === null &&
+          !store.isOutboxInFlight(item.id),
       });
       continue;
     }
 
+    if (item.kind === "document.triage") {
+      const parsed = DocumentTriageSyncOpSchema.safeParse(raw);
+      if (parsed.success) documentTriage.push(parsed.data);
+      continue;
+    }
     if (item.kind === "project.learning_pause.set") {
       const parsed = ProjectLearningPauseSetSyncOpSchema.safeParse(raw);
       if (!parsed.success) continue;
@@ -349,19 +374,12 @@ function readPendingReviewOverlay(
       enrolmentMutations.push({
         kind: "bulk",
         projectId: parsed.data.projectId,
+        enrolmentIds: parsed.data.enrolmentIds
+          ? new Set(parsed.data.enrolmentIds)
+          : null,
         status: parsed.data.status,
       });
       continue;
-    }
-
-    if (item.kind === "highlight.delete") {
-      const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
-      if (parsed.success) {
-        deletedHighlightIds.add(parsed.data.id);
-      }
-      if (item.pending_highlight_id !== null) {
-        deletedHighlightIds.add(item.pending_highlight_id);
-      }
     }
   }
 
@@ -375,6 +393,7 @@ function readPendingReviewOverlay(
     enrolmentMutations,
     projectPauseOverrides,
     projectItemMutations,
+    documentTriage,
     deletedHighlightIds,
     pendingReviewEventCount,
   };
@@ -387,7 +406,9 @@ function foldStoredRecallCard(
   fallbackNow: Date,
 ): RecallCardState {
   const syncedEvents: RecallEvent[] = [];
-  for (const row of store.listReviewEvents(card.id)) {
+  for (const row of queuedEvents.length
+    ? store.listReviewEvents(card.id)
+    : []) {
     if (row.mode !== "recall" || row.card_id === null) continue;
     const rating = asReviewRating(row.rating);
     if (rating === null) continue;
@@ -411,7 +432,7 @@ function foldStoredRecallCard(
     parseDateOr(card.due_at, fallbackNow),
   );
 
-  if (card.reps > syncedEvents.length) {
+  if (queuedEvents.length === 0 || card.reps > syncedEvents.length) {
     let projected: RecallCardState = {
       id: card.id,
       mode: asRecallMode(card.mode),
@@ -546,15 +567,9 @@ export interface MobileRediscoverItem {
   readonly enrolled: boolean;
 }
 
-export interface MobileRecallItem {
+export interface MobileRecallItem extends PracticeQuestion {
   readonly kind: "recall";
   readonly key: string;
-  readonly cardId: string;
-  readonly subject: LearningSubject;
-  readonly mode: RecallMode;
-  readonly front: string;
-  readonly back: string | null;
-  readonly sourceTitle: string | null;
   readonly enrolled: boolean;
   readonly foldedState: RecallCardState;
   readonly rawCard: LocalRecallCardRow;
@@ -574,20 +589,116 @@ export interface MobileReflectItem {
 export type MobileReviewQueueItem =
   MobileRediscoverItem | MobileRecallItem | MobileReflectItem;
 
+export interface MobileReviewEnrolment {
+  readonly row: LocalLearningEnrolmentRow;
+  readonly subject: LearningSubject;
+  readonly label: string;
+  readonly status: LearningEnrolmentStatus;
+  readonly pendingOpId: string | null;
+  readonly canChange: boolean;
+}
+
+function hasServerRevision(row: LocalLearningEnrolmentRow) {
+  return row.sync_seq > 0;
+}
+
+interface MobilePracticeCandidate extends PracticeCandidate {
+  readonly question: PracticeQuestion;
+  readonly subjectText: string;
+}
+
+export function mobileExtraPractice(
+  session: VerifiedMobileReviewSession,
+  topic: string,
+) {
+  const filter = topic.trim().toLowerCase();
+  const candidates = filter
+    ? session.practice.filter(({ question, subjectText }) =>
+        [
+          question.front,
+          question.back,
+          question.title,
+          question.author,
+          subjectText,
+        ].some((value) => value?.toLowerCase().includes(filter)),
+      )
+    : session.practice;
+  return selectExtraPractice(candidates).map((entry) => entry.question);
+}
+
 export interface VerifiedMobileReviewSession {
   readonly authorized: boolean;
+  readonly scope: string | null;
   readonly spaceId: string | null;
   readonly projectId: string | null;
   readonly projectPaused: boolean;
   readonly projects: readonly MobileReviewProjectOption[];
   readonly totalDueRecall: number;
+  readonly dueRecallIds: readonly string[];
+  readonly skippedKeys: ReadonlySet<string>;
+  readonly completedKeys: ReadonlySet<string>;
   readonly rediscover: readonly MobileRediscoverItem[];
   readonly recall: readonly MobileRecallItem[];
   readonly reflect: readonly MobileReflectItem[];
   readonly items: readonly MobileReviewQueueItem[];
   readonly activeEnrolmentKeys: ReadonlySet<string>;
+  readonly enrolments: ReadonlyMap<string, MobileReviewEnrolment>;
+  readonly practice: readonly MobilePracticeCandidate[];
   readonly linkCandidates: readonly MobileNoteLinkCandidate[];
   readonly pendingReviewEventCount: number;
+}
+
+export function emptyMobileReviewSession(
+  projectId: string | null = null,
+): VerifiedMobileReviewSession {
+  return {
+    authorized: false,
+    scope: null,
+    spaceId: null,
+    projectId,
+    projectPaused: false,
+    projects: [],
+    totalDueRecall: 0,
+    dueRecallIds: [],
+    skippedKeys: new Set(),
+    completedKeys: new Set(),
+    rediscover: [],
+    recall: [],
+    reflect: [],
+    items: [],
+    activeEnrolmentKeys: new Set(),
+    enrolments: new Map(),
+    practice: [],
+    linkCandidates: [],
+    pendingReviewEventCount: 0,
+  };
+}
+
+export function resumeMobileReviewSession(
+  previous: VerifiedMobileReviewSession,
+  next: VerifiedMobileReviewSession,
+): VerifiedMobileReviewSession {
+  if (next.scope === null || next.scope !== previous.scope) return next;
+  const eligible = new Set(next.items.map((item) => item.key));
+  for (const id of next.dueRecallIds) eligible.add(`recall:${id}`);
+  const skippedKeys = new Set(
+    [...previous.skippedKeys].filter((key) => eligible.has(key)),
+  );
+  return {
+    ...next,
+    skippedKeys,
+    completedKeys: previous.completedKeys,
+    items: next.items.filter(
+      (item) => item.kind === "recall" || !previous.completedKeys.has(item.key),
+    ),
+  };
+}
+
+export function mobileReviewRemainder(session: VerifiedMobileReviewSession) {
+  const skipped = session.dueRecallIds.filter((id) =>
+    session.skippedKeys.has(`recall:${id}`),
+  ).length;
+  return { skipped, unseen: session.totalDueRecall - skipped };
 }
 
 export function advanceMobileReviewSession(
@@ -605,10 +716,14 @@ export function advanceMobileReviewSession(
   if (nextItems.length === session.items.length) {
     return session;
   }
-  const removedRecall = session.recall.length - nextRecall.length;
+  const dueRecallIds = session.dueRecallIds.filter(
+    (id) => `recall:${id}` !== completedKey,
+  );
   return {
     ...session,
-    totalDueRecall: Math.max(0, session.totalDueRecall - removedRecall),
+    dueRecallIds,
+    totalDueRecall: dueRecallIds.length,
+    completedKeys: new Set(session.completedKeys).add(completedKey),
     rediscover: nextRediscover,
     recall: nextRecall,
     reflect: nextReflect,
@@ -633,21 +748,7 @@ export function readVerifiedMobileReviewSession(params: {
 }): VerifiedMobileReviewSession {
   return withAuthorizedMobileSpaceSnapshot(
     params,
-    () => ({
-      authorized: false,
-      spaceId: null,
-      projectId: params.projectId ?? null,
-      projectPaused: false,
-      projects: [],
-      totalDueRecall: 0,
-      rediscover: [],
-      recall: [],
-      reflect: [],
-      items: [],
-      activeEnrolmentKeys: new Set(),
-      linkCandidates: [],
-      pendingReviewEventCount: 0,
-    }),
+    () => emptyMobileReviewSession(params.projectId),
     (store, spaceId) => {
       const now = parseDateOr(params.nowIso, new Date());
       const seed =
@@ -659,6 +760,15 @@ export function readVerifiedMobileReviewSession(params: {
 
       const docs = store.listDocuments();
       const docsById = new Map(docs.map((doc) => [doc.id, doc]));
+      for (const change of overlay.documentTriage) {
+        const doc = docsById.get(change.documentId);
+        if (!doc || !matchesDocumentTriage(doc, change)) continue;
+        docsById.set(doc.id, {
+          ...doc,
+          reading_status: change.readingStatus ?? doc.reading_status,
+          brain_status: change.brainStatus ?? doc.brain_status,
+        });
+      }
       const highlights = store
         .listHighlights()
         .filter((hl) => !overlay.deletedHighlightIds.has(hl.id));
@@ -761,36 +871,94 @@ export function readVerifiedMobileReviewSession(params: {
         }
       }
 
-      const activeEnrolmentKeys = new Set<string>();
+      const targetProjectId = params.projectId ?? null;
+      const day = now.toISOString().slice(0, 10);
+      const scope = JSON.stringify([
+        params.sessionUserId,
+        spaceId,
+        targetProjectId,
+        day,
+      ]);
+      const targetProjectSubjects =
+        targetProjectId === null
+          ? null
+          : (subjectKeysByProject.get(targetProjectId) ?? new Set<string>());
+      const highlightsById = new Map(highlights.map((hl) => [hl.id, hl]));
+      const notesById = new Map(notes.map((note) => [note.id, note]));
+      const enrolments = new Map<string, MobileReviewEnrolment>();
       for (const row of store.listLearningEnrolments()) {
-        const key =
-          row.highlight_id !== null && row.note_id === null
-            ? `highlight:${row.highlight_id}`
-            : row.note_id !== null && row.highlight_id === null
-              ? `note:${row.note_id}`
-              : null;
-        if (key !== null && row.status === "active") {
-          activeEnrolmentKeys.add(key);
-        }
+        const subject = resolveCardSubject(row);
+        if (
+          !subject ||
+          row.space_id !== spaceId ||
+          (row.status !== "active" && row.status !== "paused")
+        )
+          continue;
+        const key = mobileLearningSubjectKey(subject);
+        if (targetProjectSubjects && !targetProjectSubjects.has(key)) continue;
+        const prior = enrolments.get(key)?.row;
+        if (
+          prior &&
+          compareSyncCursor(
+            { xid: prior.sync_xid, seq: prior.sync_seq },
+            { xid: row.sync_xid, seq: row.sync_seq },
+          ) >= 0
+        )
+          continue;
+        const label =
+          subject.kind === "highlight"
+            ? highlightsById.get(subject.highlightId)?.text
+            : notesById.get(subject.noteId)?.title;
+        if (label === undefined) continue;
+        enrolments.set(key, {
+          row,
+          subject,
+          label,
+          status: row.status,
+          pendingOpId: null,
+          canChange: hasServerRevision(row),
+        });
       }
+      const activeEnrolmentKeys = new Set<string>();
       for (const mutation of overlay.enrolmentMutations) {
         switch (mutation.kind) {
-          case "single":
-            if (mutation.status === "active") {
-              activeEnrolmentKeys.add(mutation.subjectKey);
-            } else {
-              activeEnrolmentKeys.delete(mutation.subjectKey);
+          case "single": {
+            const { subjectKey, op } = mutation;
+            const entry = enrolments.get(subjectKey);
+            if (!matchesEnrolmentRevision(entry?.row, op)) break;
+            if (!entry) {
+              if (op.status === "active") activeEnrolmentKeys.add(subjectKey);
+              else activeEnrolmentKeys.delete(subjectKey);
+              break;
             }
+            enrolments.set(subjectKey, {
+              ...entry,
+              status: op.status,
+              pendingOpId: op.clientOpId,
+              canChange:
+                entry.canChange &&
+                entry.pendingOpId === null &&
+                mutation.canReplace &&
+                op.enrolmentId === entry.row.id,
+            });
             break;
+          }
           case "bulk": {
             const subjectSet = subjectKeysByProject.get(mutation.projectId);
             if (subjectSet === undefined) break;
             for (const key of subjectSet) {
-              if (mutation.status === "paused") {
-                activeEnrolmentKeys.delete(key);
-              } else {
-                activeEnrolmentKeys.add(key);
-              }
+              const entry = enrolments.get(key);
+              if (
+                !entry ||
+                (mutation.enrolmentIds &&
+                  !mutation.enrolmentIds.has(entry.row.id))
+              )
+                continue;
+              enrolments.set(key, {
+                ...entry,
+                status: mutation.status,
+                canChange: false,
+              });
             }
             break;
           }
@@ -799,6 +967,10 @@ export function readVerifiedMobileReviewSession(params: {
             void exhaustive;
           }
         }
+      }
+      for (const [key, entry] of enrolments) {
+        if (entry.status === "active" && hasServerRevision(entry.row))
+          activeEnrolmentKeys.add(key);
       }
 
       const linkCandidates: MobileNoteLinkCandidate[] = [];
@@ -829,29 +1001,21 @@ export function readVerifiedMobileReviewSession(params: {
         });
       }
 
-      const targetProjectId = params.projectId ?? null;
-      let targetProjectSubjects: ReadonlySet<string> | null = null;
       if (targetProjectId !== null) {
         const targetProject = projectById.get(targetProjectId);
         if (targetProject !== undefined && targetProject.learningPaused) {
           return {
+            ...emptyMobileReviewSession(targetProjectId),
             authorized: true,
+            scope,
             spaceId,
-            projectId: targetProjectId,
             projectPaused: true,
             projects,
-            totalDueRecall: 0,
-            rediscover: [],
-            recall: [],
-            reflect: [],
-            items: [],
             activeEnrolmentKeys,
             linkCandidates,
             pendingReviewEventCount: overlay.pendingReviewEventCount,
           };
         }
-        targetProjectSubjects =
-          subjectKeysByProject.get(targetProjectId) ?? new Set<string>();
       }
 
       const lastSeenBySubject = new Map<string, Date>(
@@ -866,7 +1030,26 @@ export function readVerifiedMobileReviewSession(params: {
           lastSeenBySubject.set(key, reviewedAt);
         }
       };
+      const misses = new Map<string, Set<string>>();
+      const cutoff = now.getTime() - 30 * 86_400_000;
+      function recordMiss(cardId: string, eventId: string, reviewedAt: number) {
+        if (!(reviewedAt >= cutoff && reviewedAt <= now.getTime())) return;
+        const ids = misses.get(cardId) ?? new Set<string>();
+        ids.add(eventId.toLowerCase());
+        misses.set(cardId, ids);
+      }
       for (const event of store.listReviewEvents()) {
+        if (
+          event.mode === "recall" &&
+          event.rating === 1 &&
+          event.card_id !== null
+        ) {
+          recordMiss(
+            event.card_id,
+            event.client_event_id,
+            Date.parse(event.reviewed_at),
+          );
+        }
         const key =
           event.highlight_id !== null && event.note_id === null
             ? `highlight:${event.highlight_id}`
@@ -885,13 +1068,8 @@ export function readVerifiedMobileReviewSession(params: {
         }
       }
 
-      const highlightsById = new Map(highlights.map((hl) => [hl.id, hl]));
-      const notesById = new Map(notes.map((note) => [note.id, note]));
-
-      interface RecallCandidateWithMeta extends DailyRecallCandidate {
+      interface RecallCandidateWithMeta extends MobilePracticeCandidate {
         readonly rawCard: LocalRecallCardRow;
-        readonly subject: LearningSubject;
-        readonly sourceTitle: string | null;
       }
 
       interface RediscoverCandidateWithMeta extends DailyRediscoverCandidate {
@@ -911,6 +1089,10 @@ export function readVerifiedMobileReviewSession(params: {
       }
 
       const acknowledgedCardIds = store.listAcknowledgedReviewCardIds();
+      const reviewedSubjects = new Set([
+        ...overlay.queuedRediscoverKeys,
+        ...overlay.queuedReflectKeys,
+      ]);
       const recallCandidates: RecallCandidateWithMeta[] = [];
       for (const card of store.listRecallCards()) {
         const subject = resolveCardSubject(card);
@@ -920,7 +1102,21 @@ export function readVerifiedMobileReviewSession(params: {
           recordLastSeen(subjectKey, parseDateOr(card.last_review_at, now));
         }
         const queued = overlay.queuedRecallEventsByCard.get(card.id) ?? [];
+        if (
+          queued.length ||
+          acknowledgedCardIds.has(card.id) ||
+          card.last_review_at?.startsWith(day)
+        ) {
+          reviewedSubjects.add(subjectKey);
+        }
         for (const queuedEvent of queued) {
+          if (queuedEvent.rating === 1) {
+            recordMiss(
+              card.id,
+              queuedEvent.clientEventId,
+              queuedEvent.receivedAt.getTime(),
+            );
+          }
           recordLastSeen(
             subjectKey,
             queuedEvent.clientReviewedAt ?? queuedEvent.receivedAt,
@@ -957,6 +1153,7 @@ export function readVerifiedMobileReviewSession(params: {
           hl !== undefined && hl.document_id !== null
             ? docsById.get(hl.document_id)
             : undefined;
+        if ((!hl && !note) || (hl && hl.document_id !== null && !doc)) continue;
         const foldedState = foldStoredRecallCard(store, card, queued, now);
         recallCandidates.push({
           card: foldedState,
@@ -967,8 +1164,18 @@ export function readVerifiedMobileReviewSession(params: {
           documentReadingStatus: doc?.reading_status ?? null,
           documentBrainStatus: doc?.brain_status ?? null,
           rawCard: card,
-          subject,
-          sourceTitle: card.document_title ?? doc?.title ?? note?.title ?? null,
+          recentMissCount: misses.get(card.id)?.size ?? 0,
+          subjectText: hl?.text ?? note?.body_markdown ?? "",
+          question: {
+            cardId: card.id,
+            subject,
+            mode: foldedState.mode,
+            front: card.front,
+            back: card.back,
+            title: card.document_title ?? doc?.title ?? note?.title ?? null,
+            author: doc?.author ?? hl?.attributed_to ?? null,
+            documentId: hl?.document_id ?? null,
+          },
         });
       }
 
@@ -994,10 +1201,7 @@ export function readVerifiedMobileReviewSession(params: {
         const enrolled = activeEnrolmentKeys.has(subjectKey);
         const createdAt = now;
 
-        const completedNonRecall =
-          overlay.queuedRediscoverKeys.has(subjectKey) ||
-          overlay.queuedReflectKeys.has(subjectKey);
-        if (!completedNonRecall) {
+        if (!reviewedSubjects.has(subjectKey)) {
           rediscoverCandidates.push({
             subjectKey,
             enrolled,
@@ -1043,10 +1247,7 @@ export function readVerifiedMobileReviewSession(params: {
         const enrolled = activeEnrolmentKeys.has(subjectKey);
         const createdAt = parseDateOr(note.updated_at, now);
 
-        const completedNonRecall =
-          overlay.queuedRediscoverKeys.has(subjectKey) ||
-          overlay.queuedReflectKeys.has(subjectKey);
-        if (!completedNonRecall) {
+        if (!reviewedSubjects.has(subjectKey)) {
           rediscoverCandidates.push({
             subjectKey,
             enrolled,
@@ -1080,21 +1281,13 @@ export function readVerifiedMobileReviewSession(params: {
         params.limits?.rediscover ?? TODAY_REVIEW_LIMITS.rediscoverLimit;
       const requestedReflectLimit =
         params.limits?.reflect ?? TODAY_REVIEW_LIMITS.reflectLimit;
-      const totalDueRecall = planDailyReview({
-        recall: recallCandidates,
-        rediscover: [],
-        reflect: [],
-        now,
-        limits: { recall: recallCandidates.length, rediscover: 0, reflect: 0 },
-        seed,
-      }).recall.length;
       const plan = planDailyReview({
         recall: recallCandidates,
         rediscover: rediscoverCandidates,
         reflect: reflectCandidates,
         now,
         limits: {
-          recall: requestedRecallLimit,
+          recall: recallCandidates.length,
           rediscover: requestedRediscoverLimit,
           reflect: requestedReflectLimit,
         },
@@ -1114,19 +1307,16 @@ export function readVerifiedMobileReviewSession(params: {
         }),
       );
 
-      const recall: MobileRecallItem[] = plan.recall.map((entry) => ({
-        kind: "recall",
-        key: `recall:${entry.card.id}`,
-        cardId: entry.card.id,
-        subject: entry.subject,
-        mode: entry.card.mode,
-        front: entry.rawCard.front,
-        back: entry.rawCard.back,
-        sourceTitle: entry.sourceTitle,
-        enrolled: entry.enrolled,
-        foldedState: entry.card,
-        rawCard: entry.rawCard,
-      }));
+      const recall: MobileRecallItem[] = plan.recall
+        .slice(0, Math.max(0, requestedRecallLimit))
+        .map((entry) => ({
+          ...entry.question,
+          kind: "recall",
+          key: `recall:${entry.card.id}`,
+          enrolled: entry.enrolled,
+          foldedState: entry.card,
+          rawCard: entry.rawCard,
+        }));
 
       const reflect: MobileReflectItem[] = plan.reflect.map((entry) => ({
         kind: "reflect",
@@ -1141,16 +1331,25 @@ export function readVerifiedMobileReviewSession(params: {
 
       return {
         authorized: true,
+        scope,
         spaceId,
         projectId: targetProjectId,
         projectPaused: false,
         projects,
-        totalDueRecall,
+        totalDueRecall: plan.totalDueRecall,
+        dueRecallIds: plan.dueRecallIds,
+        skippedKeys: new Set<string>(),
+        completedKeys: new Set<string>(),
         rediscover,
         recall,
         reflect,
-        items: [...rediscover, ...recall, ...reflect],
+        items: [...recall, ...rediscover, ...reflect],
         activeEnrolmentKeys,
+        enrolments,
+        practice: eligibleRecall(recallCandidates).filter((entry) => {
+          const enrolment = enrolments.get(entry.subjectKey);
+          return enrolment !== undefined && hasServerRevision(enrolment.row);
+        }),
         linkCandidates,
         pendingReviewEventCount: overlay.pendingReviewEventCount,
       };
@@ -1172,6 +1371,11 @@ export function recordMobileReviewEvent(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly event: ReviewEventInput;
+  readonly expectedRecall?: {
+    readonly projectId: string | null;
+    readonly enrolment: MobileReviewEnrolment;
+    readonly item: MobileRecallItem;
+  };
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): RecordMobileReviewEventOutcome {
@@ -1208,6 +1412,38 @@ export function recordMobileReviewEvent(params: {
   const deduplicated = existingOutbox !== null;
 
   if (!deduplicated) {
+    if (event.mode === "recall") {
+      const expected = params.expectedRecall;
+      const latest = readVerifiedMobileReviewSession({
+        ...params,
+        getStore: getStoreOnce,
+        projectId: expected?.projectId,
+        nowIso: event.reviewedAt,
+      });
+      const scheduled = latest.practice.find(
+        (entry) => entry.card.id === event.cardId,
+      );
+      if (
+        !scheduled ||
+        !latest.dueRecallIds.includes(event.cardId) ||
+        (expected &&
+          (!matchesReviewEnrolment(
+            expected.enrolment,
+            latest.enrolments.get(scheduled.subjectKey),
+          ) ||
+            expected.item.cardId !== scheduled.card.id ||
+            expected.item.foldedState.dueAt.getTime() !==
+              scheduled.card.dueAt.getTime() ||
+            expected.item.foldedState.reps !== scheduled.card.reps ||
+            expected.item.front !== scheduled.question.front ||
+            expected.item.back !== scheduled.question.back))
+      ) {
+        return {
+          kind: "invalid",
+          message: "This card is no longer due. Refresh Review.",
+        };
+      }
+    }
     store.enqueueSyncOp(
       {
         clientOpId: event.clientEventId,
@@ -1377,13 +1613,32 @@ export type ToggleMobileLearningEnrolmentOutcome =
       readonly clientOpId: string;
       readonly status: LearningEnrolmentStatus;
     }
-  | { readonly kind: "unauthorized" };
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "conflict" };
+
+function matchesReviewEnrolment(
+  expected: MobileReviewEnrolment,
+  target: MobileReviewEnrolment | undefined,
+) {
+  return (
+    target !== undefined &&
+    expected.row.space_id === target.row.space_id &&
+    expected.row.id === target.row.id &&
+    expected.row.sync_seq === target.row.sync_seq &&
+    expected.row.sync_xid === target.row.sync_xid &&
+    expected.row.updated_at === target.row.updated_at &&
+    expected.pendingOpId === target.pendingOpId &&
+    expected.status === target.status
+  );
+}
 
 export function toggleMobileLearningEnrolment(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly subject: LearningSubject;
   readonly status: LearningEnrolmentStatus;
+  readonly expected?: MobileReviewEnrolment | null;
+  readonly projectId?: string | null;
   readonly clientOpId?: string | undefined;
   readonly createdAtIso?: string | undefined;
   readonly dependsOnOpId?: string | undefined;
@@ -1410,41 +1665,66 @@ export function toggleMobileLearningEnrolment(params: {
     return { kind: "unauthorized" };
   }
   const store = getStoreOnce();
-  const existing = store
-    .listLearningEnrolments()
-    .find((row) =>
-      params.subject.kind === "highlight"
-        ? row.highlight_id === params.subject.highlightId
-        : row.note_id === params.subject.noteId,
-    );
+  const current = readVerifiedMobileReviewSession({
+    ...params,
+    getStore: getStoreOnce,
+  });
+  const key = mobileLearningSubjectKey(params.subject);
+  const target = current.enrolments.get(key);
+  const existing = target?.row;
+  const expected = params.expected;
+  if (
+    current.spaceId !== spaceId ||
+    current.projectPaused ||
+    (target !== undefined &&
+      (!target.canChange || target.status === params.status)) ||
+    (expected === null
+      ? target !== undefined ||
+        params.status !== "active" ||
+        current.activeEnrolmentKeys.has(key) ||
+        params.subject.kind !== "note" ||
+        !store.getNoteById(params.subject.noteId)
+      : (!target && !current.activeEnrolmentKeys.has(key)) ||
+        (expected !== undefined && !matchesReviewEnrolment(expected, target)))
+  ) {
+    return { kind: "conflict" };
+  }
   const clientOpId = params.clientOpId ?? createClientOpId();
-  store.enqueueSyncOp(
-    {
-      clientOpId,
-      kind: "learning.enrolment.set",
-      subject: params.subject,
-      status: params.status,
-      ...(existing !== undefined &&
-      (existing.sync_seq > 0 || existing.sync_xid > 0)
+  const op = {
+    clientOpId,
+    kind: "learning.enrolment.set" as const,
+    subject: params.subject,
+    status: params.status,
+    ...(expected === null
+      ? { enrolmentId: null }
+      : existing !== undefined && hasServerRevision(existing)
         ? {
+            enrolmentId: existing.id,
             baseSyncSeq: existing.sync_seq,
             baseUpdatedAt: existing.updated_at,
           }
         : {}),
-    },
-    {
-      spaceId,
-      ...(params.createdAtIso !== undefined
-        ? { createdAtIso: params.createdAtIso }
-        : {}),
-      ...(params.dependsOnOpId !== undefined
-        ? { dependsOnOpId: params.dependsOnOpId }
-        : {}),
-      ...(params.pendingHighlightId !== undefined
-        ? { pendingHighlightId: params.pendingHighlightId }
-        : {}),
-    },
-  );
+  };
+  const options = {
+    spaceId,
+    ...(params.createdAtIso !== undefined
+      ? { createdAtIso: params.createdAtIso }
+      : {}),
+    ...(params.dependsOnOpId !== undefined
+      ? { dependsOnOpId: params.dependsOnOpId }
+      : {}),
+    ...(params.pendingHighlightId !== undefined
+      ? { pendingHighlightId: params.pendingHighlightId }
+      : {}),
+  };
+  if (target?.pendingOpId) {
+    store.replaceUnattemptedOutboxOp(op, {
+      ...options,
+      supersedeIds: [target.pendingOpId],
+    });
+  } else {
+    store.enqueueSyncOp(op, options);
+  }
   notifyMobileOutboxEnqueued();
   notifyMobileSpaceViewChange();
   return { kind: "ok", clientOpId, status: params.status };

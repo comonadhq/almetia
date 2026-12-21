@@ -97,6 +97,7 @@ import {
   setLearningEnrolment,
   setProjectLearningPaused,
 } from "./learning";
+import { applyOfflineRemoval } from "./removal";
 import {
   addProjectItems,
   createProject,
@@ -864,6 +865,20 @@ async function executeCaptureCreateOp(
   };
 }
 
+function staleSelection(op: SyncPushOp): ExecutedPushOp {
+  return {
+    entityId: null,
+    result: {
+      clientOpId: op.clientOpId,
+      kind: op.kind,
+      status: "conflict",
+      replayed: false,
+      reason: "stale_base",
+      message: "This selection changed. Review it again before you confirm.",
+    },
+  };
+}
+
 async function executeOnePushOp(
   sp: AlmetiaDb,
   spaceId: string,
@@ -1448,11 +1463,27 @@ async function executeOnePushOp(
       }
     }
 
+    case "removal.confirm": {
+      const change = await applyOfflineRemoval(sp, op);
+      if (!change) return staleSelection(op);
+      return {
+        entityId: change.entityId,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          ...change,
+        },
+      };
+    }
     case "highlight.delete": {
       const existingRows = await sp
         .select({
           id: highlights.id,
           documentId: highlights.documentId,
+          convertedFromDocumentId: highlights.convertedFromDocumentId,
+          syncSeq: highlights.syncSeq,
           deletedAt: highlights.deletedAt,
         })
         .from(highlights)
@@ -1460,7 +1491,20 @@ async function executeOnePushOp(
         .limit(1)
         .for("update");
       const existing = existingRows[0];
-      if (existing === undefined || existing.documentId === null) {
+      if (
+        op.origin &&
+        (!existing ||
+          existing.syncSeq !== op.baseSyncSeq ||
+          existing.documentId !== op.origin.documentId ||
+          existing.convertedFromDocumentId !==
+            op.origin.convertedFromDocumentId ||
+          existing.deletedAt !== null)
+      )
+        return staleSelection(op);
+      if (
+        existing === undefined ||
+        (!op.origin && existing.documentId === null)
+      ) {
         return {
           entityId: null,
           result: {
@@ -2381,15 +2425,24 @@ async function executeOnePushOp(
         op.subject.kind === "highlight"
           ? `learning_enrolment:highlight:${op.subject.highlightId}`
           : `learning_enrolment:note:${op.subject.noteId}`;
+      const revision =
+        existing &&
+        effectiveServerRevisionForBatch(
+          existing,
+          batchEntityRevisions.get(enrolmentRevisionKey),
+        );
+      if (op.enrolmentId === null && existing) return staleSelection(op);
       if (
-        existing !== undefined &&
-        isStaleBaseVersion(
-          effectiveServerRevisionForBatch(
-            existing,
-            batchEntityRevisions.get(enrolmentRevisionKey),
-          ),
-          op,
-        )
+        typeof op.enrolmentId === "string" &&
+        (existing?.id !== op.enrolmentId ||
+          revision?.syncSeq !== op.baseSyncSeq)
+      )
+        return staleSelection(op);
+      if (
+        existing &&
+        revision &&
+        op.enrolmentId === undefined &&
+        isStaleBaseVersion(revision, op)
       ) {
         return {
           entityId: existing.id,
@@ -2415,11 +2468,13 @@ async function executeOnePushOp(
         };
       }
       const outcome = await setLearningEnrolment(sp, spaceId, {
-        ...(existing &&
-        op.baseSyncSeq !== undefined &&
-        op.baseSyncSeq <= existing.syncSeq
-          ? { enrolmentId: existing.id }
-          : {}),
+        ...(op.enrolmentId === null
+          ? { enrolmentId: null }
+          : existing &&
+              op.baseSyncSeq !== undefined &&
+              op.baseSyncSeq <= existing.syncSeq
+            ? { enrolmentId: existing.id }
+            : {}),
         subject: op.subject,
         status: op.status,
       });
@@ -2861,6 +2916,22 @@ export async function pushSpaceOps(
       const batchEntityRevisions = new Map<string, BatchEntityRevision>();
 
       for (const op of input.ops) {
+        if (
+          op.kind === "removal.confirm" &&
+          (principal.kind !== "jwt" ||
+            principal.grantId !== undefined ||
+            principal.spaceId !== op.spaceId)
+        ) {
+          batchResults.push({
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "forbidden_scope",
+            message: "Open this Space in Almetia to confirm the change.",
+          });
+          continue;
+        }
         const scopeCheck = validatePushOpScope(principal, op);
         if (!scopeCheck.ok) {
           batchResults.push({

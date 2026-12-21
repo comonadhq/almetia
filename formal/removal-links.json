@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "specs": ["docs/plans/reading-memory/B06.md"],
+  "specs": ["formal/removal-contract.md"],
   "tests": [
     "formal/Removal.tla",
     "packages/schemas/src/removal.test.ts",
@@ -31,6 +31,7 @@
       "criterion": "END",
       "controls": [
         "retired-learning",
+        "mobile-fresh-learning",
         "pause-retired",
         "project-resume",
         "pending-retirement",
@@ -55,6 +56,7 @@
       "criterion": "DELETE",
       "controls": [
         "model-deletion",
+        "offline-origin",
         "edit-after-deletion",
         "delete-passages",
         "b16-ui-smoke",
@@ -68,6 +70,7 @@
       "criterion": "IMPACT",
       "controls": [
         "exact-impact",
+        "offline-impact",
         "snapshot-impact",
         "swap-impact",
         "removal-composition",

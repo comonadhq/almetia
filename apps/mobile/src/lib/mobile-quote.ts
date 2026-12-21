@@ -4,7 +4,6 @@ import {
   type ClearTodayQuoteResult,
   ClearTodayQuoteResultSchema,
   compareQuoteObservedAt,
-  HighlightDeleteSyncOpSchema,
   isSameLearningSubject,
   isTodayQuoteExpired,
   type LearningSubject,
@@ -61,33 +60,17 @@ export function isMobileTodayQuoteHighlightDeleted(
   store: LocalSpaceStore,
   spaceId: string,
 ): boolean {
-  if (quote.kind !== "highlight") {
-    return false;
-  }
-  const highlightId = quote.subject.highlightId;
-  const presence = store.getHighlightDocumentPresence(
-    highlightId,
-    quote.documentId ?? "__check__",
-    spaceId,
+  const removed = store.removalOverlay(spaceId);
+  if (quote.kind === "note") return removed.note.has(quote.subject.noteId);
+  const id = quote.subject.highlightId;
+  return (
+    removed.highlight.has(id) ||
+    store.getHighlightDocumentPresence(
+      id,
+      quote.documentId ?? "__check__",
+      spaceId,
+    ) === "deleted"
   );
-  if (presence === "deleted") {
-    return true;
-  }
-  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
-    if (item.kind !== "highlight.delete") continue;
-    if (item.pending_highlight_id === highlightId) {
-      return true;
-    }
-    try {
-      const parsed = HighlightDeleteSyncOpSchema.safeParse(
-        JSON.parse(item.payload_json),
-      );
-      if (parsed.success && parsed.data.id === highlightId) {
-        return true;
-      }
-    } catch {}
-  }
-  return false;
 }
 
 export function filterVisibleMobileTodayQuote(
@@ -95,12 +78,22 @@ export function filterVisibleMobileTodayQuote(
   store: LocalSpaceStore,
   spaceId: string,
 ): TodayQuote | null {
-  if (quote === null) {
+  if (!quote || isMobileTodayQuoteHighlightDeleted(quote, store, spaceId))
     return null;
+  if (quote.kind === "highlight" && quote.documentId !== null) {
+    const current = store.getHighlightById(quote.subject.highlightId, spaceId);
+    if (
+      current?.document_id === null &&
+      current.converted_from_document_id === quote.documentId
+    )
+      return {
+        ...quote,
+        documentId: null,
+        attributedTo: current.attributed_to,
+        attributedWork: current.attributed_work,
+      };
   }
-  return isMobileTodayQuoteHighlightDeleted(quote, store, spaceId)
-    ? null
-    : quote;
+  return quote;
 }
 
 export function resolveMobileTodayQuoteCard(

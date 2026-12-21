@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
 } from "./mobile-parity";
 import {
   markMobileSpaceVerified,
+  resetMobileSpaceVerificationState,
   subscribeMobileSpaceView,
 } from "./mobile-space-view";
 import * as capture from "./share-capture";
@@ -19,6 +20,9 @@ import {
   drainPendingImageShares,
 } from "./share-queue";
 import { getMobileSyncEpoch } from "./sync-lifecycle";
+
+beforeEach(resetMobileSpaceVerificationState);
+afterEach(resetMobileSpaceVerificationState);
 
 const spaceId = "11111111-1111-4111-8111-111111111111";
 const idempotencyKey = "22222222-2222-4222-8222-222222222222";

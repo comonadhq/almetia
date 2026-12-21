@@ -14,11 +14,21 @@
   "links": [
     {
       "criterion": "B13-DATA-1",
-      "controls": ["b13-sqlite-search", "b13-mobile-parity"]
+      "controls": [
+        "b13-sqlite-search",
+        "b13-mobile-parity",
+        "reading-s3-outbox-deps-store",
+        "reading-s3-tombstone-enrolment-store"
+      ]
     },
     {
       "criterion": "B13-REVIEW-1",
-      "controls": ["b13-mobile-review-parity", "b14-mobile-review"]
+      "controls": [
+        "b13-mobile-review-parity",
+        "b14-mobile-review",
+        "mobile-review-eligibility",
+        "mobile-review-fresh-learning"
+      ]
     },
     {
       "criterion": "B13-NAV-1",
@@ -30,7 +40,14 @@
     },
     {
       "criterion": "B13-MEDIA-1",
-      "controls": ["b13-reader-media", "b08-sqlite-media-lru"]
+      "controls": [
+        "b13-reader-media",
+        "b08-sqlite-media-lru",
+        "reading-s1-pins",
+        "reading-s1-media",
+        "reading-s1-wipe",
+        "media-migrate-recovery"
+      ]
     },
     {
       "criterion": "B13-MEDIA-2",
@@ -75,6 +92,11 @@
       "control": "b12-mobile-tokens",
       "kind": "regression",
       "reason": "Preserves existing B12 mobile TS and Swift token drift check in tooling/ui-tokens.test.ts."
+    },
+    {
+      "control": "reading-s2-prefs-sqlite",
+      "kind": "shared",
+      "reason": "Reader preferences share the SQLite store. The Reader checks per-device settings under READ-7."
     }
   ]
 }

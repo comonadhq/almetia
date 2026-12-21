@@ -1,4 +1,8 @@
-import { ClientEventIdSchema, type ReviewRating } from "@almetia/schemas";
+import {
+  ClientEventIdSchema,
+  type ReviewRating,
+  TODAY_REVIEW_LIMITS,
+} from "@almetia/schemas";
 import { createReviewEventId } from "@almetia/sqlite-sync";
 import * as Linking from "expo-linking";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
@@ -8,12 +12,14 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   View,
 } from "react-native";
+import { MobileRemovalSheet } from "@/components/MobileRemovalSheet";
+import { MobileExtraPractice } from "@/components/MobileExtraPractice";
 import { MobileReviewPinQuoteButton } from "@/components/MobileReviewPinQuoteButton";
+import { MobileReviewQuestion } from "@/components/MobileReviewQuestion";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
@@ -23,13 +29,17 @@ import {
   appendMobileReflectCitation,
   clearMobileReflectDraftForItem,
   consumeWidgetExposureOpening,
+  emptyMobileReviewSession,
   EMPTY_MOBILE_REFLECT_DRAFT,
   EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
   formatMobileNextInterval,
+  mobileLearningSubjectKey,
   type MobileRecallItem,
   type MobileReflectDraftState,
+  type MobileReviewEnrolment,
   type MobileReviewQueueItem,
   mobileReviewOwnerKey,
+  mobileReviewRemainder,
   previewMobileRecallGrade,
   readMobileReflectDraftForItem,
   readVerifiedMobileReviewSession,
@@ -38,6 +48,7 @@ import {
   reconcileMobileReflectDraft,
   recordMobileReviewEvent,
   recordMobileWidgetExposure,
+  resumeMobileReviewSession,
   saveMobileReflectNote,
   toggleMobileLearningEnrolment,
   updateMobileReflectDraftForItem,
@@ -52,8 +63,10 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
+import { useAndroidBackLayers } from "@/lib/use-android-back-layers";
 import { useMobileTodayQuote } from "@/lib/use-mobile-quote";
 import { useMobileTheme } from "@/theme/theme-context";
+import { NativeActionButton } from "@/ui/native/controls";
 
 type MobileReviewModeFilter = "all" | "rediscover" | "recall" | "reflect";
 
@@ -81,21 +94,84 @@ function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-const EMPTY_SESSION: VerifiedMobileReviewSession = {
-  authorized: false,
-  spaceId: null,
-  projectId: null,
-  projectPaused: false,
-  projects: [],
-  totalDueRecall: 0,
-  rediscover: [],
-  recall: [],
-  reflect: [],
-  items: [],
-  activeEnrolmentKeys: new Set(),
-  linkCandidates: [],
-  pendingReviewEventCount: 0,
-};
+const EMPTY_SESSION = emptyMobileReviewSession();
+
+function ReviewFilter({
+  label,
+  role,
+  selected,
+  onPress,
+}: {
+  readonly label: string;
+  readonly role: "tab" | "button";
+  readonly selected: boolean;
+  readonly onPress: () => void;
+}) {
+  const { tokens } = useMobileTheme();
+  return (
+    <Pressable
+      accessibilityLabel={label}
+      accessibilityRole={role}
+      accessibilityState={{ selected }}
+      style={[
+        styles.filter,
+        {
+          backgroundColor: selected
+            ? tokens.colors.accent
+            : tokens.colors.surface,
+          borderColor: selected ? tokens.colors.accent : tokens.colors.border,
+          borderRadius: tokens.radii.small,
+        },
+      ]}
+      onPress={onPress}
+    >
+      <Text
+        style={[
+          styles.buttonLabel,
+          { color: selected ? tokens.colors.onAccent : tokens.colors.text },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function ReviewLearningActions({
+  entry,
+  onChange,
+  onEnd,
+}: {
+  readonly entry: MobileReviewEnrolment;
+  readonly onEnd: (entry: MobileReviewEnrolment) => void;
+  readonly onChange: (entry: MobileReviewEnrolment) => void;
+}) {
+  const { tokens } = useMobileTheme();
+  const paused = entry.status === "paused";
+  return (
+    <>
+      {entry.canChange ? (
+        <NativeActionButton
+          label={paused ? "Resume" : "Pause"}
+          accessibilityLabel={paused ? `Resume ${entry.label}` : "Pause"}
+          onPress={() => onChange(entry)}
+        />
+      ) : null}
+      {entry.canChange && entry.pendingOpId === null ? (
+        <NativeActionButton
+          label="Remove from memory"
+          accessibilityLabel={
+            paused ? "Remove from memory " + entry.label : "Remove from memory"
+          }
+          onPress={() => onEnd(entry)}
+        />
+      ) : null}
+      {entry.pendingOpId || !entry.canChange ? (
+        <Text style={{ color: tokens.colors.textMuted }}>Waiting to sync</Text>
+      ) : null}
+    </>
+  );
+}
 
 export default function MobileReviewScreen() {
   const router = useRouter();
@@ -121,8 +197,13 @@ export default function MobileReviewScreen() {
     initialProjectId,
   );
   const [modeFilter, setModeFilter] = useState<MobileReviewModeFilter>("all");
+  const [panel, setPanel] = useState<"options" | "paused" | null>(null);
   const [reviewSession, setReviewSession] =
     useState<VerifiedMobileReviewSession>(EMPTY_SESSION);
+  const [ending, setEnding] = useState<{
+    entry: MobileReviewEnrolment;
+    endRound?: () => void;
+  } | null>(null);
   const [revealedCardKey, setRevealedCardKey] = useState<string | null>(null);
   const [reflectDraft, setReflectDraft] = useState<MobileReflectDraftState>(
     EMPTY_MOBILE_REFLECT_DRAFT,
@@ -157,6 +238,8 @@ export default function MobileReviewScreen() {
     setRevealedCardKey(null);
     setStatusMessage(null);
     setErrorMessage(null);
+    setPanel(null);
+    setEnding(null);
     if (activeOwnerKey === null || previousOwnerKey !== null) {
       setSelectedProjectId(null);
       setWidgetTracker(EMPTY_WIDGET_EXPOSURE_TRACKER_STATE);
@@ -171,7 +254,7 @@ export default function MobileReviewScreen() {
   }, [initialProjectId]);
 
   const reloadSession = useCallback(
-    (projectOverride?: string | null) => {
+    (revisit?: "unseen" | "skipped", skippedCount = 0) => {
       const activeUserId = sessionUserIdRef.current;
       if (activeUserId === null) {
         setReviewSession(EMPTY_SESSION);
@@ -181,10 +264,25 @@ export default function MobileReviewScreen() {
       const next = readVerifiedMobileReviewSession({
         sessionUserId: activeUserId,
         getStore: getMobileSpaceStore,
-        projectId:
-          projectOverride !== undefined ? projectOverride : selectedProjectId,
+        projectId: selectedProjectId,
+        limits: { recall: TODAY_REVIEW_LIMITS.recallLimit + skippedCount },
       });
-      setReviewSession(next);
+      setReviewSession((previous) => {
+        const resumed = resumeMobileReviewSession(previous, next);
+        if (revisit !== "skipped") return resumed;
+        return {
+          ...resumed,
+          items: [
+            ...resumed.items.filter((item) =>
+              resumed.skippedKeys.has(item.key),
+            ),
+            ...resumed.items.filter(
+              (item) => !resumed.skippedKeys.has(item.key),
+            ),
+          ],
+          skippedKeys: new Set<string>(),
+        };
+      });
     },
     [selectedProjectId],
   );
@@ -280,14 +378,40 @@ export default function MobileReviewScreen() {
     router,
   ]);
 
-  const visibleItems = useMemo<readonly MobileReviewQueueItem[]>(() => {
-    if (modeFilter === "all") {
-      return reviewSession.items;
-    }
-    return reviewSession.items.filter((item) => item.kind === modeFilter);
-  }, [modeFilter, reviewSession.items]);
-
-  const currentItem = visibleItems[0] ?? null;
+  const available = reviewSession.items.filter(
+    (item) => !reviewSession.skippedKeys.has(item.key),
+  );
+  const currentItem: MobileReviewQueueItem | null =
+    available.find(
+      (item) => modeFilter === "all" || item.kind === modeFilter,
+    ) ?? null;
+  const { skipped, unseen } = mobileReviewRemainder(reviewSession);
+  const reviewed = reviewSession.completedKeys.size;
+  const canContinue = unseen > 0 || available.length > 0;
+  const hasSkipped = reviewSession.skippedKeys.size > 0;
+  const currentEnrolment = currentItem
+    ? reviewSession.enrolments.get(
+        mobileLearningSubjectKey(currentItem.subject),
+      )
+    : undefined;
+  const paused = [...reviewSession.enrolments.values()].filter(
+    (entry) => entry.status === "paused",
+  );
+  const selectedProject = reviewSession.projects.find(
+    (project) => project.id === selectedProjectId,
+  );
+  useAndroidBackLayers(() => [
+    {
+      kind: "reader_panel",
+      active: panel !== null,
+      dismiss: () => setPanel(null),
+    },
+    {
+      kind: "detail",
+      active: revealedCardKey !== null,
+      dismiss: () => setRevealedCardKey(null),
+    },
+  ]);
   const visibleDraft = readMobileReflectDraftForItem(
     reflectDraft,
     activeOwnerKey,
@@ -296,12 +420,14 @@ export default function MobileReviewScreen() {
   const isRevealed =
     currentItem !== null &&
     currentItem.kind === "recall" &&
+    currentEnrolment !== undefined &&
     revealedCardKey === currentItem.key;
 
   const recallPreviews = useMemo(() => {
     if (
       currentItem === null ||
       currentItem.kind !== "recall" ||
+      !isRevealed ||
       reviewSession.spaceId === null
     ) {
       return null;
@@ -321,7 +447,7 @@ export default function MobileReviewScreen() {
       result.set(rating.value, formatMobileNextInterval(preview, nowMs));
     }
     return result;
-  }, [currentItem, reviewSession.spaceId]);
+  }, [currentItem, isRevealed, reviewSession.spaceId]);
 
   const handleSync = useCallback(async () => {
     const activeUserId = sessionUserIdRef.current;
@@ -383,14 +509,38 @@ export default function MobileReviewScreen() {
     }
   }
 
+  function handleSkip() {
+    if (currentItem === null) return;
+    setRevealedCardKey(null);
+    setErrorMessage(null);
+    todayQuote.clearFeedback();
+    setStatusMessage("Skipped for this session. Due dates stay the same.");
+    setReviewSession((previous) => ({
+      ...previous,
+      skippedKeys: new Set(previous.skippedKeys).add(currentItem.key),
+    }));
+  }
+
+  function continueReview(revisit: "unseen" | "skipped") {
+    setRevealedCardKey(null);
+    setStatusMessage(null);
+    setModeFilter("all");
+    reloadSession(revisit, skipped);
+  }
+
   function handleRateRecall(item: MobileRecallItem, rating: ReviewRating) {
-    if (sessionUserId === null) return;
+    if (sessionUserId === null || !currentEnrolment || !isRevealed) return;
     setErrorMessage(null);
     todayQuote.clearFeedback();
     const reviewedAt = new Date().toISOString();
     const outcome = recordMobileReviewEvent({
       sessionUserId,
       getStore: getMobileSpaceStore,
+      expectedRecall: {
+        projectId: reviewSession.projectId,
+        item,
+        enrolment: currentEnrolment,
+      },
       event: {
         clientEventId: ClientEventIdSchema.parse(createReviewEventId()),
         mode: "recall",
@@ -405,10 +555,12 @@ export default function MobileReviewScreen() {
           ? formatMobileNextInterval(outcome.foldedCard, Date.parse(reviewedAt))
           : "scheduled";
       setRevealedCardKey(null);
-      setStatusMessage(`Recall graded (${nextLabel}). Queued for sync.`);
+      setStatusMessage(`Grade queued. Estimated interval ${nextLabel}.`);
       setReviewSession((prev) => advanceMobileReviewSession(prev, item.key));
     } else if (outcome.kind === "invalid") {
       setErrorMessage(outcome.message);
+      setRevealedCardKey(null);
+      reloadSession();
     }
   }
 
@@ -450,22 +602,29 @@ export default function MobileReviewScreen() {
     }
   }
 
-  function handleToggleEnrolment(enrol: boolean) {
-    if (currentItem === null || sessionUserId === null) return;
+  function handleToggleEnrolment(entry: MobileReviewEnrolment) {
+    if (sessionUserId === null) return;
     setErrorMessage(null);
     todayQuote.clearFeedback();
     const outcome = toggleMobileLearningEnrolment({
       sessionUserId,
       getStore: getMobileSpaceStore,
-      subject: currentItem.subject,
-      status: enrol ? "active" : "paused",
+      subject: entry.subject,
+      expected: entry,
+      projectId: reviewSession.projectId,
+      status: entry.status === "paused" ? "active" : "paused",
     });
     if (outcome.kind === "ok") {
       setRevealedCardKey(null);
+      if (entry.status === "paused" && paused.length === 1) setPanel(null);
       setStatusMessage(
-        enrol
-          ? "Item enrolled in learning."
-          : "Item paused from learning offline.",
+        entry.status === "paused"
+          ? "Practice resumed. Waiting to sync."
+          : "Practice paused. Waiting to sync.",
+      );
+    } else {
+      setErrorMessage(
+        "Practice changed. Check the current subject and try again.",
       );
       reloadSession();
     }
@@ -481,6 +640,7 @@ export default function MobileReviewScreen() {
 
   return (
     <ScrollView
+      keyboardShouldPersistTaps="handled"
       style={[styles.container, { backgroundColor: tokens.colors.background }]}
       contentContainerStyle={styles.content}
       refreshControl={
@@ -490,163 +650,113 @@ export default function MobileReviewScreen() {
         />
       }
     >
+      {ending &&
+      sessionUserId &&
+      ending.entry.row.space_id === reviewSession.spaceId ? (
+        <MobileRemovalSheet
+          action={{ kind: "end_learning", subject: ending.entry.subject }}
+          enrolment={ending.entry.row}
+          sessionUserId={sessionUserId}
+          onClose={() => setEnding(null)}
+          onSaved={(_, status) => {
+            setEnding(null);
+            todayQuote.clearFeedback();
+            setErrorMessage(null);
+            if (status === "review") {
+              setStatusMessage("Sync and review this change in Today.");
+              return;
+            }
+            ending.endRound?.();
+            setRevealedCardKey(null);
+            if (ending.entry.status === "paused" && paused.length === 1)
+              setPanel(null);
+            setStatusMessage("Practice ended on this device. Pending sync.");
+          }}
+        />
+      ) : null}
       <View style={styles.headerRow}>
         <View style={styles.headerText}>
-          <Text style={[styles.heading, { color: tokens.colors.text }]}>
+          <Text
+            accessibilityRole="header"
+            style={[styles.heading, { color: tokens.colors.text }]}
+          >
             Daily Review
           </Text>
           <Text style={[styles.subheading, { color: tokens.colors.textMuted }]}>
-            Recall ({reviewSession.recall.length}
-            {reviewSession.totalDueRecall > reviewSession.recall.length
-              ? `/${reviewSession.totalDueRecall}`
-              : ""}
-            ) · Rediscover ({reviewSession.rediscover.length}) · Reflect (
-            {reviewSession.reflect.length})
+            {reviewSession.totalDueRecall} Recall due · {reviewed} reviewed
           </Text>
+          {selectedProject ? (
+            <Text style={{ color: tokens.colors.textMuted }}>
+              {selectedProject.name}
+            </Text>
+          ) : null}
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Sync queued reviews"
-          style={[
-            styles.syncButton,
-            {
-              backgroundColor: tokens.colors.surfaceRaised,
-              borderColor: tokens.colors.border,
-              borderRadius: tokens.radii.small,
-            },
-          ]}
-          onPress={() => void handleSync()}
-        >
-          <Text
-            style={[styles.syncButtonText, { color: tokens.colors.accent }]}
-          >
-            {reviewSession.pendingReviewEventCount > 0
-              ? `Sync (${String(reviewSession.pendingReviewEventCount)})`
-              : "Sync"}
-          </Text>
-        </Pressable>
-      </View>
-
-      {reviewSession.projects.length > 0 ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.pillRow}
-        >
+        {reviewSession.authorized ? (
           <Pressable
             accessibilityRole="button"
-            style={[
-              styles.pill,
-              {
-                borderColor:
-                  selectedProjectId === null
-                    ? tokens.colors.accent
-                    : tokens.colors.border,
-                backgroundColor:
-                  selectedProjectId === null
-                    ? tokens.colors.accent
-                    : tokens.colors.surface,
-                borderRadius: tokens.radii.small,
-              },
-            ]}
-            onPress={() => {
-              setSelectedProjectId(null);
-              setRevealedCardKey(null);
-            }}
+            accessibilityLabel="Session options"
+            accessibilityState={{ expanded: panel === "options" }}
+            onPress={() => setPanel(panel === "options" ? null : "options")}
+            style={styles.optionsButton}
           >
-            <Text
-              style={[
-                styles.pillText,
-                {
-                  color:
-                    selectedProjectId === null
-                      ? tokens.colors.onAccent
-                      : tokens.colors.text,
-                },
-              ]}
-            >
-              All Space
+            <Text style={[styles.buttonLabel, { color: tokens.colors.accent }]}>
+              Session options
             </Text>
           </Pressable>
-          {reviewSession.projects.map((project) => {
-            const active = selectedProjectId === project.id;
-            return (
-              <Pressable
-                key={project.id}
-                accessibilityRole="button"
-                style={[
-                  styles.pill,
-                  {
-                    borderColor: active
-                      ? tokens.colors.accent
-                      : tokens.colors.border,
-                    backgroundColor: active
-                      ? tokens.colors.accent
-                      : tokens.colors.surface,
-                    borderRadius: tokens.radii.small,
-                  },
-                ]}
+        ) : null}
+      </View>
+      {panel === "options" ? (
+        <View style={styles.group}>
+          <View style={styles.cardActionRow}>
+            {MODE_TABS.map((tab) => (
+              <ReviewFilter
+                key={tab.value}
+                role="tab"
+                label={tab.label}
+                selected={modeFilter === tab.value}
                 onPress={() => {
-                  setSelectedProjectId(project.id);
+                  setModeFilter(tab.value);
+                  setPanel(null);
                   setRevealedCardKey(null);
                 }}
-              >
-                <Text
-                  style={[
-                    styles.pillText,
-                    {
-                      color: active
-                        ? tokens.colors.onAccent
-                        : tokens.colors.text,
-                    },
-                  ]}
-                >
-                  {project.learningPaused
-                    ? `${project.name} (Paused)`
-                    : project.name}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+              />
+            ))}
+          </View>
+          {reviewSession.projects.length ? (
+            <View style={styles.cardActionRow}>
+              {[
+                { id: null, name: "All Space", learningPaused: false },
+                ...reviewSession.projects,
+              ].map((project) => (
+                <ReviewFilter
+                  key={project.id ?? "all"}
+                  role="button"
+                  label={
+                    project.learningPaused
+                      ? `${project.name} (Paused)`
+                      : project.name
+                  }
+                  selected={project.id === selectedProjectId}
+                  onPress={() => {
+                    setSelectedProjectId(project.id);
+                    setPanel(null);
+                    setRevealedCardKey(null);
+                  }}
+                />
+              ))}
+            </View>
+          ) : null}
+          <NativeActionButton
+            label={
+              reviewSession.pendingReviewEventCount
+                ? `Sync (${reviewSession.pendingReviewEventCount})`
+                : "Sync"
+            }
+            accessibilityLabel="Sync queued reviews"
+            onPress={() => void handleSync()}
+          />
+        </View>
       ) : null}
-
-      <View style={styles.modeRow}>
-        {MODE_TABS.map((tab) => {
-          const active = modeFilter === tab.value;
-          return (
-            <Pressable
-              key={tab.value}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: active }}
-              style={[
-                styles.modeTab,
-                {
-                  borderColor: active
-                    ? tokens.colors.accent
-                    : tokens.colors.border,
-                  backgroundColor: active
-                    ? tokens.colors.accent
-                    : tokens.colors.surface,
-                  borderRadius: tokens.radii.small,
-                },
-              ]}
-              onPress={() => setModeFilter(tab.value)}
-            >
-              <Text
-                style={[
-                  styles.modeTabText,
-                  {
-                    color: active ? tokens.colors.onAccent : tokens.colors.text,
-                  },
-                ]}
-              >
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
 
       {statusMessage !== null || todayQuote.notice !== null ? (
         <View
@@ -659,7 +769,10 @@ export default function MobileReviewScreen() {
             },
           ]}
         >
-          <Text style={[styles.bannerText, { color: tokens.colors.success }]}>
+          <Text
+            accessibilityLiveRegion="polite"
+            style={[styles.bannerText, { color: tokens.colors.success }]}
+          >
             {todayQuote.notice ?? statusMessage}
           </Text>
         </View>
@@ -676,12 +789,37 @@ export default function MobileReviewScreen() {
             },
           ]}
         >
-          <Text style={[styles.bannerText, { color: tokens.colors.danger }]}>
+          <Text
+            accessibilityRole="alert"
+            style={[styles.bannerText, { color: tokens.colors.danger }]}
+          >
             {todayQuote.error ?? errorMessage}
           </Text>
         </View>
       ) : null}
 
+      {paused.length > 0 ? (
+        <View style={styles.group}>
+          <NativeActionButton
+            label={`Paused subjects (${paused.length})`}
+            onPress={() => setPanel(panel === "paused" ? null : "paused")}
+          />
+          {panel === "paused"
+            ? paused.map((entry) => (
+                <View key={entry.row.id} style={styles.group}>
+                  <Text style={{ color: tokens.colors.text }}>
+                    {entry.label}
+                  </Text>
+                  <ReviewLearningActions
+                    entry={entry}
+                    onEnd={(entry) => setEnding({ entry })}
+                    onChange={handleToggleEnrolment}
+                  />
+                </View>
+              ))
+            : null}
+        </View>
+      ) : null}
       {reviewSession.projectPaused ? (
         <View
           style={[
@@ -715,13 +853,68 @@ export default function MobileReviewScreen() {
             },
           ]}
         >
-          <Text style={[styles.emptyTitle, { color: tokens.colors.text }]}>
-            All caught up for today.
-          </Text>
-          <Text style={[styles.emptyBody, { color: tokens.colors.textMuted }]}>
-            Enrol Highlights or Evergreen Notes to populate Rediscover, Recall,
-            and Reflect offline.
-          </Text>
+          {canContinue || hasSkipped ? (
+            <>
+              <Text style={[styles.emptyTitle, { color: tokens.colors.text }]}>
+                {reviewed} reviewed
+              </Text>
+              {reviewSession.totalDueRecall > 0 ? (
+                <Text
+                  style={[styles.emptyTitle, { color: tokens.colors.text }]}
+                >
+                  {reviewSession.totalDueRecall} more due
+                </Text>
+              ) : null}
+              <Text
+                accessibilityLiveRegion="polite"
+                style={[styles.emptyBody, { color: tokens.colors.textMuted }]}
+              >
+                {reviewSession.totalDueRecall > 0
+                  ? `${unseen} unseen · ${skipped} skipped`
+                  : canContinue
+                    ? "More to review in other modes."
+                    : "Skipped for now."}
+              </Text>
+              {canContinue ? (
+                <NativeActionButton
+                  label="Continue"
+                  onPress={() => continueReview("unseen")}
+                />
+              ) : null}
+              {hasSkipped ? (
+                <NativeActionButton
+                  label="Review skipped"
+                  onPress={() => continueReview("skipped")}
+                />
+              ) : null}
+            </>
+          ) : reviewSession.authorized && sessionUserId !== null ? (
+            <MobileExtraPractice
+              key={reviewSession.scope}
+              session={reviewSession}
+              sessionUserId={sessionUserId}
+              headline={
+                reviewed > 0
+                  ? `Session complete · ${reviewed} reviewed`
+                  : "All caught up for today."
+              }
+              onDone={() => router.replace("/(tabs)")}
+              renderActions={(entry, end) => (
+                <ReviewLearningActions
+                  entry={entry}
+                  onEnd={(entry) => setEnding({ entry, endRound: end })}
+                  onChange={(selection) => {
+                    end();
+                    handleToggleEnrolment(selection);
+                  }}
+                />
+              )}
+            />
+          ) : (
+            <Text style={{ color: tokens.colors.text }}>
+              Connect your Space to review.
+            </Text>
+          )}
         </View>
       ) : (
         <View
@@ -744,31 +937,18 @@ export default function MobileReviewScreen() {
                     : "Q&A Recall"
                   : "Reflect"}
             </Text>
-            <View style={styles.enrolRow}>
-              <Text
-                style={[styles.enrolLabel, { color: tokens.colors.textMuted }]}
-              >
-                Enrol
-              </Text>
-              <Switch
-                accessibilityLabel="Enrol in learning"
-                value={currentItem.enrolled}
-                onValueChange={handleToggleEnrolment}
+            {panel === "options" ? (
+              <MobileReviewPinQuoteButton
+                pinned={todayQuote.isSubjectPinned(currentItem.subject)}
+                busy={todayQuote.busy}
+                disabled={!todayQuote.canMutate}
+                onToggle={() => {
+                  setStatusMessage(null);
+                  setErrorMessage(null);
+                  void todayQuote.togglePin(currentItem.subject);
+                }}
               />
-            </View>
-          </View>
-
-          <View style={styles.cardActionRow}>
-            <MobileReviewPinQuoteButton
-              pinned={todayQuote.isSubjectPinned(currentItem.subject)}
-              busy={todayQuote.busy}
-              disabled={!todayQuote.canMutate}
-              onToggle={() => {
-                setStatusMessage(null);
-                setErrorMessage(null);
-                void todayQuote.togglePin(currentItem.subject);
-              }}
-            />
+            ) : null}
           </View>
 
           {currentItem.kind === "rediscover" ? (
@@ -810,36 +990,15 @@ export default function MobileReviewScreen() {
             </>
           ) : currentItem.kind === "recall" ? (
             <>
-              <Text style={[styles.source, { color: tokens.colors.textMuted }]}>
-                {currentItem.sourceTitle ?? "Almetia Space"}
-              </Text>
-              <MobileMarkdownContent
-                markdown={currentItem.front}
-                clozeMode={
-                  currentItem.mode === "cloze"
-                    ? isRevealed
-                      ? "revealed"
-                      : "masked"
-                    : undefined
-                }
+              <MobileReviewQuestion
+                question={currentItem}
+                revealed={isRevealed}
               />
-              {isRevealed &&
-              currentItem.mode === "qa" &&
-              currentItem.back !== null ? (
-                <View
-                  style={[
-                    styles.answerBox,
-                    {
-                      backgroundColor: tokens.colors.surfaceRaised,
-                      borderColor: tokens.colors.border,
-                      borderRadius: tokens.radii.small,
-                    },
-                  ]}
-                >
-                  <MobileMarkdownContent markdown={currentItem.back} />
-                </View>
-              ) : null}
-              {!isRevealed ? (
+              {!currentEnrolment ? (
+                <Text style={{ color: tokens.colors.textMuted }}>
+                  Sync this question before grading.
+                </Text>
+              ) : !isRevealed ? (
                 <Pressable
                   accessibilityRole="button"
                   style={[
@@ -869,6 +1028,8 @@ export default function MobileReviewScreen() {
                       <Pressable
                         key={rating.value}
                         accessibilityRole="button"
+                        accessibilityLabel={rating.label}
+                        accessibilityHint={previewLabel}
                         style={[
                           styles.ratingButton,
                           {
@@ -1059,6 +1220,20 @@ export default function MobileReviewScreen() {
               </Pressable>
             </>
           )}
+          <View style={styles.cardActionRow}>
+            <NativeActionButton label="Skip" onPress={handleSkip} />
+            {currentEnrolment ? (
+              <ReviewLearningActions
+                entry={currentEnrolment}
+                onEnd={(entry) => setEnding({ entry })}
+                onChange={handleToggleEnrolment}
+              />
+            ) : currentItem.kind !== "recall" ? (
+              <Text style={{ color: tokens.colors.textMuted }}>
+                Waiting to sync
+              </Text>
+            ) : null}
+          </View>
         </View>
       )}
     </ScrollView>
@@ -1070,36 +1245,37 @@ const styles = StyleSheet.create({
   content: { padding: 16, gap: 12, paddingBottom: 36 },
   headerRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
     alignItems: "center",
     gap: 10,
   },
-  headerText: { flex: 1 },
+  headerText: { flexGrow: 1, flexShrink: 1, flexBasis: 140 },
   heading: { fontSize: 22, fontWeight: "700" },
-  subheading: { fontSize: 12, marginTop: 2 },
-  syncButton: { borderWidth: 1, paddingHorizontal: 12, paddingVertical: 7 },
-  syncButtonText: { fontSize: 13, fontWeight: "600" },
-  pillRow: { gap: 8 },
-  pill: { borderWidth: 1, paddingHorizontal: 10, paddingVertical: 6 },
-  pillText: { fontSize: 12, fontWeight: "600" },
-  modeRow: { flexDirection: "row", gap: 6 },
-  modeTab: {
-    flex: 1,
+  subheading: { fontSize: 14, marginTop: 2 },
+  optionsButton: { minHeight: 44, justifyContent: "center" },
+  buttonLabel: { fontSize: 14, fontWeight: "600" },
+  group: { gap: 10 },
+  filter: {
     borderWidth: 1,
-    paddingVertical: 7,
-    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    minHeight: 44,
+    justifyContent: "center",
+    maxWidth: "100%",
   },
-  modeTabText: { fontSize: 12, fontWeight: "600" },
   banner: { borderWidth: 1, paddingHorizontal: 12, paddingVertical: 8 },
   bannerText: { fontSize: 13, fontWeight: "500" },
   card: { borderWidth: 1, padding: 14, gap: 12 },
   cardTopRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
     alignItems: "center",
   },
   cardActionRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
   },
@@ -1109,23 +1285,26 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     letterSpacing: 0.4,
   },
-  enrolRow: { flexDirection: "row", alignItems: "center", gap: 6 },
-  enrolLabel: { fontSize: 12 },
   source: { fontSize: 12, fontWeight: "500" },
   front: { fontSize: 16, lineHeight: 23 },
   back: { fontSize: 14, lineHeight: 20 },
-  answerBox: { borderWidth: 1, padding: 12 },
   emptyTitle: { fontSize: 16, fontWeight: "600" },
   emptyBody: { fontSize: 13, lineHeight: 19 },
   primaryButton: {
+    minHeight: 44,
+    justifyContent: "center",
     paddingVertical: 11,
     paddingHorizontal: 14,
     alignItems: "center",
   },
   primaryButtonText: { fontSize: 14, fontWeight: "600" },
-  ratingRow: { flexDirection: "row", gap: 6 },
+  ratingRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   ratingButton: {
-    flex: 1,
+    flexGrow: 1,
+    minWidth: 64,
+    paddingHorizontal: 6,
+    minHeight: 44,
+    maxWidth: "100%",
     borderWidth: 1,
     paddingVertical: 10,
     alignItems: "center",

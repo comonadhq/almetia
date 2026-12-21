@@ -14,6 +14,7 @@ import {
   type ResolveAgentRequestInput,
   type RemovalAction,
   RemovalActionSchema,
+  type RemovalConfirmSyncOp,
   type RemovalImpact,
   RemovalImpactSchema,
   type RemovalPreview,
@@ -231,6 +232,50 @@ async function applyRemoval(
       return unreachable;
     }
   }
+}
+
+export async function applyOfflineRemoval(
+  tx: AlmetiaDb,
+  { spaceId, action, basis }: RemovalConfirmSyncOp,
+) {
+  const current = await inspectRemoval(tx, spaceId, action, true);
+  if (!current) return null;
+  const now = new Date();
+  if (basis.kind === "preview") {
+    if (
+      decideRemoval({
+        authorized: true,
+        now: now.getTime(),
+        expiresAt: Date.parse(basis.expiresAt),
+        expectedKey: basis.previewKey,
+        actualKey: previewKey(spaceId, action, current.impact, basis.expiresAt),
+      }) !== "apply"
+    )
+      return null;
+  } else {
+    const versions = basis.rows.map((row) => {
+      const base = [row.kind, row.id, row.syncSeq].join(":");
+      if (row.kind !== "highlight") return base;
+      return [
+        base,
+        row.documentId ?? "-",
+        ...(row.convertedFromDocumentId ? [row.convertedFromDocumentId] : []),
+      ].join(":");
+    });
+    if (sha256Hex(versions.sort().join(",")) !== current.impact.rows[0])
+      return null;
+  }
+  await applyRemoval(tx, spaceId, action, current, now);
+  const { doc, passage, note } = targetIds(action);
+  return {
+    entityId: doc ?? passage ?? note,
+    serverRecord: {
+      action,
+      spaceId,
+      appliedAt: now.toISOString(),
+      ...counts(current.impact),
+    },
+  };
 }
 
 async function lockOperation(

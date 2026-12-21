@@ -1,21 +1,23 @@
 import {
+  DocumentTriageSyncOpSchema,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
-  HighlightDeleteSyncOpSchema,
   HighlightUpdateSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   projectMarkdownToReaderText,
-  type ReadingProgressUnit,
   type Result,
 } from "@almetia/schemas";
 import {
   type CacheBreakdown,
   DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
   type DocumentDownloadState,
+  compareSyncCursor,
+  type LocalLearningEnrolmentRow,
   type LocalDocumentMediaRow,
   type LocalDocumentRow,
   type LocalSnapshotRow,
   type LocalSpaceStore,
+  type OutboxItem,
   type SyncFetch,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
@@ -89,6 +91,108 @@ export interface LibraryViewSnapshot {
   readonly failedItems: readonly FailedOutboxEntry[];
 }
 
+export function latestHighlightEnrolments(
+  store: LocalSpaceStore,
+  spaceId: string,
+) {
+  const entries = new Map<string, LocalLearningEnrolmentRow>();
+  for (const row of store.listLearningEnrolments()) {
+    if (
+      row.space_id !== spaceId ||
+      row.highlight_id === null ||
+      row.note_id !== null
+    )
+      continue;
+    const old = entries.get(row.highlight_id);
+    if (
+      old &&
+      compareSyncCursor(
+        { xid: old.sync_xid, seq: old.sync_seq },
+        { xid: row.sync_xid, seq: row.sync_seq },
+      ) >= 0
+    )
+      continue;
+    entries.set(row.highlight_id, row);
+  }
+  return entries;
+}
+
+export function matchesEnrolmentRevision(
+  row: LocalLearningEnrolmentRow | undefined,
+  op: z.infer<typeof LearningEnrolmentSetSyncOpSchema>,
+) {
+  if (!row)
+    return (
+      !op.enrolmentId &&
+      op.baseSyncSeq === undefined &&
+      op.baseUpdatedAt === undefined
+    );
+  return (
+    (op.enrolmentId === undefined || op.enrolmentId === row.id) &&
+    ((op.baseSyncSeq === undefined && row.sync_seq === 0) ||
+      op.baseSyncSeq === row.sync_seq) &&
+    (op.baseUpdatedAt === undefined || op.baseUpdatedAt === row.updated_at)
+  );
+}
+
+const DraftEnrolmentSchema = z.strictObject({
+  ...LearningEnrolmentSetSyncOpSchema.shape,
+  subject: z.strictObject({
+    kind: z.literal("highlight"),
+    highlightId: z.string().min(1),
+  }),
+});
+
+export function highlightPracticeView(
+  store: LocalSpaceStore,
+  spaceId: string,
+  outbox: readonly OutboxItem[],
+) {
+  const entries = latestHighlightEnrolments(store, spaceId);
+  const pending = new Map<string, "active" | "paused">();
+  for (const item of outbox) {
+    if (
+      item.kind !== "learning.enrolment.set" ||
+      item.status !== "queued" ||
+      item.space_id !== spaceId
+    )
+      continue;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(item.payload_json);
+    } catch {
+      continue;
+    }
+    if (item.depends_on_op_id !== null) {
+      const draft = DraftEnrolmentSchema.safeParse(raw);
+      const id = item.pending_highlight_id ?? item.depends_on_op_id;
+      if (
+        draft.success &&
+        draft.data.subject.highlightId === id &&
+        !entries.has(id)
+      )
+        pending.set(id, draft.data.status);
+      continue;
+    }
+    const parsed = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.subject.kind !== "highlight") continue;
+    const id = parsed.data.subject.highlightId;
+    if (!matchesEnrolmentRevision(entries.get(id), parsed.data)) continue;
+    pending.set(id, parsed.data.status);
+    if (item.pending_highlight_id)
+      pending.set(item.pending_highlight_id, parsed.data.status);
+  }
+  return (id: string) => {
+    const enrolment = entries.get(id);
+    const status = pending.get(id) ?? enrolment?.status;
+    return {
+      enrolled: status === "active",
+      paused: status === "paused",
+      enrolment,
+    };
+  };
+}
+
 export interface DocumentReaderHighlightRow {
   readonly id: string;
   readonly text: string;
@@ -101,7 +205,9 @@ export interface DocumentReaderHighlightRow {
   readonly sync_seq: number;
   readonly updated_at?: string | undefined;
   readonly is_local_draft?: boolean | undefined;
+  readonly enrolment?: LocalLearningEnrolmentRow | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
   readonly project_ids?: readonly string[] | undefined;
 }
 
@@ -109,6 +215,7 @@ export interface VerifiedDocumentReaderView {
   readonly authorized: boolean;
   readonly spaceId: string | null;
   readonly document: LocalDocumentRow | null;
+  readonly triage: ReaderTriage | null;
   readonly snapshot: LocalSnapshotRow | null;
   readonly highlights: readonly DocumentReaderHighlightRow[];
   readonly media: readonly LocalDocumentMediaRow[];
@@ -327,38 +434,142 @@ export function withAuthorizedMobileSpaceSnapshot<TUnauthorized, TAuthorized>(
   });
 }
 
-function readPendingDocumentProgressMap(
+type TriageSync =
+  | { readonly state: "current"; readonly clientOpId: null }
+  | { readonly state: "failed" | "sent" | "stale"; readonly clientOpId: string }
+  | {
+      readonly state: "pending";
+      readonly clientOpId: string;
+      readonly canCancel: boolean;
+    };
+
+export type ReaderTriage = TriageSync & {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly baseSyncSeq: number;
+  readonly baseUpdatedAt: string;
+  readonly readingStatus: string;
+};
+
+export function matchesDocumentTriage(
+  doc: LocalDocumentRow | undefined,
+  change: z.infer<typeof DocumentTriageSyncOpSchema>,
+): boolean {
+  return (
+    (change.baseSyncSeq === undefined ||
+      change.baseSyncSeq === doc?.sync_seq) &&
+    (change.baseUpdatedAt === undefined ||
+      change.baseUpdatedAt === doc?.updated_at)
+  );
+}
+
+interface DocumentChange {
+  readonly item: OutboxItem;
+  readonly op:
+    | z.infer<typeof DocumentTriageSyncOpSchema>
+    | z.infer<typeof DocumentUpdateProgressSyncOpSchema>;
+}
+
+function documentOverlays(outbox: readonly OutboxItem[]) {
+  const byId = new Map<string, DocumentChange[]>();
+  for (const item of outbox) {
+    if (
+      item.kind !== "document.update_progress" &&
+      item.kind !== "document.triage"
+    ) {
+      continue;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(item.payload_json);
+    } catch {
+      continue;
+    }
+    const schema =
+      item.kind === "document.triage"
+        ? DocumentTriageSyncOpSchema
+        : DocumentUpdateProgressSyncOpSchema;
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) continue;
+    const op = parsed.data;
+    const changes = byId.get(op.documentId) ?? [];
+    changes.push({ item, op });
+    byId.set(op.documentId, changes);
+  }
+  return byId;
+}
+
+function projectDocument(
+  raw: LocalDocumentRow,
+  spaceId: string,
+  changes: readonly DocumentChange[] = [],
+): { readonly document: LocalDocumentRow; readonly triage: ReaderTriage } {
+  let sync: TriageSync = { state: "current", clientOpId: null };
+  let document = raw;
+  for (const { item, op } of changes) {
+    if (op.kind === "document.update_progress") {
+      if (item.status === "queued") {
+        document = {
+          ...document,
+          reading_progress: op.readingProgress,
+          reading_progress_unit: op.readingProgressUnit ?? "scroll",
+        };
+      }
+      continue;
+    }
+    const clientOpId = item.id;
+    const matches = matchesDocumentTriage(raw, op);
+    if (matches && item.status === "queued" && op.brainStatus !== undefined) {
+      document = { ...document, brain_status: op.brainStatus };
+    }
+    if (op.readingStatus === undefined) continue;
+    if (item.status === "failed") {
+      sync = {
+        state: item.error_reason?.startsWith("stale_base") ? "stale" : "failed",
+        clientOpId,
+      };
+    } else if (!matches) {
+      sync = { state: "stale", clientOpId };
+    } else {
+      document = { ...document, reading_status: op.readingStatus };
+      sync =
+        item.dispatched !== 0 || item.attempt_count !== 0
+          ? { state: "sent", clientOpId }
+          : {
+              state: "pending",
+              clientOpId,
+              canCancel:
+                raw.sync_seq > 0 &&
+                op.baseSyncSeq === raw.sync_seq &&
+                op.brainStatus === undefined &&
+                op.baseUpdatedAt === raw.updated_at &&
+                item.id === op.clientOpId &&
+                item.client_op_id === op.clientOpId,
+            };
+    }
+  }
+  return {
+    document,
+    triage: {
+      spaceId,
+      documentId: raw.id,
+      baseSyncSeq: raw.sync_seq,
+      baseUpdatedAt: raw.updated_at,
+      readingStatus: document.reading_status,
+      ...sync,
+    },
+  };
+}
+
+export function readReaderTriage(
   store: LocalSpaceStore,
   spaceId: string,
-): ReadonlyMap<
-  string,
-  {
-    readonly readingProgress: number;
-    readonly readingProgressUnit: ReadingProgressUnit;
-  }
-> {
-  const byDocId = new Map<
-    string,
-    {
-      readonly readingProgress: number;
-      readonly readingProgressUnit: ReadingProgressUnit;
-    }
-  >();
-  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
-    if (outboxItem.kind !== "document.update_progress") continue;
-    try {
-      const parsed = DocumentUpdateProgressSyncOpSchema.safeParse(
-        JSON.parse(outboxItem.payload_json),
-      );
-      if (parsed.success) {
-        byDocId.set(parsed.data.documentId, {
-          readingProgress: parsed.data.readingProgress,
-          readingProgressUnit: parsed.data.readingProgressUnit ?? "scroll",
-        });
-      }
-    } catch {}
-  }
-  return byDocId;
+  documentId: string,
+) {
+  const document = store.getDocumentById(documentId);
+  if (document === null) return null;
+  const changes = documentOverlays(store.listOutbox({ spaceId }));
+  return projectDocument(document, spaceId, changes.get(documentId)).triage;
 }
 
 export function readVerifiedLibraryView(params: {
@@ -371,17 +582,12 @@ export function readVerifiedLibraryView(params: {
     params,
     () => ({ docs: [], failedItems: [] }),
     (store, spaceId) => {
-      const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
-      const docs = store.listDocuments().map((doc) => {
-        const pending = pendingProgress.get(doc.id);
-        return pending !== undefined
-          ? {
-              ...doc,
-              reading_progress: pending.readingProgress,
-              reading_progress_unit: pending.readingProgressUnit,
-            }
-          : doc;
-      });
+      const changes = documentOverlays(store.listOutbox({ spaceId }));
+      const docs = store
+        .listDocuments()
+        .map(
+          (doc) => projectDocument(doc, spaceId, changes.get(doc.id)).document,
+        );
       return {
         docs,
         failedItems: listFailedOutboxEntries(store, spaceId),
@@ -473,6 +679,7 @@ export function readVerifiedDocumentReaderView(params: {
     authorized: false,
     spaceId: null,
     document: null,
+    triage: null,
     snapshot: null,
     highlights: [],
     media: [],
@@ -489,18 +696,16 @@ export function readVerifiedDocumentReaderView(params: {
     emptyView,
     (store, spaceId) => {
       const rawDocument = store.getDocumentById(documentId);
-      const pendingProgress = readPendingDocumentProgressMap(
-        store,
-        spaceId,
-      ).get(documentId);
-      const document =
-        rawDocument !== null && pendingProgress !== undefined
-          ? {
-              ...rawDocument,
-              reading_progress: pendingProgress.readingProgress,
-              reading_progress_unit: pendingProgress.readingProgressUnit,
-            }
-          : rawDocument;
+      const outbox = store.listOutbox({ spaceId });
+      const projected =
+        rawDocument === null
+          ? null
+          : projectDocument(
+              rawDocument,
+              spaceId,
+              documentOverlays(outbox).get(documentId),
+            );
+      const document = projected?.document ?? null;
       const snapshot = store.getLatestSnapshot(documentId);
       const deletedProjectIds = new Set(store.listDeletedProjectIds(spaceId));
       const projectIdsByHighlight = new Map<string, Set<string>>();
@@ -521,12 +726,7 @@ export function readVerifiedDocumentReaderView(params: {
           addHighlightProject(projectItem.highlight_id, projectItem.project_id);
         }
       }
-      const activeEnrolmentHighlightIds = new Set<string>();
-      for (const enrolment of store.listLearningEnrolments("active")) {
-        if (enrolment.highlight_id !== null) {
-          activeEnrolmentHighlightIds.add(enrolment.highlight_id);
-        }
-      }
+      const practice = highlightPracticeView(store, spaceId, outbox);
       const highlightsById = new Map<string, DocumentReaderHighlightRow>();
       for (const hl of store.listHighlights(documentId)) {
         highlightsById.set(hl.id, {
@@ -541,12 +741,11 @@ export function readVerifiedDocumentReaderView(params: {
           sync_seq: hl.sync_seq,
           updated_at: hl.updated_at,
           is_local_draft: false,
-          enrolled: activeEnrolmentHighlightIds.has(hl.id),
           project_ids: [...(projectIdsByHighlight.get(hl.id) ?? [])],
         });
       }
       const pendingOrder: string[] = [];
-      const deletedHighlightIds = new Set<string>();
+      const deletedHighlightIds = store.removalOverlay(spaceId).highlight;
       const readerProjectDeleteOverlaySchema = z.object({
         id: z.string().min(1),
       });
@@ -559,10 +758,8 @@ export function readVerifiedDocumentReaderView(params: {
           }),
         ),
       });
-      for (const outboxItem of store.listOutbox({
-        spaceId,
-        status: "queued",
-      })) {
+      for (const outboxItem of outbox) {
+        if (outboxItem.status !== "queued") continue;
         try {
           const raw: unknown = JSON.parse(outboxItem.payload_json);
           if (outboxItem.kind === "highlight.create") {
@@ -585,7 +782,6 @@ export function readVerifiedDocumentReaderView(params: {
               sync_seq: 0,
               updated_at: outboxItem.created_at,
               is_local_draft: true,
-              enrolled: activeEnrolmentHighlightIds.has(draftId),
             });
           } else if (outboxItem.kind === "highlight.update") {
             const parsed = HighlightUpdateSyncOpSchema.safeParse(raw);
@@ -607,31 +803,6 @@ export function readVerifiedDocumentReaderView(params: {
                   ? { color: parsed.data.color }
                   : {}),
               });
-            }
-          } else if (outboxItem.kind === "highlight.delete") {
-            const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
-            if (parsed.success) {
-              deletedHighlightIds.add(parsed.data.id);
-            }
-            if (outboxItem.pending_highlight_id !== null) {
-              deletedHighlightIds.add(outboxItem.pending_highlight_id);
-            }
-          } else if (outboxItem.kind === "learning.enrolment.set") {
-            const parsed = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
-            if (parsed.success && parsed.data.subject.kind === "highlight") {
-              const hlId = parsed.data.subject.highlightId;
-              if (parsed.data.status === "active") {
-                activeEnrolmentHighlightIds.add(hlId);
-              } else {
-                activeEnrolmentHighlightIds.delete(hlId);
-              }
-              const existing = highlightsById.get(hlId);
-              if (existing !== undefined) {
-                highlightsById.set(hlId, {
-                  ...existing,
-                  enrolled: parsed.data.status === "active",
-                });
-              }
             }
           } else if (outboxItem.kind === "project.delete") {
             const parsed = readerProjectDeleteOverlaySchema.safeParse(raw);
@@ -697,7 +868,7 @@ export function readVerifiedDocumentReaderView(params: {
         if (row !== undefined) {
           highlights.push({
             ...row,
-            enrolled: activeEnrolmentHighlightIds.has(row.id),
+            ...practice(row.id),
             project_ids: [...(projectIdsByHighlight.get(row.id) ?? [])].filter(
               (projectId) => !deletedProjectIds.has(projectId),
             ),
@@ -710,7 +881,7 @@ export function readVerifiedDocumentReaderView(params: {
         }
         highlights.push({
           ...row,
-          enrolled: activeEnrolmentHighlightIds.has(row.id),
+          ...practice(row.id),
           project_ids: [...(projectIdsByHighlight.get(row.id) ?? [])].filter(
             (projectId) => !deletedProjectIds.has(projectId),
           ),
@@ -747,6 +918,7 @@ export function readVerifiedDocumentReaderView(params: {
         authorized: true,
         spaceId,
         document,
+        triage: projected?.triage ?? null,
         snapshot,
         highlights,
         media,

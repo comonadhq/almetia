@@ -32,6 +32,7 @@ create table public.sync_ops (
       'learning.enrolment.set',
       'learning.enrolment.bulk_pause',
       'project.learning_pause.set',
+      'removal.confirm',
       'review.event.record'
     )
   ),

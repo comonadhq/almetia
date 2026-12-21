@@ -494,7 +494,7 @@ mock.module("@/lib/sync-active-space", () => ({
   confirmPendingSpaceSwitchChanges: async () => true,
   syncActiveMobileSpace: async () => ({ ok: true }),
 }));
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 
@@ -829,7 +829,7 @@ const store = createLocalSpaceStore(db);
 store.initSchema();
 store.setActiveSpaceOwner(SPACE_ID, USER_ID);
 store.setReaderPreferences(DEFAULT_READER_PREFERENCES);
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { notifyMobileSpaceViewChange } = await import("./src/lib/mobile-space-view");
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
@@ -1140,7 +1140,7 @@ const store = createLocalSpaceStore(db);
 store.initSchema();
 store.setActiveSpaceOwner(SPACE_ID, USER_ID);
 store.setReaderPreferences(DEFAULT_READER_PREFERENCES);
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 
@@ -1243,7 +1243,8 @@ for (const label of [
   "Reader typography preferences",
   "Document Highlights",
   "Open original source",
-  "Archive Document",
+  "Document actions",
+  "Mark as read",
 ]) {
   if (screen.queryByLabelText(label) === null) {
     throw new Error("Missing toolbar action: " + label);
@@ -1542,7 +1543,7 @@ store.applyDelta({
   recallCards: [],
   reviewEvents: [],
 });
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 const { rerender } = render(React.createElement(DocumentReaderScreen));
@@ -1728,7 +1729,7 @@ store.applyDelta({
   recallCards: [],
   reviewEvents: [],
 });
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 const { unmount } = render(React.createElement(DocumentReaderScreen));
@@ -1937,7 +1938,7 @@ store.applyDelta({
   recallCards: [],
   reviewEvents: [],
 });
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 const { rerender } = render(React.createElement(DocumentReaderScreen));
@@ -2217,7 +2218,7 @@ store.applyDelta({
   recallCards: [],
   reviewEvents: [],
 });
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 const { rerender, unmount } = render(React.createElement(DocumentReaderScreen));
@@ -2444,7 +2445,7 @@ store.applyDelta({
   recallCards: [],
   reviewEvents: [],
 });
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 render(React.createElement(DocumentReaderScreen));
@@ -2653,7 +2654,7 @@ store.applyDelta({
   recallCards: [],
   reviewEvents: [],
 });
-mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store, getOpenMobileSpaceStore: () => store }));
 
 const { default: DocumentReaderScreen } = await import("./app/document/[id]");
 render(React.createElement(DocumentReaderScreen));
@@ -2804,6 +2805,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -3122,6 +3124,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -3465,6 +3468,7 @@ mock.module("@/components/reader/ReaderSurface", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -3846,6 +3850,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -4146,6 +4151,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -4426,6 +4432,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -4845,6 +4852,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -5145,6 +5153,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -5538,6 +5547,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -5948,6 +5958,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -6366,6 +6377,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;
@@ -6842,6 +6854,7 @@ mock.module("@/lib/sync-active-space", () => ({
 const { createLocalSpaceStore, openAutoSqlite } = await import("@almetia/sqlite-sync");
 let activeStore: ReturnType<typeof createLocalSpaceStore> | null = null;
 mock.module("@/lib/local-db", () => ({
+  getOpenMobileSpaceStore: () => activeStore,
   getMobileSpaceStore: () => {
     if (!activeStore) throw new Error("Missing active store");
     return activeStore;

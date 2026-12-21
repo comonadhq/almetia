@@ -1,3 +1,5 @@
+import { MobileMemoriseSheet } from "@/components/MobileMemoriseSheet";
+import { mapNativeSelection } from "@/lib/reader-anchors";
 import {
   createHighlightResolutionIndex,
   createInitialDualProgressState,
@@ -7,9 +9,8 @@ import {
   HighlightAnchorSchema,
   projectMarkdownToReaderText,
   type ReadingProgressUnit,
-  type TriageState,
+  type MemoriseSource,
 } from "@almetia/schemas";
-import { createClientOpId } from "@almetia/sqlite-sync";
 import {
   Stack,
   useFocusEffect,
@@ -55,6 +56,7 @@ import {
   type HighlightColorName,
   type ReaderPreferences,
 } from "@/components/reader/geist-theme";
+import { ReaderArchiveControls } from "@/components/reader/ReaderArchiveControls";
 import { ReaderDualProgressBar } from "@/components/reader/ReaderDualProgressBar";
 import { ReaderFindBar } from "@/components/reader/ReaderFindBar";
 import {
@@ -84,7 +86,6 @@ import {
   ensureDocumentSnapshot,
   getMobileSyncEpoch,
   queueAnchoredHighlight,
-  queueOfflineDocumentTriage,
   queueReadingProgress,
 } from "@/lib/mobile-sync";
 import {
@@ -160,6 +161,7 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   authorized: false,
   spaceId: null,
   document: null,
+  triage: null,
   snapshot: null,
   highlights: [],
   media: [],
@@ -224,6 +226,7 @@ export default function MobileDocumentReaderScreen() {
     useState<BoundReaderSelection | null>(null);
   const [selectedColor, setSelectedColor] =
     useState<HighlightColorName>("amber");
+  const [memorise, setMemorise] = useState<MemoriseSource | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [pendingHighlightUndo, setPendingHighlightUndo] =
@@ -864,7 +867,9 @@ export default function MobileDocumentReaderScreen() {
         color: hl.color,
         locator: hl.location_start ?? hl.attributed_locator ?? null,
         attributedTo: hl.attributed_to ?? null,
+        enrolment: hl.enrolment,
         enrolled: hl.enrolled,
+        paused: hl.paused,
         projectIds: hl.project_ids ?? [],
         isLocalDraft: hl.is_local_draft,
         status,
@@ -922,6 +927,7 @@ export default function MobileDocumentReaderScreen() {
 
   useEffect(() => {
     setBoundSelection(null);
+    setMemorise(null);
     setNoteDraft("");
     setFocusedHighlightId(null);
   }, [activeDocumentId, activeSnapshotId]);
@@ -1086,30 +1092,6 @@ export default function MobileDocumentReaderScreen() {
   const tocItems = useMemo(
     () => (projection !== null ? extractReaderToc(projection.blocks) : []),
     [projection],
-  );
-
-  const handleTriage = useCallback(
-    (readingStatus: TriageState) => {
-      if (documentId === null) return;
-      const store = getMobileSpaceStore();
-      const authorizedSpace = resolveAuthorizedMobileSpaceId({
-        sessionUserId: sessionUserIdRef.current,
-        getStore: () => store,
-      });
-      if (authorizedSpace === null) return;
-      const doc = store.getDocumentById(documentId);
-      queueOfflineDocumentTriage(store, {
-        id: createClientOpId(),
-        documentId,
-        readingStatus,
-        ...(doc !== null
-          ? { baseSyncSeq: doc.sync_seq, baseUpdatedAt: doc.updated_at }
-          : {}),
-        spaceId: authorizedSpace,
-      });
-      setStatusNotice(`Queued move to ${readingStatus}.`);
-    },
-    [documentId],
   );
 
   const readerDocumentKey =
@@ -1731,22 +1713,18 @@ export default function MobileDocumentReaderScreen() {
               </Pressable>
             ) : null}
 
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Archive Document"
-              onPress={() => handleTriage("archived")}
-              style={[
-                styles.toolButton,
-                {
-                  borderColor: palette.border,
-                  backgroundColor: palette.surfaceSubtle,
-                },
-              ]}
-            >
-              <Text style={[styles.toolButtonText, { color: palette.text }]}>
-                Archive
-              </Text>
-            </Pressable>
+            {view.triage !== null && view.triage.documentId === documentId ? (
+              <ReaderArchiveControls
+                key={`${view.triage.spaceId}:${documentId}`}
+                triage={view.triage}
+                onDeleted={() => {
+                  if (router.canGoBack?.()) router.back();
+                  else router.replace("/(tabs)/library");
+                }}
+                sessionUserId={sessionUserId}
+                palette={palette}
+              />
+            ) : null}
           </View>
         </View>
       ) : null}
@@ -1883,7 +1861,9 @@ export default function MobileDocumentReaderScreen() {
                 sourceTitle: view.document?.title ?? null,
                 author: view.document?.author ?? item.attributedTo ?? null,
                 locator: item.locator ?? null,
+                enrolment: item.enrolment,
                 enrolled: item.enrolled,
+                paused: item.paused,
                 projectIds: item.projectIds,
                 isStandalone: false,
               }}
@@ -2069,7 +2049,9 @@ export default function MobileDocumentReaderScreen() {
                   sourceTitle: view.document?.title ?? null,
                   author: view.document?.author ?? item.attributedTo ?? null,
                   locator: item.locator ?? null,
+                  enrolment: item.enrolment,
                   enrolled: item.enrolled,
+                  paused: item.paused,
                   projectIds: item.projectIds,
                   isStandalone: false,
                 }}
@@ -2126,6 +2108,44 @@ export default function MobileDocumentReaderScreen() {
             })}
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="Memorise selection"
+              onPress={() => {
+                if (
+                  !projection ||
+                  activeDocumentId !== activeDocumentIdRef.current ||
+                  activeSnapshotId !== activeSnapshotIdRef.current
+                )
+                  return;
+                const anchor = mapNativeSelection({
+                  snapshotId: activeSnapshotId,
+                  plainText: projection.plainText,
+                  startOffset: selection.startOffset,
+                  endOffset: selection.endOffset,
+                  exact: selection.exact,
+                });
+                if (!anchor.ok) {
+                  setStatusNotice("Select the passage again.");
+                  return;
+                }
+                setMemorise({
+                  kind: "selection",
+                  documentId: activeDocumentId,
+                  anchor: anchor.value,
+                  color: selectedColor,
+                  note: noteDraft.trim() || null,
+                });
+              }}
+              style={[
+                styles.saveHighlightButton,
+                { backgroundColor: palette.surfaceSubtle },
+              ]}
+            >
+              <Text style={[styles.saveHighlightText, { color: palette.text }]}>
+                Memorise
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
               accessibilityLabel="Save Highlight"
               onPress={() =>
                 handleSaveSelection(selection, selectedColor, noteDraft, {
@@ -2155,6 +2175,25 @@ export default function MobileDocumentReaderScreen() {
             accessibilityLabel="Highlight note editor"
           />
         </View>
+      ) : null}
+      {memorise && sessionUserId ? (
+        <MobileMemoriseSheet
+          source={memorise}
+          sessionUserId={sessionUserId}
+          onClose={() => setMemorise(null)}
+          onSaved={() => {
+            setMemorise(null);
+            setBoundSelection(null);
+            setNoteDraft("");
+            void syncActiveMobileSpace().then(
+              () => reloadView(),
+              () =>
+                setStatusNotice(
+                  "Card saved. Sync to update Review on this device.",
+                ),
+            );
+          }}
+        />
       ) : null}
     </SafeAreaView>
   );
@@ -2278,6 +2317,7 @@ const styles = StyleSheet.create({
     fontStyle: "italic",
   },
   swatchRow: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,

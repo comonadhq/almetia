@@ -1,4 +1,6 @@
 import {
+  parseNoteReferences,
+  type RemovalAction,
   USER_KNOWLEDGE_RELATIONS,
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
@@ -9,7 +11,7 @@ import {
   useLocalSearchParams,
   useRouter,
 } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -20,6 +22,14 @@ import {
 } from "react-native";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
+import { MobileMemoriseSheet } from "@/components/MobileMemoriseSheet";
+import { MobileRemovalSheet } from "@/components/MobileRemovalSheet";
+import { NativeContextMenu } from "@/ui/native/controls";
+import {
+  mobileLearningSubjectKey,
+  readVerifiedMobileReviewSession,
+  toggleMobileLearningEnrolment,
+} from "@/lib/mobile-review";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
@@ -32,7 +42,10 @@ import {
   resolveMobileNoteRouteAfterSync,
   type VerifiedNoteDetailView,
 } from "@/lib/mobile-notes";
-import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
+import {
+  subscribeMobileSpaceView,
+  withAuthorizedMobileSpaceSnapshot,
+} from "@/lib/mobile-space-view";
 import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
@@ -47,6 +60,127 @@ const EMPTY_DETAIL_VIEW: VerifiedNoteDetailView = {
   backlinks: [],
   linkCandidates: [],
 };
+
+function NoteActions({
+  noteId,
+  sessionUserId,
+  onNotice,
+  onDeleted,
+}: {
+  noteId: string;
+  sessionUserId: string;
+  onNotice: (message: string) => void;
+  onDeleted: () => void;
+}) {
+  const [memorise, setMemorise] = useState(false);
+  const [removal, setRemoval] = useState<RemovalAction | null>(null);
+  const scope = { sessionUserId, getStore: getMobileSpaceStore };
+  const subject = { kind: "note", noteId } as const;
+  const practice = withAuthorizedMobileSpaceSnapshot(
+    scope,
+    () => null,
+    (store) => {
+      const session = readVerifiedMobileReviewSession(scope);
+      const key = mobileLearningSubjectKey(subject);
+      const entry = session.enrolments.get(key);
+      return {
+        entry,
+        pending: !entry && session.activeEnrolmentKeys.has(key),
+        hasCard: store.listRecallCards().some((row) => row.note_id === noteId),
+      };
+    },
+  );
+  if (!practice) return null;
+  const { entry, pending } = practice;
+  const active = entry?.status === "active";
+  return (
+    <>
+      <NativeContextMenu
+        label="Actions"
+        accessibilityLabel="Note actions"
+        key={JSON.stringify([
+          noteId,
+          entry?.row.id,
+          entry?.row.sync_seq,
+          entry?.pendingOpId,
+          pending,
+        ])}
+        menuKey={noteId}
+        actions={[
+          { id: "memorise", title: "Memorise" },
+          ...(pending || entry?.canChange === false
+            ? []
+            : [
+                {
+                  id: "review",
+                  title: active
+                    ? "Pause Daily Review"
+                    : entry?.status === "paused"
+                      ? "Resume Daily Review"
+                      : "Enrol in Daily Review",
+                },
+              ]),
+          ...(!pending && !entry?.pendingOpId && (entry || practice.hasCard)
+            ? [{ id: "end", title: "Remove from memory" }]
+            : []),
+          { id: "delete", title: "Delete Note", destructive: true },
+        ]}
+        onAction={(id) => {
+          if (id === "memorise") setMemorise(true);
+          if (id === "end") setRemoval({ kind: "end_learning", subject });
+          if (id === "delete") setRemoval({ kind: "delete_note", noteId });
+          if (id === "review") {
+            const result = toggleMobileLearningEnrolment({
+              ...scope,
+              subject,
+              expected: entry ?? null,
+              status: active ? "paused" : "active",
+            });
+            onNotice(
+              result.kind === "ok"
+                ? active
+                  ? "Practice paused. Pending sync."
+                  : "Practice active. Pending sync."
+                : result.kind === "conflict"
+                  ? "Practice changed. Open the current Note again."
+                  : "Open the original Space to continue.",
+            );
+          }
+        }}
+      />
+      {memorise ? (
+        <MobileMemoriseSheet
+          source={subject}
+          sessionUserId={sessionUserId}
+          onClose={() => setMemorise(false)}
+          onSaved={() => {
+            setMemorise(false);
+            void syncActiveMobileSpace().catch(() =>
+              onNotice("Card saved. Sync to update Review on this device."),
+            );
+          }}
+        />
+      ) : null}
+      {removal ? (
+        <MobileRemovalSheet
+          sessionUserId={sessionUserId}
+          action={removal}
+          {...(removal.kind === "end_learning" && entry
+            ? { enrolment: entry.row }
+            : {})}
+          onClose={() => setRemoval(null)}
+          onSaved={(_, status) => {
+            setRemoval(null);
+            if (status === "review")
+              onNotice("Sync and review this change in Today.");
+            else if (removal.kind === "delete_note") onDeleted();
+            else onNotice("Practice ended on this device. Pending sync.");
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
 
 export default function MobileNoteDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -424,6 +558,19 @@ export default function MobileNoteDetailScreen() {
     [relation],
   );
 
+  const unavailable = useMemo(() => {
+    const available = new Set(
+      view.linkCandidates.map(
+        (candidate) => candidate.entityType + ":" + candidate.entityId,
+      ),
+    );
+    return parseNoteReferences(bodyMarkdown).filter(
+      (ref) =>
+        ref.toId !== view.note?.noteId &&
+        !available.has(ref.toType + ":" + ref.toId),
+    );
+  }, [bodyMarkdown, view.linkCandidates, view.note?.noteId]);
+
   return (
     <ScrollView
       style={[styles.container, { backgroundColor: tokens.colors.background }]}
@@ -485,9 +632,31 @@ export default function MobileNoteDetailScreen() {
               },
             ]}
           >
-            <Text style={[styles.label, { color: tokens.colors.textMuted }]}>
-              Title
-            </Text>
+            <View style={styles.actionRow}>
+              <Text
+                style={[
+                  styles.label,
+                  styles.flexButton,
+                  { color: tokens.colors.textMuted },
+                ]}
+              >
+                Title
+              </Text>
+              {sessionUserId &&
+              view.note.noteId &&
+              !view.note.pendingSync &&
+              view.note.title === title &&
+              view.note.slug === slug &&
+              view.note.bodyMarkdown === bodyMarkdown ? (
+                <NoteActions
+                  key={view.note.noteId}
+                  sessionUserId={sessionUserId}
+                  noteId={view.note.noteId}
+                  onNotice={setStatusMessage}
+                  onDeleted={() => router.replace("/notes")}
+                />
+              ) : null}
+            </View>
             <TextInput
               accessibilityLabel="Note title"
               value={title}
@@ -652,6 +821,14 @@ export default function MobileNoteDetailScreen() {
               linkCandidates={view.linkCandidates}
               accessibilityLabel="Note Markdown editor"
             />
+            {unavailable.map((ref) => (
+              <Text
+                key={ref.startOffset}
+                style={[styles.status, { color: tokens.colors.textMuted }]}
+              >
+                Source unavailable on this device · {ref.label}
+              </Text>
+            ))}
             {(statusMessage ?? view.note.syncError) ? (
               <Text style={[styles.status, { color: tokens.colors.accent }]}>
                 {statusMessage ?? view.note.syncError}

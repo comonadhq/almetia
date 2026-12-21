@@ -8,6 +8,7 @@ import {
 } from "@almetia/schemas";
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
+import { removalSchema } from "./removals";
 
 export { SyncCaptureEventSchema };
 
@@ -907,4 +908,4 @@ create index if not exists review_events_card_idx on review_events (card_id, rev
 create index if not exists sync_outbox_space_status_idx on sync_outbox (space_id, status, created_at);
 `;
 
-export const LOCAL_SQLITE_DDL = `${LOCAL_SQLITE_TABLES_DDL}\n${LOCAL_SQLITE_INDEXES_DDL}`;
+export const LOCAL_SQLITE_DDL = `${LOCAL_SQLITE_TABLES_DDL}\n${LOCAL_SQLITE_INDEXES_DDL}\n${removalSchema}`;

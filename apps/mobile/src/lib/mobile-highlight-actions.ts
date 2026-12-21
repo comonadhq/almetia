@@ -7,6 +7,7 @@ import {
 import {
   createClientOpId,
   type LocalSpaceStore,
+  type LocalLearningEnrolmentRow,
   type OutboxItem,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
@@ -22,9 +23,11 @@ import {
 } from "./highlight-share";
 import {
   type MobileSpaceVerificationState,
+  latestHighlightEnrolments,
   notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { removalFromOutbox } from "./removal-outbox";
 import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
 export const HIGHLIGHT_COLORS = [
@@ -83,6 +86,7 @@ export type HighlightActionIntent =
     }
   | {
       readonly kind: "set_enrolment";
+      readonly expectedEnrolment?: LocalLearningEnrolmentRow | null | undefined;
       readonly highlightId: string;
       readonly status: LearningEnrolmentStatus;
       readonly clientOpId?: string | undefined;
@@ -214,6 +218,7 @@ export type HighlightActionPlan =
       readonly clientOpId: string;
       readonly target: ResolvedHighlightTarget;
       readonly status: LearningEnrolmentStatus;
+      readonly enrolmentId?: string | null | undefined;
       readonly baseSyncSeq?: number | undefined;
       readonly baseUpdatedAt?: string | undefined;
     }
@@ -412,7 +417,7 @@ function readQueuedHighlightState(
       readonly chapter?: string | null | undefined;
     }
   >();
-  const queuedDeletedIds = new Set<string>();
+  const queuedDeletedIds = store.removalOverlay(spaceId).highlight;
   const queuedDeletedDocIds = new Set<string>();
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -510,16 +515,6 @@ function readQueuedHighlightState(
       queuedUpdatesById.set(parsed.data.id, next);
       if (targetId !== parsed.data.id) {
         queuedUpdatesById.set(targetId, next);
-      }
-      continue;
-    }
-    if (item.kind === "highlight.delete") {
-      const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
-      if (parsed.success) {
-        queuedDeletedIds.add(parsed.data.id);
-      }
-      if (item.pending_highlight_id !== null) {
-        queuedDeletedIds.add(item.pending_highlight_id);
       }
       continue;
     }
@@ -751,6 +746,30 @@ export function verifyHighlightContextLink(
   });
 }
 
+function matchesPendingDelete(
+  row: OutboxItem,
+  spaceId: string,
+  highlightId: string,
+) {
+  if (row.space_id !== spaceId) return false;
+  const action = removalFromOutbox(row);
+  if (action?.kind === "delete_highlight")
+    return action.highlightId === highlightId;
+  if (row.kind !== "highlight.delete") return false;
+  try {
+    const parsed = DraftHighlightDeleteOverlaySchema.safeParse(
+      JSON.parse(row.payload_json),
+    );
+    return (
+      parsed.success &&
+      (parsed.data.id === highlightId ||
+        row.pending_highlight_id === highlightId)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolveHighlightAction(
   env: HighlightActionEnv,
   intent: HighlightActionIntent,
@@ -808,7 +827,10 @@ export function resolveHighlightAction(
       };
     }
     const existing = store.getOutboxItem(intent.outboxOpId);
-    if (existing === null || existing.kind !== "highlight.delete") {
+    if (
+      existing === null ||
+      !matchesPendingDelete(existing, spaceId, intent.highlightId)
+    ) {
       return {
         ok: false,
         error: {
@@ -915,15 +937,6 @@ export function resolveHighlightAction(
             },
           };
         }
-        if (target.documentId === null) {
-          return {
-            ok: false,
-            error: {
-              kind: "invalid_input",
-              message: "Standalone Highlights cannot use Document delete.",
-            },
-          };
-        }
         return {
           ok: true,
           value: {
@@ -1000,9 +1013,30 @@ export function resolveHighlightAction(
             },
           };
         }
-        const existing = store
-          .listLearningEnrolments()
-          .find((row) => row.highlight_id === target.id);
+        const existing = latestHighlightEnrolments(store, spaceId).get(
+          target.id,
+        );
+        const expected = intent.expectedEnrolment;
+        if (
+          expected !== undefined &&
+          (expected === null
+            ? existing !== undefined
+            : !existing ||
+              expected.id !== existing.id ||
+              expected.space_id !== existing.space_id ||
+              expected.sync_seq !== existing.sync_seq ||
+              expected.sync_xid !== existing.sync_xid ||
+              expected.updated_at !== existing.updated_at ||
+              expected.sync_seq <= 0)
+        ) {
+          return {
+            ok: false,
+            error: {
+              kind: "conflict",
+              message: "Practice changed. Open the current Highlight again.",
+            },
+          };
+        }
         return {
           ok: true,
           value: {
@@ -1011,13 +1045,21 @@ export function resolveHighlightAction(
             clientOpId: intent.clientOpId ?? createClientOpId(),
             target,
             status: intent.status,
-            ...(existing !== undefined &&
-            (existing.sync_seq > 0 || existing.sync_xid > 0)
-              ? {
-                  baseSyncSeq: existing.sync_seq,
-                  baseUpdatedAt: existing.updated_at,
-                }
-              : {}),
+            ...(expected === null &&
+            intent.status === "active" &&
+            !target.isLocalDraft &&
+            !target.awaitingServerRevision
+              ? { enrolmentId: null }
+              : existing !== undefined &&
+                  (existing.sync_seq > 0 || existing.sync_xid > 0)
+                ? {
+                    ...(existing.sync_seq > 0
+                      ? { enrolmentId: existing.id }
+                      : {}),
+                    baseSyncSeq: existing.sync_seq,
+                    baseUpdatedAt: existing.updated_at,
+                  }
+                : {}),
           },
         };
       }
@@ -1067,6 +1109,23 @@ export async function applyHighlightAction(
 ): Promise<Result<MobileHighlightSession, HighlightActionApplyError>> {
   const store = env.getStore();
   const createdAtIso = env.nowIso ? env.nowIso() : new Date().toISOString();
+  if (
+    resolveAuthorizedMobileSpaceId({
+      sessionUserId: env.sessionUserId,
+      getStore: () => store,
+      ...(env.verification ? { verification: env.verification } : {}),
+      ...(env.currentSyncEpoch !== undefined
+        ? { currentSyncEpoch: env.currentSyncEpoch }
+        : {}),
+    }) !== plan.spaceId
+  )
+    return {
+      ok: false,
+      error: {
+        kind: "conflict",
+        message: "Open the original Space to continue.",
+      },
+    };
 
   switch (plan.kind) {
     case "update_document_highlight": {
@@ -1225,6 +1284,16 @@ export async function applyHighlightAction(
             clientOpId: plan.clientOpId,
             kind: "highlight.delete",
             id: plan.target.id,
+            ...(plan.target.syncSeq > 0
+              ? {
+                  origin: {
+                    documentId: plan.target.documentId,
+                    convertedFromDocumentId:
+                      plan.target.convertedFromDocumentId,
+                  },
+                  baseSyncSeq: plan.target.syncSeq,
+                }
+              : {}),
           },
           {
             spaceId: plan.spaceId,
@@ -1268,6 +1337,7 @@ export async function applyHighlightAction(
       const existing = store.getOutboxItem(plan.outboxOpId);
       if (
         existing === null ||
+        !matchesPendingDelete(existing, plan.spaceId, plan.highlightId) ||
         existing.status !== "queued" ||
         existing.dispatched !== 0 ||
         existing.attempt_count !== 0 ||
@@ -1359,6 +1429,9 @@ export async function applyHighlightAction(
             kind: "learning.enrolment.set",
             subject: { kind: "highlight", highlightId: plan.target.id },
             status: plan.status,
+            ...(plan.enrolmentId !== undefined
+              ? { enrolmentId: plan.enrolmentId }
+              : {}),
             ...(plan.baseSyncSeq !== undefined
               ? { baseSyncSeq: plan.baseSyncSeq }
               : {}),

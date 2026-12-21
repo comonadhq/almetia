@@ -1,8 +1,21 @@
+import {
+  discardPendingRemoval,
+  type MobileRemovalIntent,
+  type MobileRemovalFacts,
+  readRemoval,
+  planRemoval,
+  queueRemoval,
+} from "./mobile-removal";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SyncPushInputSchema, type TodayQuote } from "@almetia/schemas";
+import {
+  type Result,
+  SyncPushInputSchema,
+  type TodayQuote,
+  buildHighlightCitation,
+} from "@almetia/schemas";
 import {
   createLocalSpaceStore,
   flushOutbox,
@@ -58,6 +71,22 @@ const HL_DELETED_ID = "33333333-3333-4333-8333-333333333334";
 const PROJECT_ID = "44444444-4444-4444-8444-444444444441";
 const DELETED_PROJECT_ID = "44444444-4444-4444-8444-444444444442";
 const CARD_LIVE_ID = "55555555-5555-4555-8555-555555555551";
+
+const pinnedQuote: TodayQuote = {
+  kind: "highlight",
+  subject: { kind: "highlight", highlightId: HL_LIVE_ID },
+  text: "Cognitive patience sustains deep attention.",
+  note: null,
+  documentId: DOC_ID,
+  sourceTitle: "Deep Reading",
+  author: "Maryanne Wolf",
+  attributedTo: null,
+  attributedWork: null,
+  provenance: null,
+  pinnedDate: "2026-12-18",
+  pinnedAt: "2026-12-18T08:00:00.000Z",
+  expiresAt: "2026-12-19T00:00:00.000Z",
+};
 
 async function createSeededStore() {
   resetMobileSpaceVerificationState();
@@ -653,21 +682,6 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       ).toBe(false);
 
       // 6. Quote of the Day
-      const pinnedQuote: TodayQuote = {
-        kind: "highlight",
-        subject: { kind: "highlight", highlightId: HL_LIVE_ID },
-        text: "Cognitive patience sustains deep attention.",
-        note: null,
-        documentId: DOC_ID,
-        sourceTitle: "Deep Reading",
-        author: "Maryanne Wolf",
-        attributedTo: null,
-        attributedWork: null,
-        provenance: null,
-        pinnedDate: "2026-12-18",
-        pinnedAt: "2026-12-18T08:00:00.000Z",
-        expiresAt: "2026-12-19T00:00:00.000Z",
-      };
       expect(
         filterVisibleMobileTodayQuote(pinnedQuote, store, SPACE_ID),
       ).toBeNull();
@@ -2639,4 +2653,466 @@ describe("mobile Highlight actions, card share, context verification, and tombst
       store.close();
     }
   });
+});
+test("a confirmed passage keeps its revision and origin through Undo [control:mobile-exact-origin]", async () => {
+  const { store, env } = await createSeededStore();
+  try {
+    for (const [highlightId, syncSeq, documentId] of [
+      [HL_LIVE_ID, 10, DOC_ID],
+      [HL_CONVERTED_ID, 11, null],
+    ] as const) {
+      const result = await highlightFlow(env, { kind: "delete", highlightId });
+      if (!result.ok || result.value.event.kind !== "deleted")
+        throw new Error("No pending delete");
+      const outboxOpId = result.value.event.clientOpId;
+      const row = store.getOutboxItem(outboxOpId);
+      expect(JSON.parse(row?.payload_json ?? "{}")).toMatchObject({
+        id: highlightId,
+        baseSyncSeq: syncSeq,
+        origin: {
+          documentId,
+          convertedFromDocumentId: documentId
+            ? null
+            : "22222222-2222-4222-8222-222222222299",
+        },
+      });
+      expect(
+        (
+          await highlightFlow(env, {
+            kind: "undo_delete",
+            outboxOpId,
+            highlightId: HL_DELETED_ID,
+          })
+        ).ok,
+      ).toBe(false);
+      expect(
+        (
+          await highlightFlow(env, {
+            kind: "undo_delete",
+            outboxOpId,
+            highlightId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(store.getHighlightById(highlightId, SPACE_ID)?.sync_seq).toBe(
+        syncSeq,
+      );
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("offline choices have ordered effects and preserve the first storage error [control:mobile-removal-order]", async () => {
+  const { store, env } = await createSeededStore();
+  try {
+    const action = {
+      kind: "delete_document",
+      documentId: DOC_ID,
+      includeHighlights: false,
+    } as const;
+    const intent = { action, clientOpId: "this-change" };
+    const before = store.getDocumentById(DOC_ID);
+    const trace: string[] = [];
+    const failure = new Error("Disk full");
+    for (const step of ["before", "after", "success"]) {
+      const boundary = {
+        ...store,
+        removalRevisions: (
+          target: Parameters<typeof store.removalRevisions>[0],
+        ) => {
+          trace.push("read");
+          return store.removalRevisions(target);
+        },
+        enqueueSyncOp: (...args: Parameters<typeof store.enqueueSyncOp>) => {
+          trace.push("write");
+          if (step === "before") throw failure;
+          store.enqueueSyncOp(...args);
+          if (step === "after") throw failure;
+        },
+      };
+      const scope = { ...env, getStore: () => boundary };
+      const read = readRemoval(scope, intent);
+      if (!read.ok) throw new Error("Missing source");
+      const selection = planRemoval(read.value);
+      expect(selection).toMatchObject({
+        title: "Deep Reading",
+        counts: { highlightCount: 1, cardCount: 1, enrolmentCount: 0 },
+        action,
+        spaceId: SPACE_ID,
+      });
+      expect(store.getOutboxItem(intent.clientOpId)).toBeNull();
+      const saved = queueRemoval(scope, selection);
+      expect(trace.splice(0)).toEqual(["read", "read", "write"]);
+      if (step !== "success") {
+        expect(saved).toEqual({
+          ok: false,
+          error: { kind: "storage_error", message: failure.message },
+        });
+        expect(store.getDocumentById(DOC_ID)).toEqual(before);
+        expect(store.getOutboxItem(intent.clientOpId)).toBeNull();
+      } else {
+        expect(saved).toEqual({
+          ok: true,
+          value: { kind: "queued", clientOpId: intent.clientOpId },
+        });
+        expect(queueRemoval(scope, selection)).toEqual(saved);
+        expect(store.listOutbox()).toHaveLength(1);
+        expect(store.getDocumentById(DOC_ID)).toBeNull();
+        expect(
+          store.getHighlightById(HL_LIVE_ID, SPACE_ID)?.document_id,
+        ).toBeNull();
+        expect(
+          store.getHighlightById(HL_CONVERTED_ID, SPACE_ID)?.sync_seq,
+        ).toBe(11);
+      }
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("a stale selection and a Space switch stop before a write [control:mobile-removal-stale]", async () => {
+  const { store, env } = await createSeededStore();
+  try {
+    const action = {
+      kind: "end_learning",
+      subject: { kind: "highlight", highlightId: HL_LIVE_ID },
+    } as const;
+    const read = readRemoval(env, { action, clientOpId: "end-practice" });
+    if (!read.ok) throw new Error("Missing subject");
+    const choice = planRemoval(read.value);
+    const changed = {
+      ...store,
+      removalRevisions: () =>
+        store
+          .removalRevisions(action)
+          ?.map((row) => ({ ...row, syncSeq: row.syncSeq + 1 })) ?? null,
+    };
+    expect(
+      queueRemoval({ ...env, getStore: () => changed }, choice),
+    ).toMatchObject({ ok: false, error: { kind: "conflict" } });
+    expect(
+      queueRemoval({ ...env, sessionUserId: "other" }, choice),
+    ).toMatchObject({ ok: false, error: { kind: "unauthorized" } });
+    expect(store.listOutbox()).toHaveLength(0);
+    expect(store.listRecallCards()[0]?.reps).toBe(3);
+  } finally {
+    store.close();
+  }
+});
+
+test("grouping removal steps preserves their first error and effects [control:mobile-removal-composition]", async () => {
+  type ErrorResult = Extract<
+    ReturnType<typeof readRemoval>,
+    { ok: false }
+  >["error"];
+  type Step<A, B> = (value: A) => Result<B, ErrorResult>;
+  function then<A, B, C>(left: Step<A, B>, right: Step<B, C>): Step<A, C> {
+    return (value) => {
+      const result = left(value);
+      return result.ok ? right(result.value) : result;
+    };
+  }
+  const identity = <T>(value: T) => ({ ok: true, value }) as const;
+  const intent: MobileRemovalIntent = {
+    action: {
+      kind: "delete_document",
+      documentId: DOC_ID,
+      includeHighlights: false,
+    },
+    clientOpId: "remove-series",
+  };
+  for (const stop of ["read", "write", "none"]) {
+    const { store, env } = await createSeededStore();
+    try {
+      const effects: string[] = [];
+      const scope = {
+        ...env,
+        getStore: () => ({
+          ...store,
+          removalRevisions: (
+            ...args: Parameters<typeof store.removalRevisions>
+          ) => {
+            effects.push("inspect");
+            if (stop === "read") throw new Error("read failed");
+            return store.removalRevisions(...args);
+          },
+          enqueueSyncOp: (...args: Parameters<typeof store.enqueueSyncOp>) => {
+            effects.push("enqueue");
+            if (stop === "write") throw new Error("write failed");
+            return store.enqueueSyncOp(...args);
+          },
+        }),
+      };
+      const read = (value: MobileRemovalIntent) => readRemoval(scope, value);
+      const decide = (value: MobileRemovalFacts) =>
+        identity(planRemoval(value));
+      const save = (value: ReturnType<typeof planRemoval>) =>
+        queueRemoval(scope, value);
+      const flow = then(then(read, decide), save);
+      for (const run of [
+        flow,
+        then(read, then(decide, save)),
+        then(identity<MobileRemovalIntent>, flow),
+        then(flow, identity),
+      ]) {
+        const result = run(intent);
+        expect(result).toEqual(
+          stop === "none"
+            ? {
+                ok: true,
+                value: { kind: "queued", clientOpId: intent.clientOpId },
+              }
+            : {
+                ok: false,
+                error: { kind: "storage_error", message: stop + " failed" },
+              },
+        );
+        expect(effects.splice(0)).toEqual(
+          stop === "read" ? ["inspect"] : ["inspect", "inspect", "enqueue"],
+        );
+        expect(store.listOutbox()).toHaveLength(stop === "none" ? 1 : 0);
+        if (result.ok) store.discard(intent.clientOpId);
+      }
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test.each([false, true])(
+  "Project, Search and the pin follow pending Document deletion and Discard (include Highlights %p) [control:mobile-removal-views]",
+  async (includeHighlights) => {
+    const { store, env } = await createSeededStore();
+    try {
+      const scope = { sessionUserId: USER_ID, getStore: () => store };
+      const project = () =>
+        readVerifiedMobileProjectDetailView({
+          ...scope,
+          projectId: PROJECT_ID,
+        });
+      const pin = () =>
+        filterVisibleMobileTodayQuote(pinnedQuote, store, SPACE_ID);
+      const search = async (offline = true) => {
+        const result = await createMobileSearchController({
+          apiBaseUrl: "http://api.local",
+          getStore: () => store,
+          fetchFn: async () =>
+            Response.json({
+              hits: [
+                {
+                  kind: "highlight",
+                  id: HL_LIVE_ID,
+                  title: "Deep Reading",
+                  snippet: "Cognitive <mark>patience</mark>",
+                  snippetMasked: false,
+                  sources: ["fts"],
+                  score: 1,
+                  matchedIn: ["title"],
+                  appUrl: "https://app.example",
+                  citation: buildHighlightCitation(
+                    {
+                      highlightId: HL_LIVE_ID,
+                      documentId: DOC_ID,
+                      anchor: null,
+                      projectIds: [PROJECT_ID],
+                    },
+                    new Set(),
+                  ),
+                },
+              ],
+              nextCursor: null,
+              query: "patience",
+              requestedMode: "hybrid",
+              effectiveMode: "hybrid",
+            }),
+        }).search({
+          session: { user: { id: USER_ID }, access_token: "tok" },
+          query: "patience",
+          readingStatuses: ["inbox", "later", "archived"],
+          offline,
+          types: ["highlight"],
+        });
+        if (!result.ok) throw new Error(result.error);
+        return result.value.hits;
+      };
+      const initial = await search();
+      expect(initial.map((hit) => hit.id)).toEqual([HL_LIVE_ID]);
+      expect((await search(false)).map((hit) => hit.id)).toEqual([HL_LIVE_ID]);
+      expect(pin()).toEqual(pinnedQuote);
+      expect(project().project?.highlightCount).toBe(1);
+      const clientOpId = "view-change";
+      const read = readRemoval(env, {
+        clientOpId,
+        action: {
+          kind: "delete_document",
+          documentId: DOC_ID,
+          includeHighlights,
+        },
+      });
+      if (!read.ok) throw new Error(read.error.message);
+      expect(queueRemoval(env, planRemoval(read.value))).toEqual({
+        ok: true,
+        value: { kind: "queued", clientOpId },
+      });
+      expect(project().project?.highlightCount).toBe(includeHighlights ? 0 : 1);
+      expect(store.listRecallCards().map((card) => card.id)).toEqual(
+        includeHighlights ? [] : [CARD_LIVE_ID],
+      );
+      for (const offline of [true, false]) {
+        expect((await search(offline)).map((hit) => hit.route)).toEqual(
+          includeHighlights
+            ? []
+            : [
+                {
+                  pathname: "/highlights",
+                  params: { highlightId: HL_LIVE_ID },
+                },
+              ],
+        );
+      }
+      if (includeHighlights) expect(pin()).toBeNull();
+      else
+        expect(pin()).toMatchObject({
+          documentId: null,
+          sourceTitle: "Deep Reading",
+          author: "Maryanne Wolf",
+        });
+      expect(discardPendingRemoval(scope, clientOpId)).toBe(true);
+      expect(await search()).toEqual(initial);
+      expect(project().project?.highlightCount).toBe(1);
+      expect(pin()).toEqual(pinnedQuote);
+      expect(store.listRecallCards().map((card) => card.id)).toEqual([
+        CARD_LIVE_ID,
+      ]);
+    } finally {
+      store.close();
+    }
+  },
+);
+
+test.each([true, false])(
+  "a stale delete keeps the converted Highlight in saved views and Search (versioned %p)",
+  async (versioned) => {
+    const { store } = await createSeededStore();
+    try {
+      const scope = { sessionUserId: USER_ID, getStore: () => store };
+      store.enqueueSyncOp(
+        {
+          kind: "highlight.delete",
+          clientOpId: "previous-origin",
+          id: HL_CONVERTED_ID,
+          ...(versioned
+            ? {
+                baseSyncSeq: 9,
+                origin: { documentId: DOC_ID, convertedFromDocumentId: null },
+              }
+            : {}),
+        },
+        { spaceId: SPACE_ID },
+      );
+      expect(store.listHighlights().map((h) => h.id)).toContain(
+        HL_CONVERTED_ID,
+      );
+      expect(
+        readVerifiedMobileHighlightsView(scope).items.map((h) => h.id),
+      ).toContain(HL_CONVERTED_ID);
+      const result = await createMobileSearchController({
+        apiBaseUrl: "http://api.local",
+        getStore: scope.getStore,
+      }).search({
+        session: { user: { id: USER_ID }, access_token: "tok" },
+        query: "Converted standalone",
+        offline: true,
+        types: ["highlight"],
+      });
+      if (!result.ok) throw new Error(result.error);
+      expect(result.value.hits.map((h) => h.id)).toEqual([HL_CONVERTED_ID]);
+      const quote = {
+        ...pinnedQuote,
+        subject: { kind: "highlight", highlightId: HL_CONVERTED_ID },
+        documentId: null,
+      } as const;
+      expect(filterVisibleMobileTodayQuote(quote, store, SPACE_ID)).toEqual(
+        quote,
+      );
+    } finally {
+      store.close();
+    }
+  },
+);
+
+test("an incomplete local copy stays visible for a new decision and cannot be sent [control:mobile-removal-incomplete]", async () => {
+  const { store, env } = await createSeededStore();
+  try {
+    const action = {
+      kind: "delete_document",
+      documentId: DOC_ID,
+      includeHighlights: true,
+    } as const;
+    const clientOpId = "incomplete-copy";
+    const read = readRemoval(
+      { ...env, getStore: () => ({ ...store, removalRevisions: () => null }) },
+      { clientOpId, action },
+    );
+    if (!read.ok) throw new Error(read.error.message);
+    const choice = planRemoval(read.value);
+    expect(choice.basis).toBeNull();
+    expect(queueRemoval(env, choice)).toEqual({
+      ok: true,
+      value: { clientOpId, kind: "review" },
+    });
+    expect(store.getOutboxItem(clientOpId)?.status).toBe("failed");
+    expect(store.getDocumentById(DOC_ID)?.title).toBe("Deep Reading");
+    expect(store.listOutbox({ status: "queued" })).toHaveLength(0);
+    expect(store.getHighlightById(HL_LIVE_ID, SPACE_ID)?.document_id).toBe(
+      DOC_ID,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("a server preview for a missing local target cannot replace the failed choice [control:mobile-preview-replaced]", async () => {
+  const { store, env } = await createSeededStore();
+  try {
+    const action = {
+      kind: "delete_highlight",
+      highlightId: HL_DELETED_ID,
+    } as const;
+    const replaces = "failed-source";
+    const preview = {
+      action,
+      highlightCount: 1,
+      cardCount: 0,
+      enrolmentCount: 0,
+      title: "Missing selection",
+      expiresAt: "2030-01-01T08:01:00.000Z",
+      previewKey: "d".repeat(64),
+    };
+    store.enqueueOutbox(
+      replaces,
+      "removal.confirm",
+      { spaceId: SPACE_ID, action },
+      { spaceId: SPACE_ID, awaitingRevision: true },
+    );
+    const previous = store.getOutboxItem(replaces);
+    if (!previous) throw new Error("Missing failed selection");
+    expect(previous.status).toBe("failed");
+    const read = readRemoval(env, {
+      action,
+      clientOpId: "new-source",
+      preview,
+      replaces,
+    });
+    if (!read.ok) throw new Error(read.error.message);
+    expect(queueRemoval(env, planRemoval(read.value))).toMatchObject({
+      ok: false,
+      error: { kind: "conflict" },
+    });
+    expect(store.listOutbox()).toEqual([previous]);
+  } finally {
+    store.close();
+  }
 });

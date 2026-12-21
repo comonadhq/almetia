@@ -20,6 +20,7 @@ import {
   createClientOpId,
   type LocalDocumentRow,
   type LocalHighlightRow,
+  type LocalLearningEnrolmentRow,
   type LocalNoteRow,
   type LocalProjectRow,
   type LocalSpaceStore,
@@ -30,12 +31,15 @@ import {
   listFailedOutboxEntries,
 } from "./failed-outbox";
 import {
+  emptyMobileReviewSession,
   readVerifiedMobileReviewSession,
   type VerifiedMobileReviewSession,
 } from "./mobile-review";
 import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
+  highlightPracticeView,
+  matchesDocumentTriage,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
@@ -81,7 +85,9 @@ export interface MobileHighlightItem {
   readonly isStandalone: boolean;
   readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
+  readonly enrolment?: LocalLearningEnrolmentRow | undefined;
   readonly enrolled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
   readonly syncSeq: number;
   readonly updatedAt?: string | undefined;
@@ -270,7 +276,7 @@ function listOverlayDocuments(
           const parsed = DocumentTriageSyncOpSchema.safeParse(raw);
           if (!parsed.success) continue;
           const current = byId.get(parsed.data.documentId);
-          if (current !== undefined) {
+          if (current && matchesDocumentTriage(current, parsed.data)) {
             byId.set(current.id, {
               ...current,
               ...(parsed.data.readingStatus !== undefined
@@ -324,18 +330,6 @@ const DraftHighlightUpdateOverlaySchema = z.object({
   attributedTo: z.string().nullable().optional(),
 });
 
-const DraftHighlightDeleteOverlaySchema = z.object({
-  id: z.string().min(1),
-});
-
-const DraftHighlightEnrolmentOverlaySchema = z.object({
-  subject: z.object({
-    kind: z.literal("highlight"),
-    highlightId: z.string().min(1),
-  }),
-  status: z.enum(["active", "paused"]),
-});
-
 const DraftProjectItemsOverlaySchema = z.object({
   projectId: z.string().min(1),
   items: z.array(
@@ -354,12 +348,8 @@ function listOverlayHighlights(
   docsById: ReadonlyMap<string, LocalDocumentRow>,
 ): MobileHighlightItem[] {
   return store.readSnapshot(() => {
-    const activeEnrolledIds = new Set<string>();
-    for (const enrolment of store.listLearningEnrolments("active")) {
-      if (enrolment.highlight_id !== null) {
-        activeEnrolledIds.add(enrolment.highlight_id);
-      }
-    }
+    const queued = store.listOutbox({ spaceId, status: "queued" });
+    const practice = highlightPracticeView(store, spaceId, queued);
     const projectIdsByHighlight = new Map<string, Set<string>>();
     const addHighlightProject = (highlightId: string, projectId: string) => {
       const set = projectIdsByHighlight.get(highlightId) ?? new Set<string>();
@@ -398,7 +388,6 @@ function listOverlayHighlights(
         isStandalone: row.document_id === null,
         isLocalDraft: false,
         pendingSync: false,
-        enrolled: activeEnrolledIds.has(row.id),
         projectIds: [...(projectIdsByHighlight.get(row.id) ?? [])],
         syncSeq: row.sync_seq,
         updatedAt: row.updated_at,
@@ -406,8 +395,8 @@ function listOverlayHighlights(
     }
 
     const pendingOrder: string[] = [];
-    const deletedIds = new Set<string>();
-    for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    const deletedIds = store.removalOverlay(spaceId).highlight;
+    for (const item of queued) {
       try {
         const raw: unknown = JSON.parse(item.payload_json);
         if (item.kind === "highlight.create") {
@@ -438,7 +427,6 @@ function listOverlayHighlights(
             isStandalone: false,
             isLocalDraft: true,
             pendingSync: true,
-            enrolled: activeEnrolledIds.has(draftId),
             projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
             updatedAt: item.created_at,
@@ -474,7 +462,6 @@ function listOverlayHighlights(
             isStandalone: true,
             isLocalDraft: true,
             pendingSync: true,
-            enrolled: activeEnrolledIds.has(draftId),
             projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
             updatedAt: item.created_at,
@@ -533,27 +520,6 @@ function listOverlayHighlights(
               pendingSync: true,
             });
           }
-        } else if (item.kind === "highlight.delete") {
-          const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
-          if (parsed.success) {
-            deletedIds.add(parsed.data.id);
-          }
-          if (item.pending_highlight_id !== null) {
-            deletedIds.add(item.pending_highlight_id);
-          }
-        } else if (item.kind === "learning.enrolment.set") {
-          const parsed = DraftHighlightEnrolmentOverlaySchema.safeParse(raw);
-          if (parsed.success) {
-            const targetId =
-              item.pending_highlight_id ?? parsed.data.subject.highlightId;
-            if (parsed.data.status === "active") {
-              activeEnrolledIds.add(parsed.data.subject.highlightId);
-              activeEnrolledIds.add(targetId);
-            } else {
-              activeEnrolledIds.delete(parsed.data.subject.highlightId);
-              activeEnrolledIds.delete(targetId);
-            }
-          }
         } else if (item.kind === "project.items.add") {
           const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
           if (parsed.success) {
@@ -604,7 +570,7 @@ function listOverlayHighlights(
       seen.add(entry.id);
       result.push({
         ...entry,
-        enrolled: activeEnrolledIds.has(entry.id),
+        ...practice(entry.id),
         projectIds: [...(projectIdsByHighlight.get(entry.id) ?? [])],
       });
     };
@@ -764,20 +730,13 @@ function listOverlayProjectsWithMemberships(
             else if (subject.kind === "note" && subject.noteId !== undefined)
               entry.noteIds.delete(subject.noteId);
           }
-        } else if (item.kind === "highlight.delete") {
-          const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
-          const targetIds = new Set<string>();
-          if (parsed.success) targetIds.add(parsed.data.id);
-          if (item.pending_highlight_id !== null) {
-            targetIds.add(item.pending_highlight_id);
-          }
-          for (const entry of memberships.values()) {
-            for (const targetId of targetIds) {
-              entry.highlightIds.delete(targetId);
-            }
-          }
         }
       } catch {}
+    }
+
+    const deletedHighlights = store.removalOverlay(spaceId).highlight;
+    for (const entry of memberships.values()) {
+      for (const id of deletedHighlights) entry.highlightIds.delete(id);
     }
 
     const allEntries = [
@@ -814,23 +773,8 @@ export function readVerifiedMobileTodayView(
     readonly pinnedHighlightIds?: readonly string[] | undefined;
   },
 ): MobileTodayView {
-  const emptyReviewSession = (): VerifiedMobileReviewSession => ({
-    authorized: false,
-    spaceId: null,
-    projectId: null,
-    projectPaused: false,
-    projects: [],
-    totalDueRecall: 0,
-    rediscover: [],
-    recall: [],
-    reflect: [],
-    items: [],
-    activeEnrolmentKeys: new Set(),
-    linkCandidates: [],
-    pendingReviewEventCount: 0,
-  });
   const emptyTodayView = (
-    reviewSession: VerifiedMobileReviewSession = emptyReviewSession(),
+    reviewSession: VerifiedMobileReviewSession = emptyMobileReviewSession(),
   ): MobileTodayView => ({
     authorized: false,
     spaceId: null,
@@ -915,7 +859,10 @@ export function readVerifiedMobileTodayView(
           recall: reviewSession.recall.length,
           rediscover: reviewSession.rediscover.length,
           reflect: reviewSession.reflect.length,
-          dueTotal: reviewSession.items.length,
+          dueTotal:
+            reviewSession.totalDueRecall +
+            reviewSession.rediscover.length +
+            reviewSession.reflect.length,
           totalDueRecall: reviewSession.totalDueRecall,
         },
         reviewSession,

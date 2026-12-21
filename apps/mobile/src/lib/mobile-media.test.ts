@@ -3951,7 +3951,7 @@ try {
     confirmPendingSpaceSwitchChanges: async () => true,
     syncActiveMobileSpace: async () => ({ ok: false, reason: "cancelled" }),
   }));
-  mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => storeA }));
+  mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => storeA, getOpenMobileSpaceStore: () => storeA }));
   mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
   mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));
   mock.module("@/lib/mobile-media-fs", () => ({
