@@ -24,6 +24,7 @@ import {
   usePreference,
 } from "@almetia/ui";
 import { Highlighter, X } from "lucide-react";
+import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import {
   Fragment,
   useCallback,
@@ -657,6 +658,7 @@ export function ReaderSurface({
   mediaLoading = false,
   onRefreshMediaUrl,
   savingSelection,
+  memoriseSelection,
   newerCopy = false,
   onDraftChange,
   onSaveSelectionHighlight,
@@ -685,6 +687,10 @@ export function ReaderSurface({
   readonly newerCopy?: boolean;
   readonly onDraftChange?: (active: boolean) => void;
   readonly savingSelection: boolean;
+  readonly memoriseSelection?: {
+    readonly documentId: string;
+    readonly onAdded: () => void;
+  };
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;
     readonly note?: string;
@@ -1128,14 +1134,16 @@ export function ReaderSurface({
     return () => document.removeEventListener("keydown", dismiss);
   }, [pendingAnchor, savingSelection, clearSelection]);
 
+  const trimmedNote = selectionNote.trim();
+  const selectionDraft = pendingAnchor && {
+    anchor: pendingAnchor,
+    ...(trimmedNote ? { note: trimmedNote } : {}),
+  };
+
   async function handleConfirmSelection() {
-    if (pendingAnchor === null || savingSelection) return;
+    if (selectionDraft === null || savingSelection) return;
     const submittedVersion = selectionDraftVersionRef.current;
-    const trimmedNote = selectionNote.trim();
-    const saved = await onSaveSelectionHighlight({
-      anchor: pendingAnchor,
-      ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
-    });
+    const saved = await onSaveSelectionHighlight(selectionDraft);
     if (
       !proseRef.current ||
       selectionDraftVersionRef.current !== submittedVersion
@@ -1203,7 +1211,7 @@ export function ReaderSurface({
           ))}
         </div>
 
-        {pendingAnchor !== null ? (
+        {selectionDraft !== null ? (
           <Card
             data-slot="selection-highlight-popover"
             data-selection-edge={editorAbove ? "top" : "bottom"}
@@ -1214,7 +1222,14 @@ export function ReaderSurface({
                 : "bottom-4",
             )}
             onKeyDown={(event) => {
-              if (event.key !== "Escape" || savingSelection) return;
+              if (
+                event.key !== "Escape" ||
+                savingSelection ||
+                event.defaultPrevented ||
+                (event.target instanceof Element &&
+                  event.target.closest('[role="dialog"]'))
+              )
+                return;
               event.preventDefault();
               event.stopPropagation();
               clearSelection();
@@ -1233,7 +1248,7 @@ export function ReaderSurface({
                     </p>
                   )}
                   <blockquote className="mt-1 max-h-28 overflow-y-auto rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
-                    {pendingAnchor.exact}
+                    {selectionDraft.anchor.exact}
                   </blockquote>
                 </div>
                 <Button
@@ -1248,8 +1263,8 @@ export function ReaderSurface({
                   <X className="size-3.5" aria-hidden="true" />
                 </Button>
               </div>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                <Field className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Field className="w-full sm:min-w-36 sm:flex-1">
                   <FieldLabel className="sr-only">Selection note</FieldLabel>
                   <Input
                     aria-label="Selection note"
@@ -1274,6 +1289,22 @@ export function ReaderSurface({
                         : "Highlight selection"}
                   </span>
                 </Button>
+                {memoriseSelection && (
+                  <MemoriseDialog
+                    key={`${selectionDraft.anchor.startOffset}:${selectionDraft.anchor.endOffset}`}
+                    source={{
+                      kind: "selection",
+                      documentId: memoriseSelection.documentId,
+                      color: "amber",
+                      ...selectionDraft,
+                    }}
+                    disabled={savingSelection}
+                    onAdded={() => {
+                      clearSelection();
+                      memoriseSelection.onAdded();
+                    }}
+                  />
+                )}
               </div>
             </CardContent>
           </Card>

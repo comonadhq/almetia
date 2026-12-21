@@ -86,6 +86,8 @@ import {
   type ListPendingAgentReviewsInput,
   type MediaResolveResult,
   MediaResolveResultSchema,
+  type MemoriseInput,
+  MemoriseReceiptSchema,
   type NoteBacklinkDto,
   NoteBacklinkDtoSchema,
   type NoteLinkInput,
@@ -93,6 +95,8 @@ import {
   NoteOutgoingLinkDtoSchema,
   type PendingAgentReview,
   PendingAgentReviewSchema,
+  type PreviewRecallInput,
+  PreviewRecallResultSchema,
   type ProjectId,
   ProjectIdSchema,
   type ProjectRoutingSuggestion,
@@ -1298,20 +1302,20 @@ export function submitRecallReview(
   );
 }
 
-export function upgradeRecallCard(
+export function previewRecall(
   client: AlmetiaApiClient,
-  input: { readonly highlightId: string; readonly mode: "cloze" | "qa" },
+  input: PreviewRecallInput,
 ) {
   return runTrpc(
-    () => client.trpc.recall.upgradeToActiveCard.mutate(input),
-    z.object({
-      card: z.object({
-        id: z.string(),
-        mode: z.string(),
-        front: z.string(),
-        back: z.string().nullable(),
-      }),
-    }),
+    () => client.trpc.recall.preview.mutate(input),
+    PreviewRecallResultSchema,
+  );
+}
+
+export function memorise(client: AlmetiaApiClient, input: MemoriseInput) {
+  return runTrpc(
+    () => client.trpc.recall.memorise.mutate(input),
+    MemoriseReceiptSchema,
   );
 }
 
