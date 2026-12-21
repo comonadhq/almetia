@@ -76,6 +76,7 @@ import {
   countRemainingByMode,
   recallRemainder,
   createInitialReviewSessionState,
+  reviewItemKey,
   type ReviewModeFilter,
   type ReviewSessionItem,
   type ReviewSessionState,
@@ -1858,6 +1859,33 @@ function DailyReviewWorkspace() {
         await loadDailySession(activeProjectId);
         return;
       }
+      try {
+        const scope = { spaceId, projectId: activeProjectId ?? null };
+        const cached = await readCachedDailyReviewPlan(scope);
+        if (stale()) return;
+        const pending = cached?.plan.seed === page.seed ? cached.plan : page;
+        const completed = new Set(scopedSession.completedKeys);
+        await cacheDailyReviewPlan({
+          ...scope,
+          ownerId,
+          expectedGeneration: generation,
+          plan: {
+            ...page,
+            rediscover: pending.rediscover.filter(
+              ({ subject }) =>
+                !completed.has(reviewItemKey({ kind: "rediscover", subject })),
+            ),
+            reflect: pending.reflect.filter(
+              ({ subject }) =>
+                !completed.has(reviewItemKey({ kind: "reflect", subject })),
+            ),
+          },
+        });
+      } catch {
+        if (stale()) return;
+        toast.error("Could not save this batch for offline review.");
+      }
+      if (stale()) return;
       dispatch({
         type: "more",
         plan: applyQueuedEventsToPlan(page, queued),

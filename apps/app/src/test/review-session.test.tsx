@@ -14,6 +14,7 @@ import {
   type LearningSubject,
   NOTE_BODY_MAX_LENGTH,
   parseNoteReferences,
+  RecordReviewEventsInputSchema,
   type ReviewEventInput,
   type SyncPushOpInput,
 } from "@almetia/schemas";
@@ -150,7 +151,11 @@ function reviewDeck(size: number) {
   }));
 }
 
-function mockPractice(deck: ReturnType<typeof reviewDeck>, practiceSize = 5) {
+function mockPractice(
+  deck: ReturnType<typeof reviewDeck>,
+  practiceSize = 5,
+  otherModes?: Pick<DailyReviewPlan, "rediscover" | "reflect">,
+) {
   const grades: string[] = [];
   const gradedElsewhere = new Set<string>();
   const requests: unknown[] = [];
@@ -207,8 +212,8 @@ function mockPractice(deck: ReturnType<typeof reviewDeck>, practiceSize = 5) {
       const last = recall.at(-1);
       return trpcOk({
         ...makePlan(),
-        rediscover: [],
-        reflect: [],
+        rediscover: requests.length === 1 ? (otherModes?.rediscover ?? []) : [],
+        reflect: requests.length === 1 ? (otherModes?.reflect ?? []) : [],
         totalDueRecall: due.length,
         recall,
         ...(last && recall.length < rest.length
@@ -221,14 +226,11 @@ function mockPractice(deck: ReturnType<typeof reviewDeck>, practiceSize = 5) {
       return trpcOk({ questions });
     }
     if (url.includes("/trpc/review.recordEvents")) {
-      const { events } = z
-        .object({
-          events: z.array(
-            z.object({ clientEventId: z.uuid(), cardId: z.uuid() }),
-          ),
-        })
-        .parse(readTrpcInput(url, init));
-      grades.push(...events.map((event) => event.cardId));
+      const { events } = RecordReviewEventsInputSchema.parse(
+        readTrpcInput(url, init),
+      );
+      for (const event of events)
+        if (event.mode === "recall") grades.push(event.cardId);
       return trpcOk({
         outcomes: events.map(({ clientEventId }) => ({
           clientEventId,
@@ -379,6 +381,84 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       expect(grades).toHaveLength(10 - skipCount);
     });
   }
+
+  test("the last online grade clears the offline due count after Continue [control:review-offline-batch]", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(11);
+    const { grades } = mockPractice(deck);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    const mounted = render(<ReviewPage />);
+    await reviewQuestions(user, 1, 10);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await reviewQuestions(user, 11, 11);
+    await screen.findByText("Session complete · 11 reviewed");
+    expect(grades).toEqual(deck.map((card) => card.cardId));
+    const cached = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+      projectId: null,
+    });
+    expect(cached?.plan.totalDueRecall).toBe(0);
+    expect(cached?.plan.recall).toEqual([]);
+    mounted.unmount();
+    globalThis.fetch = Object.assign(async () => {
+      throw new TypeError("Failed to fetch");
+    }, originalFetch);
+    render(<ReviewPage />);
+    await screen.findByText("Reviewing offline from cached Space data");
+    await screen.findByText("All caught up for today");
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  });
+
+  test("the offline plan keeps valid skips, queued grades and pending Reflect work across batches", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(11);
+    const [first] = deck;
+    if (!first) throw new Error("Missing queued card");
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await enqueueOfflineReviewEvent({
+      spaceId: SPACE_A,
+      event: {
+        mode: "recall",
+        clientEventId: createClientEventId(),
+        cardId: first.cardId,
+        rating: 3,
+        reviewedAt: "2026-12-01T12:00:00.000Z",
+      },
+    });
+    const otherModes = makePlan();
+    mockPractice(deck, 5, otherModes);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText("Question 2");
+    await user.click(screen.getByRole("tab", { name: /Recall/ }));
+    await reviewQuestions(user, 2, 10, 2);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText("Question 11");
+    const cached = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+      projectId: null,
+    });
+    if (!cached) throw new Error("Missing offline plan");
+    expect(cached.plan.totalDueRecall).toBe(3);
+    expect(cached.plan.recall.map((card) => card.front)).toEqual([
+      "Question 1",
+      "Question 2",
+      "Question 11",
+    ]);
+    expect(cached.plan.rediscover).toEqual([]);
+    expect(cached.plan.reflect).toEqual(otherModes.reflect);
+    const offline = applyQueuedEventsToPlan(
+      cached.plan,
+      await listOfflineReviewEvents(SPACE_A),
+    );
+    expect(offline.totalDueRecall).toBe(2);
+    expect(offline.recall.map((card) => card.front)).toEqual([
+      "Question 2",
+      "Question 11",
+    ]);
+  });
 
   test("five extra questions accept no grades, even with shortcuts or a topic [control:extra-local]", async () => {
     const user = userEvent.setup();
