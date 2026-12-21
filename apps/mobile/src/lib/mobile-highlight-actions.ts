@@ -7,6 +7,7 @@ import {
 import {
   createClientOpId,
   type LocalSpaceStore,
+  type LocalLearningEnrolmentRow,
   type OutboxItem,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
@@ -22,6 +23,7 @@ import {
 } from "./highlight-share";
 import {
   type MobileSpaceVerificationState,
+  latestHighlightEnrolments,
   notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
@@ -84,6 +86,7 @@ export type HighlightActionIntent =
     }
   | {
       readonly kind: "set_enrolment";
+      readonly expectedEnrolment?: LocalLearningEnrolmentRow | null | undefined;
       readonly highlightId: string;
       readonly status: LearningEnrolmentStatus;
       readonly clientOpId?: string | undefined;
@@ -215,7 +218,7 @@ export type HighlightActionPlan =
       readonly clientOpId: string;
       readonly target: ResolvedHighlightTarget;
       readonly status: LearningEnrolmentStatus;
-      readonly enrolmentId?: string | undefined;
+      readonly enrolmentId?: string | null | undefined;
       readonly baseSyncSeq?: number | undefined;
       readonly baseUpdatedAt?: string | undefined;
     }
@@ -1020,9 +1023,30 @@ export function resolveHighlightAction(
             },
           };
         }
-        const existing = store
-          .listLearningEnrolments()
-          .find((row) => row.highlight_id === target.id);
+        const existing = latestHighlightEnrolments(store, spaceId).get(
+          target.id,
+        );
+        const expected = intent.expectedEnrolment;
+        if (
+          expected !== undefined &&
+          (expected === null
+            ? existing !== undefined
+            : !existing ||
+              expected.id !== existing.id ||
+              expected.space_id !== existing.space_id ||
+              expected.sync_seq !== existing.sync_seq ||
+              expected.sync_xid !== existing.sync_xid ||
+              expected.updated_at !== existing.updated_at ||
+              expected.sync_seq <= 0)
+        ) {
+          return {
+            ok: false,
+            error: {
+              kind: "conflict",
+              message: "Practice changed. Open the current Highlight again.",
+            },
+          };
+        }
         return {
           ok: true,
           value: {
@@ -1031,16 +1055,21 @@ export function resolveHighlightAction(
             clientOpId: intent.clientOpId ?? createClientOpId(),
             target,
             status: intent.status,
-            ...(existing !== undefined &&
-            (existing.sync_seq > 0 || existing.sync_xid > 0)
-              ? {
-                  ...(existing.sync_seq > 0
-                    ? { enrolmentId: existing.id }
-                    : {}),
-                  baseSyncSeq: existing.sync_seq,
-                  baseUpdatedAt: existing.updated_at,
-                }
-              : {}),
+            ...(expected === null &&
+            intent.status === "active" &&
+            !target.isLocalDraft &&
+            !target.awaitingServerRevision
+              ? { enrolmentId: null }
+              : existing !== undefined &&
+                  (existing.sync_seq > 0 || existing.sync_xid > 0)
+                ? {
+                    ...(existing.sync_seq > 0
+                      ? { enrolmentId: existing.id }
+                      : {}),
+                    baseSyncSeq: existing.sync_seq,
+                    baseUpdatedAt: existing.updated_at,
+                  }
+                : {}),
           },
         };
       }
@@ -1410,7 +1439,9 @@ export async function applyHighlightAction(
             kind: "learning.enrolment.set",
             subject: { kind: "highlight", highlightId: plan.target.id },
             status: plan.status,
-            ...(plan.enrolmentId ? { enrolmentId: plan.enrolmentId } : {}),
+            ...(plan.enrolmentId !== undefined
+              ? { enrolmentId: plan.enrolmentId }
+              : {}),
             ...(plan.baseSyncSeq !== undefined
               ? { baseSyncSeq: plan.baseSyncSeq }
               : {}),

@@ -20,6 +20,7 @@ import {
   createClientOpId,
   type LocalDocumentRow,
   type LocalHighlightRow,
+  type LocalLearningEnrolmentRow,
   type LocalNoteRow,
   type LocalProjectRow,
   type LocalSpaceStore,
@@ -37,6 +38,7 @@ import {
 import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
+  highlightPracticeView,
   matchesDocumentTriage,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
@@ -83,6 +85,7 @@ export interface MobileHighlightItem {
   readonly isStandalone: boolean;
   readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
+  readonly enrolment?: LocalLearningEnrolmentRow | undefined;
   readonly enrolled?: boolean | undefined;
   readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
@@ -331,14 +334,6 @@ const DraftHighlightDeleteOverlaySchema = z.object({
   id: z.string().min(1),
 });
 
-const DraftHighlightEnrolmentOverlaySchema = z.object({
-  subject: z.object({
-    kind: z.literal("highlight"),
-    highlightId: z.string().min(1),
-  }),
-  status: z.enum(["active", "paused"]),
-});
-
 const DraftProjectItemsOverlaySchema = z.object({
   projectId: z.string().min(1),
   items: z.array(
@@ -357,15 +352,8 @@ function listOverlayHighlights(
   docsById: ReadonlyMap<string, LocalDocumentRow>,
 ): MobileHighlightItem[] {
   return store.readSnapshot(() => {
-    const activeEnrolledIds = new Set<string>();
-    const pausedIds = new Set<string>();
-    for (const enrolment of store.listLearningEnrolments()) {
-      if (enrolment.highlight_id !== null) {
-        (enrolment.status === "active" ? activeEnrolledIds : pausedIds).add(
-          enrolment.highlight_id,
-        );
-      }
-    }
+    const queued = store.listOutbox({ spaceId, status: "queued" });
+    const practice = highlightPracticeView(store, spaceId, queued);
     const projectIdsByHighlight = new Map<string, Set<string>>();
     const addHighlightProject = (highlightId: string, projectId: string) => {
       const set = projectIdsByHighlight.get(highlightId) ?? new Set<string>();
@@ -404,7 +392,6 @@ function listOverlayHighlights(
         isStandalone: row.document_id === null,
         isLocalDraft: false,
         pendingSync: false,
-        enrolled: activeEnrolledIds.has(row.id),
         projectIds: [...(projectIdsByHighlight.get(row.id) ?? [])],
         syncSeq: row.sync_seq,
         updatedAt: row.updated_at,
@@ -413,7 +400,7 @@ function listOverlayHighlights(
 
     const pendingOrder: string[] = [];
     const deletedIds = new Set<string>();
-    for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    for (const item of queued) {
       try {
         const raw: unknown = JSON.parse(item.payload_json);
         if (item.kind === "highlight.create") {
@@ -444,7 +431,6 @@ function listOverlayHighlights(
             isStandalone: false,
             isLocalDraft: true,
             pendingSync: true,
-            enrolled: activeEnrolledIds.has(draftId),
             projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
             updatedAt: item.created_at,
@@ -480,7 +466,6 @@ function listOverlayHighlights(
             isStandalone: true,
             isLocalDraft: true,
             pendingSync: true,
-            enrolled: activeEnrolledIds.has(draftId),
             projectIds: [...(projectIdsByHighlight.get(draftId) ?? [])],
             syncSeq: 0,
             updatedAt: item.created_at,
@@ -547,23 +532,6 @@ function listOverlayHighlights(
           if (item.pending_highlight_id !== null) {
             deletedIds.add(item.pending_highlight_id);
           }
-        } else if (item.kind === "learning.enrolment.set") {
-          const parsed = DraftHighlightEnrolmentOverlaySchema.safeParse(raw);
-          if (parsed.success) {
-            const targetId =
-              item.pending_highlight_id ?? parsed.data.subject.highlightId;
-            if (parsed.data.status === "active") {
-              activeEnrolledIds.add(parsed.data.subject.highlightId);
-              activeEnrolledIds.add(targetId);
-              pausedIds.delete(targetId);
-              pausedIds.delete(parsed.data.subject.highlightId);
-            } else {
-              activeEnrolledIds.delete(parsed.data.subject.highlightId);
-              activeEnrolledIds.delete(targetId);
-              pausedIds.add(targetId);
-              pausedIds.add(parsed.data.subject.highlightId);
-            }
-          }
         } else if (item.kind === "project.items.add") {
           const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
           if (parsed.success) {
@@ -614,8 +582,7 @@ function listOverlayHighlights(
       seen.add(entry.id);
       result.push({
         ...entry,
-        enrolled: activeEnrolledIds.has(entry.id),
-        paused: pausedIds.has(entry.id),
+        ...practice(entry.id),
         projectIds: [...(projectIdsByHighlight.get(entry.id) ?? [])],
       });
     };

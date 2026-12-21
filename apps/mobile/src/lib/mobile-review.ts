@@ -54,6 +54,7 @@ import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
   matchesDocumentTriage,
+  matchesEnrolmentRevision,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
@@ -935,26 +936,12 @@ export function readVerifiedMobileReviewSession(params: {
           case "single": {
             const { subjectKey, op } = mutation;
             const entry = enrolments.get(subjectKey);
+            if (!matchesEnrolmentRevision(entry?.row, op)) break;
             if (!entry) {
-              if (
-                op.enrolmentId ||
-                op.baseSyncSeq !== undefined ||
-                op.baseUpdatedAt !== undefined
-              )
-                break;
               if (op.status === "active") activeEnrolmentKeys.add(subjectKey);
               else activeEnrolmentKeys.delete(subjectKey);
               break;
             }
-            if (
-              (op.enrolmentId !== undefined &&
-                op.enrolmentId !== entry.row.id) ||
-              ((op.baseSyncSeq !== undefined || hasServerRevision(entry.row)) &&
-                op.baseSyncSeq !== entry.row.sync_seq) ||
-              (op.baseUpdatedAt !== undefined &&
-                op.baseUpdatedAt !== entry.row.updated_at)
-            )
-              break;
             enrolments.set(subjectKey, {
               ...entry,
               status: op.status,

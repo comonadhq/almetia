@@ -40,7 +40,11 @@ import {
   toggleMobileLearningEnrolment,
   updateMobileReflectDraftForItem,
 } from "./mobile-review";
-import { resetMobileSpaceVerificationState } from "./mobile-space-view";
+import {
+  readVerifiedDocumentReaderView,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
+import { resolveHighlightAction } from "./mobile-highlight-actions";
 import { syncMobileSpace } from "./mobile-sync";
 import { buildDailyRecallWidgetProps } from "./widget-props";
 
@@ -692,6 +696,17 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       kind: "invalid",
       message: "This card is no longer due. Refresh Review.",
     });
+    const display = () =>
+      readVerifiedMobileTodayView(scope).recentHighlights.find(
+        (h) => h.id === HL_RECALL_ID,
+      );
+    const inReader = () =>
+      readVerifiedDocumentReaderView({
+        ...scope,
+        documentId: DOC_ID,
+      }).highlights.find((h) => h.id === HL_RECALL_ID);
+    expect(display()).toMatchObject({ paused: true, enrolled: false });
+    expect(inReader()).toMatchObject({ paused: true, enrolled: false });
     const replacement = "70000000-0000-4000-8000-000000000016";
     const older = "2026-10-01T00:00:00.000Z";
     const next = {
@@ -724,6 +739,36 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       status: "active",
       pendingOpId: null,
       row: { id: replacement },
+    });
+    for (const view of [display(), inReader()]) {
+      expect(view).toMatchObject({
+        enrolled: true,
+        paused: false,
+        enrolment: { id: replacement, sync_seq: 31 },
+      });
+    }
+    const obsolete = resolveHighlightAction(
+      { sessionUserId: USER_ID, getStore: scope.getStore },
+      {
+        kind: "set_enrolment",
+        highlightId: HL_RECALL_ID,
+        status: "active",
+        expectedEnrolment: queued.row,
+      },
+    );
+    expect(obsolete).toMatchObject({ ok: false, error: { kind: "conflict" } });
+    const current = resolveHighlightAction(
+      { sessionUserId: USER_ID, getStore: scope.getStore },
+      {
+        kind: "set_enrolment",
+        highlightId: HL_RECALL_ID,
+        status: "paused",
+        expectedEnrolment: fresh.enrolments.get(key)?.row,
+      },
+    );
+    expect(current).toMatchObject({
+      ok: true,
+      value: { enrolmentId: replacement, baseSyncSeq: 31 },
     });
     const staleUnboundId = "89000000-0000-4000-8000-000000000088";
     store.enqueueSyncOp(

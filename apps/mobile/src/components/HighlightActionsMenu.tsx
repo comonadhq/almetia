@@ -1,3 +1,4 @@
+import type { LocalLearningEnrolmentRow } from "@almetia/sqlite-sync";
 import type { RemovalAction } from "@almetia/schemas";
 import { MobileMemoriseSheet } from "./MobileMemoriseSheet";
 import { syncActiveMobileSpace } from "@/lib/sync-active-space";
@@ -67,6 +68,7 @@ export interface HighlightActionSubject {
   readonly sourceTitle?: string | null | undefined;
   readonly author?: string | null | undefined;
   readonly locator?: string | null | undefined;
+  readonly enrolment?: LocalLearningEnrolmentRow | undefined;
   readonly enrolled?: boolean | undefined;
   readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
@@ -385,6 +387,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   const [memoriseId, setMemoriseId] = useState<string | null>(null);
   const [removal, setRemoval] = useState<{
     action: RemovalAction;
+    enrolment?: LocalLearningEnrolmentRow;
     draft?: Extract<HighlightActionPlan, { kind: "delete_highlight" }>;
   } | null>(null);
   const reduceMotion = useReducedMotion();
@@ -721,6 +724,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             kind: "set_enrolment",
             highlightId: actionHighlightId,
             status: nextStatus,
+            expectedEnrolment: highlight.enrolment ?? null,
           });
           if (res.ok) {
             onNotice?.(
@@ -775,6 +779,9 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
             setMemoriseId(target.id);
           } else if (actionId === "end") {
             setRemoval({
+              ...(highlight.enrolment
+                ? { enrolment: highlight.enrolment }
+                : {}),
               action: {
                 kind: "end_learning",
                 subject: { kind: "highlight", highlightId: target.id },
@@ -799,6 +806,7 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
       highlight.id,
       highlight.note,
       highlight.text,
+      highlight.enrolment,
       isEnrolled,
       nextShareCardRequestId,
       onChanged,
@@ -1082,6 +1090,12 @@ export function HighlightActionsMenu(props: HighlightActionsMenuProps) {
   return (
     <View>
       <NativeContextMenu
+        key={JSON.stringify([
+          highlight.enrolment?.id,
+          highlight.enrolment?.sync_seq,
+          isEnrolled,
+          paused,
+        ])}
         triggerRef={menuAnchorRef}
         menuKey={menuKey ?? highlight.id}
         label={label ?? "Actions"}

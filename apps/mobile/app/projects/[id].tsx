@@ -564,6 +564,7 @@ export default function MobileProjectDetailScreen() {
                     sourceTitle: hl.sourceTitle,
                     author: hl.sourceAuthor,
                     locator: hl.locationStart ?? hl.attributedLocator,
+                    enrolment: hl.enrolment,
                     enrolled: hl.enrolled,
                     paused: hl.paused,
                     projectIds: hl.projectIds,

@@ -1,3 +1,4 @@
+import type { LocalLearningEnrolmentRow } from "@almetia/sqlite-sync";
 import {
   type ComponentRef,
   type ReactNode,
@@ -17,6 +18,7 @@ export interface ResolvedMobileHighlightItem {
   readonly color?: string | null | undefined;
   readonly locator?: string | null | undefined;
   readonly attributedTo?: string | null | undefined;
+  readonly enrolment?: LocalLearningEnrolmentRow | undefined;
   readonly enrolled?: boolean | undefined;
   readonly paused?: boolean | undefined;
   readonly projectIds?: readonly string[] | undefined;
