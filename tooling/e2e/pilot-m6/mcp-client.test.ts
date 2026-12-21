@@ -45,6 +45,7 @@ import {
   readRemoval,
 } from "../../../apps/mobile/src/lib/mobile-removal";
 import { executeCaptureReplay } from "../../../apps/tasks/src/trigger/captures";
+import { waitForSyncVisibility } from "../sync-visibility";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -1619,6 +1620,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         retired: deletedAt !== null,
       }));
     async function practice() {
+      await waitForSyncVisibility(db);
       const { recallCards, learningEnrolments } = z
         .object({
           hasMore: z.literal(false),
@@ -1783,6 +1785,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       };
       const phone = await openPhone();
       try {
+        await waitForSyncVisibility(db);
         await syncMobileSpace({ ...sync, store: phone });
         expect(phone.getHighlightById(chosen.id, library)).toMatchObject(saved);
         expect(

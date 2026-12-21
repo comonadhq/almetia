@@ -28,6 +28,7 @@ import {
   readRemoval,
 } from "../../apps/mobile/src/lib/mobile-removal";
 import { connectMcpClient } from "./pilot-m6/sdk-client";
+import { waitForSyncVisibility } from "./sync-visibility";
 import { executeCaptureReplay } from "@almetia/tasks/captures";
 import { chromium, expect, test } from "@playwright/test";
 import { z } from "zod";
@@ -1154,6 +1155,12 @@ export async function runM3ExtensionJourney(
           userId: created.id,
           spaceId: captureRow.space_id,
           store,
+          fetchFn: async (url, init) => {
+            if (new URL(url).pathname === "/v1/sync/pull") {
+              await waitForSyncVisibility(spaceDb);
+            }
+            return fetch(url, init);
+          },
         });
       try {
         store.initSchema();
