@@ -867,7 +867,7 @@ export async function attachDocumentTranscript(
   fetchImpl: FetchLike = fetch,
 ): Promise<AttachTranscriptResponse> {
   const validConfig = ExtensionConfigSchema.parse(config);
-  return apiJsonRequest(
+  const attached = await apiJsonRequest(
     validConfig,
     "/v1/documents/attach-transcript",
     {
@@ -882,6 +882,12 @@ export async function attachDocumentTranscript(
     AttachTranscriptResponseSchema,
     fetchImpl,
   );
+  if (attached.documentId !== input.documentId)
+    throw new ExtensionApiError("The transcript belongs to another Document.", {
+      status: 409,
+      code: "wrong_document",
+    });
+  return attached;
 }
 
 export async function exchangeExtensionToken(

@@ -1368,3 +1368,38 @@ test("a late network failure cannot recreate a disconnected queue [control:captu
     error: "Almetia disconnected before the browser could queue this save.",
   });
 });
+
+test("a transcript receipt for another page stops the Highlight [control:capture-transcript]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      if (url.endsWith("/page"))
+        return Response.json({ ...pending, documentId });
+      return Response.json({
+        documentId: "another",
+        snapshotId: "snapshot",
+        format: "txt",
+        cueCount: 1,
+        wordCount: 3,
+        chunksCreated: 1,
+      });
+    },
+  });
+  const result = await controller.handleMessage({
+    ...page,
+    transcriptText: "A saved transcript",
+    selectionText: "A quote",
+  });
+  expect(calls).toEqual([
+    "/v1/captures/page",
+    "/v1/documents/attach-transcript",
+  ]);
+  expect(result).toMatchObject({
+    ok: false,
+    error: "The transcript belongs to another Document.",
+  });
+});

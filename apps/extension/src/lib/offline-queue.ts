@@ -1209,7 +1209,7 @@ async function deliverEntry(
         );
       }
       if (progress.transcriptText?.trim()) {
-        const transcript = await attachDocumentTranscript(
+        await attachDocumentTranscript(
           config,
           {
             documentId,
@@ -1217,16 +1217,6 @@ async function deliverEntry(
           },
           fetchImpl,
         );
-        if (transcript.documentId !== documentId) {
-          return stop(
-            {
-              ...progress,
-              status: "failed",
-              lastError: "The transcript belongs to another Document.",
-            },
-            "failed",
-          );
-        }
         const { transcriptText: _attached, ...remaining } = progress;
         progress = remaining;
         if (!(await checkpoint(deps, progress))) return { kind: "removed" };
@@ -1246,16 +1236,6 @@ async function deliverEntry(
           },
           fetchImpl,
         );
-        if (created.highlight.documentId !== documentId) {
-          return stop(
-            {
-              ...progress,
-              status: "failed",
-              lastError: "The Highlight belongs to another Document.",
-            },
-            "failed",
-          );
-        }
         const eventId = created.captureEventId ?? null;
         receipt = {
           ...receipt,
