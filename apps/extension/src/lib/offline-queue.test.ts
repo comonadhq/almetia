@@ -78,14 +78,14 @@ function queueStores() {
   };
 }
 
-const VALID_CONFIG: ExtensionConfig = {
+const VALID_CONFIG = {
   apiBaseUrl: "https://api.almetia.com",
   token: "alm_pat_queue_test_token",
   tokenId: "token-a",
   spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
   expiresAt: null,
   authStatus: "valid",
-};
+} satisfies ExtensionConfig;
 
 const OWNER = {
   ownerApiBaseUrl: VALID_CONFIG.apiBaseUrl,
