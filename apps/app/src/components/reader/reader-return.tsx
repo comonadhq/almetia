@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   createContext,
@@ -7,20 +8,32 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
+import type { HighlightViewFilter } from "@/app/(portal)/highlights/page";
 import type { LibraryFilter } from "@/app/(portal)/library/page";
 import type { SearchFilters } from "@/app/(portal)/search/page";
+import type { LinkReceipt } from "@/lib/api";
+import { subscribeOfflineStoreClear } from "@/lib/offline-store";
+import { type PassageHref, requestedOrigin } from "@/lib/passage";
 import type { ReviewResume } from "../review/review-session";
 
 type Origin =
+  | { readonly page: "today" }
+  | { readonly page: "highlights"; readonly filters: HighlightViewFilter }
+  | { readonly page: "project"; readonly projectId: string }
   | { readonly page: "library"; readonly filter: LibraryFilter }
-  | { readonly page: "inbox"; readonly tab: "inbox" | "later" }
+  | {
+      readonly page: "inbox";
+      readonly tab: "inbox" | "later";
+      readonly receipt?: LinkReceipt;
+    }
   | {
       readonly page: "search";
       readonly query: string;
-      readonly filters: SearchFilters;
+      readonly filters?: SearchFilters;
     }
   | {
       readonly page: "review";
@@ -31,9 +44,10 @@ type Origin =
 
 interface ReaderReturn {
   readonly origin: Origin;
-  readonly documentId: string;
+  readonly rowKey: string;
+  readonly destination: string;
   readonly index: number;
-  readonly top: number;
+  readonly top: number | null;
 }
 
 const ReturnContext = createContext<{
@@ -48,52 +62,101 @@ export function ReaderReturnProvider({
 }) {
   const pathname = usePathname();
   const [current, remember] = useState<ReaderReturn | null>(null);
+  useEffect(() => subscribeOfflineStoreClear(() => remember(null)), []);
   useEffect(() => {
-    remember((previous) =>
-      previous && pathname === `/documents/${previous.documentId}`
-        ? previous
-        : null,
-    );
+    const from = requestedOrigin(new URLSearchParams(window.location.search));
+    const sourceNote =
+      from?.startsWith("/notes/") &&
+      (pathname.startsWith("/highlights/") ||
+        pathname.startsWith("/documents/"))
+        ? from
+        : null;
+    remember((previous) => {
+      if (
+        previous?.destination === pathname ||
+        previous?.destination === sourceNote
+      )
+        return previous;
+      return null;
+    });
   }, [pathname]);
+  const value = useMemo(() => ({ current, remember }), [current]);
   return (
-    <ReturnContext.Provider value={{ current, remember }}>
-      {children}
-    </ReturnContext.Provider>
+    <ReturnContext.Provider value={value}>{children}</ReturnContext.Provider>
   );
 }
 
 function readerRows() {
   return Array.from(
-    document.querySelectorAll<HTMLAnchorElement>(
-      "a[data-reader-row],a[data-search-result]",
+    document.querySelectorAll<HTMLAnchorElement | HTMLButtonElement>(
+      "a[data-reader-row],button[data-reader-row]",
     ),
+  );
+}
+
+function followsInPlace(event: MouseEvent) {
+  return (
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.ctrlKey &&
+    !event.defaultPrevented
+  );
+}
+
+export function PassageLink({
+  href,
+  children,
+  className,
+}: {
+  readonly href: PassageHref;
+  readonly children: ReactNode;
+  readonly className: string;
+}) {
+  const context = useContext(ReturnContext);
+  return (
+    <Link
+      href={href}
+      className={className}
+      onClick={(event) => {
+        if (
+          context?.current &&
+          !context.current.destination.startsWith("/notes/") &&
+          followsInPlace(event)
+        ) {
+          context.remember({
+            ...context.current,
+            destination: event.currentTarget.pathname,
+          });
+        }
+      }}
+    >
+      {children}
+    </Link>
   );
 }
 
 export function useReaderReturn() {
   const context = useContext(ReturnContext);
   const [entry] = useState(context?.current ?? null);
-  function remember(documentId: string, origin: Origin) {
+  function remember(rowKey: string, origin: Origin, targetPath?: string) {
     const rows = readerRows();
-    const index = rows.findIndex((row) => row.dataset.readerRow === documentId);
+    const index = rows.findIndex((row) => row.dataset.readerRow === rowKey);
     const link = rows[index];
     if (!link) return;
+    const destination = "pathname" in link ? link.pathname : targetPath;
+    if (!destination) return;
     context?.remember({
       origin,
-      documentId,
+      rowKey,
+      destination,
       index,
       top: link.getBoundingClientRect().top,
     });
   }
   function capture(event: MouseEvent, origin: Origin) {
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.altKey ||
-      event.shiftKey ||
-      event.ctrlKey
-    )
-      return;
+    if (!followsInPlace(event)) return;
     const target = event.target;
     const id =
       target instanceof Element
@@ -102,7 +165,21 @@ export function useReaderReturn() {
         : undefined;
     if (id) remember(id, origin);
   }
-  return { entry, remember, capture };
+  function rememberCommand(
+    query: string,
+    rowKey: string,
+    href: string,
+    index: number,
+  ) {
+    context?.remember({
+      origin: { page: "search", query },
+      rowKey,
+      destination: new URL(href, window.location.href).pathname,
+      index,
+      top: null,
+    });
+  }
+  return { entry, remember, capture, rememberCommand };
 }
 
 export function useRestoreReaderRow(
@@ -119,7 +196,7 @@ export function useRestoreReaderRow(
     if (!entry || !ready || restored.current) return;
     const rows = readerRows();
     const match = rows.findIndex(
-      (link) => link.dataset.readerRow === entry.documentId,
+      (link) => link.dataset.readerRow === entry.rowKey,
     );
     if (
       match < 0 &&
@@ -141,6 +218,10 @@ export function useRestoreReaderRow(
       return;
     }
     options?.select?.(index);
+    if (entry.top === null) {
+      row.focus();
+      return;
+    }
     row.focus({ preventScroll: true });
     const offset = row.getBoundingClientRect().top - entry.top;
     if (Math.abs(offset) > 1)

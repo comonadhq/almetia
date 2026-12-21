@@ -54,6 +54,7 @@ import {
   FeedPollOutcomeSchema,
   type FeedSubscriptionSummary,
   FeedSubscriptionSummarySchema,
+  FetchStatusSchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type GrantCredential,
@@ -61,6 +62,7 @@ import {
   GrantScopeKindSchema,
   type HighlightAnchor,
   HighlightAnchorSchema,
+  HighlightCitationSchema,
   type HighlightProjectMembership,
   HighlightProjectMembershipSchema,
   type HighlightProvenance,
@@ -213,6 +215,9 @@ export const DocumentListResponseSchema = z.object({
 export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
 
 export const HighlightItemSchema = z.object({
+  citation: z
+    .object({ projectIds: HighlightCitationSchema.shape.projectIds })
+    .optional(),
   id: z.string(),
   documentId: z.string().nullable().optional().default(null),
   documentTitle: z.string().nullable().optional().default(null),
@@ -240,7 +245,7 @@ export const HighlightListResponseSchema = z.object({
 export type HighlightListResponse = z.infer<typeof HighlightListResponseSchema>;
 
 export const StandaloneHighlightCreateResponseSchema = z.object({
-  highlight: HighlightItemSchema,
+  highlight: HighlightItemSchema.extend({ id: z.uuid() }),
   deduplicated: z.boolean(),
   recallCardCreated: z.boolean(),
 });
@@ -961,16 +966,30 @@ export function getDocumentDetail(
 
 export function saveUrl(
   client: AlmetiaApiClient,
-  input: { readonly url: string; readonly title?: string },
+  input: Readonly<
+    Pick<
+      RouterInputs["documents"]["saveUrl"],
+      "url" | "title" | "idempotencyKey"
+    >
+  >,
 ) {
   return runTrpc(
     () => client.trpc.documents.saveUrl.mutate(input),
     z.object({
-      document: z.object({ id: z.string(), title: z.string() }),
+      document: z.object({
+        id: z.uuid(),
+        title: z.string(),
+        canonicalUrl: z.string().nullable(),
+        fetchStatus: FetchStatusSchema,
+        fetchError: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
       jobQueued: z.boolean(),
     }),
   );
 }
+
+export type LinkReceipt = Awaited<ReturnType<typeof saveUrl>>;
 
 export function retryDocumentCache(
   client: AlmetiaApiClient,
@@ -1110,19 +1129,15 @@ export function listHighlights(
 
 export function createStandaloneHighlight(
   client: AlmetiaApiClient,
-  input: {
-    readonly text: string;
-    readonly note?: string | null;
-    readonly color?: string | null;
-    readonly provenance?: HighlightProvenance;
-    readonly attributedTo?: string | null;
-    readonly attributedWork?: string | null;
-    readonly attributedUrl?: string | null;
-    readonly attributedLocator?: string | null;
-  },
+  input: Readonly<
+    Omit<RouterInputs["highlights"]["createStandalone"], "projectId">
+  >,
 ): Promise<StandaloneHighlightCreateResponse> {
   const payload: RouterInputs["highlights"]["createStandalone"] = {
     text: input.text,
+    ...(input.idempotencyKey !== undefined
+      ? { idempotencyKey: input.idempotencyKey }
+      : {}),
     ...(input.note !== undefined ? { note: input.note } : {}),
     ...(input.color !== undefined ? { color: input.color } : {}),
     ...(input.provenance !== undefined ? { provenance: input.provenance } : {}),

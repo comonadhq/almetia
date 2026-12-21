@@ -1,6 +1,15 @@
 "use client";
 
-import type { HighlightProvenance } from "@almetia/schemas";
+import { captureErrorMessage } from "@/components/capture-error";
+import {
+  PortalOwnerContext,
+  usePortalSessionActive,
+} from "@/components/portal-session";
+import { getOfflineStoreGeneration } from "@/lib/offline-store";
+import {
+  HighlightAttributionSchema,
+  type HighlightProvenance,
+} from "@almetia/schemas";
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -13,6 +22,9 @@ import {
   Button,
   Card,
   CardContent,
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
   Dialog,
   DialogBackdrop,
   DialogClose,
@@ -43,6 +55,7 @@ import {
 import {
   AlertCircle,
   BookOpen,
+  ChevronDown,
   FolderPlus,
   Pencil,
   Plus,
@@ -53,26 +66,31 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { buildDocumentReaderHref } from "@/components/document-list-card";
+import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+import { useProjectOptions } from "@/lib/use-project-options";
+import { AssignHighlightProjectDialog } from "@/components/projects/assign-highlight-project-dialog";
+import { passageHref, passagePath } from "@/lib/passage";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
-  addProjectItems,
   createApiClient,
   createStandaloneHighlight,
   deleteHighlight,
   type HighlightItem,
   listHighlights,
   listLearningEnrolmentsForSubjects,
-  listProjects,
   type ProjectSummary,
   setLearningEnrolment,
   updateHighlight,
@@ -103,7 +121,7 @@ const ENROLMENT_BATCH_SIZE = 200;
 const ALL_PROJECTS_VALUE = "all";
 const EMPTY_HIGHLIGHTS: readonly HighlightItem[] = [];
 
-interface HighlightViewFilter {
+export interface HighlightViewFilter {
   readonly origin: OriginFilter;
   readonly provenance: ProvenanceFilter;
   readonly projectId: string;
@@ -169,8 +187,6 @@ function buildFilterKey(filter: HighlightViewFilter): string {
     filter.query,
   ]);
 }
-
-const INITIAL_VIEW_KEY = buildFilterKey(DEFAULT_FILTER);
 
 function switchHighlightPage(
   current: HighlightPageState,
@@ -286,19 +302,34 @@ function isSameStandaloneDraft(
   );
 }
 
+function hasInvalidSource(draft: StandaloneDraft) {
+  return !HighlightAttributionSchema.shape.attributedUrl.safeParse(
+    normalizeOptionalText(draft.attributedUrl),
+  ).success;
+}
+
 function StandaloneHighlightFields({
   draft,
   onChange,
   disabled = false,
-  passagePlaceholder,
+  mode,
   noteDocumentKey,
 }: {
   readonly draft: StandaloneDraft;
   readonly onChange: React.Dispatch<React.SetStateAction<StandaloneDraft>>;
   readonly disabled?: boolean;
-  readonly passagePlaceholder?: string;
+  readonly mode: "capture" | "edit";
   readonly noteDocumentKey: string;
 }) {
+  const source =
+    draft.attributedTo ||
+    draft.attributedWork ||
+    draft.attributedUrl ||
+    draft.attributedLocator ||
+    (draft.provenance === EMPTY_DRAFT.provenance
+      ? ""
+      : formatProvenanceLabel(draft.provenance));
+  const invalidUrl = hasInvalidSource(draft);
   return (
     <>
       <Field>
@@ -310,7 +341,9 @@ function StandaloneHighlightFields({
           onValueChange={(value) =>
             onChange((prev) => ({ ...prev, text: value }))
           }
-          placeholder={passagePlaceholder}
+          placeholder={
+            mode === "capture" ? "Paste or type a passage" : undefined
+          }
         />
       </Field>
 
@@ -330,81 +363,106 @@ function StandaloneHighlightFields({
         />
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field>
-          <FieldLabel>Provenance</FieldLabel>
-          <Select
-            items={[...PROVENANCE_OPTIONS]}
-            disabled={disabled}
-            value={draft.provenance}
-            onValueChange={(value) => {
-              if (typeof value === "string" && isHighlightProvenance(value)) {
-                onChange((prev) => ({ ...prev, provenance: value }));
-              }
-            }}
-          >
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {PROVENANCE_OPTIONS.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </Field>
-
-        <Field>
-          <FieldLabel>Attributed to</FieldLabel>
-          <Input
-            disabled={disabled}
-            value={draft.attributedTo}
-            onValueChange={(value) =>
-              onChange((prev) => ({ ...prev, attributedTo: value }))
-            }
-            placeholder="Author or speaker (optional)"
+      <Collapsible
+        defaultOpen={mode === "edit" || source.length > 0}
+        disabled={disabled || invalidUrl}
+      >
+        <CollapsibleTrigger className="group min-h-11 px-1 motion-reduce:transition-none">
+          <span className="shrink-0">Source and attribution</span>
+          <span className="ml-auto truncate text-xs font-normal text-muted-foreground group-data-open:hidden">
+            {source}
+          </span>
+          <ChevronDown
+            aria-hidden="true"
+            className="size-4 shrink-0 text-muted-foreground motion-safe:transition-transform motion-safe:duration-150 group-data-open:rotate-180"
           />
-        </Field>
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="h-(--collapsible-panel-height) motion-safe:transition-[height] motion-safe:duration-150 data-starting-style:h-0 data-ending-style:h-0">
+          <div className="grid gap-3 p-1 sm:grid-cols-2">
+            <Field>
+              <FieldLabel>Provenance</FieldLabel>
+              <Select
+                items={[...PROVENANCE_OPTIONS]}
+                disabled={disabled}
+                value={draft.provenance}
+                onValueChange={(value) => {
+                  if (
+                    typeof value === "string" &&
+                    isHighlightProvenance(value)
+                  ) {
+                    onChange((prev) => ({ ...prev, provenance: value }));
+                  }
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PROVENANCE_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
 
-        <Field>
-          <FieldLabel>Work or source</FieldLabel>
-          <Input
-            disabled={disabled}
-            value={draft.attributedWork}
-            onValueChange={(value) =>
-              onChange((prev) => ({ ...prev, attributedWork: value }))
-            }
-            placeholder="Book, essay, or talk (optional)"
-          />
-        </Field>
+            <Field>
+              <FieldLabel>Attributed to</FieldLabel>
+              <Input
+                disabled={disabled}
+                value={draft.attributedTo}
+                onValueChange={(value) =>
+                  onChange((prev) => ({ ...prev, attributedTo: value }))
+                }
+                placeholder="Author or speaker (optional)"
+              />
+            </Field>
 
-        <Field>
-          <FieldLabel>Source URL</FieldLabel>
-          <Input
-            type="url"
-            disabled={disabled}
-            value={draft.attributedUrl}
-            onValueChange={(value) =>
-              onChange((prev) => ({ ...prev, attributedUrl: value }))
-            }
-            placeholder="https://example.com/source (optional)"
-          />
-        </Field>
+            <Field>
+              <FieldLabel>Work or source</FieldLabel>
+              <Input
+                disabled={disabled}
+                value={draft.attributedWork}
+                onValueChange={(value) =>
+                  onChange((prev) => ({ ...prev, attributedWork: value }))
+                }
+                placeholder="Book, essay, or talk (optional)"
+              />
+            </Field>
 
-        <Field>
-          <FieldLabel>Locator</FieldLabel>
-          <Input
-            disabled={disabled}
-            value={draft.attributedLocator}
-            onValueChange={(value) =>
-              onChange((prev) => ({ ...prev, attributedLocator: value }))
-            }
-            placeholder="Page, section, or timestamp (optional)"
-          />
-        </Field>
-      </div>
+            <Field>
+              <FieldLabel>Source URL</FieldLabel>
+              <Input
+                type="url"
+                disabled={disabled}
+                value={draft.attributedUrl}
+                onValueChange={(value) =>
+                  onChange((prev) => ({ ...prev, attributedUrl: value }))
+                }
+                placeholder="https://example.com/source (optional)"
+              />
+              {invalidUrl && (
+                <span className="text-xs text-destructive">
+                  Enter a complete HTTP or HTTPS link.
+                </span>
+              )}
+            </Field>
+
+            <Field>
+              <FieldLabel>Locator</FieldLabel>
+              <Input
+                disabled={disabled}
+                value={draft.attributedLocator}
+                onValueChange={(value) =>
+                  onChange((prev) => ({ ...prev, attributedLocator: value }))
+                }
+                placeholder="Page, section, or timestamp (optional)"
+              />
+            </Field>
+          </div>
+        </CollapsiblePanel>
+      </Collapsible>
     </>
   );
 }
@@ -453,7 +511,8 @@ function HighlightCard({
 
           {item.documentId !== null ? (
             <Link
-              href={buildDocumentReaderHref(item.documentId, "/highlights")}
+              data-reader-row={`source:${item.id}`}
+              href={passageHref(item, "/highlights")}
               className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs font-medium text-accent hover:underline"
             >
               <BookOpen className="size-3.5 shrink-0" aria-hidden="true" />
@@ -470,7 +529,13 @@ function HighlightCard({
         </div>
 
         <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed break-words text-highlight-foreground">
-          <PassageContent text={item.text} />
+          <Link
+            data-reader-row={item.id}
+            href={passageHref(item, "/highlights")}
+            className="block hover:underline underline-offset-4 focus-visible:ring-2"
+          >
+            <PassageContent text={item.text} />
+          </Link>
         </blockquote>
 
         {item.note ? (
@@ -587,7 +652,7 @@ function TargetConflictAlert({
     >
       <div className="flex items-start gap-2">
         <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-        <span>{conflict.message}</span>
+        <span>You already saved this passage.</span>
       </div>
       <Link
         href={`/highlights?edit=${encodeURIComponent(conflict.existingHighlightId)}`}
@@ -684,8 +749,8 @@ function EditStandaloneDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogBackdrop />
-      <DialogContent className="max-w-xl">
+      <DialogBackdrop className="motion-reduce:transition-none" />
+      <DialogContent className="max-h-[90dvh] max-w-xl overflow-y-auto motion-reduce:transition-none">
         <DialogTitle>
           {isDocumentHighlight ? "Edit Highlight" : "Edit Standalone Highlight"}
         </DialogTitle>
@@ -738,6 +803,7 @@ function EditStandaloneDialog({
             </>
           ) : (
             <StandaloneHighlightFields
+              mode="edit"
               draft={draft}
               onChange={setDraft}
               disabled={saving}
@@ -747,7 +813,12 @@ function EditStandaloneDialog({
 
           <div className="mt-2 flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
-            <Button type="submit" disabled={saving}>
+            <Button
+              type="submit"
+              disabled={
+                saving || (!isDocumentHighlight && hasInvalidSource(draft))
+              }
+            >
               {saving ? "Saving..." : "Save changes"}
             </Button>
           </div>
@@ -757,122 +828,15 @@ function EditStandaloneDialog({
   );
 }
 
-function AssignHighlightProjectDialog({
-  highlight,
-  projects,
-  open,
-  onOpenChange,
-}: {
-  readonly highlight: HighlightItem | null;
-  readonly projects: readonly ProjectSummary[];
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
-}) {
-  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
-  const [submitting, setSubmitting] = useState(false);
-
-  const effectiveProjectId =
-    selectedProjectId.length > 0 ? selectedProjectId : (projects[0]?.id ?? "");
-
-  async function handleAssign(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (highlight === null || effectiveProjectId.length === 0) return;
-    setSubmitting(true);
-    try {
-      const client = createApiClient();
-      const res = await addProjectItems(client, {
-        projectId: effectiveProjectId,
-        items: [{ kind: "highlight", highlightId: highlight.id }],
-      });
-      toast.success(
-        res.addedCount > 0
-          ? "Highlight added to Project."
-          : "Highlight is already in that Project.",
-      );
-      onOpenChange(false);
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not add Highlight to Project.",
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  const projectItems = projects.map((project) => ({
-    value: project.id,
-    label: project.name,
-  }));
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogBackdrop />
-      <DialogContent>
-        <DialogTitle>Add Highlight to Project</DialogTitle>
-        <DialogDescription>
-          Link this passage directly to one of your Projects.
-        </DialogDescription>
-        {projects.length === 0 ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-sm text-muted-foreground">
-              Create a Project first to group passages across Documents and
-              Standalone Highlights.
-            </p>
-            <div className="flex justify-end gap-2">
-              <DialogClose>Close</DialogClose>
-              <Link
-                href="/projects"
-                className="inline-flex h-9 items-center rounded-material-base bg-primary px-3.5 text-sm font-medium text-primary-foreground"
-              >
-                Open Projects
-              </Link>
-            </div>
-          </div>
-        ) : (
-          <form
-            onSubmit={(event) => void handleAssign(event)}
-            className="flex flex-col gap-4"
-          >
-            <Field>
-              <FieldLabel>Project</FieldLabel>
-              <Select
-                items={projectItems}
-                value={effectiveProjectId}
-                onValueChange={(value) => {
-                  if (typeof value === "string") {
-                    setSelectedProjectId(value);
-                  }
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {projects.map((project) => (
-                    <SelectItem key={project.id} value={project.id}>
-                      {project.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            <div className="flex justify-end gap-2">
-              <DialogClose disabled={submitting}>Cancel</DialogClose>
-              <Button
-                type="submit"
-                disabled={submitting || effectiveProjectId.length === 0}
-              >
-                {submitting ? "Adding..." : "Add to Project"}
-              </Button>
-            </div>
-          </form>
-        )}
-      </DialogContent>
-    </Dialog>
-  );
-}
+type CaptureSave =
+  | { readonly kind: "idle" | "saving" }
+  | { readonly kind: "conflict"; readonly conflict: TargetConflictInfo }
+  | {
+      readonly kind: "error";
+      readonly payload: string;
+      readonly idempotencyKey: string;
+      readonly message: string;
+    };
 
 function CaptureStandaloneDialog({
   open,
@@ -880,8 +844,7 @@ function CaptureStandaloneDialog({
   sessionId,
   draft,
   onDraftChange,
-  saving,
-  conflict,
+  save,
   onSubmit,
   onOpenExisting,
 }: {
@@ -890,23 +853,23 @@ function CaptureStandaloneDialog({
   readonly sessionId: number;
   readonly draft: StandaloneDraft;
   readonly onDraftChange: React.Dispatch<React.SetStateAction<StandaloneDraft>>;
-  readonly saving: boolean;
-  readonly conflict: TargetConflictInfo | null;
+  readonly save: CaptureSave;
   readonly onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
   readonly onOpenExisting: (highlightId: string) => void;
 }) {
+  const saving = save.kind === "saving";
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogBackdrop />
-      <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
-        <DialogTitle>Capture Standalone Highlight</DialogTitle>
+      <DialogBackdrop className="motion-reduce:transition-none" />
+      <DialogContent className="max-h-[90dvh] max-w-xl overflow-y-auto motion-reduce:transition-none">
+        <DialogTitle>Save a passage</DialogTitle>
         <DialogDescription>
-          Save a quote, excerpt, or passage without needing a full Document.
+          Save a Standalone Highlight with or without a source.
         </DialogDescription>
         <form onSubmit={onSubmit} className="flex flex-col gap-4">
-          {conflict !== null ? (
+          {save.kind === "conflict" ? (
             <TargetConflictAlert
-              conflict={conflict}
+              conflict={save.conflict}
               onOpenExisting={onOpenExisting}
             />
           ) : null}
@@ -916,14 +879,18 @@ function CaptureStandaloneDialog({
             onChange={onDraftChange}
             disabled={saving}
             noteDocumentKey={`capture-standalone:${String(sessionId)}`}
-            passagePlaceholder="Save a quote, excerpt, or passage without needing a full Document..."
+            mode="capture"
           />
 
-          <div className="mt-1 flex justify-end gap-2">
+          {save.kind === "error" ? (
+            <p role="alert" className="text-sm text-destructive">
+              {save.message}
+            </p>
+          ) : null}
+          <div className="mt-1 flex flex-wrap justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
-            <Button type="submit" disabled={saving}>
-              <Plus className="size-4" aria-hidden="true" />
-              <span>{saving ? "Saving..." : "Save Standalone Highlight"}</span>
+            <Button type="submit" disabled={saving || hasInvalidSource(draft)}>
+              <span>{saving ? "Saving..." : "Save passage"}</span>
             </Button>
           </div>
         </form>
@@ -1117,15 +1084,20 @@ function HighlightsFilterBar({
 }
 
 function HighlightsPageContent() {
+  const expectedOwnerId = useContext(PortalOwnerContext);
+  const router = useRouter();
   const searchParams = useSearchParams();
   const searchEditParam = searchParams.get("edit");
-  const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
-  const [provenanceFilter, setProvenanceFilter] =
-    useState<ProvenanceFilter>("all");
-  const [projectFilter, setProjectFilter] =
-    useState<string>(ALL_PROJECTS_VALUE);
-  const [searchInput, setSearchInput] = useState("");
-  const [submittedQuery, setSubmittedQuery] = useState("");
+  const searchSaveParam = searchParams.get("save");
+  const { entry, capture, remember } = useReaderReturn();
+  const initial =
+    entry?.origin.page === "highlights" ? entry.origin.filters : DEFAULT_FILTER;
+  const initialViewKey = buildFilterKey(initial);
+  const [originFilter, setOriginFilter] = useState(initial.origin);
+  const [provenanceFilter, setProvenanceFilter] = useState(initial.provenance);
+  const [projectFilter, setProjectFilter] = useState(initial.projectId);
+  const [searchInput, setSearchInput] = useState(initial.query);
+  const [submittedQuery, setSubmittedQuery] = useState(initial.query);
 
   const activeFilter: HighlightViewFilter = useMemo(
     () => ({
@@ -1139,13 +1111,13 @@ function HighlightsPageContent() {
   const activeViewKey = buildFilterKey(activeFilter);
 
   const [loadedPage, setLoadedPage] = useState<HighlightPageState>({
-    view: INITIAL_VIEW_KEY,
+    view: initialViewKey,
     items: EMPTY_HIGHLIGHTS,
     nextCursor: null,
     pagesLoaded: 0,
   });
   const loadedPagesRef = useRef<{ view: string; pagesLoaded: number }>({
-    view: INITIAL_VIEW_KEY,
+    view: initialViewKey,
     pagesLoaded: 0,
   });
   const [loadPhase, setLoadPhase] = useState<LoadPhase>("initial");
@@ -1155,13 +1127,12 @@ function HighlightsPageContent() {
   const captureDialogOpenRef = useRef(false);
   const [captureSessionId, setCaptureSessionId] = useState(0);
   const [draft, setDraft] = useState<StandaloneDraft>(EMPTY_DRAFT);
-  const [saving, setSaving] = useState(false);
-  const [conflict, setConflict] = useState<TargetConflictInfo | null>(null);
+  const [captureSave, setCaptureSave] = useState<CaptureSave>({ kind: "idle" });
   const [editingHighlight, setEditingHighlight] =
     useState<HighlightItem | null>(null);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editSessionId, setEditSessionId] = useState(0);
-  const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
+  const projectList = useProjectOptions("active");
   const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -1175,13 +1146,10 @@ function HighlightsPageContent() {
   const [assignDialogOpen, setAssignDialogOpen] = useState(false);
 
   const [requestGuard] = useState(() =>
-    createLatestRequestGuard<string>(INITIAL_VIEW_KEY),
+    createLatestRequestGuard<string>(initialViewKey),
   );
   const [filtersByKey] = useState(
-    () =>
-      new Map<string, HighlightViewFilter>([
-        [INITIAL_VIEW_KEY, DEFAULT_FILTER],
-      ]),
+    () => new Map<string, HighlightViewFilter>([[initialViewKey, initial]]),
   );
   const editLookupSeqRef = useRef(0);
   const activeEditSessionRef = useRef(0);
@@ -1346,30 +1314,6 @@ function HighlightsPageContent() {
     };
   }, [activeViewKey, loadHighlightsForView, requestGuard]);
 
-  useEffect(() => {
-    let active = true;
-    async function loadActiveProjects() {
-      try {
-        const client = createApiClient();
-        const projectsRes = await listProjects(client, {
-          status: "active",
-          limit: 100,
-        });
-        if (active) {
-          setProjects(projectsRes.projects);
-        }
-      } catch {
-        if (active) {
-          setProjects([]);
-        }
-      }
-    }
-    void loadActiveProjects();
-    return () => {
-      active = false;
-    };
-  }, []);
-
   const openEditSession = useCallback((target: HighlightItem) => {
     const nextSession = activeEditSessionRef.current + 1;
     activeEditSessionRef.current = nextSession;
@@ -1381,7 +1325,6 @@ function HighlightsPageContent() {
   const openCaptureDialog = useCallback(() => {
     editLookupSeqRef.current += 1;
     captureDialogOpenRef.current = true;
-    setConflict(null);
     setCaptureDialogOpen(true);
   }, []);
 
@@ -1427,24 +1370,26 @@ function HighlightsPageContent() {
   );
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const editParam = searchEditParam ?? params.get("edit");
+    const url = new URL(window.location.href);
+    const editParam = searchEditParam ?? url.searchParams.get("edit");
+    const savePassage =
+      (searchSaveParam ?? url.searchParams.get("save")) === "passage";
+    if (savePassage) url.searchParams.delete("save");
     if (editParam === null || editParam.length === 0) {
       consumedEditParamRef.current = null;
+      if (savePassage) {
+        window.history.replaceState(null, "", url);
+        openCaptureDialog();
+      }
       return;
     }
     if (consumedEditParamRef.current !== editParam) {
       consumedEditParamRef.current = editParam;
-      params.delete("edit");
-      const nextSearch = params.toString();
-      const nextUrl =
-        nextSearch.length > 0
-          ? `${window.location.pathname}?${nextSearch}`
-          : window.location.pathname;
-      window.history.replaceState(null, "", nextUrl);
+      url.searchParams.delete("edit");
+      window.history.replaceState(null, "", url);
       void openEditById(editParam);
     }
-  }, [openEditById, searchEditParam]);
+  }, [openCaptureDialog, openEditById, searchEditParam, searchSaveParam]);
 
   function transitionFilter(nextFilter: HighlightViewFilter) {
     const normalizedFilter: HighlightViewFilter = {
@@ -1530,56 +1475,76 @@ function HighlightsPageContent() {
     event.preventDefault();
     const submittedDraft = draft;
     const trimmedText = submittedDraft.text.trim();
-    if (trimmedText.length === 0) return;
-    setSaving(true);
-    setConflict(null);
+    if (captureSave.kind === "saving" || trimmedText.length === 0) return;
+    const generation = getOfflineStoreGeneration();
+    const input = {
+      text: trimmedText,
+      note: normalizeOptionalText(submittedDraft.note),
+      provenance: submittedDraft.provenance,
+      attributedTo: normalizeOptionalText(submittedDraft.attributedTo),
+      attributedWork: normalizeOptionalText(submittedDraft.attributedWork),
+      attributedUrl: normalizeOptionalText(submittedDraft.attributedUrl),
+      attributedLocator: normalizeOptionalText(
+        submittedDraft.attributedLocator,
+      ),
+    };
+    const payload = JSON.stringify(input);
+    const idempotencyKey =
+      captureSave.kind === "error" && captureSave.payload === payload
+        ? captureSave.idempotencyKey
+        : globalThis.crypto.randomUUID();
+    setCaptureSave({ kind: "saving" });
     try {
       await runWithViewRefresh(
         requestGuard,
         async () => {
-          const client = createApiClient();
+          const client = createApiClient({ expectedOwnerId });
           const res = await createStandaloneHighlight(client, {
-            text: trimmedText,
-            note: normalizeOptionalText(submittedDraft.note),
-            provenance: submittedDraft.provenance,
-            attributedTo: normalizeOptionalText(submittedDraft.attributedTo),
-            attributedWork: normalizeOptionalText(
-              submittedDraft.attributedWork,
-            ),
-            attributedUrl: normalizeOptionalText(submittedDraft.attributedUrl),
-            attributedLocator: normalizeOptionalText(
-              submittedDraft.attributedLocator,
-            ),
+            ...input,
+            idempotencyKey,
           });
+          if (
+            !requestGuard.isActive() ||
+            generation !== getOfflineStoreGeneration()
+          )
+            return;
           setDraft((current) =>
             isSameStandaloneDraft(current, submittedDraft)
               ? EMPTY_DRAFT
               : current,
           );
           setCaptureSessionId((prev) => prev + 1);
-          setConflict(null);
+          setCaptureSave({ kind: "idle" });
           setCaptureDialogOpen(false);
           toast.success(
             res.deduplicated
               ? "Matching Standalone Highlight already saved."
               : "Standalone Highlight saved.",
           );
+          if (captureDialogOpenRef.current) {
+            const saved = { id: res.highlight.id, documentId: null };
+            remember(
+              "new-highlight",
+              { page: "highlights", filters: activeFilter },
+              passagePath(saved),
+            );
+            router.push(passageHref(saved, "/highlights"));
+          }
         },
         refreshLoadedHighlightsForView,
       );
     } catch (err) {
       const parsedConflict = parseTargetConflict(err);
       if (parsedConflict !== null) {
-        setConflict(parsedConflict);
+        setCaptureSave({ kind: "conflict", conflict: parsedConflict });
       } else {
-        toast.error(
-          err instanceof Error
-            ? err.message
-            : "Could not save Standalone Highlight.",
-        );
+        setCaptureSave({
+          kind: "error",
+          payload,
+          idempotencyKey,
+          message: captureErrorMessage(err, "passage"),
+        });
       }
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -1656,6 +1621,18 @@ function HighlightsPageContent() {
     }
   }
 
+  useRestoreReaderRow(
+    entry?.origin.page === "highlights" && activeViewKey === initialViewKey
+      ? entry
+      : null,
+    !loading && !loadingMore && loadedPage.view === activeViewKey,
+    {
+      loadMore: visibleNextCursor
+        ? () => void loadHighlightsForView(activeViewKey, visibleNextCursor)
+        : undefined,
+    },
+  );
+
   const hasActiveFilters =
     originFilter !== "all" ||
     provenanceFilter !== "all" ||
@@ -1663,7 +1640,12 @@ function HighlightsPageContent() {
     submittedQuery.length > 0;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) =>
+        capture(event, { page: "highlights", filters: activeFilter })
+      }
+    >
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -1675,7 +1657,12 @@ function HighlightsPageContent() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={openCaptureDialog}>
+          <Button
+            data-reader-row="new-highlight"
+            type="button"
+            size="sm"
+            onClick={openCaptureDialog}
+          >
             <Plus className="size-3.5" aria-hidden="true" />
             <span>New highlight</span>
           </Button>
@@ -1698,7 +1685,7 @@ function HighlightsPageContent() {
         originFilter={originFilter}
         provenanceFilter={provenanceFilter}
         projectFilter={projectFilter}
-        projects={projects}
+        projects={projectList.projects}
         loading={loading}
         onSearchInputChange={setSearchInput}
         onSearchSubmit={handleSearchSubmit}
@@ -1814,20 +1801,19 @@ function HighlightsPageContent() {
         onOpenChange={(nextOpen) => {
           captureDialogOpenRef.current = nextOpen;
           setCaptureDialogOpen(nextOpen);
-          if (!nextOpen) {
-            setConflict(null);
+          if (!nextOpen && captureSave.kind === "conflict") {
+            setCaptureSave({ kind: "idle" });
           }
         }}
         sessionId={captureSessionId}
         draft={draft}
         onDraftChange={setDraft}
-        saving={saving}
-        conflict={conflict}
+        save={captureSave}
         onSubmit={(event) => void handleCaptureSubmit(event)}
         onOpenExisting={(id) => {
           captureDialogOpenRef.current = false;
           setCaptureDialogOpen(false);
-          setConflict(null);
+          setCaptureSave({ kind: "idle" });
           void openEditById(id);
         }}
       />
@@ -1851,8 +1837,9 @@ function HighlightsPageContent() {
       />
 
       <AssignHighlightProjectDialog
+        key={assignHighlight?.id}
         highlight={assignHighlight}
-        projects={projects}
+        list={projectList}
         open={assignDialogOpen}
         onOpenChange={setAssignDialogOpen}
       />
@@ -1861,6 +1848,14 @@ function HighlightsPageContent() {
 }
 
 export default function HighlightsPage() {
+  const active = usePortalSessionActive();
+  if (!active)
+    return (
+      <EmptyState
+        title="Session changed"
+        description="Sign in again to open Highlights."
+      />
+    );
   return (
     <Suspense fallback={null}>
       <HighlightsPageContent />

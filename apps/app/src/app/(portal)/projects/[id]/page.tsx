@@ -60,6 +60,11 @@ import {
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+import { passageHref } from "@/lib/passage";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { ProjectEmailAliasCard } from "@/components/projects/project-email-alias-card";
 import { ProjectSuggestedInboxCard } from "@/components/routing/project-suggestions-strip";
@@ -531,6 +536,7 @@ function ProjectDocumentsSection({
                   <CardContent className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0 flex-1">
                       <Link
+                        data-reader-row={`document:${doc.id}`}
                         href={buildDocumentReaderHref(
                           doc.id,
                           `/projects/${projectId}`,
@@ -648,10 +654,8 @@ function ProjectHighlightsSection({
                         </Badge>
                         {hl.documentId !== null ? (
                           <Link
-                            href={buildDocumentReaderHref(
-                              hl.documentId,
-                              `/projects/${projectId}`,
-                            )}
+                            data-reader-row={`source:${hl.id}`}
+                            href={passageHref(hl, `/projects/${projectId}`)}
                             className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
                           >
                             <BookOpen className="size-3.5" aria-hidden="true" />
@@ -688,7 +692,13 @@ function ProjectHighlightsSection({
                     </div>
 
                     <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed break-words text-highlight-foreground">
-                      <PassageContent text={hl.text} />
+                      <Link
+                        data-reader-row={key}
+                        href={passageHref(hl, `/projects/${projectId}`)}
+                        className="block hover:underline underline-offset-4 focus-visible:ring-2"
+                      >
+                        <PassageContent text={hl.text} />
+                      </Link>
                     </blockquote>
 
                     {hl.note ? (
@@ -774,6 +784,7 @@ function ProjectNotesSection({
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <Link
+                          data-reader-row={key}
                           href={`/notes/${note.id}`}
                           className="inline-flex items-center gap-2 text-sm font-semibold text-foreground hover:underline"
                         >
@@ -1276,6 +1287,14 @@ export default function ProjectDetailPage() {
     }
   }
 
+  const { entry, capture } = useReaderReturn();
+  useRestoreReaderRow(
+    entry?.origin.page === "project" && entry.origin.projectId === projectId
+      ? entry
+      : null,
+    status === "ready" && detail?.project.id === projectId,
+  );
+
   if (status === "not_found") {
     return (
       <div className="flex flex-col gap-6">
@@ -1368,7 +1387,10 @@ export default function ProjectDetailPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) => capture(event, { page: "project", projectId })}
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
           href="/projects"

@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { SyncPushInputSchema } from "@almetia/schemas";
+import {
+  projectMarkdownToReaderText,
+  SyncPushInputSchema,
+} from "@almetia/schemas";
 import { signOutAccount } from "@/lib/auth/sign-in";
 import {
   clearOfflineStore,
@@ -61,6 +64,7 @@ const NOTE_ID = "33333333-3333-4333-8333-333333333333";
 const CITING_NOTE_ID = "44444444-4444-4444-8444-444444444444";
 const DOC_ID = "55555555-5555-4555-8555-555555555555";
 const LINK_ID = "66666666-6666-4666-8666-666666666666";
+const HIGHLIGHT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 function installFetchMock(
   handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
@@ -134,6 +138,126 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     Reflect.set(globalThis, "fetch", ORIGINAL_FETCH);
     testNavigation.params = {};
     testNavigation.pushed = [];
+  });
+
+  test("Markdown and Reader open the same passage for a Highlight citation", async () => {
+    const { MarkdownContent } = await import("@almetia/ui");
+    const { ReaderSurface } =
+      await import("@/components/reader/reader-surface");
+    const { createReaderPreferences } =
+      await import("@/components/reader/reader-preferences");
+    const citation = `[Evidence](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)`;
+    render(
+      <>
+        <MarkdownContent content={citation} />
+        <ReaderSurface
+          snapshotId={DOC_ID}
+          projection={projectMarkdownToReaderText(citation)}
+          preferences={createReaderPreferences("test-note-citation")}
+          highlightSpans={[]}
+          findMatches={[]}
+          activeMatchIndex={-1}
+          focusedHighlightId={null}
+          savingSelection={false}
+          onSaveSelectionHighlight={async () => false}
+        />
+      </>,
+    );
+
+    expect(
+      screen
+        .getAllByRole("link", { name: "Evidence" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([`/highlights/${HIGHLIGHT_ID}`, `/highlights/${HIGHLIGHT_ID}`]);
+  });
+
+  test("a citation opens its passage with a return to the source Note and keeps unsaved edits", async () => {
+    const citation = `[Saved passage](almetia://highlight/${HIGHLIGHT_ID})`;
+    const href = `/highlights/${HIGHLIGHT_ID}?from=%2Fnotes%2F${NOTE_ID}`;
+    const detail = makeNoteDetail(citation);
+    const writes: string[] = [];
+    installFetchMock((url, init) => {
+      if (init?.method === "POST") writes.push(new URL(url).pathname);
+      if (url.includes("/trpc/space.me"))
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      if (url.includes("/trpc/notes.get")) {
+        return trpcOk({
+          ...detail,
+          outgoingLinks: detail.outgoingLinks.map((link) => ({
+            ...link,
+            toType: "highlight",
+            toId: HIGHLIGHT_ID,
+            toTitle: "The second passage",
+          })),
+          backlinks: detail.backlinks.map((item) => ({
+            ...item,
+            excerpt: `[Supporting passage](almetia://highlight/${HIGHLIGHT_ID})`,
+          })),
+        });
+      }
+      if (url.includes("/trpc/documents.list"))
+        return trpcOk({ documents: [] });
+      if (url.includes("/trpc/highlights.list"))
+        return trpcOk({ highlights: [], nextCursor: "more" });
+      if (url.includes("/trpc/notes.list"))
+        return trpcOk({ notes: [detail.note] });
+      return trpcOk({});
+    });
+
+    const user = userEvent.setup();
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const index = render(<NotesIndexPage />);
+    const preview = await screen.findByRole("link", { name: "Saved passage" });
+    expect(preview.getAttribute("href")).toBe(href);
+    await user.click(screen.getByRole("button", { name: "New Note" }));
+    await user.type(
+      screen.getByRole("textbox", { name: "Note title" }),
+      "Unsaved",
+    );
+    expect(
+      screen
+        .getByRole("link", { name: "Saved passage" })
+        .getAttribute("target"),
+    ).toBe("_blank");
+    await act(async () => clearOfflineStore());
+    expect(screen.queryByRole("link", { name: "Saved passage" })).toBeNull();
+    index.unmount();
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    render(<NoteDetailPage />);
+    const outgoing = await screen.findByRole("link", {
+      name: /The second passage/,
+    });
+    expect(outgoing.getAttribute("href")).toBe(href);
+    expect(outgoing.getAttribute("target")).toBeNull();
+    const excerpt = screen.getByRole("link", { name: "Supporting passage" });
+    expect(excerpt.getAttribute("href")).toBe(
+      `/highlights/${HIGHLIGHT_ID}?from=%2Fnotes%2F${CITING_NOTE_ID}`,
+    );
+    await user.click(
+      await screen.findByRole("link", { name: "Saved passage" }),
+    );
+    expect(testNavigation.pushed).toEqual([href]);
+
+    const title = screen.getByRole("textbox", { name: "Note title" });
+    await user.type(title, " draft");
+    expect(outgoing.getAttribute("target")).toBe("_blank");
+    expect(
+      screen
+        .getByRole("link", { name: "Supporting passage" })
+        .getAttribute("target"),
+    ).toBe("_blank");
+    await user.click(outgoing);
+    expect(title).toHaveProperty("value", "Evergreen Synthesis draft");
+    expect(writes).toEqual([]);
+    await act(async () => clearOfflineStore());
+    expect(
+      screen.queryByRole("link", { name: /The second passage/ }),
+    ).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Note title" })).toBeNull();
   });
 
   test("inserts typed @ mention with selected relation, renders preview switch and backlinks, and saves over /trpc with 0 /v1 calls", async () => {

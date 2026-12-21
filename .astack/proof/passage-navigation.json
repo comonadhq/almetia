@@ -1,0 +1,626 @@
+{
+  "version": 1,
+  "change": "passage-navigation",
+  "base": "81b1d922a93ae5535286f3eaaabbcb7014d20ec0",
+  "scope": [
+    {
+      "path": ".astack/proof/agent-renewal.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": ".astack/proof/passage-navigation.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/[id]/page.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/layout.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/[id]/page.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/page.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "PROJECT"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/search/page.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/components/capture-error.ts",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/components/notes/note-backlinks.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/components/notes/note-editor.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/components/notes/note-links.ts",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/components/notes/passage-notes.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/components/portal-session.ts",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/components/projects/assign-highlight-project-dialog.tsx",
+      "obligation": "PROJECT"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-return.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/components/today/quote-of-the-day-card.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/lib/passage.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/lib/search-snippet.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/lib/today-view.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/lib/use-project-options.ts",
+      "obligation": "PROJECT"
+    },
+    {
+      "path": "apps/app/src/test/agent-passage.test.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/test/app-shell.test.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/test/captures-inbox.test.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/test/notes-editor.test.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/test/passage-notes.test.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "apps/app/src/test/passage-save.test.tsx",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "apps/app/src/test/passage.test.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/test/portal-m2.test.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/test/portal-polish.test.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/app/src/test/today-navigation.test.tsx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "apps/docs/content/docs/quickstart.mdx",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "docs/plans/reading-memory/B03.md",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "docs/plans/reading-memory/B04.md",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/PassageNavigation.cfg",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/PassageNavigation.tla",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/agent-renewal-contract.md",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/agent-renewal-links.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/ci-sharding-links.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/passage-navigation-links.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "packages/ui/src/components/markdown-content.tsx",
+      "obligation": "NOTE"
+    },
+    {
+      "path": "tooling/ci-affected.test.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-experience-m1.spec.ts",
+      "obligation": "SAVE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-helpers.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-passages.spec.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-review.spec.ts",
+      "obligation": "OPEN"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "OPEN"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/lib/passage.ts",
+      "symbol": "PassageRef"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Evergreen Note",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Learning Enrolment"
+    ],
+    "invariants": [
+      {
+        "name": "Retry of an unchanged draft yields one stored result even after a lost reply.",
+        "modelRef": "OneCapture"
+      },
+      {
+        "name": "Each link selects its visible Highlight and opens the parent only when available.",
+        "modelRef": "Exact"
+      },
+      {
+        "name": "Back keeps the selected row and the safe origin, including the filter.",
+        "modelRef": "ReturnToRow"
+      },
+      {
+        "name": "Opening a passage keeps progress and learning unchanged.",
+        "modelRef": "ReadOnly"
+      },
+      {
+        "name": "Only a confirmed Note stores the citation to the selected passage.",
+        "modelRef": "NoteChoice"
+      },
+      {
+        "name": "A direct membership change preserves the membership inherited from a Document.",
+        "modelRef": "Membership"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0006-projects-are-a-third-axis-held-in-one-membership-table.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0006-projects-are-a-third-axis-held-in-one-membership-table.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/passage-navigation-links.json",
+      "criteria": ["SAVE", "OPEN", "RETURN", "NOTE", "PROJECT"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "OriginQuery",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "OriginQuery"
+        }
+      },
+      {
+        "name": "OriginCandidate",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "OriginCandidate"
+        }
+      },
+      {
+        "name": "ReaderBackOrigin",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "ReaderBackOrigin"
+        }
+      },
+      {
+        "name": "ReaderBackHref",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "ReaderBackHref"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "requestedOrigin",
+        "from": "OriginQuery",
+        "to": "OriginCandidate",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "requestedOrigin"
+        },
+        "effects": []
+      },
+      {
+        "name": "resolveReaderBackOrigin",
+        "from": "OriginCandidate",
+        "to": "ReaderBackOrigin",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "resolveReaderBackOrigin"
+        },
+        "effects": []
+      },
+      {
+        "name": "backHref",
+        "from": "ReaderBackOrigin",
+        "to": "ReaderBackHref",
+        "link": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "backHref"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["backHref", "resolveReaderBackOrigin", "requestedOrigin"],
+        "op": "o"
+      }
+    ],
+    "equality": "Compare the exact internal path and encoded query. All groupings leave the input unchanged and have no effects.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:passage-composition"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:passage-composition"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:passage-composition"
+      }
+    ],
+    "typedWitness": "apps/app/src/test/passage.test.ts"
+  },
+  "abstraction": {
+    "hides": "A result row, its permitted parent and its return route have separate identities. The link selects one reading destination.",
+    "callersKnow": [
+      "Supply the Highlight ID, its visible Document ID if present, and the current view.",
+      "The reader selects Edit, adds a Project or confirms a Note separately."
+    ],
+    "deletionTest": "Two search hits can share a Document. Matching only the Document highlights the wrong words and restores the first result.",
+    "alternatives": [
+      {
+        "name": "Open the editor for every passage",
+        "rejectedBecause": "Readers can change the text by accident. A linked Highlight also loses its source context."
+      },
+      {
+        "name": "Use browser history alone",
+        "rejectedBecause": "An external citation has no previous library view. History cannot identify a sibling row."
+      }
+    ],
+    "relation": [
+      {
+        "modelAction": "Open",
+        "concrete": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "passagePath"
+        }
+      },
+      {
+        "modelAction": "Back",
+        "concrete": {
+          "path": "apps/app/src/lib/passage.ts",
+          "symbol": "resolveReaderBackOrigin"
+        }
+      },
+      {
+        "modelAction": "Details",
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-return.tsx",
+          "symbol": "PassageLink"
+        }
+      },
+      {
+        "modelAction": "Back",
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-return.tsx",
+          "symbol": "useRestoreReaderRow"
+        }
+      },
+      {
+        "modelAction": "Submit",
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+          "symbol": "handleCaptureSubmit"
+        }
+      },
+      {
+        "modelAction": "Retry",
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+          "symbol": "handleSaveUrl"
+        }
+      },
+      {
+        "modelAction": "Assign",
+        "concrete": {
+          "path": "apps/app/src/components/projects/assign-highlight-project-dialog.tsx",
+          "symbol": "handleAssign"
+        }
+      },
+      {
+        "modelAction": "Remove",
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+          "symbol": "ProjectHighlightsSection"
+        }
+      },
+      {
+        "modelAction": "Compose",
+        "concrete": {
+          "path": "apps/app/src/components/notes/passage-notes.tsx",
+          "symbol": "PassageNotes"
+        }
+      }
+    ],
+    "omitted": [
+      "The browser measures pixels, theme, focus and the effect of stale offsets. The model uses two row identities.",
+      "A capture request commits in one step. Mounted tests compare the submitted keys before and after a lost reply."
+    ]
+  },
+  "model": {
+    "module": "formal/PassageNavigation.tla",
+    "config": "formal/PassageNavigation.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two passage IDs, three origins and one optional parent with visibility and inherited membership.",
+      "One capture with two keys, one existing copy or none, one Project and one Note."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "OneCapture",
+      "Exact",
+      "ReturnToRow",
+      "ReadOnly",
+      "NoteChoice",
+      "Membership"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Retry",
+      "original": "!.key = current.key",
+      "replacement": "!.key = 2",
+      "defect": "A lost reply causes a retry with a fresh request key.",
+      "expect": {
+        "kind": "invariant",
+        "name": "OneCapture"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Open",
+      "original": "!.target = IF visible THEN row ELSE 0",
+      "replacement": "!.target = IF visible THEN 1 ELSE 0",
+      "defect": "Two matches in one article always open the first passage.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Exact"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Back",
+      "original": "!.focus = row",
+      "replacement": "!.focus = 1",
+      "defect": "Back selects the first sibling.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ReturnToRow"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Open",
+      "original": "!.position = current.position",
+      "replacement": "!.position = 0",
+      "defect": "Navigation overwrites the saved reading position.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ReadOnly"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Details",
+      "original": "!.route = current.route",
+      "replacement": "!.route = \"recent\"",
+      "defect": "Opening Notes and Projects loses the original filters.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ReturnToRow"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Confirm",
+      "original": "!.learning = current.learning",
+      "replacement": "!.learning = TRUE",
+      "defect": "Adding a Note starts practice without consent.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ReadOnly"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Assign",
+      "original": "!.direct = current.target",
+      "replacement": "!.direct = 1",
+      "defect": "The Project adds the first passage instead of the selected one.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Membership"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Cancel",
+      "original": "!.note = 0",
+      "replacement": "!.note = current.target",
+      "defect": "Cancel creates a Note.",
+      "expect": {
+        "kind": "invariant",
+        "name": "NoteChoice"
+      }
+    },
+    {
+      "file": "formal/PassageNavigation.tla",
+      "action": "Assign",
+      "original": "!.via = current.via",
+      "replacement": "!.via = FALSE",
+      "defect": "Adding a passage directly hides inherited membership.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Membership"
+      }
+    }
+  ],
+  "limits": [
+    "The finite checks exclude search ranking, remote workers and cross-device sync.",
+    "Chromium uses isolated local accounts. The return state belongs to the current tab and navigation session."
+  ]
+}

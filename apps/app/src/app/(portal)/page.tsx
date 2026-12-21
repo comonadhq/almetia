@@ -48,6 +48,11 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  useReaderReturn,
+  useRestoreReaderRow,
+} from "@/components/reader/reader-return";
+import { passageHref } from "@/lib/passage";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
@@ -265,7 +270,7 @@ function InboxPreviewSection({
           description="Save a link, subscribe to a feed, or import reads to start triaging."
           action={
             <Link
-              href="/inbox"
+              href="/inbox?save=link"
               className={buttonVariants({ variant: "outline", size: "sm" })}
             >
               <Inbox className="size-3.5" aria-hidden="true" />
@@ -281,6 +286,7 @@ function InboxPreviewSection({
                 <CardContent className="flex items-center justify-between gap-3 pt-4">
                   <div className="min-w-0 flex-1">
                     <Link
+                      data-reader-row={`inbox:${doc.id}`}
                       href={buildDocumentReaderHref(doc.id, "/")}
                       className="block truncate text-sm font-medium text-foreground hover:underline"
                     >
@@ -351,6 +357,7 @@ function ContinueReadingSection({
                   <CardContent className="flex flex-col gap-2 pt-4">
                     <div className="flex items-center justify-between gap-2">
                       <Link
+                        data-reader-row={`continue:${doc.id}`}
                         href={buildDocumentReaderHref(doc.id, "/")}
                         className="truncate text-sm font-medium text-foreground hover:underline"
                       >
@@ -415,7 +422,7 @@ function RecentHighlightsSection({
           description="Save a Standalone Highlight or highlight passages while reading Documents."
           action={
             <Link
-              href="/highlights"
+              href="/highlights?save=passage"
               className={buttonVariants({ variant: "outline", size: "sm" })}
             >
               <Highlighter className="size-3.5" aria-hidden="true" />
@@ -446,7 +453,8 @@ function RecentHighlightsSection({
                     </div>
                     {item.documentId !== null ? (
                       <Link
-                        href={buildDocumentReaderHref(item.documentId, "/")}
+                        data-reader-row={`source:${item.id}`}
+                        href={passageHref(item, "/")}
                         className="inline-flex max-w-60 items-center gap-1 text-xs font-medium text-accent hover:underline"
                       >
                         <BookOpen
@@ -465,9 +473,15 @@ function RecentHighlightsSection({
                   </div>
 
                   <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
-                    <p className="line-clamp-3 break-words">
-                      <PassageContent text={item.text} />
-                    </p>
+                    <Link
+                      data-reader-row={`highlight:${item.id}`}
+                      href={passageHref(item, "/")}
+                      className="block hover:underline underline-offset-4 focus-visible:ring-2"
+                    >
+                      <p className="line-clamp-3 break-words">
+                        <PassageContent text={item.text} />
+                      </p>
+                    </Link>
                   </blockquote>
 
                   {item.note ? (
@@ -587,6 +601,29 @@ function ActiveProjectsSection({
   );
 }
 
+function CaptureSource({ capture }: { readonly capture: CaptureEventSummary }) {
+  const label = formatSourceLabel(capture.provider);
+  const { resultNoteId, resultDocumentId, resultHighlightId } = capture;
+  const href = resultHighlightId
+    ? passageHref({ id: resultHighlightId, documentId: resultDocumentId }, "/")
+    : resultNoteId
+      ? (`/notes/${resultNoteId}` as const)
+      : resultDocumentId
+        ? buildDocumentReaderHref(resultDocumentId, "/")
+        : null;
+  return capture.state === "completed" && href ? (
+    <Link
+      href={href}
+      data-reader-row={`capture:${capture.id}`}
+      className="text-accent hover:underline focus-visible:ring-2"
+    >
+      {label}
+    </Link>
+  ) : (
+    label
+  );
+}
+
 function RecentCapturesSection({
   items,
 }: {
@@ -626,7 +663,7 @@ function RecentCapturesSection({
                     aria-hidden="true"
                   />
                   <span className="truncate text-xs font-medium text-foreground">
-                    {formatSourceLabel(capture.provider)}
+                    <CaptureSource capture={capture} />
                   </span>
                 </div>
                 <Badge
@@ -1892,8 +1929,17 @@ export default function TodayPage() {
   const inboxCount =
     summaryState.kind === "ready" ? summaryState.data.inboxCount : null;
 
+  const { capture, entry } = useReaderReturn();
+  useRestoreReaderRow(
+    entry?.origin.page === "today" ? entry : null,
+    summaryState.kind === "ready",
+  );
+
   return (
-    <div className="flex flex-col gap-6">
+    <div
+      className="flex flex-col gap-6"
+      onClickCapture={(event) => capture(event, { page: "today" })}
+    >
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -1917,7 +1963,7 @@ export default function TodayPage() {
             </span>
           </Link>
           <Link
-            href="/highlights"
+            href="/highlights?save=passage"
             className={buttonVariants({ variant: "outline", size: "sm" })}
           >
             <Highlighter className="size-3.5" aria-hidden="true" />

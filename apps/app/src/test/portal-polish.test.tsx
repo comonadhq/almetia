@@ -207,13 +207,13 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       name: /Thinking in Systems.*Donella Meadows/,
     });
     expect(docLink.getAttribute("href")).toBe(
-      `/documents/${docId}?from=%2Fhighlights`,
+      `/documents/${docId}?highlight=${hl1.id}&from=%2Fhighlights`,
     );
     assertValidHeadingHierarchy(container);
 
     await user.click(screen.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     expect(
       within(captureDialog).getByRole("textbox", { name: "Passage text" }),
@@ -223,13 +223,16 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     );
     await waitFor(() => {
       expect(
-        screen.queryByRole("dialog", { name: "Capture Standalone Highlight" }),
+        screen.queryByRole("dialog", { name: "Save a passage" }),
       ).toBeNull();
     });
 
     await user.click(screen.getByRole("button", { name: "Load more" }));
     await screen.findByText("Page two standalone passage");
     expect(screen.getByText("Saved passages (2+)")).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: hl2.text }).getAttribute("href"),
+    ).toBe(`/highlights/${hl2.id}?from=%2Fhighlights`);
 
     await user.click(screen.getByRole("button", { name: "Load more" }));
     await waitFor(() => {
@@ -337,6 +340,16 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     const projectId = "10000000-0000-4000-8000-000000000011";
     const docId = "30000000-0000-4000-8000-000000000011";
     const noteId = "70000000-0000-4000-8000-000000000011";
+    const direct = makeHighlight({
+      id: "40000000-0000-4000-8000-000000000011",
+      text: "Direct words",
+    });
+    const via = makeHighlight({
+      id: "40000000-0000-4000-8000-000000000012",
+      text: "Inherited words",
+      documentId: docId,
+      documentTitle: "Unread Field Paper",
+    });
     testNavigation.params = { id: projectId };
     testNavigation.pathname = `/projects/${projectId}`;
 
@@ -352,7 +365,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
             emailAlias: null,
             learningPaused: false,
             documentCount: 1,
-            highlightCount: 0,
+            highlightCount: 2,
             noteCount: 1,
             syncSeq: 1,
             syncXid: 1,
@@ -372,7 +385,10 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
               updatedAt: "2026-12-07T12:00:00.000Z",
             },
           ],
-          highlights: [],
+          highlights: [
+            { ...direct, membership: "explicit" },
+            { ...via, membership: "inherited" },
+          ],
           notes: [
             {
               id: noteId,
@@ -411,6 +427,20 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     });
     expect(noteLink.getAttribute("href")).toBe(`/notes/${noteId}`);
 
+    const directLink = screen.getByRole("link", { name: direct.text });
+    const viaLink = screen.getByRole("link", { name: via.text });
+    expect(directLink.getAttribute("href")).toBe(
+      `/highlights/${direct.id}?from=%2Fprojects%2F${projectId}`,
+    );
+    expect(viaLink.getAttribute("href")).toBe(
+      `/documents/${docId}?highlight=${via.id}&from=%2Fprojects%2F${projectId}`,
+    );
+    expect(directLink.closest("li")?.textContent).toContain("Explicit");
+    expect(directLink.closest("li")?.textContent).toContain("Remove");
+    expect(viaLink.closest("li")?.textContent).toContain(
+      "Inherited from Document",
+    );
+    expect(viaLink.closest("li")?.textContent).not.toContain("Remove");
     const badges = Array.from(
       container.querySelectorAll('[data-slot="badge"]'),
     ).map((node) => node.textContent?.trim() ?? "");
@@ -614,7 +644,8 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
               matchedIn: ["title", "body"],
               sources: ["vector", "fts"],
               score: 0.91,
-              appUrl: null,
+              appUrl:
+                "https://app.almetia.com/documents/30000000-0000-4000-8000-000000000099",
               citation: {
                 kind: "document",
                 documentId: "30000000-0000-4000-8000-000000000099",
@@ -844,7 +875,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
 
     await user.click(screen.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     await user.type(
       within(captureDialog).getByRole("textbox", { name: "Passage text" }),
@@ -852,7 +883,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     );
     await user.click(
       within(captureDialog).getByRole("button", {
-        name: "Save Standalone Highlight",
+        name: "Save passage",
       }),
     );
     const editExistingLink = await within(captureDialog).findByRole("link", {
@@ -866,7 +897,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
 
     await user.click(screen.getByRole("button", { name: "New highlight" }));
     await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
 
     await act(async () => {
@@ -879,9 +910,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     expect(
       screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
     ).toBeNull();
-    expect(
-      screen.getByRole("dialog", { name: "Capture Standalone Highlight" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Save a passage" })).toBeTruthy();
   });
 
   test("ReaderSurface normalizes Markdown headings starting at ## or skipping levels without breaking h1 to h3 order [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-reader-headings]", async () => {
@@ -1079,7 +1108,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
 
     await user.click(screen.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     await user.type(
       within(captureDialog).getByRole("textbox", { name: "Passage text" }),
@@ -1087,7 +1116,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     );
     await user.click(
       within(captureDialog).getByRole("button", {
-        name: "Save Standalone Highlight",
+        name: "Save passage",
       }),
     );
     await screen.findByText("Newly captured row on expanded view");

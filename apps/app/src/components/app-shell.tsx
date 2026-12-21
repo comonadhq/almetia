@@ -34,6 +34,10 @@ import {
   DrawerTrigger,
   type HotkeyCatalog,
   listShortcutHelp,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
   Separator,
   ShortcutHelpDialog,
   type ShortcutHelpSection,
@@ -60,12 +64,14 @@ import {
   Inbox,
   Keyboard,
   Library,
+  Link2,
   LogOut,
   Menu as MenuIcon,
   Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   Rss,
   Search,
   Settings,
@@ -89,7 +95,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { ReaderReturnProvider } from "./reader/reader-return";
+import { ReaderReturnProvider, useReaderReturn } from "./reader/reader-return";
+import { PortalOwnerContext } from "./portal-session";
 import { createApiClient, searchLibrary } from "@/lib/api";
 import {
   signOutAccount,
@@ -99,6 +106,7 @@ import {
   LIBRARY_KIND_LABEL,
   libraryHitHref,
   libraryHitTitle,
+  libraryRowKey,
   SearchSnippet,
 } from "@/lib/search-snippet";
 
@@ -305,7 +313,7 @@ function NavList({
       className={
         collapsed
           ? "flex flex-1 flex-col items-center gap-1"
-          : "flex flex-1 flex-col gap-4"
+          : "flex flex-1 flex-col gap-4 [@media(max-height:850px)]:gap-2"
       }
     >
       {NAV_GROUPS.map((group, groupIndex) => (
@@ -531,7 +539,7 @@ function AccountPanel({
   }
 
   return (
-    <div className="mt-4 flex flex-col gap-3 border-t border-gray-alpha-100 pt-4">
+    <div className="mt-3 flex flex-col gap-2 border-t border-gray-alpha-100 pt-3">
       <Button
         type="button"
         variant="ghost"
@@ -587,6 +595,56 @@ function AccountPanel({
         </Link>
       )}
     </div>
+  );
+}
+
+const saveActions = [
+  {
+    value: "save-link",
+    href: "/inbox?save=link",
+    label: "Save link",
+    keywords: ["article", "url"],
+    icon: Link2,
+  },
+  {
+    value: "save-passage",
+    href: "/highlights?save=passage",
+    label: "Save passage",
+    keywords: ["highlight", "quote", "quotation"],
+    icon: Highlighter,
+  },
+] as const;
+
+function SaveMenu({ compact = false }: { readonly compact?: boolean }) {
+  const router = useRouter();
+  return (
+    <Menu>
+      <MenuTrigger
+        variant="default"
+        size={compact ? "icon" : "default"}
+        aria-label="Save"
+        className="motion-reduce:transition-none"
+      >
+        <Plus aria-hidden="true" />
+        {!compact && <span>Save</span>}
+      </MenuTrigger>
+      <MenuContent
+        align="start"
+        className="min-w-48 motion-safe:transition-[opacity,transform] motion-safe:duration-[120ms] data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none"
+      >
+        {saveActions.map(({ value, href, label, icon: Icon }) => (
+          <MenuItem
+            key={value}
+            value={value}
+            className="min-h-11"
+            onSelect={() => router.push(href)}
+          >
+            <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
+            {label}
+          </MenuItem>
+        ))}
+      </MenuContent>
+    </Menu>
   );
 }
 
@@ -682,16 +740,19 @@ function MobileHeader({
         </Link>
       </div>
 
-      <Button
-        type="button"
-        variant="outline"
-        size="icon"
-        aria-label="Open command palette"
-        aria-keyshortcuts={paletteAriaKeyshortcuts}
-        onClick={onOpenPalette}
-      >
-        <Search className="size-4" aria-hidden="true" />
-      </Button>
+      <div className="flex items-center gap-2">
+        <SaveMenu />
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          aria-label="Open command palette"
+          aria-keyshortcuts={paletteAriaKeyshortcuts}
+          onClick={onOpenPalette}
+        >
+          <Search className="size-4" aria-hidden="true" />
+        </Button>
+      </div>
     </header>
   );
 }
@@ -734,7 +795,7 @@ function DesktopSidebar({
   return (
     <aside
       data-sidebar={sidebarState}
-      className={`hidden shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle py-4 transition-[width] duration-150 md:sticky md:top-0 md:flex md:h-dvh md:overflow-y-auto ${
+      className={`hidden shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle py-4 motion-safe:transition-[width] motion-safe:duration-150 md:sticky md:top-0 md:flex md:h-dvh md:overflow-y-auto ${
         isCollapsed ? "items-center px-2 md:w-16" : "px-4 md:w-64"
       }`}
     >
@@ -796,52 +857,61 @@ function DesktopSidebar({
         </Tooltip>
       </div>
 
-      {isCollapsed ? (
-        <div className="mt-3">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  aria-label="Open command palette"
-                  aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
-                  onClick={onOpenPalette}
-                />
-              }
-            >
-              <Search className="size-4" aria-hidden="true" />
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              <span>Command palette</span>
-              <TooltipShortcut>{paletteShortcut.text}</TooltipShortcut>
-            </TooltipContent>
-          </Tooltip>
-        </div>
-      ) : (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="mt-4 w-full justify-between text-muted-foreground hover:text-foreground"
-          aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
-          onClick={onOpenPalette}
-        >
-          <span className="inline-flex items-center gap-2">
-            <Search className="size-3.5" aria-hidden="true" />
-            <span>Jump to...</span>
-          </span>
-          <kbd
-            aria-hidden="true"
-            className="rounded-sm border-0 bg-gray-alpha-100 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+      <div
+        className={cn(
+          "mt-4 flex items-center gap-2",
+          isCollapsed && "flex-col",
+        )}
+      >
+        <SaveMenu compact={isCollapsed} />
+        {isCollapsed ? (
+          <div>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    aria-label="Open command palette"
+                    aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
+                    onClick={onOpenPalette}
+                  />
+                }
+              >
+                <Search className="size-4" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="right">
+                <span>Command palette</span>
+                <TooltipShortcut>{paletteShortcut.text}</TooltipShortcut>
+              </TooltipContent>
+            </Tooltip>
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-9 min-w-0 flex-1 justify-between text-muted-foreground hover:text-foreground"
+            aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
+            onClick={onOpenPalette}
           >
-            {paletteShortcut.text}
-          </kbd>
-        </Button>
-      )}
-
-      <div className="mt-5 flex w-full flex-1 flex-col">
+            <span className="inline-flex items-center gap-2">
+              <Search className="size-3.5" aria-hidden="true" />
+              <span>
+                Search<span className="sr-only"> commands and library</span>
+              </span>
+            </span>
+            <kbd
+              aria-hidden="true"
+              className="rounded-sm border-0 bg-gray-alpha-100 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+            >
+              {paletteShortcut.text}
+            </kbd>
+          </Button>
+        )}
+      </div>
+      <div className="mt-3 flex w-full flex-1 flex-col">
         <NavList
           id="portal-desktop-nav"
           pathname={pathname}
@@ -920,6 +990,7 @@ function buildPaletteSections(
     {
       label: "Actions",
       commands: [
+        ...saveActions,
         ...(sidebarCommand === null ? [] : [sidebarCommand]),
         {
           value: "show-shortcuts",
@@ -969,7 +1040,9 @@ async function loadPaletteLibrary(
     { query, limit: PALETTE_LIBRARY_LIMIT },
     { signal },
   );
-  return response.hits.map((hit) => ({ query, hit }));
+  return response.hits
+    .filter((hit) => hit.appUrl !== null)
+    .map((hit) => ({ query, hit }));
 }
 
 function describeLibraryStatus(
@@ -995,6 +1068,7 @@ function CommandPaletteBody({
   readonly onClose: () => void;
 }) {
   const router = useRouter();
+  const { rememberCommand } = useReaderReturn();
   const [query, setQuery] = useState("");
   const library = useAsyncOptions(loadPaletteLibrary, {
     debounce: 200,
@@ -1023,12 +1097,18 @@ function CommandPaletteBody({
       router.push(`/search?q=${encodeURIComponent(needle)}`);
       return;
     }
-    const hit = hits.find(
+    const index = hits.findIndex(
       (candidate) => libraryCommandValue(candidate) === value,
     );
+    const hit = hits[index];
     if (hit !== undefined) {
+      const href = libraryHitHref(
+        hit,
+        `/search?q=${encodeURIComponent(needle)}`,
+      );
+      rememberCommand(needle, libraryRowKey(hit), href, index);
       onClose();
-      router.push(libraryHitHref(hit));
+      router.push(href);
       return;
     }
     onAction(value);
@@ -1171,11 +1251,13 @@ function CommandPaletteDialog({
 
 export function AppShell({
   userEmail,
+  ownerId = null,
   initialSidebarState = "expanded",
   badgeCounts,
   children,
 }: {
   readonly userEmail: string | null;
+  readonly ownerId?: string | null;
   readonly initialSidebarState?: SidebarState;
   readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
   readonly children: React.ReactNode;
@@ -1318,7 +1400,9 @@ export function AppShell({
 
   function handleCommandAction(value: string) {
     setPaletteOpen(false);
-    const navMatch = ALL_NAV_ITEMS.find((item) => item.id === value);
+    const navMatch =
+      ALL_NAV_ITEMS.find((item) => item.id === value) ??
+      saveActions.find((item) => item.value === value);
     if (navMatch !== undefined) {
       router.push(navMatch.href);
       return;
@@ -1379,30 +1463,32 @@ export function AppShell({
           />
         </>
       )}
-      <main
-        className={cn(
-          "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
-          !isDocumentDetail && "pt-6 md:px-10 md:py-8",
-        )}
-      >
-        <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
-          <ReaderReturnProvider key={userEmail}>
-            {isDocumentDetail ? (
-              children
-            ) : (
-              <div className="mx-auto max-w-5xl">{children}</div>
+      <PortalOwnerContext.Provider value={ownerId} key={ownerId ?? userEmail}>
+        <ReaderReturnProvider>
+          <main
+            className={cn(
+              "min-w-0 flex-1 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6",
+              !isDocumentDetail && "pt-6 md:px-10 md:py-8",
             )}
-          </ReaderReturnProvider>
-        </ShortcutHelpTriggerContext.Provider>
-      </main>
+          >
+            <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
+              {isDocumentDetail ? (
+                children
+              ) : (
+                <div className="mx-auto max-w-5xl">{children}</div>
+              )}
+            </ShortcutHelpTriggerContext.Provider>
+          </main>
 
-      <CommandPaletteDialog
-        open={paletteOpen}
-        sidebarCommand={sidebarCommand}
-        contentRef={paletteContentRef}
-        onOpenChange={setPaletteOpen}
-        onAction={handleCommandAction}
-      />
+          <CommandPaletteDialog
+            open={paletteOpen}
+            sidebarCommand={sidebarCommand}
+            contentRef={paletteContentRef}
+            onOpenChange={setPaletteOpen}
+            onAction={handleCommandAction}
+          />
+        </ReaderReturnProvider>
+      </PortalOwnerContext.Provider>
 
       <ShortcutHelpDialog
         open={helpOpen}

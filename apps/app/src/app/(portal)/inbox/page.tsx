@@ -1,11 +1,21 @@
 "use client";
 
+import { captureErrorMessage } from "@/components/capture-error";
+import {
+  PortalOwnerContext,
+  usePortalSessionActive,
+} from "@/components/portal-session";
+import { getOfflineStoreGeneration } from "@/lib/offline-store";
 import {
   useReaderReturn,
   useRestoreReaderRow,
 } from "@/components/reader/reader-return";
 
-import type { BrainState, TriageState } from "@almetia/schemas";
+import {
+  type BrainState,
+  HttpUrlSchema,
+  type TriageState,
+} from "@almetia/schemas";
 import {
   Badge,
   Button,
@@ -27,8 +37,16 @@ import {
   useHotkeys,
 } from "@almetia/ui";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   buildDocumentReaderHref,
   DocumentListCard,
@@ -42,6 +60,7 @@ import {
   discardCapture,
   dismissProjectSuggestion,
   fetchTriageQueue,
+  type LinkReceipt,
   listCaptures,
   type ProjectRoutingSuggestion,
   retryCapture,
@@ -273,38 +292,141 @@ function FailedCapturesCard({
   );
 }
 
-function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
+type LinkSave =
+  | { readonly kind: "idle" | "saving" }
+  | { readonly kind: "saved"; readonly receipt: LinkReceipt }
+  | {
+      readonly kind: "error";
+      readonly url: string;
+      readonly title: string;
+      readonly idempotencyKey: string;
+      readonly message: string;
+    };
+
+function SavedLink({
+  receipt,
+  activeTab,
+}: {
+  readonly receipt: LinkReceipt;
+  readonly activeTab: InboxTab;
+}) {
+  const { capture } = useReaderReturn();
+  const { document, deduplicated, jobQueued } = receipt;
+  const original =
+    document.fetchStatus === "failed"
+      ? HttpUrlSchema.safeParse(document.canonicalUrl).data
+      : undefined;
+  const copyStatus = {
+    pending: jobQueued ? "Copy queued." : "Copy pending.",
+    fetching: "Copy in progress.",
+    ready: "Copy ready.",
+    failed:
+      original && document.fetchError !== "blocked_target"
+        ? "Copy failed. Open the Document to retry."
+        : "Copy failed.",
+  }[document.fetchStatus];
+
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-gray-alpha-100 pt-3 text-sm">
+      <div className="min-w-0 flex-1 basis-56">
+        <p className="font-medium [overflow-wrap:anywhere]">{document.title}</p>
+        <p className="text-muted-foreground">
+          {deduplicated ? "Already saved." : "Link saved."} {copyStatus}
+        </p>
+      </div>
+      <Link
+        data-reader-row="saved-link"
+        href={buildDocumentReaderHref(document.id, "/inbox")}
+        onClick={(event) =>
+          capture(event, { page: "inbox", tab: activeTab, receipt })
+        }
+        className="inline-flex min-h-11 items-center font-medium underline underline-offset-4 focus-visible:ring-2"
+      >
+        Open Document
+      </Link>
+      {original ? (
+        <a
+          href={original}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex min-h-11 items-center text-muted-foreground underline underline-offset-4 hover:text-foreground focus-visible:ring-2"
+        >
+          Open original
+        </a>
+      ) : null}
+    </div>
+  );
+}
+
+function SaveUrlCard({
+  activeTab,
+  onSaved,
+}: {
+  readonly activeTab: InboxTab;
+  readonly onSaved: () => Promise<void>;
+}) {
+  const { entry } = useReaderReturn();
+  const expectedOwnerId = useContext(PortalOwnerContext);
+  const receipt =
+    entry?.origin.page === "inbox" ? entry.origin.receipt : undefined;
+  const saveParam = useSearchParams().get("save");
+  const urlField = useRef<HTMLInputElement>(null);
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [save, setSave] = useState<LinkSave>(
+    receipt ? { kind: "saved", receipt } : { kind: "idle" },
+  );
+  const saving = save.kind === "saving";
+  const url = urlInput.trim();
+  const title = titleInput.trim();
+  const retry =
+    save.kind === "error" && save.url === url && save.title === title
+      ? save
+      : null;
+
+  useEffect(() => {
+    const location = new URL(window.location.href);
+    if ((saveParam ?? location.searchParams.get("save")) !== "link") return;
+    location.searchParams.delete("save");
+    window.history.replaceState(null, "", location);
+    urlField.current?.focus();
+  }, [saveParam]);
 
   async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmedUrl = urlInput.trim();
-    if (trimmedUrl.length === 0) return;
-    setSaving(true);
+    if (saving || url.length === 0) return;
+    const generation = getOfflineStoreGeneration();
+    const idempotencyKey =
+      retry?.idempotencyKey ?? globalThis.crypto.randomUUID();
+    setSave({ kind: "saving" });
     try {
-      const client = createApiClient();
-      await saveUrl(client, {
-        url: trimmedUrl,
-        ...(titleInput.trim().length > 0 ? { title: titleInput.trim() } : {}),
+      const receipt = await saveUrl(createApiClient({ expectedOwnerId }), {
+        url,
+        ...(title ? { title } : {}),
+        idempotencyKey,
       });
+      if (generation !== getOfflineStoreGeneration()) return;
       setUrlInput("");
       setTitleInput("");
-      toast.success("Link saved to Inbox.");
-      await onSaved();
+      setSave({ kind: "saved", receipt });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save URL.");
-    } finally {
-      setSaving(false);
+      setSave({
+        kind: "error",
+        url,
+        title,
+        idempotencyKey,
+        message: captureErrorMessage(err, "link"),
+      });
+      return;
     }
+    await onSaved();
   }
 
   return (
     <Card>
       <CardHeader>
         <CardTitle level={2} className="text-sm font-medium">
-          Save link for background caching
+          Save a link
         </CardTitle>
       </CardHeader>
       <CardContent>
@@ -313,9 +435,11 @@ function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
           className="flex flex-col gap-3 sm:flex-row sm:items-end"
         >
           <Field className="min-w-0 flex-1">
-            <FieldLabel>URL to cache</FieldLabel>
+            <FieldLabel>URL</FieldLabel>
             <Input
+              ref={urlField}
               type="url"
+              disabled={saving}
               required
               value={urlInput}
               onValueChange={setUrlInput}
@@ -326,6 +450,7 @@ function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
             <FieldLabel>Optional title</FieldLabel>
             <Input
               type="text"
+              disabled={saving}
               value={titleInput}
               onValueChange={setTitleInput}
               placeholder="Optional title"
@@ -336,6 +461,16 @@ function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
             <span>{saving ? "Saving..." : "Save Link"}</span>
           </Button>
         </form>
+        {retry ? (
+          <p role="alert" className="mt-2 text-sm text-destructive">
+            {retry.message}
+          </p>
+        ) : null}
+        <div role="status" aria-label="Link save result">
+          {save.kind === "saved" ? (
+            <SavedLink receipt={save.receipt} activeTab={activeTab} />
+          ) : null}
+        </div>
       </CardContent>
     </Card>
   );
@@ -373,9 +508,13 @@ function InboxQueueTabs({
   readonly onConfirmSuggestion: (documentId: string, projectId: string) => void;
   readonly onDismissSuggestion: (documentId: string, projectId: string) => void;
 }) {
+  const { capture } = useReaderReturn();
   return (
     <Tabs
       value={activeTab}
+      onClickCapture={(event) =>
+        capture(event, { page: "inbox", tab: activeTab })
+      }
       onValueChange={(value) => {
         if (value === "inbox" || value === "later") {
           onSelectTab(value);
@@ -532,8 +671,20 @@ function useInboxSuggestions() {
 }
 
 export default function TriageQueuePage() {
+  const active = usePortalSessionActive();
+  if (!active)
+    return (
+      <EmptyState
+        title="Session changed"
+        description="Sign in again to open Inbox."
+      />
+    );
+  return <TriageQueue />;
+}
+
+function TriageQueue() {
   const router = useRouter();
-  const { entry, capture, remember } = useReaderReturn();
+  const { entry, remember } = useReaderReturn();
   const saved = entry?.origin.page === "inbox" ? entry : null;
   const [activeTab, setActiveTab] = useState<InboxTab>(
     entry?.origin.page === "inbox" ? entry.origin.tab : "inbox",
@@ -735,12 +886,7 @@ export default function TriageQueuePage() {
     { select: setSelectedIndex },
   );
   return (
-    <div
-      className="flex flex-col gap-6"
-      onClickCapture={(event) =>
-        capture(event, { page: "inbox", tab: activeTab })
-      }
-    >
+    <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -771,7 +917,12 @@ export default function TriageQueuePage() {
         onRetried={() => void loadQueue(activeTab)}
       />
 
-      <SaveUrlCard onSaved={() => loadQueue(activeTab)} />
+      <Suspense fallback={null}>
+        <SaveUrlCard
+          activeTab={activeTab}
+          onSaved={() => loadQueue(activeTab)}
+        />
+      </Suspense>
 
       <InboxQueueTabs
         activeTab={activeTab}

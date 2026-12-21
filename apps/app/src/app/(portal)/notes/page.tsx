@@ -9,8 +9,6 @@ import {
   Field,
   FieldLabel,
   Input,
-  type MarkdownAlmetiaLink,
-  type MarkdownAlmetiaLinkPreview,
   MarkdownContent,
   Skeleton,
   toast,
@@ -38,6 +36,8 @@ import {
   NoteEditor,
   type NoteMentionTarget,
 } from "@/components/notes/note-editor";
+import { resolveNoteLinks } from "@/components/notes/note-links";
+import { usePortalSessionActive } from "@/components/portal-session";
 import {
   createApiClient,
   fetchSpaceMe,
@@ -53,6 +53,7 @@ import {
   deleteOfflineNoteDraft,
   ensureOfflineSpace,
   flushOfflineNoteDrafts,
+  getOfflineStoreGeneration,
   listOfflineNoteDrafts,
   type OfflineNoteDraft,
   recoverAuthorizedOfflineSpaceId,
@@ -165,64 +166,17 @@ function OfflineDraftsBanner({
   );
 }
 
-function formatAlmetiaTypeLabel(toType: MarkdownAlmetiaLink["toType"]): string {
-  switch (toType) {
-    case "document":
-      return "Document";
-    case "highlight":
-      return "Highlight";
-    case "note":
-      return "Note";
-    default: {
-      const unhandled: never = toType;
-      return unhandled;
-    }
-  }
-}
-
-function formatAlmetiaRelationLabel(
-  relation: MarkdownAlmetiaLink["relation"],
-): string {
-  switch (relation) {
-    case "supports":
-      return "Supports";
-    case "contradicts":
-      return "Contradicts";
-    case "backlink":
-      return "Backlink";
-    default: {
-      const unhandled: never = relation;
-      return unhandled;
-    }
-  }
-}
-
-function formatAlmetiaPortalHref(link: MarkdownAlmetiaLink): string {
-  switch (link.toType) {
-    case "document":
-      return `/documents/${link.toId}`;
-    case "highlight":
-      return `/highlights?edit=${encodeURIComponent(link.toId)}`;
-    case "note":
-      return `/notes/${link.toId}`;
-    default: {
-      const unhandled: never = link.toType;
-      return unhandled;
-    }
-  }
-}
-
 function NotesCardGrid({
   notes,
   loading,
-  resolveAlmetiaLink,
+  targetByKey,
+  composerOpen,
   onOpenComposer,
 }: {
   readonly notes: readonly NoteItem[];
   readonly loading: boolean;
-  readonly resolveAlmetiaLink: (
-    link: MarkdownAlmetiaLink,
-  ) => MarkdownAlmetiaLinkPreview | null;
+  readonly targetByKey: ReadonlyMap<string, NoteMentionTarget>;
+  readonly composerOpen: boolean;
   readonly onOpenComposer: () => void;
 }) {
   const resolveMediaUrl = useResolvedMarkdownMedia(
@@ -275,6 +229,8 @@ function NotesCardGrid({
               <div className="flex flex-col gap-1.5">
                 <Link
                   href={`/notes/${note.id}`}
+                  target={composerOpen ? "_blank" : undefined}
+                  rel={composerOpen ? "noopener noreferrer" : undefined}
                   className="inline-flex items-center gap-1.5 text-base font-semibold text-foreground hover:underline"
                 >
                   <BookText
@@ -288,7 +244,11 @@ function NotesCardGrid({
                     content={note.bodyMarkdown}
                     variant="compact"
                     resolveMediaUrl={resolveMediaUrl}
-                    resolveAlmetiaLink={resolveAlmetiaLink}
+                    resolveAlmetiaLink={resolveNoteLinks(
+                      note.id,
+                      composerOpen,
+                      targetByKey,
+                    )}
                     className="mt-1 line-clamp-3 text-sm text-muted-foreground"
                   />
                 ) : (
@@ -314,6 +274,19 @@ function NotesCardGrid({
 }
 
 export default function NotesIndexPage() {
+  const active = usePortalSessionActive();
+  if (!active) {
+    return (
+      <EmptyState
+        title="Could not load Notes"
+        description="Sign in again to open your notes."
+      />
+    );
+  }
+  return <NotesWorkspace />;
+}
+
+function NotesWorkspace() {
   const router = useRouter();
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [notes, setNotes] = useState<readonly NoteItem[]>([]);
@@ -354,6 +327,7 @@ export default function NotesIndexPage() {
   const loadWorkspaceData = useCallback(async (query?: string) => {
     setLoading(true);
     try {
+      const generation = getOfflineStoreGeneration();
       const client = createApiClient();
       const [spaceRes, notesRes, docsRes, highlightsRes] =
         await Promise.allSettled([
@@ -363,6 +337,7 @@ export default function NotesIndexPage() {
           listHighlights(client, { limit: 100 }),
         ]);
 
+      if (generation !== getOfflineStoreGeneration()) return;
       let resolvedSpaceId: string | null = null;
       if (spaceRes.status === "fulfilled") {
         resolvedSpaceId = spaceRes.value.id;
@@ -520,23 +495,6 @@ export default function NotesIndexPage() {
     return map;
   }, [linkTargets]);
 
-  const resolveAlmetiaLink = useCallback(
-    (link: MarkdownAlmetiaLink): MarkdownAlmetiaLinkPreview | null => {
-      const target = targetByKey.get(`${link.toType}:${link.toId}`);
-      if (target === undefined) {
-        return null;
-      }
-      return {
-        href: formatAlmetiaPortalHref(link),
-        typeLabel: formatAlmetiaTypeLabel(link.toType),
-        title: target.label,
-        subtitle: target.subtitle.length > 0 ? target.subtitle : undefined,
-        relationLabel: formatAlmetiaRelationLabel(link.relation),
-      };
-    },
-    [targetByKey],
-  );
-
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -680,7 +638,8 @@ export default function NotesIndexPage() {
       <NotesCardGrid
         notes={notes}
         loading={loading}
-        resolveAlmetiaLink={resolveAlmetiaLink}
+        targetByKey={targetByKey}
+        composerOpen={composerOpen}
         onOpenComposer={openFreshComposer}
       />
     </div>

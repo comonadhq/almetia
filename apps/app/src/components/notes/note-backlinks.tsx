@@ -15,6 +15,7 @@ import {
 import { ArrowUpLeft } from "lucide-react";
 import type { NoteBacklinkDto } from "@/lib/api";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+import { resolveNoteLinks } from "./note-links";
 
 export function relationBadgeVariant(
   relation: NoteBacklinkDto["relation"],
@@ -57,9 +58,11 @@ export function formatRelationLabel(
 export function NoteBacklinks({
   backlinks,
   loading = false,
+  openInNewTab = false,
 }: {
   readonly backlinks: readonly NoteBacklinkDto[];
   readonly loading?: boolean;
+  readonly openInNewTab?: boolean;
 }) {
   const resolveMediaUrl = useResolvedMarkdownMedia(
     backlinks.map((item) => item.excerpt),
@@ -99,6 +102,8 @@ export function NoteBacklinks({
                   <HoverCard delay={200} closeDelay={100}>
                     <HoverCardTrigger
                       href={`/notes/${item.fromNoteId}`}
+                      target={openInNewTab ? "_blank" : undefined}
+                      rel={openInNewTab ? "noopener noreferrer" : undefined}
                       className="text-sm font-medium text-foreground underline-offset-4 hover:underline"
                     >
                       {item.fromNoteTitle}
@@ -120,6 +125,10 @@ export function NoteBacklinks({
                         {item.excerpt.length > 0 ? (
                           <MarkdownContent
                             content={item.excerpt}
+                            resolveAlmetiaLink={resolveNoteLinks(
+                              item.fromNoteId,
+                              openInNewTab,
+                            )}
                             variant="compact"
                             resolveMediaUrl={resolveMediaUrl}
                             className="text-xs leading-relaxed text-muted-foreground"
@@ -135,6 +144,10 @@ export function NoteBacklinks({
                 {item.excerpt.length > 0 ? (
                   <MarkdownContent
                     content={item.excerpt}
+                    resolveAlmetiaLink={resolveNoteLinks(
+                      item.fromNoteId,
+                      openInNewTab,
+                    )}
                     variant="compact"
                     resolveMediaUrl={resolveMediaUrl}
                     className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground"

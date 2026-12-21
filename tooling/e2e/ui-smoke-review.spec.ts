@@ -713,7 +713,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
           quoteSection.getByRole("link", { name: "Open Highlight" }),
         ).toHaveAttribute(
           "href",
-          `/highlights?edit=${encodeURIComponent(savedHighlight.id)}`,
+          `/highlights/${encodeURIComponent(savedHighlight.id)}?from=%2F`,
         );
 
         const quoteBox = await quoteHeading.boundingBox();

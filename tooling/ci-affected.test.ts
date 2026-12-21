@@ -133,6 +133,7 @@ describe("tooling/ci-affected", () => {
       "tooling/e2e/ui-smoke-experience-m2.spec.ts",
       "tooling/e2e/ui-smoke-imports.spec.ts",
       "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "tooling/e2e/ui-smoke-passages.spec.ts",
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",
       "tooling/e2e/ui-smoke-web-reader.spec.ts",
     ]);

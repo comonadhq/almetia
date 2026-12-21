@@ -5,11 +5,13 @@ import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { NoteBacklinks } from "@/components/notes/note-backlinks";
 import {
   NoteEditor,
   type NoteMentionTarget,
 } from "@/components/notes/note-editor";
+import { usePortalSessionActive } from "@/components/portal-session";
+import { useReaderReturn } from "@/components/reader/reader-return";
+import { backHref, resolveReaderBackOrigin } from "@/lib/passage";
 import {
   ApiClientError,
   createApiClient,
@@ -24,6 +26,7 @@ import {
   clearOfflineStore,
   ensureOfflineSpace,
   getOfflineNoteDraft,
+  getOfflineStoreGeneration,
   isAuthRejectedError,
   type OfflineNoteDraft,
   recoverAuthorizedOfflineSpaceId,
@@ -34,9 +37,33 @@ type LoadStatus = "loading" | "ready" | "not_found" | "error";
 
 export default function NoteDetailPage() {
   const params = useParams<{ id?: string }>();
-  const router = useRouter();
   const noteId = typeof params.id === "string" ? params.id : "";
+  const active = usePortalSessionActive();
+  if (!active) {
+    return (
+      <EmptyState
+        title="Could not load Note"
+        description="Sign in again to open this note."
+      />
+    );
+  }
+  return <NoteDetail key={noteId} noteId={noteId} />;
+}
 
+function NoteDetail({ noteId }: { readonly noteId: string }) {
+  const router = useRouter();
+  const { entry } = useReaderReturn();
+  const origin =
+    entry?.destination === `/notes/${noteId}` ? entry.origin : null;
+  const back = resolveReaderBackOrigin(
+    origin?.page === "search"
+      ? `/search?q=${encodeURIComponent(origin.query)}`
+      : origin?.page === "project"
+        ? `/projects/${origin.projectId}`
+        : origin?.page === "today"
+          ? "/"
+          : "/notes",
+  );
   const [status, setStatus] = useState<LoadStatus>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [spaceId, setSpaceId] = useState<string | null>(null);
@@ -58,6 +85,7 @@ export default function NoteDetailPage() {
     setStatus("loading");
     setErrorMessage(null);
     try {
+      const generation = getOfflineStoreGeneration();
       const client = createApiClient();
       const [spaceRes, detailRes, docsRes, highlightsRes, notesRes] =
         await Promise.allSettled([
@@ -68,6 +96,7 @@ export default function NoteDetailPage() {
           listNotes(client, { limit: 100 }),
         ]);
 
+      if (generation !== getOfflineStoreGeneration()) return;
       const authRejected =
         (spaceRes.status === "rejected" &&
           isAuthRejectedError(spaceRes.reason)) ||
@@ -77,8 +106,7 @@ export default function NoteDetailPage() {
       let resolvedSpaceId: string | null = null;
       if (authRejected) {
         await clearOfflineStore();
-        setSpaceId(null);
-        setOfflineDraft(null);
+        return;
       } else if (spaceRes.status === "fulfilled") {
         resolvedSpaceId = spaceRes.value.id;
         setSpaceId(resolvedSpaceId);
@@ -157,7 +185,7 @@ export default function NoteDetailPage() {
         return;
       }
 
-      if (!authRejected && resolvedSpaceId !== null) {
+      if (resolvedSpaceId !== null) {
         const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
         if (draft !== null) {
           setServerLoaded(false);
@@ -236,11 +264,11 @@ export default function NoteDetailPage() {
     <div className="flex flex-col gap-6">
       <div className="flex items-center gap-3">
         <Link
-          href="/notes"
+          href={backHref(back)}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground"
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
-          <span>Back to Evergreen Notes</span>
+          <span>{back.label}</span>
         </Link>
       </div>
 
@@ -281,56 +309,51 @@ export default function NoteDetailPage() {
             </h1>
           </header>
 
-          <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
-            <NoteEditor
-              key={`${detail.note.id}:${String(editorGeneration)}`}
-              mode="edit"
-              spaceId={spaceId}
-              noteId={detail.note.id}
-              initialTitle={detail.note.title}
-              initialSlug={detail.note.slug}
-              initialBodyMarkdown={detail.note.bodyMarkdown}
-              initialSyncSeq={detail.note.syncSeq}
-              initialUpdatedAt={detail.note.updatedAt}
-              outgoingLinks={detail.outgoingLinks}
-              linkTargets={linkTargets}
-              offlineDraft={offlineDraft}
-              onSaved={(updated) => {
-                setDetail(updated);
-                setServerLoaded(true);
-                setOfflineDraft(null);
-              }}
-              onOfflineDraftSaved={(draft) => {
-                setOfflineDraft(draft);
-              }}
-              onUseServerVersion={
-                serverLoaded
-                  ? () => {
-                      setOfflineDraft(null);
-                      setEditorGeneration((gen) => gen + 1);
-                    }
-                  : undefined
+          <NoteEditor
+            key={`${detail.note.id}:${String(editorGeneration)}`}
+            mode="edit"
+            spaceId={spaceId}
+            noteId={detail.note.id}
+            initialTitle={detail.note.title}
+            initialSlug={detail.note.slug}
+            initialBodyMarkdown={detail.note.bodyMarkdown}
+            initialSyncSeq={detail.note.syncSeq}
+            initialUpdatedAt={detail.note.updatedAt}
+            outgoingLinks={detail.outgoingLinks}
+            linkTargets={linkTargets}
+            backlinks={detail.backlinks}
+            offlineDraft={offlineDraft}
+            onSaved={(updated) => {
+              setDetail(updated);
+              setServerLoaded(true);
+              setOfflineDraft(null);
+            }}
+            onOfflineDraftSaved={(draft) => {
+              setOfflineDraft(draft);
+            }}
+            onUseServerVersion={
+              serverLoaded
+                ? () => {
+                    setOfflineDraft(null);
+                    setEditorGeneration((gen) => gen + 1);
+                  }
+                : undefined
+            }
+            onFlushed={(_result, meta) => {
+              if (!meta.currentNoteFlushed) {
+                return;
               }
-              onFlushed={(_result, meta) => {
-                if (!meta.currentNoteFlushed) {
-                  return;
-                }
-                setOfflineDraft(meta.remainingDraft);
-                void refreshNoteInBackground({
-                  preserveEditor:
-                    meta.hasUnsavedChanges || meta.remainingDraft !== null,
-                  isEditorDirty: meta.isEditorDirty,
-                });
-              }}
-              onDeleted={() => {
-                router.push("/notes");
-              }}
-            />
-
-            <aside className="flex flex-col gap-4">
-              <NoteBacklinks backlinks={detail.backlinks} />
-            </aside>
-          </div>
+              setOfflineDraft(meta.remainingDraft);
+              void refreshNoteInBackground({
+                preserveEditor:
+                  meta.hasUnsavedChanges || meta.remainingDraft !== null,
+                isEditorDirty: meta.isEditorDirty,
+              });
+            }}
+            onDeleted={() => {
+              router.push("/notes");
+            }}
+          />
         </>
       )}
     </div>

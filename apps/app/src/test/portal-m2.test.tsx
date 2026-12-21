@@ -185,7 +185,7 @@ function documentHit(id: string, title: string, snippet: string) {
     matchedIn: ["title" as const],
     sources: ["fts" as const],
     score: 0.5,
-    appUrl: null,
+    appUrl: `https://app.almetia.com/documents/${id}`,
     citation: {
       kind: "document" as const,
       documentId: id,
@@ -207,7 +207,7 @@ function noteHit(id: string, snippet: string) {
     matchedIn: ["note" as const],
     sources: ["vector" as const],
     score: 0.4,
-    appUrl: null,
+    appUrl: `https://app.almetia.com/notes/${id}`,
     citation: {
       kind: "note" as const,
       noteId: id,
@@ -261,6 +261,167 @@ const DEFAULT_SEARCH_INPUT = {
 };
 
 describe("B07 portal M2 regression guards", () => {
+  test("a saved passage keeps its Project links and adds a direct membership without enrolling [control:passage-project]", async () => {
+    const user = userEvent.setup();
+    const { default: HighlightDetailPage } =
+      await import("../app/(portal)/highlights/[id]/page");
+    const item = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000021",
+      "Project passage",
+    );
+    const first = makeProjectSummary(1);
+    const later = makeProjectSummary(101);
+    testNavigation.params = { id: item.id };
+    const writes: unknown[] = [];
+    const offsets: unknown[] = [];
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/highlights.list"))
+        return trpcOk({
+          highlights: [
+            {
+              ...item,
+              note: "My *annotation*",
+              citation: { projectIds: [later.id] },
+            },
+          ],
+        });
+      if (url.includes("/trpc/projects.list")) {
+        const request = readTrpcInput(url, init);
+        offsets.push(request);
+        if (offsets.length === 1)
+          return trpcOk({ projects: [first], nextOffset: 100 });
+        return trpcOk({ projects: [later], nextOffset: null });
+      }
+      if (init?.method === "POST") writes.push(readTrpcInput(url, init));
+      if (url.includes("/trpc/projects.addItems"))
+        return trpcOk({
+          projectId: first.id,
+          addedCount: 1,
+          alreadyPresentCount: 0,
+        });
+      return trpcOk({ backlinks: [] });
+    });
+    render(<HighlightDetailPage />);
+    const notes = await screen.findByRole("region", {
+      name: "Evergreen Notes",
+    });
+    await within(notes).findByRole("button", { name: "Add note" });
+    expect(
+      (await screen.findByRole("link", { name: later.name })).getAttribute(
+        "href",
+      ),
+    ).toBe(`/projects/${later.id}`);
+    expect(screen.getByText("annotation").tagName).toBe("EM");
+    expect(
+      screen.getByRole("link", { name: "Edit" }).getAttribute("href"),
+    ).toBe(`/highlights?edit=${item.id}`);
+    expect(offsets).toEqual([
+      { status: "active", limit: 100, offset: 0 },
+      { status: "active", limit: 100, offset: 100 },
+    ]);
+    await user.click(screen.getByRole("button", { name: "Add to Project" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add Highlight to Project",
+    });
+    expect(writes).toEqual([]);
+    await user.click(
+      within(dialog).getByRole("button", { name: "Add to Project" }),
+    );
+    expect(
+      (await screen.findByRole("link", { name: first.name })).getAttribute(
+        "href",
+      ),
+    ).toBe(`/projects/${first.id}`);
+    expect(writes).toEqual([
+      {
+        projectId: first.id,
+        items: [{ kind: "highlight", highlightId: item.id }],
+      },
+    ]);
+  });
+
+  test.each([false, true])(
+    "search restores the second of two passages with one parent or none, standalone %s [control:passage-search]",
+    async (standalone) => {
+      const { default: SearchPage } =
+        await import("../app/(portal)/search/page");
+      const { ReaderReturnProvider } =
+        await import("../components/reader/reader-return");
+      const first = "40000000-0000-4000-8000-000000000031";
+      const second = "40000000-0000-4000-8000-000000000032";
+      const parent = standalone ? null : "30000000-0000-4000-8000-000000000033";
+      const hits = [first, second].map((id, index) => ({
+        kind: "highlight",
+        id,
+        title: "One source",
+        snippet: `<mark>map</mark> number ${index + 1}`,
+        snippetMasked: false,
+        matchedIn: ["highlight"],
+        sources: ["fts"],
+        score: 1,
+        appUrl: `https://app.almetia.com/highlights/${id}`,
+        citation: {
+          kind: "highlight",
+          highlightId: id,
+          documentId: parent,
+          documentTitle: null,
+          documentAuthor: null,
+          canonicalUrl: null,
+          locationStart: null,
+          locationEnd: null,
+          chapter: null,
+          anchor: null,
+          provenance: null,
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          projectIds: [],
+        },
+      }));
+      const response = searchOutput("map", [
+        ...hits,
+        { ...documentHit(first, "Former title", "Removed text"), appUrl: null },
+      ]);
+      const requests = installSearchFetch([]);
+      testNavigation.pathname = "/search";
+      testNavigation.searchParams = new URLSearchParams({ q: "map" });
+      const results = (
+        <ReaderReturnProvider>
+          <SearchPage />
+        </ReaderReturnProvider>
+      );
+      const view = render(results);
+      await waitFor(() => expect(requests).toHaveLength(1));
+      await respondTo(requests[0], response);
+      const link = await screen.findByRole("link", {
+        name: /One source.*map number 2/,
+      });
+      expect(screen.queryByText("Former title")).toBeNull();
+      expect(
+        screen.getByText("This result is no longer available."),
+      ).toBeTruthy();
+      const target = standalone
+        ? `/highlights/${second}`
+        : `/documents/${parent}`;
+      const prefix = standalone ? "?" : `?highlight=${second}&`;
+      expect(link.getAttribute("href")).toBe(
+        `${target}${prefix}from=%2Fsearch%3Fq%3Dmap`,
+      );
+      link.addEventListener("click", (event) => event.preventDefault());
+      await userEvent.setup().click(link);
+      testNavigation.pathname = target;
+      view.rerender(<ReaderReturnProvider>Passage</ReaderReturnProvider>);
+      testNavigation.pathname = "/search";
+      view.rerender(results);
+      await waitFor(() => expect(requests).toHaveLength(2));
+      await respondTo(requests[1], response);
+      expect(document.activeElement).toBe(
+        await screen.findByRole("link", { name: /One source.*map number 2/ }),
+      );
+    },
+  );
+
   test.each([false, true])(
     "Reader returns to the selected Document on a later page when the first page grows %s [control:reader-paged-return]",
     async (grew) => {
@@ -1137,7 +1298,7 @@ describe("B07 portal M2 regression guards", () => {
 
     await user.click(screen.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     await user.type(
       within(captureDialog).getByRole("textbox", { name: "Passage text" }),
@@ -1145,7 +1306,7 @@ describe("B07 portal M2 regression guards", () => {
     );
     await user.click(
       within(captureDialog).getByRole("button", {
-        name: "Save Standalone Highlight",
+        name: "Save passage",
       }),
     );
 
@@ -1221,7 +1382,7 @@ describe("B07 portal M2 regression guards", () => {
     await user.click(headerNewButton);
 
     const captureDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     const passageInput = within(captureDialog).getByRole("textbox", {
       name: "Passage text",
@@ -1229,7 +1390,7 @@ describe("B07 portal M2 regression guards", () => {
     await user.type(passageInput, "Draft A");
     await user.click(
       within(captureDialog).getByRole("button", {
-        name: "Save Standalone Highlight",
+        name: "Save passage",
       }),
     );
 
@@ -1256,7 +1417,7 @@ describe("B07 portal M2 regression guards", () => {
 
     await waitFor(() => {
       expect(
-        screen.queryByRole("dialog", { name: "Capture Standalone Highlight" }),
+        screen.queryByRole("dialog", { name: "Save a passage" }),
       ).toBeNull();
     });
 
@@ -1268,7 +1429,7 @@ describe("B07 portal M2 regression guards", () => {
     }
     await user.click(reopenButton);
     const reopenedDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     const reopenedPassage = within(reopenedDialog).getByRole("textbox", {
       name: "Passage text",
@@ -1355,7 +1516,7 @@ describe("B07 portal M2 regression guards", () => {
     const toolbar = within(screen.getByRole("banner"));
     await user.click(toolbar.getByRole("button", { name: "New highlight" }));
     const captureDialog = await screen.findByRole("dialog", {
-      name: "Capture Standalone Highlight",
+      name: "Save a passage",
     });
     const passageInput = within(captureDialog).getByRole("textbox", {
       name: "Passage text",
@@ -1364,7 +1525,7 @@ describe("B07 portal M2 regression guards", () => {
     await user.paste(olderHighlight.text);
     await user.click(
       within(captureDialog).getByRole("button", {
-        name: "Save Standalone Highlight",
+        name: "Save passage",
       }),
     );
     const editLink = await within(captureDialog).findByRole("link", {

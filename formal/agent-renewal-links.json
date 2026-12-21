@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "specs": ["docs/plans/reading-memory/B03.md"],
+  "specs": ["formal/agent-renewal-contract.md"],
   "tests": [
     "formal/AgentRenewal.tla",
     "apps/api/src/doors.test.ts",

@@ -779,6 +779,7 @@ export interface MarkdownAlmetiaLink {
 
 export interface MarkdownAlmetiaLinkPreview {
   readonly href: string;
+  readonly openInNewTab?: boolean;
   readonly typeLabel: string;
   readonly title: string;
   readonly subtitle?: string | undefined;
@@ -794,6 +795,7 @@ export interface MarkdownContentProps {
   readonly resolveMediaUrl?: (mediaId: string) => string | null | undefined;
   readonly resolveAlmetiaLink?: (
     link: MarkdownAlmetiaLink,
+    preview: MarkdownAlmetiaLinkPreview,
   ) => MarkdownAlmetiaLinkPreview | null | undefined;
   readonly onAlmetiaLinkClick?: (
     link: MarkdownAlmetiaLink,
@@ -900,7 +902,7 @@ function defaultAlmetiaHref(
     case "document":
       return `/documents/${toId}`;
     case "highlight":
-      return `/highlights?edit=${encodeURIComponent(toId)}`;
+      return `/highlights/${toId}`;
     case "note":
       return `/notes/${toId}`;
     default: {
@@ -1244,10 +1246,9 @@ function createMarkdownComponents(options: {
       }
       const almetia = parseAlmetiaMarkdownUri(safeHref);
       if (almetia !== null) {
+        const fallback = buildDefaultAlmetiaPreview(almetia, children);
         const preview =
-          options.resolveAlmetiaLink?.(almetia) ??
-          buildDefaultAlmetiaPreview(almetia, children);
-        const resolvedHref = preview.href;
+          options.resolveAlmetiaLink?.(almetia, fallback) ?? fallback;
         const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
           options.onAlmetiaLinkClick?.(almetia, event);
         };
@@ -1259,7 +1260,9 @@ function createMarkdownComponents(options: {
         return (
           <HoverCard delay={150} closeDelay={100}>
             <HoverCardTrigger
-              href={resolvedHref}
+              href={preview.href}
+              target={preview.openInNewTab ? "_blank" : undefined}
+              rel={preview.openInNewTab ? "noopener noreferrer" : undefined}
               onClick={handleClick}
               data-almetia-target={`${almetia.toType}:${almetia.toId}`}
               data-almetia-relation={almetia.relation}

@@ -15,17 +15,17 @@ terms: [Space, Document, Snapshot, Highlight, Standalone Highlight, Evergreen No
 # Readers choose what to keep, practise and share
 
 A reader finishes a Document. One sentence is worth remembering. Every journey below follows that sentence.
-The [assistant brief](B03.md) connects saved passages to practice.
+The [passage brief](B04.md) connects saves, Search, Projects and Notes.
 
 ## Context
 
 - The web Reader now opens in one column. Details appear on demand.
-- Search sends a Highlight to an edit form. Citations need the original passage.
+- Assistant citations open saved passages. Some web links still open an editor.
 - The Reader reports a card count after promotion. The copy implies automatic practice. Promotion creates zero cards.
 - Web Review offers a session skip. The mobile switch pauses a subject. Neither action ends learning.
 - Mobile hides Delete on a Standalone Highlight. Its sync operation rejects a Highlight without a Document.
 - Each connection has a separate content scope and set of actions. New library connections can save unfiled material.
-- Access tokens expire after 24 hours, even on longer grants.
+- An assistant with offline access can renew within the approved deadline.
 
 ## Goal
 
@@ -181,29 +181,25 @@ Demo. A reader highlights a sentence, returns to the saved position and reopens 
 
 ### M2 Connect an entire library or selected Projects
 
-State. now
-Demo. Connect two clients with different access, save an unfiled Standalone Highlight, open a cited result and revoke one client.
-Proof. `bun test tooling/e2e/pilot-m6/mcp-client.test.ts`
-Depends on. M1.
-Blocks.
-- B02 Choose and enforce content scope for each client. Lane. platform. Brief. done.
-- B03 Complete capture, citations, graded practice, renewal and client setup. Lane. platform. Depends on. B02. Brief. B03.md.
+State. exited
+Demo. Two local clients save, cite and revoke access independently. The [renewal checks](../../../formal/agent-renewal-contract.md) cover both scopes.
 
 ### M3 Capture and review without losing control of saved material
 
-State. next
+State. now
 Demo. Save two passages, practise one, end its learning, delete the source and find only the retained text.
 Proof. `bun test apps/api/src/services/learning.test.ts`
 Depends on. M2.
 Blocks.
-- B04 Link capture, search, Projects and Notes to a passage. Lane. web. Depends on. B03. Brief. stub.
+- B04 Link capture, search, Projects and Notes to a passage. Lane. web. Brief. B04.md.
 - B05 Preview cards and separate due work from Extra Practice. Lane. recall. Depends on. B04. Brief. stub.
 - B06 End learning or delete selected content, including through approved Agent Requests. Lane. platform. Depends on. B05. Brief. stub.
 
 ### M4 Complete the same tasks on every device
 
-State. later
+State. next
 Demo. Clip a passage, read on mobile, change learning offline and verify the result on web and through the permitted agent.
+Proof. `bun test apps/mobile/src/test/mobile-s3-flows.test.tsx`
 Depends on. M3.
 Blocks.
 - B07 Apply the same commands and conflict rules to offline sync and mobile. Lane. mobile. Depends on. B06. Brief. stub.
@@ -212,7 +208,7 @@ Blocks.
 ## Not yet specified
 
 - Measure long-library search and preview latency with the new access modes before any index changes.
-- Compare client support for connection renewal and citations with the actual clients before the setup guides go live.
+- Test renewal and citations on live ChatGPT and Claude accounts before claiming support.
 - Watch readers choose between Skip, Pause and Remove from memory before the final copy review.
 
 ## Premises

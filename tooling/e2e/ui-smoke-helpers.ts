@@ -282,6 +282,7 @@ export interface SeededSession {
   readonly userId: string;
   readonly email: string;
   readonly documentId: string;
+  readonly documentUrl: string;
   readonly standaloneHighlightId: string;
   readonly projectId: string;
   readonly noteId: string;
@@ -371,11 +372,12 @@ export async function createSeededUser(): Promise<SeededSession> {
       "content-type": "application/json",
     };
 
+    const documentUrl = `https://almetia.com/smoke/${unique}`;
     const saveRes = await fetch(`${API_BASE_URL}/v1/documents/save-url`, {
       method: "POST",
       headers: apiHeaders,
       body: JSON.stringify({
-        url: `https://almetia.com/smoke/${unique}`,
+        url: documentUrl,
         title: "Spaced Memory and Commonplace Reading",
       }),
     });
@@ -637,6 +639,7 @@ export async function createSeededUser(): Promise<SeededSession> {
       userId: created.id,
       email,
       documentId: savedDoc.document.id,
+      documentUrl,
       standaloneHighlightId: savedStandalone.highlight.id,
       projectId: savedProject.project.id,
       noteId: savedBaseNote.note.id,

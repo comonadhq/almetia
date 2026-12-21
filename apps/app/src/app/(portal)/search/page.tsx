@@ -36,7 +36,7 @@ import {
   ToggleGroup,
   toast,
 } from "@almetia/ui";
-import { buildDocumentReaderHref } from "@/components/document-list-card";
+import { useProjectOptions } from "@/lib/use-project-options";
 import { BookText, Search } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -47,7 +47,6 @@ import {
   type LibrarySearchClientInput,
   type LibrarySearchHitItem,
   type LibrarySearchResponse,
-  listProjects,
   type ProjectSummary,
   searchLibrary,
 } from "@/lib/api";
@@ -57,6 +56,8 @@ import {
   LIBRARY_SIGNAL_LABEL,
   libraryHitHref,
   libraryHitTitle,
+  libraryRowKey,
+  plainSnippetText,
   SearchSnippet,
 } from "@/lib/search-snippet";
 
@@ -174,16 +175,12 @@ type SearchResults =
       readonly message: string;
     };
 
-function hitKey(hit: LibrarySearchHitItem): string {
-  return `${hit.kind}:${hit.id}`;
-}
-
 function appendUniqueHits(
   current: readonly LibrarySearchHitItem[],
   next: readonly LibrarySearchHitItem[],
 ): LibrarySearchHitItem[] {
-  const seen = new Set(current.map(hitKey));
-  return [...current, ...next.filter((hit) => !seen.has(hitKey(hit)))];
+  const seen = new Set(current.map(libraryRowKey));
+  return [...current, ...next.filter((hit) => !seen.has(libraryRowKey(hit)))];
 }
 
 function errorMessage(cause: unknown, fallback: string): string {
@@ -233,6 +230,12 @@ function SearchHitCard({
   readonly hit: LibrarySearchHitItem;
   readonly from: string;
 }) {
+  if (hit.appUrl === null)
+    return (
+      <p className="px-4 py-3 text-sm text-muted-foreground">
+        This result is no longer available.
+      </p>
+    );
   return (
     <Card>
       <CardContent className="flex min-w-0 flex-col gap-2 pt-4">
@@ -240,13 +243,17 @@ function SearchHitCard({
           <div className="flex min-w-0 items-center gap-2">
             <Badge className="shrink-0">{LIBRARY_KIND_LABEL[hit.kind]}</Badge>
             <Link
-              data-search-result={hit.kind}
-              data-reader-row={hit.kind === "document" ? hit.id : undefined}
-              href={
-                hit.kind === "document"
-                  ? buildDocumentReaderHref(hit.id, from)
-                  : libraryHitHref(hit)
+              aria-label={
+                hit.kind === "highlight" &&
+                hit.title?.trim() &&
+                hit.snippet &&
+                !hit.snippetMasked
+                  ? `${hit.title} · ${plainSnippetText(hit.snippet)}`
+                  : undefined
               }
+              data-search-result={hit.kind}
+              data-reader-row={libraryRowKey(hit)}
+              href={libraryHitHref(hit, from)}
               className="truncate text-sm font-semibold text-foreground hover:underline"
             >
               {libraryHitTitle(hit)}
@@ -281,23 +288,6 @@ function SearchHitCard({
 
 const STALE_CURSOR_MESSAGE =
   "These results changed since the last page. Run the search again to see fresh results.";
-
-function useProjectOptions(): readonly ProjectSummary[] {
-  const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
-  useEffect(() => {
-    const controller = new AbortController();
-    void listProjects(createApiClient(), { limit: 100 }).then(
-      (res) => {
-        if (!controller.signal.aborted) setProjects(res.projects);
-      },
-      () => {
-        if (!controller.signal.aborted) setProjects([]);
-      },
-    );
-    return () => controller.abort();
-  }, []);
-  return projects;
-}
 
 type CurrentResults = Exclude<SearchResults, { readonly status: "idle" }>;
 
@@ -561,7 +551,7 @@ function SearchResultsSection({
     <div className="flex flex-col gap-3">
       <ul aria-label="Search results" className="flex flex-col gap-3">
         {response.hits.map((hit) => (
-          <li key={hitKey(hit)}>
+          <li key={libraryRowKey(hit)}>
             <SearchHitCard hit={hit} from={from} />
           </li>
         ))}
@@ -605,11 +595,13 @@ function SearchPageContent() {
     entry?.origin.page === "search" && entry.origin.query === urlQuery.trim()
       ? entry
       : null;
-  const [filters, setFilters] = useState<SearchFilters>(
-    saved?.origin.page === "search" ? saved.origin.filters : DEFAULT_FILTERS,
-  );
+  const initialFilters =
+    saved?.origin.page === "search"
+      ? (saved.origin.filters ?? DEFAULT_FILTERS)
+      : DEFAULT_FILTERS;
+  const [filters, setFilters] = useState<SearchFilters>(initialFilters);
   const [runCount, setRunCount] = useState(0);
-  const projects = useProjectOptions();
+  const { projects } = useProjectOptions("all");
   const search = useLibrarySearch(activeQuery, filters, runCount);
 
   if (urlQuery !== syncedUrlQuery) {
@@ -638,7 +630,7 @@ function SearchPageContent() {
   useRestoreReaderRow(
     saved?.origin.page === "search" &&
       saved.origin.query === activeQuery &&
-      saved.origin.filters === filters
+      initialFilters === filters
       ? saved
       : null,
     search.current?.status === "ready" && !search.loadingMore,

@@ -9,7 +9,11 @@
     },
     {
       "criterion": "CI-SHARD-COVERAGE",
-      "controls": ["ci-shard-coverage", "ci-parallel-contract"]
+      "controls": [
+        "ci-shard-coverage",
+        "ci-parallel-contract",
+        "ci-shard-timings-artifact"
+      ]
     }
   ],
   "exemptions": [

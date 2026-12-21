@@ -22,6 +22,16 @@ async function openReaderAction(page: Page, name: string) {
   await page.getByRole("menuitem", { name }).click();
 }
 
+async function closeReaderInspector(page: Page) {
+  const inspector = page.getByRole("dialog", { name: "Document inspector" });
+  await expect(inspector).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(inspector).toBeHidden();
+  await expect(
+    page.getByRole("button", { name: "More document actions" }),
+  ).toBeFocused();
+}
+
 smokeTest.describe("Almetia UI axe smoke: web reader", () => {
   smokeTest(
     "a linked Highlight takes focus without moving the saved place [control:agent-passage-browser]",
@@ -327,10 +337,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       const note = page.getByRole("textbox", { name: "Selection note" });
       await note.fill("For tomorrow");
       await openReaderAction(page, "Highlights and details");
-      await expect(
-        page.getByRole("dialog", { name: "Document inspector" }),
-      ).toBeVisible();
-      await page.keyboard.press("Escape");
+      await closeReaderInspector(page);
       await expect(note).toHaveValue("For tomorrow");
       await expect(popover.locator("blockquote")).toHaveText(selected.text);
       expect(
@@ -530,7 +537,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         return window.getComputedStyle(quote).borderLeftWidth;
       });
       expect(leftBorderWidth).toBe("0px");
-      await page.keyboard.press("Escape");
+      await closeReaderInspector(page);
 
       await page.getByRole("button", { name: "Reading appearance" }).click();
       await expect(
@@ -802,10 +809,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await expect(selectionPopover).toBeHidden();
       await openReaderAction(page, "Highlights and details");
       await expect(page.getByText("Highlights (3)")).toBeVisible();
-      await page.keyboard.press("Escape");
-      await expect(
-        page.getByRole("dialog", { name: "Document inspector" }),
-      ).toBeHidden();
+      await closeReaderInspector(page);
       const savedPayload: unknown = createResponse.request().postDataJSON();
       expect(JSON.stringify(savedPayload)).toContain(
         `"exact":"${targetPhrase}"`,
@@ -1141,11 +1145,7 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
             top,
         ),
       ).toBeLessThanOrEqual(1);
-      await page.keyboard.press("Escape");
-      await expect(details).toBeHidden();
-      await expect(
-        page.getByRole("button", { name: "More document actions" }),
-      ).toBeFocused();
+      await closeReaderInspector(page);
       expect(
         Math.abs(
           (await prose.evaluate((node) => node.getBoundingClientRect().top)) -

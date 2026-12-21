@@ -42,6 +42,7 @@ import {
   toast,
 } from "@almetia/ui";
 import { CloudOff, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
+import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -55,6 +56,7 @@ import {
   createApiClient,
   createNote,
   deleteNote,
+  type NoteBacklinkDto,
   type NoteDetailResponse,
   type NoteOutgoingLinkDto,
   pushSyncOps,
@@ -70,7 +72,12 @@ import {
   type OfflineNoteDraft,
   saveOfflineNoteDraft,
 } from "@/lib/offline-store";
-import { formatRelationLabel, relationBadgeVariant } from "./note-backlinks";
+import {
+  formatRelationLabel,
+  NoteBacklinks,
+  relationBadgeVariant,
+} from "./note-backlinks";
+import { noteTargetHref, useEditorPassageLink } from "./note-links";
 
 export interface NoteMentionTarget {
   readonly toType: KnowledgeEntityType;
@@ -95,21 +102,6 @@ function isUserKnowledgeRelation(
     typeof value === "string" &&
     USER_KNOWLEDGE_RELATIONS.some((rel) => rel === value)
   );
-}
-
-function targetHref(toType: KnowledgeEntityType, toId: string): string {
-  switch (toType) {
-    case "document":
-      return `/documents/${toId}`;
-    case "highlight":
-      return `/highlights?edit=${encodeURIComponent(toId)}`;
-    case "note":
-      return `/notes/${toId}`;
-    default: {
-      const unhandled: never = toType;
-      return unhandled;
-    }
-  }
 }
 
 function entityTypeBadgeLabel(toType: KnowledgeEntityType): string {
@@ -177,8 +169,12 @@ function validateNoteDraftFields(
 
 function OutgoingLinksStrip({
   outgoingLinks,
+  noteId,
+  openInNewTab,
 }: {
   readonly outgoingLinks: readonly NoteOutgoingLinkDto[];
+  readonly noteId: string | null;
+  readonly openInNewTab: boolean;
 }) {
   if (outgoingLinks.length === 0) return null;
   return (
@@ -191,10 +187,14 @@ function OutgoingLinksStrip({
         {outgoingLinks.map((link) => (
           <HoverCard key={link.id} delay={150} closeDelay={100}>
             <HoverCardTrigger
-              href={targetHref(link.toType, link.toId)}
-              className="inline-flex items-center gap-1.5 rounded-material-base border border-gray-alpha-200 bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
+              render={<Link href={noteTargetHref(link, noteId)} />}
+              target={openInNewTab ? "_blank" : undefined}
+              rel={openInNewTab ? "noopener noreferrer" : undefined}
+              className="inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-material-base border border-gray-alpha-200 bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
             >
-              <span>{link.toTitle}</span>
+              <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
+                {link.toTitle}
+              </span>
               <Badge variant={relationBadgeVariant(link.relation)}>
                 {formatRelationLabel(link.relation)}
               </Badge>
@@ -405,6 +405,19 @@ export interface NoteSaveMeta {
   readonly isEditorDirty: () => boolean;
 }
 
+type NoteFields = Pick<
+  NoteDetailResponse["note"],
+  "title" | "slug" | "bodyMarkdown"
+>;
+
+function fieldsDiffer(current: NoteFields, saved: NoteFields): boolean {
+  return (
+    current.title !== saved.title ||
+    current.slug !== saved.slug ||
+    current.bodyMarkdown !== saved.bodyMarkdown
+  );
+}
+
 export function NoteEditor({
   mode,
   spaceId,
@@ -415,6 +428,7 @@ export function NoteEditor({
   initialSyncSeq,
   initialUpdatedAt,
   outgoingLinks = [],
+  backlinks,
   linkTargets,
   offlineDraft = null,
   onSaved,
@@ -432,6 +446,7 @@ export function NoteEditor({
   readonly initialSyncSeq?: number | undefined;
   readonly initialUpdatedAt?: string | undefined;
   readonly outgoingLinks?: readonly NoteOutgoingLinkDto[];
+  readonly backlinks?: readonly NoteBacklinkDto[];
   readonly linkTargets: readonly NoteMentionTarget[];
   readonly offlineDraft?: OfflineNoteDraft | null;
   readonly onSaved?: (detail: NoteDetailResponse, meta: NoteSaveMeta) => void;
@@ -450,33 +465,25 @@ export function NoteEditor({
     noteId !== null && initialNoteId !== null && noteId !== editorSessionKey
       ? noteId
       : editorSessionKey;
-  const [title, setTitle] = useState(offlineDraft?.title ?? initialTitle);
-  const [slug, setSlug] = useState(offlineDraft?.slug ?? initialSlug);
+  const persisted = {
+    title: offlineDraft?.title ?? initialTitle,
+    slug: offlineDraft?.slug ?? initialSlug,
+    bodyMarkdown: offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
+  };
+  const [title, setTitle] = useState(persisted.title);
+  const [slug, setSlug] = useState(persisted.slug);
   const slugEditedRef = useRef(
     mode === "edit" ||
       initialSlug.length > 0 ||
       (offlineDraft !== null && offlineDraft.slug.length > 0),
   );
-  const [startingBodyMarkdown] = useState(
-    offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
-  );
-  const [bodyMarkdown, setBodyMarkdown] = useState(startingBodyMarkdown);
-  const liveFieldsRef = useRef({
-    title: offlineDraft?.title ?? initialTitle,
-    slug: offlineDraft?.slug ?? initialSlug,
-    bodyMarkdown: startingBodyMarkdown,
-  });
-  const savedSnapshotRef = useRef({
-    title: offlineDraft?.title ?? initialTitle,
-    slug: offlineDraft?.slug ?? initialSlug,
-    bodyMarkdown: offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
-  });
+  const [bodyMarkdown, setBodyMarkdown] = useState(persisted.bodyMarkdown);
+  const dirty = fieldsDiffer({ title, slug, bodyMarkdown }, persisted);
+  const openPassage = useEditorPassageLink(noteId, dirty);
+  const liveFieldsRef = useRef(persisted);
+  const savedSnapshotRef = useRef(persisted);
   const isEditorDirty = useCallback(
-    () =>
-      liveFieldsRef.current.title !== savedSnapshotRef.current.title ||
-      liveFieldsRef.current.slug !== savedSnapshotRef.current.slug ||
-      liveFieldsRef.current.bodyMarkdown !==
-        savedSnapshotRef.current.bodyMarkdown,
+    () => fieldsDiffer(liveFieldsRef.current, savedSnapshotRef.current),
     [],
   );
   const [mentionRelation, setMentionRelation] =
@@ -725,10 +732,10 @@ export function NoteEditor({
         slug: detail.note.slug,
         bodyMarkdown: detail.note.bodyMarkdown,
       };
-      const hasUnsavedChanges =
-        liveFieldsRef.current.title !== submittedFields.title ||
-        liveFieldsRef.current.slug !== submittedFields.slug ||
-        liveFieldsRef.current.bodyMarkdown !== submittedFields.bodyMarkdown;
+      const hasUnsavedChanges = fieldsDiffer(
+        liveFieldsRef.current,
+        submittedFields,
+      );
       toast.success(
         hasUnsavedChanges
           ? mode === "edit"
@@ -777,7 +784,7 @@ export function NoteEditor({
     }
   }
 
-  return (
+  const editor = (
     <Card>
       <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <CardTitle level={2} className="text-base">
@@ -810,6 +817,7 @@ export function NoteEditor({
       <CardContent>
         <form
           onSubmit={(event) => void handleSubmit(event)}
+          onClickCapture={openPassage}
           className="flex flex-col gap-4"
         >
           {errorBanner !== null ? (
@@ -909,7 +917,11 @@ export function NoteEditor({
             }}
           />
 
-          <OutgoingLinksStrip outgoingLinks={outgoingLinks} />
+          <OutgoingLinksStrip
+            outgoingLinks={outgoingLinks}
+            noteId={noteId}
+            openInNewTab={dirty}
+          />
 
           <NoteEditorActions
             mode={mode}
@@ -930,5 +942,14 @@ export function NoteEditor({
         </form>
       </CardContent>
     </Card>
+  );
+  if (backlinks === undefined) return editor;
+  return (
+    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+      {editor}
+      <aside className="flex flex-col gap-4">
+        <NoteBacklinks backlinks={backlinks} openInNewTab={dirty} />
+      </aside>
+    </div>
   );
 }

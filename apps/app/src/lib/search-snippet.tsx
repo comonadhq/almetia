@@ -1,3 +1,5 @@
+import { buildDocumentReaderHref } from "@/components/document-list-card";
+import { passageHref, type PassageHref } from "./passage";
 import type {
   LibrarySearchEntityKind,
   LibrarySearchHit,
@@ -100,21 +102,28 @@ export function plainSnippetText(snippet: string): string {
     .join("");
 }
 
-export type LibraryHitHref =
-  `/documents/${string}` | `/highlights?edit=${string}` | `/notes/${string}`;
+export type LibraryHitHref = PassageHref | `/notes/${string}`;
+
+export function libraryRowKey(hit: LibrarySearchHit): string {
+  return hit.kind === "document" ? hit.id : `${hit.kind}:${hit.id}`;
+}
 
 export function libraryHitHref(
-  hit: Pick<LibrarySearchHit, "kind" | "id">,
+  hit: LibrarySearchHit,
+  from: string,
 ): LibraryHitHref {
   switch (hit.kind) {
     case "document":
-      return `/documents/${hit.id}`;
+      return buildDocumentReaderHref(hit.id, from);
     case "highlight":
-      return `/highlights?edit=${encodeURIComponent(hit.id)}`;
+      return passageHref(
+        { id: hit.id, documentId: hit.citation.documentId },
+        from,
+      );
     case "note":
       return `/notes/${hit.id}`;
     default: {
-      const unreachable: never = hit.kind;
+      const unreachable: never = hit;
       return unreachable;
     }
   }
