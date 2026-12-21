@@ -89,8 +89,9 @@ _Avoid_: All Projects, owner access
 
 **Agent Request**:
 A proposal from an agent to delete content or end learning for a specific target.
-Only the owner can approve the exact change in Almetia.
+Only the owner can approve the exact change in Almetia. A change to the affected records requires a new request.
 _Avoid_: Background deletion, automatic approval
+_Code_: `removal_requests`
 
 **Recall Card**:
 A schedulable Cloze or Q&A unit. Its FSRS state comes only from its Recall events.

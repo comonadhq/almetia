@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "specs": ["docs/plans/reading-memory/B06.md"],
+  "tests": [
+    "formal/Removal.tla",
+    "packages/schemas/src/removal.test.ts",
+    "packages/supabase/supabase/tests/removal.test.sql",
+    "apps/api/src/services/learning.test.ts",
+    "apps/api/src/services/removal.test.ts",
+    "tooling/e2e/pilot-m6/mcp-client.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "PAUSE",
+      "controls": ["pause-resume", "model-retirement"]
+    },
+    {
+      "criterion": "END",
+      "controls": [
+        "retired-learning",
+        "retired-grade",
+        "removal-replay",
+        "model-retirement",
+        "removal-rollback"
+      ]
+    },
+    {
+      "criterion": "KEEP",
+      "controls": ["model-conversion", "keep-passages"]
+    },
+    {
+      "criterion": "DELETE",
+      "controls": ["model-deletion", "delete-passages", "keep-passages"]
+    },
+    {
+      "criterion": "IMPACT",
+      "controls": [
+        "exact-impact",
+        "swap-impact",
+        "removal-composition",
+        "owner-once",
+        "model-request"
+      ]
+    },
+    {
+      "criterion": "REQUEST",
+      "controls": [
+        "owner-once",
+        "request-access",
+        "revocation-race",
+        "model-request",
+        "request-sdk",
+        "removal-composition"
+      ]
+    },
+    {
+      "criterion": "ACCESS",
+      "controls": [
+        "request-isolation",
+        "request-access",
+        "request-sdk",
+        "revocation-race",
+        "model-request"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "memorise-concurrent",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, enrolment and practice flows."
+    },
+    {
+      "control": "memorise-replay",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, enrolment and practice flows."
+    },
+    {
+      "control": "memorise-rollback",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, enrolment and practice flows."
+    },
+    {
+      "control": "practice-schedule",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, enrolment and practice flows."
+    },
+    {
+      "control": "agent-receipt",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "agent-receipt-scope",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b20-agent-capture-routing",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b20-cited-scoped-reads",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b20-mcp-sdk-client",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b20-source-read-redaction",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "library-client",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "private-duplicate",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "renewal-capture",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    }
+  ]
+}

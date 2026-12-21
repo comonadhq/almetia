@@ -108,7 +108,8 @@ export interface RemovalFacts {
   readonly expiresAt: number;
   readonly authorized: boolean;
 }
-export type RemovalDecision = "apply" | "revoked" | "expired" | "stale";
+export type RemovalRefusal = "revoked" | "expired" | "stale";
+export type RemovalDecision = "apply" | RemovalRefusal;
 
 export function removalMaterial(
   spaceId: string,
@@ -118,8 +119,24 @@ export function removalMaterial(
   return JSON.stringify([spaceId, action, rows.toSorted()]);
 }
 
+export const removalChecks = [
+  function checkAccess(facts: RemovalFacts) {
+    return facts.authorized ? facts : "revoked";
+  },
+  function checkExpiry(facts: RemovalFacts) {
+    return facts.expiresAt <= facts.now ? "expired" : facts;
+  },
+  function checkImpact(facts: RemovalFacts) {
+    return facts.expectedKey === facts.actualKey ? facts : "stale";
+  },
+] as const satisfies readonly ((
+  facts: RemovalFacts,
+) => RemovalFacts | RemovalRefusal)[];
+
 export function decideRemoval(facts: RemovalFacts): RemovalDecision {
-  if (!facts.authorized) return "revoked";
-  if (facts.expiresAt <= facts.now) return "expired";
-  return facts.expectedKey === facts.actualKey ? "apply" : "stale";
+  for (const check of removalChecks) {
+    const result = check(facts);
+    if (typeof result === "string") return result;
+  }
+  return "apply";
 }

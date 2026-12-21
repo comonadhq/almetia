@@ -4,6 +4,8 @@ import {
   removalMaterial,
   RemovalActionSchema,
   type RemovalFacts,
+  type RemovalRefusal,
+  removalChecks,
 } from "./removal";
 
 const id = "6ac8544b-8f95-4f3e-8810-ba88d69ca372";
@@ -47,4 +49,57 @@ test("confirmation binds every identity, origin and revision across any row orde
       subject: { kind: "document", documentId: id },
     }).success,
   ).toBe(false);
+});
+
+test("the first refusal stops evaluation regardless of grouping [control:removal-composition]", () => {
+  type Check = (input: RemovalFacts) => RemovalFacts | RemovalRefusal;
+  const identity: Check = (value) => value;
+  const then =
+    (left: Check, right: Check): Check =>
+    (value) => {
+      const result = left(value);
+      return typeof result === "string" ? result : right(result);
+    };
+  const [checkAccess, checkExpiry, checkImpact] = removalChecks;
+  const grouped = then(then(checkAccess, checkExpiry), checkImpact);
+  const rules = [
+    grouped,
+    then(checkAccess, then(checkExpiry, checkImpact)),
+    then(identity, grouped),
+    then(grouped, identity),
+  ];
+  for (const authorized of [false, true]) {
+    for (const now of [10, 11, 12]) {
+      for (const actualKey of [key, "changed"]) {
+        const input = { ...facts, authorized, now, actualKey };
+        const checks = !authorized
+          ? ["authorized"]
+          : now >= 11
+            ? ["authorized", "expiresAt", "now"]
+            : ["authorized", "expiresAt", "now", "expectedKey", "actualKey"];
+        const expected = !authorized
+          ? "revoked"
+          : now >= 11
+            ? "expired"
+            : actualKey !== key
+              ? "stale"
+              : "apply";
+        for (const rule of [...rules, decideRemoval]) {
+          const reads: string[] = [];
+          const outcome = rule(
+            new Proxy(input, {
+              get(target, name, receiver) {
+                reads.push(String(name));
+                return Reflect.get(target, name, receiver);
+              },
+            }),
+          );
+          expect([
+            typeof outcome === "string" ? outcome : "apply",
+            reads,
+          ]).toEqual([expected, checks]);
+        }
+      }
+    }
+  }
 });

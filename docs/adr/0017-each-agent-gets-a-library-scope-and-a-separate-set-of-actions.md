@@ -29,7 +29,8 @@ Custom exposes individual actions. The preview shows the effective rights after 
 ### D3. A destructive request needs a separate owner decision
 
 Only the owner in Almetia can approve a deletion or an end to learning.
-B06 adds Agent Requests. Until then, MCP offers no tool to propose or apply these changes.
+A connected app can propose one change with `agent_requests_propose`. It needs read access and the corresponding write or archive action.
+The app can repeat its operation ID and action to obtain the decision. It cannot see the dependency counts or approve the change.
 Account administration, credential management, grant changes and permanent erasure stay with the owner.
 
 ## Domain and effects
@@ -72,7 +73,7 @@ Do not expose approval over MCP. Require an interactive owner session inside Alm
 Grant archive separately from general triage. Exclude discard, curation and changes to deletion fields from the archive action.
 Do not expose a private duplicate or attach it to a shared Project during capture.
 
-In B06, show the requesting client, target, action, affected records and expiry in the approval view.
+Show the requesting client, target, action, affected records and expiry in the approval view.
 Bind each request to the grant, target version and exact impact. Duplicates return the same decision.
 On approval, recheck the owner, grant, target, impact and expiry in the transaction that applies the change.
 Reject a stale or broader request. Decline, expiry, revocation and replay cause zero further content changes.
