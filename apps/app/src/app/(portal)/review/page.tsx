@@ -414,6 +414,7 @@ async function extendRecallPlan(
       recall,
       nextRecallCursor: page.nextRecallCursor,
       totalDueRecall: page.totalDueRecall,
+      dueRecallIds: page.dueRecallIds,
     };
   } while (plan.nextRecallCursor);
   return plan;

@@ -346,6 +346,9 @@ describe("@almetia/domain-recall learning", () => {
           reflect: [],
         });
         expect(plan.totalDueRecall).toBe(total);
+        expect(plan.dueRecallIds).toEqual(
+          recall.slice(0, total).map(({ card }) => card.id),
+        );
         expect(plan.recall.map((entry) => entry.card.id)).toEqual(
           Array.from({ length: Math.min(total, limit) }, (_, index) =>
             makeUuid(index),

@@ -48,6 +48,10 @@
       "obligation": "REMAIN"
     },
     {
+      "path": "apps/api/src/services/today.ts",
+      "obligation": "REMAIN"
+    },
+    {
       "path": "apps/api/src/trpc/router.ts",
       "obligation": "PREVIEW"
     },

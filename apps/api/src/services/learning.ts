@@ -164,6 +164,7 @@ export interface DailyReviewReflectItemDto {
 }
 
 export interface DailyReviewPlanDto {
+  readonly dueRecallIds?: readonly string[];
   readonly nextRecallCursor?: string;
   readonly projectId: string | null;
   readonly projectPaused: boolean;
@@ -2765,6 +2766,7 @@ export async function getDailyReviewPlan(
       (now.getUTCMonth() + 1) * 100 +
       now.getUTCDate();
 
+  const includeIds = !isAgent && input.recallIndex === "ids";
   const pool = await loadReviewCandidates(tx, spaceId, input, isAgent, now);
   if (pool === "missing")
     return { kind: "not_found", message: "Project not found" };
@@ -2775,6 +2777,7 @@ export async function getDailyReviewPlan(
         projectId: input.projectId ?? null,
         projectPaused: pool === "paused",
         seed,
+        ...(includeIds ? { dueRecallIds: [] } : {}),
         totalDueRecall: 0,
         recall: [],
         rediscover: [],
@@ -2904,6 +2907,7 @@ export async function getDailyReviewPlan(
             }),
           }
         : {}),
+      ...(includeIds ? { dueRecallIds: plan.dueRecallIds } : {}),
       totalDueRecall: plan.totalDueRecall,
       recall: plan.recall.map((item) => ({
         cardId: item.card.id,

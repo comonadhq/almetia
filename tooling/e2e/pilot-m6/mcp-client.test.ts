@@ -563,6 +563,12 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       ).toBeGreaterThan(0);
       expect(reviewText).not.toContain(projectB);
       expect(reviewText).not.toContain(cardB);
+      const indexed = await session.client.callTool({
+        name: "review_daily",
+        arguments: { recallIndex: "ids", recallLimit: 0 },
+      });
+      expect(indexed.structuredContent).toMatchObject({ recall: [] });
+      expect(indexed.structuredContent).not.toHaveProperty("dueRecallIds");
 
       const searchCall = await session.client.callTool({
         name: "library_search",

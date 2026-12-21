@@ -1606,6 +1606,28 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
         .size,
     ).toBe(51);
     expect((await get(url + "&recallCursor=bad")).status).toBe(400);
+    const ids = [...first.recall, ...last.recall].map(({ cardId }) => cardId);
+    const index = z.object({ dueRecallIds: z.array(z.uuid()) });
+    expect(await (await get(url)).json()).not.toHaveProperty("dueRecallIds");
+    for (const cursor of ["", "&recallCursor=" + first.nextRecallCursor]) {
+      const response = await get(url + "&recallIndex=ids" + cursor);
+      expect(response.status).toBe(200);
+      expect(index.parse(await response.json()).dueRecallIds).toEqual(ids);
+    }
+    const today = await app.request("/v1/today/summary?recallIndex=ids", {
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    expect(today.status).toBe(200);
+    const summary = z
+      .object({ review: index.extend({ totalDueRecall: z.number() }) })
+      .parse(await today.json());
+    expect(summary.review.dueRecallIds).toHaveLength(
+      summary.review.totalDueRecall,
+    );
+    expect(
+      summary.review.dueRecallIds.filter((id) => ids.includes(id)),
+    ).toEqual(ids);
+    expect(summary.review.dueRecallIds).not.toContain(future.id);
     const practice = "practice?projectId=" + projectId;
     const result = z.object({
       questions: z.array(z.object({ cardId: z.uuid(), front: z.string() })),

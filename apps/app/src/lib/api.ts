@@ -133,6 +133,7 @@ import {
   type TodayQuote,
   type TodayQuoteResult,
   TodayQuoteResultSchema,
+  TodayReviewSchema,
   type TodaySummary,
   TodaySummarySchema,
   type TriageState,
@@ -927,7 +928,10 @@ export function fetchTriageQueue(
 export function fetchTodaySummary(
   client: AlmetiaApiClient,
 ): Promise<TodaySummary> {
-  return runTrpc(() => client.trpc.today.summary.query({}), TodaySummarySchema);
+  return runTrpc(
+    () => client.trpc.today.summary.query({ recallIndex: "ids" }),
+    TodaySummarySchema,
+  );
 }
 
 export function fetchTodayQuote(
@@ -2322,6 +2326,7 @@ export type DailyReviewReflectItem = z.infer<
 >;
 
 export const DailyReviewPlanSchema = z.object({
+  dueRecallIds: TodayReviewSchema.shape.dueRecallIds,
   nextRecallCursor: z.string().optional(),
   projectId: z.string().nullable(),
   projectPaused: z.boolean(),
@@ -2369,6 +2374,7 @@ export function getDailyReview(
   return runTrpc(
     () =>
       client.trpc.review.daily.query({
+        recallIndex: "ids",
         ...(input?.projectId !== undefined
           ? { projectId: input.projectId }
           : {}),

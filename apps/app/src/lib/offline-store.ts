@@ -472,6 +472,7 @@ export function pruneDailyReviewPlan(
   }
   const remaining = remainingReview(plan, events);
   if (
+    remaining.totalDueRecall === plan.totalDueRecall &&
     remaining.recall.length === plan.recall.length &&
     remaining.rediscover.length === plan.rediscover.length &&
     remaining.reflect.length === plan.reflect.length

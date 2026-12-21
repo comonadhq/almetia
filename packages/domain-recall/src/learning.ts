@@ -799,10 +799,7 @@ export interface DailyReviewPlan<
   TRecall extends DailyRecallCandidate,
   TRediscover extends DailyRediscoverCandidate,
   TReflect extends DailyReflectCandidate,
-> {
-  readonly totalDueRecall: number;
-  readonly hasMoreRecall: boolean;
-  readonly recall: readonly TRecall[];
+> extends DueSummary<TRecall> {
   readonly rediscover: readonly TRediscover[];
   readonly reflect: readonly TReflect[];
 }
@@ -836,6 +833,7 @@ export interface DueInput<T extends DailyRecallCandidate> {
   readonly limit: number;
 }
 export interface DueSummary<T extends DailyRecallCandidate> {
+  readonly dueRecallIds: readonly string[];
   readonly totalDueRecall: number;
   readonly hasMoreRecall: boolean;
   readonly recall: readonly T[];
@@ -861,6 +859,7 @@ export function countDueRecall<T extends DailyRecallCandidate>(
   const start = offset < 0 ? due.length : offset;
   const end = start + Math.max(0, input.limit);
   return {
+    dueRecallIds: due.map(({ card }) => card.id),
     totalDueRecall: due.length,
     hasMoreRecall: end < due.length,
     recall: due.slice(start, end),
@@ -884,17 +883,13 @@ export function planDailyReview<
   const nowMs = input.now.getTime();
   const usedSubjects = new Set<string>();
 
-  const {
-    totalDueRecall,
-    hasMoreRecall,
-    recall: selectedRecall,
-  } = countDueRecall({
+  const due = countDueRecall({
     after: input.after,
     recall: input.recall,
     limit: input.limits.recall,
     now: input.now,
   });
-  for (const entry of selectedRecall) {
+  for (const entry of due.recall) {
     usedSubjects.add(entry.subjectKey);
   }
 
@@ -992,9 +987,7 @@ export function planDailyReview<
     .map((scored) => scored.entry);
 
   return {
-    totalDueRecall,
-    hasMoreRecall,
-    recall: selectedRecall,
+    ...due,
     rediscover: selectedRediscover,
     reflect: selectedReflect,
   };

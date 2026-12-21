@@ -333,6 +333,15 @@ For daily work, `GET /v1/review/daily` returns `totalDueRecall` across all batch
 Pass `nextRecallCursor` as `recallCursor` with the same Project filter to load more due cards.
 A skip leaves the card due.
 
+Owners can request `recallIndex=ids` on `GET /v1/review/daily` and `GET /v1/today/summary`.
+Use `dueRecallIds` on the plan or `review.dueRecallIds` on Today to match queued grades across batches.
+Subtract each matching card ID once. Ignore rejected grades and cards outside the current plan.
+The index covers all eligible cards, so its size grows with the due count. Agent Grants cannot request this list.
+
+When you open a source from Reflect, the web app keeps the draft in that tab.
+On return, `review.daily` uses the day and subject IDs in `resumeReflect` to reserve eligible passages for Reflect.
+The draft text stays in the browser until you save it.
+
 For Extra Practice, pass an optional `topic` or `projectId`. A Project filter requires `projects:read`.
 The response contains up to five questions from accessible Highlights and Notes.
 Cards with more misses in the last 30 days come first. Keep answers local. Do not submit a Review Event.

@@ -264,6 +264,7 @@ export function decodeRecallCursor(raw: string) {
 }
 
 export const DailyReviewQueryInputSchema = z.strictObject({
+  recallIndex: z.literal("ids").optional(),
   resumeReflect: z
     .strictObject({
       seed: z.number().int(),

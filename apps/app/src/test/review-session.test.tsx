@@ -139,13 +139,13 @@ function makePlan(options?: {
   };
 }
 
-function reviewDeck(size: number) {
+function reviewDeck(size: number): DailyReviewPlan["recall"] {
   const [sample] = makePlan().recall;
   if (!sample) throw new Error("Missing Recall sample");
   return Array.from({ length: size }, (_, index) => ({
     ...sample,
     cardId: crypto.randomUUID(),
-    mode: "qa" satisfies DailyReviewPlan["recall"][number]["mode"],
+    mode: "qa",
     front: "Question " + (index + 1),
     back: "Answer " + (index + 1),
   }));
@@ -189,8 +189,9 @@ function mockPractice(
         createdAt: "2026-11-01T00:00:00.000Z",
       });
     if (url.includes("/trpc/review.daily")) {
-      const query = z
+      const { recallIndex, ...query } = z
         .object({
+          recallIndex: z.literal("ids").optional(),
           recallCursor: z.string().optional(),
           recallLimit: z.number().int().min(1).max(50),
         })
@@ -215,6 +216,9 @@ function mockPractice(
         rediscover: requests.length === 1 ? (otherModes?.rediscover ?? []) : [],
         reflect: requests.length === 1 ? (otherModes?.reflect ?? []) : [],
         totalDueRecall: due.length,
+        ...(recallIndex
+          ? { dueRecallIds: due.map((card) => card.cardId) }
+          : {}),
         recall,
         ...(last && recall.length < rest.length
           ? { nextRecallCursor: cursor(deck.indexOf(last)) }
@@ -409,6 +413,45 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
 
+  test("applies a queued grade from the next batch once to a cached plan [control:review-queued-batches]", async () => {
+    const deck = reviewDeck(11);
+    const last = deck.at(-1);
+    if (!last) throw new Error("Missing card");
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const scope = { spaceId: SPACE_A, projectId: null };
+    const plan = {
+      ...makePlan(),
+      totalDueRecall: deck.length,
+      dueRecallIds: deck.map((card) => card.cardId),
+      recall: deck.slice(0, 10),
+    };
+    await cacheDailyReviewPlan({ ...scope, ownerId: OWNER_A, plan });
+    await enqueueOfflineReviewEvent({
+      spaceId: SPACE_A,
+      event: {
+        mode: "recall",
+        clientEventId: createClientEventId(),
+        cardId: last.cardId,
+        rating: 3,
+        reviewedAt: "2026-12-01T12:00:00.000Z",
+      },
+    });
+    const cached = await readCachedDailyReviewPlan(scope);
+    if (!cached) throw new Error("Missing cached plan");
+    const queue = await listOfflineReviewEvents(SPACE_A);
+    const remaining = applyQueuedEventsToPlan(cached.plan, queue);
+    expect(remaining.totalDueRecall).toBe(10);
+    expect(remaining.dueRecallIds).toEqual(plan.dueRecallIds.slice(0, 10));
+    expect(remaining.recall).toEqual(plan.recall);
+    expect(applyQueuedEventsToPlan(remaining, queue)).toBe(remaining);
+    expect(
+      applyQueuedEventsToPlan(
+        cached.plan,
+        queue.map((entry) => ({ ...entry, status: "error" })),
+      ),
+    ).toBe(cached.plan);
+  });
+
   test("the offline plan keeps valid skips, queued grades and pending Reflect work across batches", async () => {
     const user = userEvent.setup();
     const deck = reviewDeck(11);
@@ -442,6 +485,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     });
     if (!cached) throw new Error("Missing offline plan");
     expect(cached.plan.totalDueRecall).toBe(3);
+    expect(cached.plan.dueRecallIds).toEqual(
+      cached.plan.recall.map((card) => card.cardId),
+    );
     expect(cached.plan.recall.map((card) => card.front)).toEqual([
       "Question 1",
       "Question 2",

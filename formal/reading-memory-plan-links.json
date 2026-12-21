@@ -31,7 +31,8 @@
         "practice-source-return",
         "review-stale-skips",
         "review-offline-batch",
-        "reflect-source-draft"
+        "reflect-source-draft",
+        "review-queued-batches"
       ]
     },
     {

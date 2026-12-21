@@ -6765,7 +6765,7 @@ export const appRouter = createTRPCRouter({
         inputSchema: TodaySummaryInputSchema,
       })
       .input(TodaySummaryInputSchema.default({}))
-      .query(async ({ ctx }) => {
+      .query(async ({ ctx, input }) => {
         for (const scope of [
           "documents:read",
           "highlights:read",
@@ -6784,6 +6784,7 @@ export const appRouter = createTRPCRouter({
             ctx.spaceDb,
             ctx.principal,
             new Date((ctx.nowMs ?? Date.now)()),
+            input,
           );
         } catch (error) {
           logError("today.summary_failed", {

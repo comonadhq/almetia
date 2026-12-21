@@ -4,7 +4,11 @@ import { DocumentKindSchema, FetchStatusSchema } from "./export";
 import { HighlightProvenanceSchema } from "./highlights";
 import { parseSpaceSettings, resolveLocalScheduleSlot } from "./metrics";
 import { ProjectStatusSchema } from "./projects";
-import type { DailyReviewQueryInput, ReviewEventInput } from "./review";
+import {
+  type DailyReviewQueryInput,
+  DailyReviewQueryInputSchema,
+  type ReviewEventInput,
+} from "./review";
 import { type LearningSubject, LearningSubjectSchema } from "./subjects";
 import { BrainStateSchema, TriageStateSchema } from "./sync";
 
@@ -17,7 +21,9 @@ export const TODAY_REVIEW_LIMITS = {
   "recallLimit" | "rediscoverLimit" | "reflectLimit"
 >;
 
-export const TodaySummaryInputSchema = z.strictObject({});
+export const TodaySummaryInputSchema = DailyReviewQueryInputSchema.pick({
+  recallIndex: true,
+});
 export type TodaySummaryInput = z.infer<typeof TodaySummaryInputSchema>;
 
 const IsoDateTimeSchema = z.iso.datetime({ offset: true });
@@ -205,6 +211,7 @@ export function compareQuoteObservedAt(
 }
 
 export const TodayReviewSchema = z.strictObject({
+  dueRecallIds: z.array(z.uuid()).optional(),
   seed: z.number().int(),
   totalDueRecall: z.number().int().nonnegative(),
   recall: z.array(
@@ -301,6 +308,7 @@ export function remainingReview<
 >(
   review: {
     readonly totalDueRecall: number;
+    readonly dueRecallIds?: readonly string[] | undefined;
     readonly recall: readonly C[];
     readonly rediscover: readonly D[];
     readonly reflect: readonly F[];
@@ -339,8 +347,14 @@ export function remainingReview<
   const reflect = review.reflect.filter(
     (entry) => !doneReflectKeys.has(learningSubjectKey(entry.subject)),
   );
-  const completedRecall = review.recall.length - recall.length;
+  const dueRecallIds = review.dueRecallIds?.filter(
+    (id) => !doneCardIds.has(id),
+  );
+  const completedRecall =
+    (review.dueRecallIds ?? review.recall).length -
+    (dueRecallIds ?? recall).length;
   return {
+    ...(dueRecallIds ? { dueRecallIds } : {}),
     recall,
     rediscover,
     reflect,

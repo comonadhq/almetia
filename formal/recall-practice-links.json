@@ -62,6 +62,8 @@
     {
       "criterion": "REMAIN",
       "controls": [
+        "today-queued-batches",
+        "review-queued-batches",
         "model-due",
         "due-cutoff",
         "today-unseen",
