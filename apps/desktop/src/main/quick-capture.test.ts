@@ -7,7 +7,7 @@ import { startPortal } from "./portal";
 const portalUrl = "http://127.0.0.1:3601/library";
 const portalOrigin = new URL(portalUrl).origin;
 
-function desktop() {
+function desktop(available = true) {
   const effects: unknown[] = [];
   const shortcuts = new EventEmitter();
   const createWindow = mock((options: BrowserWindowConstructorOptions) => {
@@ -57,7 +57,9 @@ function desktop() {
     createWindow,
     webUrl: portalUrl,
     preloadPath: "/preload.cjs",
+    shortcutUnavailable: () => effects.push("shortcut unavailable"),
     registerShortcut: (key, callback) => {
+      if (!available) return false;
       shortcuts.on(key, callback);
       return true;
     },
@@ -182,4 +184,15 @@ test("A stale cleanup cannot remove a remounted Save listener [control:desktop-s
   previous();
   press();
   expect(receive.mock.calls).toEqual([[]]);
+});
+
+test("a shortcut conflict leaves the portal available and tells the reader [control:desktop-save-taken]", () => {
+  const { effects, press, activate } = desktop(false);
+  activate();
+  expect(press()).toBe(false);
+  expect(effects).toEqual([
+    ["load", portalUrl],
+    "shortcut unavailable",
+    "show",
+  ]);
 });

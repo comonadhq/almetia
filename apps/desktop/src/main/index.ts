@@ -496,6 +496,13 @@ async function bootDesktop() {
 
   const activatePortal = startPortal({
     createWindow: (options) => new BrowserWindow(options),
+    shortcutUnavailable: () => {
+      void dialog.showMessageBox({
+        type: "info",
+        message: "The global Save shortcut is unavailable.",
+        detail: "Open Almetia and choose Save to add a link or passage.",
+      });
+    },
     registerShortcut: (key, callback) => globalShortcut.register(key, callback),
     webUrl: DEFAULT_WEB_URL,
     preloadPath,

@@ -21,6 +21,7 @@ interface PortalOptions {
   readonly createWindow: (
     options: BrowserWindowConstructorOptions,
   ) => PortalWindow;
+  readonly shortcutUnavailable: () => void;
   readonly registerShortcut: GlobalShortcut["register"];
   readonly webUrl: string;
   readonly preloadPath: string;
@@ -73,10 +74,14 @@ export function startPortal(options: PortalOptions) {
     portal.win.show();
   }
 
-  options.registerShortcut("CommandOrControl+Shift+K", () => {
-    activate();
-    portal.win.focus();
-    portal.requestSave();
-  });
+  const registered = options.registerShortcut(
+    "CommandOrControl+Shift+K",
+    () => {
+      activate();
+      portal.win.focus();
+      portal.requestSave();
+    },
+  );
+  if (!registered) options.shortcutUnavailable();
   return activate;
 }
