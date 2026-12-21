@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import {
+  SyncPushInputSchema,
   API_SCOPES,
   RecordReviewEventsInputSchema,
   AGENT_FULL_OPERATIONS,
@@ -10,6 +11,8 @@ import {
   DailyReviewQueryInputSchema,
   ResolvePendingAgentReviewInputSchema,
 } from "@almetia/schemas";
+import { createInMemoryJobTransport } from "@almetia/jobs";
+import { pushSpaceOps } from "./sync";
 import { z } from "zod";
 import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
 import {
@@ -614,4 +617,32 @@ test("a pending grade waits for retirement and cannot outlive its card [control:
   expect(
     await q`select id from public.pending_agent_reviews where card_id=${cardId}`,
   ).toHaveLength(0);
+});
+
+test("sync waits for the subject before it locks an enrolment [control:sync-lock-order]", async () => {
+  const { first } = await documentFixture();
+  const [row] =
+    await db.client`select sync_seq from public.learning_enrolments where highlight_id=${first}`;
+  const input = SyncPushInputSchema.parse({
+    ops: [
+      {
+        kind: "learning.enrolment.set",
+        clientOpId: randomUUID(),
+        status: "paused",
+        subject: { kind: "highlight", highlightId: first },
+        baseSyncSeq: z.coerce.number().parse(row?.sync_seq),
+      },
+    ],
+  });
+  const { result, available } = await db.client.begin(async (writer) => {
+    await writer`select id from public.highlights where id=${first} for update`;
+    const result = pushSpaceOps(db, owner, createInMemoryJobTransport(), input);
+    await waitForBlock(writer);
+    const rows =
+      await writer`select id from public.learning_enrolments where highlight_id=${first} for update skip locked`;
+    return { result, available: rows.length };
+  });
+  const sync = await result;
+  expect(available).toBe(1);
+  expect(sync.results[0]?.status).toBe("applied");
 });

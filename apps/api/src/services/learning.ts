@@ -333,7 +333,7 @@ function serializeCardSnapshot(
   };
 }
 
-async function loadActiveSubjectCreatedAt(
+export async function loadActiveSubjectCreatedAt(
   tx: AlmetiaDb,
   spaceId: string,
   subject: LearningSubject,

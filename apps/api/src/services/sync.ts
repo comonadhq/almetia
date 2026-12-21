@@ -93,6 +93,7 @@ import {
 import {
   bulkPauseProjectLearning,
   recordReviewEvents,
+  loadActiveSubjectCreatedAt,
   setLearningEnrolment,
   setProjectLearningPaused,
 } from "./learning";
@@ -2354,6 +2355,9 @@ async function executeOnePushOp(
     }
 
     case "learning.enrolment.set": {
+      await loadActiveSubjectCreatedAt(sp, spaceId, op.subject, {
+        lockForShare: true,
+      });
       const enrolmentSubjectWhere =
         op.subject.kind === "highlight"
           ? and(
