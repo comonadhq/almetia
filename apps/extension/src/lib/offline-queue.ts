@@ -1191,7 +1191,7 @@ async function deliverEntry(
           ...(progress.captureEventId && eventId
             ? { highlightCaptureEventId: eventId }
             : {}),
-          duplicate: chained ? progress.duplicate : created.deduplicated,
+          duplicate: created.deduplicated,
         };
       }
     }

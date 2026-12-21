@@ -986,7 +986,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(result.remaining).toBe(0);
   });
 
-  test("checkpoints successful transcript attachment so retrying a transient Highlight failure does not re-attach transcript", async () => {
+  test("[control:queue-passage-result] checkpoints successful transcript attachment so retrying a transient Highlight failure does not re-attach transcript", async () => {
     const storage = createMemoryStorage();
     const payloadStore = createMemoryPayloadStore();
     await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
@@ -1116,7 +1116,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         documentId: docId,
         highlightId: "hl-retry-ok",
         captureEventId: captureId,
-        duplicate: true,
+        duplicate: false,
         resolvedToInbox: false,
       },
     ]);
