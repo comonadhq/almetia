@@ -788,6 +788,7 @@ export interface DailyReviewPlan<
   TReflect extends DailyReflectCandidate,
 > {
   readonly totalDueRecall: number;
+  readonly hasMoreRecall: boolean;
   readonly recall: readonly TRecall[];
   readonly rediscover: readonly TRediscover[];
   readonly reflect: readonly TReflect[];
@@ -814,13 +815,16 @@ function daysSince(nowMs: number, previous: Date | null): number {
   return Math.max(0, (nowMs - previous.getTime()) / 86_400_000);
 }
 
+type RecallPosition = Pick<RecallCardState, "dueAt" | "id">;
 export interface DueInput<T extends DailyRecallCandidate> {
+  readonly after?: RecallPosition | undefined;
   readonly recall: readonly T[];
   readonly now: Date;
   readonly limit: number;
 }
 export interface DueSummary<T extends DailyRecallCandidate> {
   readonly totalDueRecall: number;
+  readonly hasMoreRecall: boolean;
   readonly recall: readonly T[];
 }
 
@@ -835,9 +839,21 @@ export function countDueRecall<T extends DailyRecallCandidate>(
     )
     .sort(byDueTime);
 
+  const { after } = input;
+  const offset = after
+    ? eligibleRecall.findIndex(
+        ({ card }) =>
+          card.dueAt.getTime() > after.dueAt.getTime() ||
+          (card.dueAt.getTime() === after.dueAt.getTime() &&
+            card.id > after.id),
+      )
+    : 0;
+  const start = offset < 0 ? eligibleRecall.length : offset;
+  const end = start + Math.max(0, input.limit);
   return {
     totalDueRecall: eligibleRecall.length,
-    recall: eligibleRecall.slice(0, Math.max(0, input.limit)),
+    hasMoreRecall: end < eligibleRecall.length,
+    recall: eligibleRecall.slice(start, end),
   };
 }
 
@@ -851,12 +867,18 @@ export function planDailyReview<
   readonly reflect: readonly TReflect[];
   readonly now: Date;
   readonly limits: DailyReviewLimits;
+  readonly after?: RecallPosition | undefined;
   readonly seed: number;
 }): DailyReviewPlan<TRecall, TRediscover, TReflect> {
   const nowMs = input.now.getTime();
   const usedSubjects = new Set<string>();
 
-  const { totalDueRecall, recall: selectedRecall } = countDueRecall({
+  const {
+    totalDueRecall,
+    hasMoreRecall,
+    recall: selectedRecall,
+  } = countDueRecall({
+    after: input.after,
     recall: input.recall,
     limit: input.limits.recall,
     now: input.now,
@@ -949,6 +971,7 @@ export function planDailyReview<
 
   return {
     totalDueRecall,
+    hasMoreRecall,
     recall: selectedRecall,
     rediscover: selectedRediscover,
     reflect: selectedReflect,

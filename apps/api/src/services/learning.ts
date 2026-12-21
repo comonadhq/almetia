@@ -18,6 +18,7 @@ import {
   foldRecallCard,
   type PendingAgentReviewAction,
   planDailyReview,
+  selectExtraPractice,
   type RecallCardState,
   type RecallEvent,
   resolvePendingAgentReview as decidePendingAgentReview,
@@ -25,6 +26,11 @@ import {
 } from "@almetia/domain-recall";
 import {
   type AgentGrantId,
+  type ApiScope,
+  type ExtraPracticeInput,
+  type ExtraPracticeResult,
+  decodeRecallCursor,
+  encodeRecallCursor,
   ClientEventIdSchema,
   type CreateRecallCardInput,
   type DailyReviewQueryInput,
@@ -158,6 +164,7 @@ export interface DailyReviewReflectItemDto {
 }
 
 export interface DailyReviewPlanDto {
+  readonly nextRecallCursor?: string;
   readonly projectId: string | null;
   readonly projectPaused: boolean;
   readonly seed: number;
@@ -2439,20 +2446,13 @@ export function resolveDocumentEligibilityStatuses(row: {
   };
 }
 
-export async function getDailyReviewPlan(
+async function loadReviewCandidates(
   tx: AlmetiaDb,
   spaceId: string,
-  input: DailyReviewQueryInput,
-  now: Date = new Date(),
-  options?: { readonly isAgent?: boolean },
-): Promise<LearningOutcome<DailyReviewPlanDto>> {
-  const isAgent = options?.isAgent ?? false;
-  const seed =
-    input.seed ??
-    now.getUTCFullYear() * 10000 +
-      (now.getUTCMonth() + 1) * 100 +
-      now.getUTCDate();
-
+  input: Pick<DailyReviewQueryInput, "projectId">,
+  isAgent: boolean,
+  now: Date,
+) {
   const pauseScope = await resolveSpaceProjectPauseScope(tx, spaceId, {
     isAgent,
   });
@@ -2460,23 +2460,8 @@ export async function getDailyReviewPlan(
   let targetProjectSubjects: ReadonlySet<string> | null = null;
   if (input.projectId !== undefined) {
     const project = pauseScope.projectsById.get(input.projectId);
-    if (project === undefined) {
-      return { kind: "not_found", message: "Project not found" };
-    }
-    if (project.learningPaused) {
-      return {
-        kind: "ok",
-        value: {
-          projectId: project.id,
-          projectPaused: true,
-          seed,
-          totalDueRecall: 0,
-          recall: [],
-          rediscover: [],
-          reflect: [],
-        },
-      };
-    }
+    if (!project) return "missing";
+    if (project.learningPaused) return "paused";
     targetProjectSubjects =
       pauseScope.subjectKeysByProject.get(project.id) ?? new Set<string>();
   }
@@ -2523,20 +2508,7 @@ export async function getDailyReviewPlan(
     }
   }
 
-  if (activeSubjectKeys.size === 0) {
-    return {
-      kind: "ok",
-      value: {
-        projectId: input.projectId ?? null,
-        projectPaused: false,
-        seed,
-        totalDueRecall: 0,
-        recall: [],
-        rediscover: [],
-        reflect: [],
-      },
-    };
-  }
+  if (activeSubjectKeys.size === 0) return "empty";
 
   const highlightRows =
     enrolledHighlightIds.length > 0
@@ -2552,6 +2524,7 @@ export async function getDailyReviewPlan(
             createdAt: highlights.createdAt,
             documentTitle: documents.title,
             documentAuthor: documents.author,
+            documentDeletedAt: documents.deletedAt,
             documentReadingStatus: documents.readingStatus,
             documentBrainStatus: documents.brainStatus,
             documentIsUnreadNone: isAgent
@@ -2610,6 +2583,8 @@ export async function getDailyReviewPlan(
   const eventRows = await tx
     .select({
       mode: reviewEvents.mode,
+      rating: reviewEvents.rating,
+      cardId: reviewEvents.cardId,
       highlightId: reviewEvents.highlightId,
       noteId: reviewEvents.noteId,
       reviewedAt: reviewEvents.reviewedAt,
@@ -2620,7 +2595,18 @@ export async function getDailyReviewPlan(
   const lastSeenByKey = new Map<string, Date>();
   const lastReflectedByKey = new Map<string, Date>();
 
+  const misses = new Map<string, number>();
+  const cutoff = now.getTime() - 30 * 86_400_000;
   for (const row of eventRows) {
+    if (
+      row.mode === "recall" &&
+      row.cardId &&
+      row.rating === 1 &&
+      row.reviewedAt.getTime() >= cutoff &&
+      row.reviewedAt <= now
+    ) {
+      misses.set(row.cardId, (misses.get(row.cardId) ?? 0) + 1);
+    }
     const key = subjectKeyFromColumns(row.highlightId, row.noteId);
     if (key === null || !activeSubjectKeys.has(key)) continue;
     if (row.mode === "reflect") {
@@ -2656,7 +2642,11 @@ export async function getDailyReviewPlan(
           : undefined;
       const nt =
         cardRow.noteId !== null ? noteById.get(cardRow.noteId) : undefined;
-      if (!isAgent && hl === undefined && nt === undefined) return null;
+      if (
+        (!isAgent && hl === undefined && nt === undefined) ||
+        hl?.documentDeletedAt
+      )
+        return null;
 
       const docStatuses =
         hl !== undefined
@@ -2670,6 +2660,7 @@ export async function getDailyReviewPlan(
       return {
         subjectKey: key,
         enrolled: true,
+        recentMissCount: misses.get(cardRow.id) ?? 0,
         pausedByProject: isPausedByProject(key),
         documentReadingStatus: docStatuses.documentReadingStatus,
         documentBrainStatus: docStatuses.documentBrainStatus,
@@ -2704,6 +2695,100 @@ export async function getDailyReviewPlan(
     })
     .filter((item): item is NonNullable<typeof item> => item !== null);
 
+  return {
+    recallCandidates,
+    highlightRows,
+    noteRows,
+    highlightById,
+    noteById,
+    lastSeenByKey,
+    lastReflectedByKey,
+    isPausedByProject,
+  };
+}
+
+export async function getExtraPractice(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: ExtraPracticeInput,
+  now: Date,
+  allowed: ReadonlySet<ApiScope>,
+): Promise<LearningOutcome<ExtraPracticeResult>> {
+  const pool = await loadReviewCandidates(tx, spaceId, input, false, now);
+  if (pool === "missing")
+    return { kind: "not_found", message: "Project not found" };
+  if (pool === "paused" || pool === "empty")
+    return { kind: "ok", value: { questions: [] } };
+  const topic = input.topic?.toLowerCase();
+  const documentsVisible = allowed.has("documents:read");
+  const candidates = pool.recallCandidates.filter((item) => {
+    const isHighlight = item.subject.kind === "highlight";
+    if (!allowed.has(isHighlight ? "highlights:read" : "brain:read"))
+      return false;
+    if (!topic) return true;
+    const subjectText =
+      item.subject.kind === "highlight"
+        ? pool.highlightById.get(item.subject.highlightId)?.text
+        : pool.noteById.get(item.subject.noteId)?.bodyMarkdown;
+    return [
+      item.front,
+      item.back,
+      item.noteTitle,
+      subjectText,
+      ...(documentsVisible ? [item.documentTitle, item.documentAuthor] : []),
+    ].some((value) => value?.toLowerCase().includes(topic));
+  });
+  const questions = selectExtraPractice(candidates).map((item) => ({
+    cardId: item.card.id,
+    mode: item.card.mode,
+    front: item.front,
+    back: item.back,
+    subject: item.subject,
+    documentId: documentsVisible ? item.documentId : null,
+    title: item.noteTitle ?? (documentsVisible ? item.documentTitle : null),
+    author: documentsVisible ? item.documentAuthor : null,
+  }));
+  return { kind: "ok", value: { questions } };
+}
+
+export async function getDailyReviewPlan(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: DailyReviewQueryInput,
+  now: Date = new Date(),
+  options?: { readonly isAgent?: boolean },
+): Promise<LearningOutcome<DailyReviewPlanDto>> {
+  const isAgent = options?.isAgent ?? false;
+  const seed =
+    input.seed ??
+    now.getUTCFullYear() * 10000 +
+      (now.getUTCMonth() + 1) * 100 +
+      now.getUTCDate();
+
+  const pool = await loadReviewCandidates(tx, spaceId, input, isAgent, now);
+  if (pool === "missing")
+    return { kind: "not_found", message: "Project not found" };
+  if (pool === "paused" || pool === "empty")
+    return {
+      kind: "ok",
+      value: {
+        projectId: input.projectId ?? null,
+        projectPaused: pool === "paused",
+        seed,
+        totalDueRecall: 0,
+        recall: [],
+        rediscover: [],
+        reflect: [],
+      },
+    };
+  const {
+    recallCandidates,
+    highlightRows,
+    noteRows,
+    lastSeenByKey,
+    lastReflectedByKey,
+    isPausedByProject,
+  } = pool;
   const rediscoverCandidates = [
     ...highlightRows.map((hl) => {
       const key = `highlight:${hl.id}`;
@@ -2783,6 +2868,9 @@ export async function getDailyReviewPlan(
   ];
 
   const plan = planDailyReview({
+    after: input.recallCursor
+      ? decodeRecallCursor(input.recallCursor)
+      : undefined,
     recall: recallCandidates,
     rediscover: rediscoverCandidates,
     reflect: reflectCandidates,
@@ -2795,12 +2883,21 @@ export async function getDailyReviewPlan(
     seed,
   });
 
+  const last = plan.recall.at(-1)?.card;
   return {
     kind: "ok",
     value: {
       projectId: input.projectId ?? null,
       projectPaused: false,
       seed,
+      ...(plan.hasMoreRecall && last
+        ? {
+            nextRecallCursor: encodeRecallCursor({
+              cardId: last.id,
+              dueAt: last.dueAt.toISOString(),
+            }),
+          }
+        : {}),
       totalDueRecall: plan.totalDueRecall,
       recall: plan.recall.map((item) => ({
         cardId: item.card.id,

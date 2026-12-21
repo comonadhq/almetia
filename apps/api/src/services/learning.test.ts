@@ -1415,4 +1415,84 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       await sql`select id from public.recall_cards where note_id = ${noteId}`,
     ).toHaveLength(1);
   });
+  test("finds the 51st due card after 50 skips, then practises recent misses without writes [control:practice-schedule]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const get = (url: string, token = jwt) =>
+      app.request("/v1/review/" + url, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const sql = spaceDb.client;
+    const projectId = randomUUID();
+    const noteId = randomUUID();
+    await sql`insert into public.projects (id,space_id,name) values (${projectId},${spaceId},'Flight school')`;
+    await sql`insert into public.notes (id,space_id,title,slug,body_markdown) values (${noteId},${spaceId},'Flight',${noteId},'Flight mechanics')`;
+    await sql`insert into public.project_items (space_id,project_id,note_id) values (${spaceId},${projectId},${noteId})`;
+    await sql`insert into public.learning_enrolments (space_id,note_id,status) values (${spaceId},${noteId},'active')`;
+    await sql`insert into public.recall_cards (space_id,note_id,mode,front,back,due_at,muted)
+      select ${spaceId},${noteId},'qa','Flight '||n,'Answer '||n,
+        now() + case when n <= 51 then interval '-1 hour' else interval '1 day' end,n=53
+        from generate_series(1,53) as n`;
+    const future = z
+      .object({ id: z.uuid() })
+      .parse(
+        (
+          await sql`select id from public.recall_cards where note_id=${noteId} and front='Flight 52'`
+        )[0],
+      );
+    await sql`insert into public.review_events (space_id,client_event_id,mode,note_id,card_id,rating,reviewed_at)
+      values (${spaceId},gen_random_uuid(),'recall',${noteId},${future.id},1,now()-interval '1 day')`;
+    const snapshot = async () => ({
+      cards: Array.from(
+        await sql`select * from public.recall_cards where note_id=${noteId} order by id`,
+      ),
+      events: Array.from(
+        await sql`select * from public.review_events where note_id=${noteId} order by id`,
+      ),
+    });
+    const before = await snapshot();
+    const page = z.object({
+      totalDueRecall: z.number(),
+      recall: z.array(z.object({ cardId: z.uuid() })),
+      nextRecallCursor: z.string().optional(),
+    });
+    const url = "daily?recallLimit=50&projectId=" + projectId;
+    const first = page.parse(await (await get(url)).json());
+    expect(first.totalDueRecall).toBe(51);
+    expect(first.recall.length).toBe(50);
+    expect(first.nextRecallCursor).toBeDefined();
+    const last = page.parse(
+      await (await get(url + "&recallCursor=" + first.nextRecallCursor)).json(),
+    );
+    expect(last.totalDueRecall).toBe(51);
+    expect(last.recall).toHaveLength(1);
+    expect(last.nextRecallCursor).toBeUndefined();
+    expect(
+      new Set([...first.recall, ...last.recall].map((card) => card.cardId))
+        .size,
+    ).toBe(51);
+    expect((await get(url + "&recallCursor=bad")).status).toBe(400);
+    const practice = "practice?projectId=" + projectId;
+    const result = z.object({
+      questions: z.array(z.object({ cardId: z.uuid(), front: z.string() })),
+    });
+    const read = async (extra: string) =>
+      result.parse(await (await get(practice + extra)).json()).questions;
+    const questions = await read("");
+    expect(questions).toHaveLength(5);
+    expect(questions[0]?.cardId).toBe(future.id);
+    expect(new Set(questions.map((q) => q.cardId)).size).toBe(5);
+    expect(await read("&topic=flight%2052")).toEqual([
+      { cardId: future.id, front: "Flight 52" },
+    ]);
+    expect(await read("&topic=Flight%2053")).toEqual([]);
+    expect((await get(practice, recallReadOnlyPat)).status).toBe(403);
+    expect(await snapshot()).toEqual(before);
+    await sql`update public.projects set learning_paused=true where id=${projectId}`;
+    expect(await read("")).toEqual([]);
+    expect(await snapshot()).toEqual(before);
+  });
 });

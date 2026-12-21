@@ -100,6 +100,7 @@ import {
   PreviewRecallInputSchema,
   MemoriseInputSchema,
   DailyReviewQueryInputSchema,
+  ExtraPracticeInputSchema,
   decodeDocumentListCursor,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
@@ -314,6 +315,7 @@ import {
   bulkPauseProjectLearning,
   createRecallCard,
   getDailyReviewPlan,
+  getExtraPractice,
   type LearningOutcome,
   listLearningEnrolments,
   listPendingAgentReviews,
@@ -6390,6 +6392,46 @@ export const appRouter = createTRPCRouter({
   }),
 
   review: createTRPCRouter({
+    practice: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/review/practice" },
+        mcp: {
+          tool: "review_practice",
+          access: "personal",
+          title: "Practise up to five questions",
+          description:
+            "Read optional questions by Project or topic. Keep answers local. Never submit these answers as grades.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: ExtraPracticeInputSchema,
+      })
+      .input(ExtraPracticeInputSchema)
+      .query(async ({ ctx, input }) => {
+        const allowed = new Set(effectivePrincipalScopes(ctx.principal));
+        if (input.projectId && !allowed.has("projects:read")) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
+        const outcome = await withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          (tx) =>
+            getExtraPractice(
+              tx,
+              ctx.principal.spaceId,
+              input,
+              new Date(),
+              allowed,
+            ),
+        );
+        return unwrapLearningOutcome(outcome);
+      }),
+
     daily: scopedProcedure("recall:read")
       .meta({
         agentPolicy: {
