@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "specs": ["docs/plans/reading-memory/B07.md"],
+  "tests": [
+    "formal/OfflineRemoval.tla",
+    "packages/schemas/src/sync.test.ts",
+    "packages/sqlite-sync/src/removal.test.ts",
+    "apps/api/src/services/learning.test.ts",
+    "apps/api/src/services/removal.test.ts",
+    "apps/mobile/src/lib/mobile-review.test.ts",
+    "apps/mobile/src/lib/mobile-highlight-actions.test.ts",
+    "apps/mobile/src/test/reader-archive.test.tsx",
+    "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+    "apps/mobile/src/test/mobile-review-ui.test.tsx",
+    "apps/mobile/src/test/mobile-memorise-sheet.test.tsx",
+    "tooling/e2e/pilot-m3/sync-push.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "FINISH",
+      "controls": [
+        "mobile-reader-finish",
+        "reader-cancel-removal",
+        "mobile-review-eligibility",
+        "offline-finish-model"
+      ]
+    },
+    {
+      "criterion": "PRACTISE",
+      "controls": [
+        "mobile-memorise-retry",
+        "mobile-memorise-cancel",
+        "mobile-memorise-stale",
+        "mobile-memorise-cloze",
+        "mobile-memorise-source",
+        "mobile-memorise-space",
+        "memorise-replay",
+        "memorise-rollback",
+        "memorise-concurrent",
+        "offline-practice-model"
+      ]
+    },
+    {
+      "criterion": "REVIEW",
+      "controls": [
+        "mobile-review-remainder",
+        "mobile-review-resume",
+        "mobile-review-extra",
+        "mobile-review-eligibility",
+        "b14-mobile-review",
+        "b13-mobile-review-parity",
+        "practice-schedule",
+        "pause-resume",
+        "paused-attribution",
+        "project-resume",
+        "sqlite-pause-receipt",
+        "offline-practice-model"
+      ]
+    },
+    {
+      "criterion": "END",
+      "controls": [
+        "mobile-review-end",
+        "mobile-fresh-learning",
+        "mobile-review-fresh-learning",
+        "retired-learning",
+        "retired-grade",
+        "pending-retirement",
+        "pause-retired",
+        "sync-lock-order",
+        "sqlite-lost-reply",
+        "sqlite-pause-receipt",
+        "offline-end-model"
+      ]
+    },
+    {
+      "criterion": "ORIGIN",
+      "controls": [
+        "offline-command",
+        "offline-origin",
+        "mobile-two-clocks",
+        "mobile-exact-origin",
+        "reading-s3-context-links",
+        "reading-s3-enrolment-tombstones",
+        "reading-s3-highlight-actions-ui",
+        "sqlite-origin-change",
+        "sqlite-late-receipt",
+        "sqlite-stale-receipt",
+        "sqlite-bind-draft",
+        "sqlite-partial-pull",
+        "offline-keep-model",
+        "offline-delete-model"
+      ]
+    },
+    {
+      "criterion": "IMPACT",
+      "controls": [
+        "mobile-impact-sheet",
+        "mobile-review-change",
+        "mobile-note-source",
+        "mobile-removal-views",
+        "mobile-removal-stale",
+        "mobile-preview-replaced",
+        "sqlite-exact-revisions",
+        "sqlite-restore-index",
+        "sqlite-replace",
+        "sqlite-server-preview",
+        "offline-impact",
+        "swap-impact",
+        "snapshot-impact",
+        "keep-passages",
+        "delete-passages",
+        "edit-after-deletion",
+        "offline-delete-model",
+        "offline-keep-model"
+      ]
+    },
+    {
+      "criterion": "REPLAY",
+      "controls": [
+        "mobile-two-clocks",
+        "mobile-removal-order",
+        "mobile-removal-composition",
+        "mobile-removal-incomplete",
+        "mobile-removal-stale",
+        "mobile-preview-replaced",
+        "sqlite-lost-reply",
+        "sqlite-space-switch",
+        "sqlite-revisionless-restart",
+        "sqlite-unrelated-draft",
+        "sqlite-rollback",
+        "sqlite-wrong-reply",
+        "sqlite-push-outbox",
+        "sync-push-idempotent",
+        "sync-push-scopes",
+        "sync-push-conflicts",
+        "sync-pull-captures",
+        "removal-rollback",
+        "removal-replay",
+        "reading-s3-kleisli-draft-actions",
+        "offline-command",
+        "offline-origin",
+        "offline-end-model"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "owner-once",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    },
+    {
+      "control": "pending-rollback",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    },
+    {
+      "control": "proposal-scopes",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    },
+    {
+      "control": "reading-s3-card-share-fallback",
+      "kind": "regression",
+      "reason": "The shared tests also check card sharing."
+    },
+    {
+      "control": "request-access",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    },
+    {
+      "control": "request-parent",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    },
+    {
+      "control": "request-rotation",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    },
+    {
+      "control": "revocation-race",
+      "kind": "regression",
+      "reason": "The shared tests also check the owner approval process for agent proposals."
+    }
+  ]
+}

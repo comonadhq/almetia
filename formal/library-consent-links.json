@@ -33,11 +33,11 @@
     },
     {
       "criterion": "CONVERT-1",
-      "controls": ["grant-conversion"]
+      "controls": ["grant-conversion", "mobile-two-clocks"]
     },
     {
       "criterion": "AUTHORITY-1",
-      "controls": ["agent-archive", "consent-discovery"]
+      "controls": ["agent-archive", "consent-discovery", "memorise-doors"]
     },
     {
       "criterion": "GRANT-SCOPE",
@@ -160,7 +160,8 @@
         "agent-archive",
         "consent-discovery",
         "door-auth-parity",
-        "explicit-consent"
+        "explicit-consent",
+        "request-sdk"
       ]
     },
     {

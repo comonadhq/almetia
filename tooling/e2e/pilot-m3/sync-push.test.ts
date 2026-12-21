@@ -1,4 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createApiApp } from "@almetia/api";
 import {
   bootSpaceDb,
@@ -28,6 +32,7 @@ import { SyncPushResultSchema } from "@almetia/schemas";
 import {
   createLocalSpaceStore,
   flushOutbox as flushSqliteOutbox,
+  pullSpacePages,
   openAutoSqlite,
 } from "@almetia/sqlite-sync";
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -1308,5 +1313,174 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
     });
 
     store.close();
+  });
+  test("two phones keep converted passages after a lost reply and reject the earlier delete [control:mobile-two-clocks]", async () => {
+    const spaceId = spaceAId;
+    const documentId = randomUUID(),
+      first = randomUUID(),
+      second = randomUUID(),
+      card = randomUUID();
+    const q = spaceDb.client;
+    await q`insert into public.documents(id,space_id,title,kind,reading_status) values (${documentId},${spaceId},'Offline reading','web','archived')`;
+    await q`insert into public.highlights(id,space_id,document_id,text,content_hash) values (${first},${spaceId},${documentId},'Two devices',${first}),(${second},${spaceId},${documentId},'One source',${second})`;
+    await q`insert into public.learning_enrolments(space_id,highlight_id) values(${spaceId},${first})`;
+    await q`insert into public.recall_cards(id,space_id,highlight_id,front,due_at) values(${card},${spaceId},${first},'Which devices?', '2027-01-21T08:00:00.000Z')`;
+    await waitForSyncVisibility(spaceDb);
+    const dir = mkdtempSync(join(tmpdir(), "b07-pilot-"));
+    async function device(filename: string) {
+      const store = createLocalSpaceStore(
+        await openAutoSqlite(join(dir, filename)),
+      );
+      store.initSchema();
+      store.setActiveSpaceOwner(spaceId, USER_A);
+      return store;
+    }
+    let reader = await device("reader.db");
+    const other = await device("other.db");
+    const options = {
+      spaceId,
+      apiBaseUrl: "http://api.local",
+      authToken: jwtA,
+      fetchFn: apiFetch,
+    };
+    const slow = "2024-01-01T00:00:00.000Z";
+    const fast = "2030-05-01T00:00:00.000Z";
+    try {
+      for (const store of [reader, other])
+        await pullSpacePages({ ...options, store });
+      const keep = {
+        kind: "delete_document",
+        documentId,
+        includeHighlights: false,
+      } as const;
+      const stale = { kind: "delete_highlight", highlightId: first } as const;
+      const documentRows = reader.removalRevisions(keep);
+      const previous = other.removalRevisions(stale);
+      if (!documentRows || !previous)
+        throw new Error("Missing offline preview");
+      expect(
+        documentRows.filter((row) => row.kind === "highlight"),
+      ).toHaveLength(2);
+      const clientOpId = randomUUID();
+      reader.enqueueSyncOp(
+        {
+          kind: "removal.confirm",
+          action: keep,
+          clientOpId,
+          spaceId,
+          basis: { kind: "cached", rows: documentRows },
+        },
+        { spaceId, createdAtIso: slow },
+      );
+      const deleteId = randomUUID();
+      other.enqueueSyncOp(
+        {
+          kind: "removal.confirm",
+          action: stale,
+          clientOpId: deleteId,
+          spaceId,
+          basis: { kind: "cached", rows: previous },
+        },
+        { spaceId, createdAtIso: fast },
+      );
+      const replies: unknown[] = [];
+      const lost = await flushSqliteOutbox({
+        ...options,
+        store: reader,
+        nowIso: slow,
+        fetchFn: async (url, init) => {
+          const response = await apiFetch(url, init);
+          replies.push(await response.json());
+          throw new Error("Connection closed after server commit");
+        },
+      });
+      const firstReply = SyncPushResultSchema.parse(replies[0]);
+      expect(replies).toHaveLength(1);
+      expect(firstReply.results).toEqual([
+        {
+          clientOpId,
+          status: "applied",
+          replayed: false,
+          entityId: documentId,
+          kind: "removal.confirm",
+          serverRecord: {
+            spaceId,
+            action: keep,
+            highlightCount: 2,
+            cardCount: 1,
+            enrolmentCount: 1,
+            appliedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/),
+          },
+        },
+      ]);
+      expect(lost.queuedCount).toBe(1);
+      reader.close();
+      reader = await device("reader.db");
+      expect(reader.getOutboxItem(clientOpId)?.dispatched).toBe(1);
+      const retry = await flushSqliteOutbox({
+        ...options,
+        store: reader,
+        nowIso: "2024-01-02T00:00:00.000Z",
+        fetchFn: async (url, init) => {
+          const response = await apiFetch(url, init);
+          replies.push(await response.clone().json());
+          return response;
+        },
+      });
+      expect(replies).toHaveLength(2);
+      expect(SyncPushResultSchema.parse(replies[1]).results).toEqual(
+        firstReply.results.map((result) => ({ ...result, replayed: true })),
+      );
+      expect(retry.flushedCount).toBe(1);
+      const blocked = await flushSqliteOutbox({
+        ...options,
+        store: other,
+        nowIso: fast,
+      });
+      expect(blocked.failedCount).toBe(1);
+      expect(other.getOutboxItem(deleteId)?.error_reason).toContain(
+        "stale_base",
+      );
+      await waitForSyncVisibility(spaceDb);
+      for (const store of [reader, other]) {
+        await pullSpacePages({ ...options, store });
+        expect(store.getDocumentById(documentId)).toBeNull();
+        for (const id of [first, second])
+          expect(store.getHighlightById(id, spaceId)).toMatchObject({
+            document_id: null,
+            converted_from_document_id: documentId,
+          });
+        expect(
+          store.listRecallCards().find((row) => row.id === card),
+        ).toMatchObject({ due_at: "2027-01-21T08:00:00.000Z", reps: 0 });
+      }
+      const next = reader.removalRevisions(stale);
+      if (!next) throw new Error("Missing converted passage");
+      reader.enqueueSyncOp(
+        {
+          kind: "removal.confirm",
+          action: stale,
+          clientOpId: randomUUID(),
+          spaceId,
+          basis: { kind: "cached", rows: next },
+        },
+        { spaceId, createdAtIso: slow },
+      );
+      expect(
+        (await flushSqliteOutbox({ ...options, store: reader, nowIso: slow }))
+          .flushedCount,
+      ).toBe(1);
+      await waitForSyncVisibility(spaceDb);
+      await pullSpacePages({ ...options, store: other });
+      expect(other.getHighlightById(first, spaceId)).toBeNull();
+      expect(other.getHighlightById(second, spaceId)?.text).toBe("One source");
+      expect(other.listRecallCards().some((row) => row.id === card)).toBe(
+        false,
+      );
+    } finally {
+      reader.close();
+      other.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

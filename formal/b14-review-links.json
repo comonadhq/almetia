@@ -8,7 +8,8 @@
     "apps/mobile/src/lib/mobile-review.test.ts",
     "tooling/ui-controls.test.ts",
     "tooling/e2e/pilot-m4/review-flow.test.ts",
-    "tooling/e2e/ui-smoke.spec.ts"
+    "tooling/e2e/ui-smoke.spec.ts",
+    "tooling/e2e/ui-smoke-review.spec.ts"
   ],
   "links": [
     {
@@ -16,7 +17,9 @@
       "controls": [
         "b14-offline-store",
         "b14-web-review",
-        "review-offline-replay"
+        "review-offline-replay",
+        "review-offline-batch",
+        "review-queued-batches"
       ]
     },
     {
@@ -24,7 +27,10 @@
       "controls": [
         "b14-web-review",
         "b14-mobile-review",
-        "review-offline-replay"
+        "review-offline-replay",
+        "reflect-sequential-mentions",
+        "reflect-source-draft",
+        "b03-reflect-autolink"
       ]
     },
     {
@@ -33,7 +39,13 @@
     },
     {
       "criterion": "B14-MOBILE-1",
-      "controls": ["b14-mobile-review", "review-non-recall-surface"]
+      "controls": [
+        "b14-mobile-review",
+        "review-non-recall-surface",
+        "b13-mobile-review-parity",
+        "mobile-review-eligibility",
+        "mobile-review-fresh-learning"
+      ]
     },
     {
       "criterion": "B14-E2E-1",
@@ -44,18 +56,77 @@
         "b14-ui-smoke",
         "ui-smoke"
       ]
+    },
+    {
+      "criterion": "B14-SESSION",
+      "controls": [
+        "review-mode-return",
+        "review-stale-skips",
+        "review-continue",
+        "extra-local",
+        "extra-short",
+        "practice-source-return",
+        "reader-return-review",
+        "b03-skip-undo-counts",
+        "review-remainder",
+        "practice-browser"
+      ]
+    },
+    {
+      "criterion": "B14-DRAFT",
+      "controls": [
+        "memorise-preview",
+        "memorise-phrase",
+        "memorise-cancel",
+        "memorise-retry",
+        "memorise-late",
+        "memorise-version",
+        "memorise-long-note",
+        "memorise-sign-out",
+        "memorise-browser"
+      ]
+    },
+    {
+      "criterion": "B14-PIN",
+      "controls": [
+        "daily-quote-review-session",
+        "daily-quote-review-refresh-race",
+        "daily-quote-review-submit-race",
+        "daily-quote-offline-refresh-error",
+        "daily-quote-failed-write-read-race",
+        "daily-quote-refresh-continue-error",
+        "daily-quote-space-recovery-write",
+        "daily-quote-late-offline-error",
+        "daily-quote-browser-offline",
+        "daily-quote-failed-refresh-during-pin",
+        "daily-quote-review-stale-clear",
+        "daily-quote-review-midnight",
+        "daily-quote-recheck-overlap",
+        "daily-quote-review-skew-rearm",
+        "daily-quote-review-newer-pin-refresh",
+        "daily-quote-review-newer-clear",
+        "daily-quote-review-stale-mismatch-reload",
+        "daily-quote-review-focus-refresh-order",
+        "daily-quote-review-second-write-error",
+        "daily-quote-e2e"
+      ]
+    },
+    {
+      "criterion": "B14-FOCUS",
+      "controls": [
+        "daily-quote-review-pin-superseded-toast",
+        "daily-quote-review-stale-toast",
+        "daily-quote-review-midnight-pin-toast",
+        "daily-quote-review-pin-button-enter-focus",
+        "daily-quote-e2e"
+      ]
     }
   ],
   "exemptions": [
     {
-      "control": "b09-ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the B09 Web Reader Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
-    },
-    {
-      "control": "b15-ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the B15 Evergreen Notes Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+      "control": "b21-ui-pending-grades",
+      "kind": "shared",
+      "reason": "B21-UI-1 checks owner decisions on agent grades in the same browser suite."
     }
   ]
 }

@@ -23,7 +23,7 @@ The [mobile brief](B07.md) covers the same choices after a disconnect.
 - Search, Projects, Notes and assistant citations open saved passages. The [passage checks](../../../formal/passage-navigation-contract.md) cover return paths.
 - The [practice checks](../../../formal/recall-practice-contract.md) cover card confirmation, due work and Extra Practice.
 - The [removal checks](../../../formal/removal-contract.md) cover the end of practice, deletion and Agent Requests.
-- Mobile hides Delete on a Standalone Highlight. Its sync operation rejects a Highlight without a Document.
+- Mobile checks the original passage and revision before deletion. The [offline checks](../../../formal/offline-removal-links.json) cover both kinds of Standalone Highlight.
 - Each connection has a separate content scope and set of actions. New library connections can save unfiled material.
 - An assistant with offline access can renew within the approved deadline.
 
@@ -207,7 +207,7 @@ Blocks.
 ## Premises
 
 The [model and test notes](../../../formal/reading-memory-plan-contract.md) cover the proposed decisions, the Reader tests and two clock fixes.
-B07 must test offline edits when device clocks disagree.
+B07 tests offline edits with device clocks in 2024 and 2030.
 
 - A clean Reader still needs visible controls. Reject a layout if readers must scroll up to leave or finish.
 - A direct library grant reaches unfiled material. An unfiled Highlight missing from permitted search disproves this claim.

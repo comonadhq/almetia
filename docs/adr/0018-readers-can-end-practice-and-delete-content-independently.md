@@ -87,7 +87,19 @@ Use one transaction for the content, decision and audit record.
 For rollback, stop new proposals first. Restore the earlier portal and API together.
 Keep the table and pending rows. The earlier API has no approval command.
 After an upgrade, check the original expiry, credential, access and impact again. Never apply pending requests automatically.
-B07 covers mobile controls and offline removal.
+For mobile sync, apply the three `offline_removal` migrations in order before deployment.
+The first adds the new check on `sync_ops` without scanning existing rows.
+The second validates the check. The third swaps the constraints under a short lock.
+Check that the original constraint name now permits `removal.confirm`. Then deploy the API. Enable mobile writes last.
+
+The phone sends the confirmed revisions or a live preview with its original expiry.
+The owner transaction compares the current dependencies, including pins and pending grades that the phone cannot see.
+On a conflict, the phone restores the original selection and offers a new preview with the default choice to keep passages.
+An unchanged retry uses the original operation ID. A new confirmation uses a new ID.
+A legacy delete without an origin still cannot delete a Standalone Highlight.
+
+For rollback, stop new mobile writes first. Leave the expanded constraint and stored receipts in place.
+Keep unsent changes on each phone. Restore the compatible API before those phones resume sync.
 
 ## Alternatives considered
 

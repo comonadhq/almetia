@@ -1,7 +1,46 @@
 ---
-title: Mobile iOS App
-description: Native Expo iOS app with Safari Share Extension, offline SQLite cache, and Daily Recall widget.
+title: Reading and Review on mobile
+description: Finish reading, keep passages and manage practice on a phone. Check pending changes when you reconnect.
 ---
+
+## Finish a Document
+
+Tap **Mark as read** to move the Document to Archive.
+Almetia keeps your place, Highlights and previous practice choices. It creates no new cards.
+Use **Undo** while the move is still on your phone.
+
+## Practise one passage
+
+Select text in the Reader or open the actions for a saved Highlight or Note.
+Choose **Memorise**. Check the question and answer, or choose a phrase to hide.
+Tap **Add to Review** to save the card. A new card needs a connection.
+If the reply does not arrive, tap **Retry** in the same window.
+**Cancel** leaves existing Highlights and schedules unchanged.
+
+In Review, **Skip** leaves a question due. **Pause** keeps the schedule for every card on that subject.
+Open **Paused subjects** and tap **Resume** to bring those questions back.
+After the last due question, **Practise five more** offers up to five extra questions.
+You can enter a topic. Extra Practice leaves due dates unchanged.
+
+## Stop practice or delete the text
+
+**Remove from memory** shows how many cards will leave Review.
+The passage, pins and review history stay available. Connected apps with permission can still find the text.
+If you choose to memorise the passage again, you start with a new schedule.
+
+To delete a Document, open **More** in the Reader and tap **Delete Document**.
+By default, the Highlights keep their attribution and cards.
+Choose **Also delete Highlights** only if you want to remove those passages and cards too.
+You can also delete a single Highlight or Note from its own actions.
+
+## Check changes after a disconnect
+
+Today shows changes under **Pending sync**. Use **Discard** to cancel an unsent removal.
+If your phone lacks a complete copy, choose **Review after sync**.
+After you reconnect, open **Review change** and tap **Check current details**.
+Check the source and counts again. Almetia asks for a new confirmation if another device changed the selection.
+
+## iOS app and extensions
 
 The Almetia iOS app (`apps/mobile`, `@comonad/almetia`, bundle ID `com.almetia.app`) shares an App Group container (`group.com.almetia.shared`) across three native targets:
 

@@ -218,7 +218,7 @@ async function library(path?: string) {
   return store;
 }
 
-test("[criterion:IMPACT] one verified Space supplies raw live versions, including both link directions and the exact Highlight origin", async () => {
+test("[control:sqlite-exact-revisions] [criterion:IMPACT] one verified Space supplies raw live versions, including both link directions and the exact Highlight origin", async () => {
   const store = await library();
   try {
     expect(store.removalRevisions(end)).toEqual(practiceRows);
@@ -293,7 +293,7 @@ function confirmation(
 const ids = (rows: readonly { id: string }[]) =>
   rows.map((row) => row.id).sort();
 
-test("[criterion:IMPACT] Undo restores the same Documents, links, Projects and FTS page after conversion or deletion", async () => {
+test("[control:sqlite-restore-index] [criterion:IMPACT] Undo restores the same Documents, links, Projects and FTS page after conversion or deletion", async () => {
   const store = await library();
   try {
     const op = confirmation(store, convert);
@@ -399,7 +399,7 @@ function receipt(op: RemovalConfirmSyncOp, entityId: string) {
 const readOps = (init?: RequestInit) =>
   SyncPushInputSchema.parse(JSON.parse(String(init?.body))).ops;
 
-test("[criterion:END] [criterion:REPLAY] a lost reply repeats the same selection once and a later enrolment keeps its own card", async () => {
+test("[control:sqlite-lost-reply] [criterion:END] [criterion:REPLAY] a lost reply repeats the same selection once and a later enrolment keeps its own card", async () => {
   const dir = mkdtempSync(join(tmpdir(), "almetia-removal-"));
   const path = join(dir, "space.db");
   let store = await library(path);
@@ -477,7 +477,7 @@ test("[criterion:END] [criterion:REPLAY] a lost reply repeats the same selection
   }
 });
 
-test("[criterion:ORIGIN] stale confirmation keeps the original origin and rejects a misdirected receipt", async () => {
+test("[control:sqlite-stale-receipt] [criterion:ORIGIN] stale confirmation keeps the original origin and rejects a misdirected receipt", async () => {
   const store = await library();
   try {
     const op = confirmation(store, { kind: "delete_highlight", highlightId });
@@ -537,7 +537,7 @@ test("[criterion:ORIGIN] stale confirmation keeps the original origin and reject
   }
 });
 
-test("[criterion:REPLAY] a changed Space cannot send or acknowledge a removal and a preview only covers the original selection", async () => {
+test("[control:sqlite-space-switch] [criterion:REPLAY] a changed Space cannot send or acknowledge a removal and a preview only covers the original selection", async () => {
   const store = await library();
   try {
     const op = {
@@ -611,7 +611,7 @@ function draftDelete(
 }
 
 test.each([false, true])(
-  "[criterion:ORIGIN] create binds a dependent delete and late draft references to the accepted revision (standalone %p)",
+  "[control:sqlite-bind-draft] [criterion:ORIGIN] create binds a dependent delete and late draft references to the accepted revision (standalone %p)",
   async (standalone) => {
     const store = await openStore();
     try {
@@ -667,7 +667,7 @@ test.each([false, true])(
 );
 
 test.each([false, true])(
-  "[criterion:REPLAY] a revisionless reply waits through restart for a matching delta (standalone %p)",
+  "[control:sqlite-revisionless-restart] [criterion:REPLAY] a revisionless reply waits through restart for a matching delta (standalone %p)",
   async (standalone) => {
     const dir = mkdtempSync(join(tmpdir(), "almetia-hold-"));
     const path = join(dir, "space.db");
@@ -725,7 +725,7 @@ test.each([false, true])(
   },
 );
 
-test("[criterion:ORIGIN] a revisionless create cannot follow a changed Document or retry an unversioned delete", async () => {
+test("[control:sqlite-origin-change] [criterion:ORIGIN] a revisionless create cannot follow a changed Document or retry an unversioned delete", async () => {
   const store = await openStore();
   try {
     draftDelete(store, false);
@@ -760,7 +760,7 @@ test("[criterion:ORIGIN] a revisionless create cannot follow a changed Document 
   }
 });
 
-test("[criterion:END] Pause binds only the matching enrolment and a late receipt cannot replace fresh practice", async () => {
+test("[control:sqlite-pause-receipt] [criterion:END] Pause binds only the matching enrolment and a late receipt cannot replace fresh practice", async () => {
   const store = await library();
   try {
     const pause = {
@@ -817,7 +817,7 @@ test("[criterion:END] Pause binds only the matching enrolment and a late receipt
   }
 });
 
-test("[criterion:ORIGIN] a late delete receipt cannot tombstone a converted Highlight", async () => {
+test("[control:sqlite-late-receipt] [criterion:ORIGIN] a late delete receipt cannot tombstone a converted Highlight", async () => {
   const store = await library();
   try {
     const op = {
@@ -880,7 +880,7 @@ test("[criterion:ORIGIN] a late delete receipt cannot tombstone a converted High
   }
 });
 
-test("[criterion:IMPACT] indexed conversion survives a partial pull and releases the receipt when the server version arrives", async () => {
+test("[control:sqlite-partial-pull] [criterion:IMPACT] indexed conversion survives a partial pull and releases the receipt when the server version arrives", async () => {
   const store = await library();
   try {
     const op = confirmation(store, convert);
@@ -948,7 +948,7 @@ test("[criterion:IMPACT] indexed conversion survives a partial pull and releases
   }
 });
 
-test("[criterion:REPLAY] absent targets, foreign Spaces and same-count replacements cannot remove unrelated records", async () => {
+test("[control:sqlite-replace] [criterion:REPLAY] absent targets, foreign Spaces and same-count replacements cannot remove unrelated records", async () => {
   const store = await library();
   try {
     const op = confirmation(store, end);
@@ -1006,7 +1006,7 @@ test("[criterion:REPLAY] absent targets, foreign Spaces and same-count replaceme
   }
 });
 
-test("[criterion:REPLAY] a failed queue or receipt write leaves one recoverable selection and preserves the first error", async () => {
+test("[control:sqlite-rollback] [criterion:REPLAY] a failed queue or receipt write leaves one recoverable selection and preserves the first error", async () => {
   const dir = mkdtempSync(join(tmpdir(), "almetia-rollback-"));
   const path = join(dir, "space.db");
   const store = await library(path);
@@ -1074,7 +1074,7 @@ test("[criterion:REPLAY] a failed queue or receipt write leaves one recoverable 
   }
 });
 
-test("[criterion:REPLAY] a mismatched Highlight receipt cannot release draft writes or switch Space", async () => {
+test("[control:sqlite-wrong-reply] [criterion:REPLAY] a mismatched Highlight receipt cannot release draft writes or switch Space", async () => {
   const store = await openStore();
   try {
     draftDelete(store, false);
@@ -1122,7 +1122,7 @@ test("[criterion:REPLAY] a mismatched Highlight receipt cannot release draft wri
   }
 });
 
-test("[criterion:REPLAY] a pending create cannot claim a delete for another Highlight", async () => {
+test("[control:sqlite-unrelated-draft] [criterion:REPLAY] a pending create cannot claim a delete for another Highlight", async () => {
   const store = await library();
   try {
     const { deletion, depends } = draftDelete(store, false);
@@ -1153,7 +1153,7 @@ test("[criterion:REPLAY] a pending create cannot claim a delete for another High
   }
 });
 
-test("[criterion:IMPACT] an online preview can cover incomplete local dependencies without inventing revisions", async () => {
+test("[control:sqlite-server-preview] [criterion:IMPACT] an online preview can cover incomplete local dependencies without inventing revisions", async () => {
   const store = await library();
   try {
     const action = { kind: "delete_highlight", highlightId } as const;

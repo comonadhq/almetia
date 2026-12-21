@@ -64,7 +64,15 @@
         "reading-s3-context-links",
         "reading-s3-highlight-actions-ui",
         "reading-s3-ux1-journey",
-        "reading-s3-flow-laws"
+        "reading-s3-flow-laws",
+        "mobile-exact-origin",
+        "mobile-impact-sheet",
+        "mobile-removal-stale",
+        "mobile-removal-views",
+        "mobile-note-source",
+        "mobile-preview-replaced",
+        "mobile-removal-incomplete",
+        "mobile-review-change"
       ]
     },
     {
@@ -209,6 +217,21 @@
       "control": "b14-xcode-plugin",
       "kind": "regression",
       "reason": "Preserves existing ShareExtension Xcode target DevelopmentTeam regression test in with-almetia-share-extension.test.ts."
+    },
+    {
+      "control": "ios-deployment-target-27",
+      "kind": "shared",
+      "reason": "The shared iOS build test checks the deployment target. It does not exercise the Reader or sync."
+    },
+    {
+      "control": "mobile-removal-composition",
+      "kind": "shared",
+      "reason": "REPLAY checks regrouping of mobile removal actions, including Notes and Documents."
+    },
+    {
+      "control": "mobile-removal-order",
+      "kind": "shared",
+      "reason": "REPLAY checks local storage errors before and after the pending removal write."
     }
   ]
 }

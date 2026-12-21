@@ -21,7 +21,7 @@
     },
     {
       "criterion": "B11-SQLITE-1",
-      "controls": ["sqlite-push-outbox"]
+      "controls": ["sqlite-push-outbox", "mobile-two-clocks"]
     }
   ],
   "exemptions": []
