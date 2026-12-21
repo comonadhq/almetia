@@ -2,7 +2,6 @@
 
 import {
   type ApplyRemovalInput,
-  type ItemSubject,
   isSameLearningSubject,
   type RemovalAction,
   type RemovalPreview,
@@ -36,7 +35,7 @@ import {
   isAuthRejectedError,
   subscribeOfflineStoreClear,
 } from "@/lib/offline-store";
-import { removalImpact } from "@/lib/removal-impact";
+import { removalImpact, removalTarget } from "@/lib/removal-impact";
 
 type Stage =
   | { readonly kind: "loading" | "failed" | "stale" | "unavailable" }
@@ -56,23 +55,6 @@ const errors = {
   retry:
     "Could not confirm the change. Check your connection and retry the same request.",
 };
-
-function targetOf(action: RemovalAction): ItemSubject {
-  switch (action.kind) {
-    case "delete_document":
-      return { kind: "document", documentId: action.documentId };
-    case "delete_highlight":
-      return { kind: "highlight", highlightId: action.highlightId };
-    case "delete_note":
-      return { kind: "note", noteId: action.noteId };
-    case "end_learning":
-      return action.subject;
-    default: {
-      const unhandled: never = action;
-      return unhandled;
-    }
-  }
-}
 
 function sameAction(action: RemovalAction, other: RemovalAction) {
   switch (action.kind) {
@@ -281,7 +263,7 @@ export function RemovalDialog({
     }
     if (!current()) return;
     await getOfflineStore()
-      .invalidateReviewPlans(targetOf(action))
+      .invalidateReviewPlans(removalTarget(action))
       .catch(() => {
         toast.error(
           "Could not clear offline questions. Refresh Review while online.",

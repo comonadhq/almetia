@@ -517,11 +517,7 @@ test.each(["Highlight", "Note"])(
   },
 );
 
-test("Review pauses both cards, drops cached questions and resumes the same enrolment [control:removal-pause]", async () => {
-  const { default: Review } = await import("../app/(portal)/review/page");
-  const user = userEvent.setup();
-  const calls: unknown[] = [];
-  let paused = false;
+function practicePlan() {
   const cards = ["Question one", "Question two"].map((front) => ({
     cardId: crypto.randomUUID(),
     subject,
@@ -551,6 +547,60 @@ test("Review pauses both cards, drops cached questions and resumes the same enro
     recall: cards,
     reflect: [],
   };
+  return { cards, plan };
+}
+
+test("approving a request also clears the cached questions for this subject [control:request-offline]", async () => {
+  const { AgentRequests } =
+    await import("@/components/settings/agent-requests");
+  const user = userEvent.setup();
+  const { plan } = practicePlan();
+  await ensureOfflineSpace(spaceId, space.ownerId);
+  await cacheDailyReviewPlan({ spaceId, ownerId: space.ownerId, plan });
+  expect(
+    (await readCachedDailyReviewPlan({ spaceId }))?.plan.recall,
+  ).toHaveLength(2);
+  const id = crypto.randomUUID();
+  const expiresAt = "2099-01-01T00:00:00.000Z";
+  serve((url) => {
+    if (url.includes("/trpc/agentRequests.list"))
+      return trpcOk({
+        requests: [
+          {
+            id,
+            action: { kind: "end_learning", subject },
+            status: "pending",
+            createdAt,
+            expiresAt,
+            clientName: "Tutor",
+            title: passage.text,
+            highlightCount: 1,
+            enrolmentCount: 1,
+            cardCount: 2,
+          },
+        ],
+      });
+    if (url.includes("/trpc/agentRequests.resolve"))
+      return trpcOk({ id, expiresAt, status: "approved" });
+    throw new Error("Unexpected request " + url);
+  });
+  render(<AgentRequests />);
+  await user.click(
+    await screen.findByRole("button", { name: /^Review Remove/ }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Approve request" }),
+  );
+  await screen.findByText("Approved");
+  expect(await readCachedDailyReviewPlan({ spaceId })).toBeNull();
+});
+
+test("Review pauses both cards, drops cached questions and resumes the same enrolment [control:removal-pause]", async () => {
+  const { default: Review } = await import("../app/(portal)/review/page");
+  const user = userEvent.setup();
+  const calls: unknown[] = [];
+  let paused = false;
+  const { cards, plan } = practicePlan();
   await ensureOfflineSpace(spaceId, space.ownerId);
   const projectId = crypto.randomUUID();
   const otherProject = crypto.randomUUID();

@@ -19,7 +19,7 @@ import {
 } from "@almetia/ui";
 import { ExternalLink } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   createApiClient,
@@ -27,7 +27,13 @@ import {
   resolveAgentRequest,
 } from "@/lib/api";
 import type { PassageHref } from "@/lib/passage";
-import { removalImpact } from "@/lib/removal-impact";
+import { PortalOwnerContext } from "@/components/portal-session";
+import {
+  getOfflineStore,
+  getOfflineStoreGeneration,
+  subscribeOfflineStoreClear,
+} from "@/lib/offline-store";
+import { removalImpact, removalTarget } from "@/lib/removal-impact";
 import { GrantTime } from "./agent-grant-form";
 
 const outcomes = {
@@ -304,13 +310,24 @@ function ready(
 }
 
 export function AgentRequests() {
+  const expectedOwnerId = useContext(PortalOwnerContext);
   const [view, setView] = useState<RequestView>(loadingRequests);
   const feedback = useRef<HTMLParagraphElement>(null);
   const loading = view.kind === "loading";
+  useEffect(
+    () =>
+      subscribeOfflineStoreClear(() =>
+        setView({
+          kind: "loadError",
+          message: "Sign in again to review requests.",
+        }),
+      ),
+    [],
+  );
   useEffect(() => {
     if (!loading) return;
     let cancelled = false;
-    void listAgentRequests(createApiClient()).then(
+    void listAgentRequests(createApiClient({ expectedOwnerId })).then(
       (result) => {
         if (!cancelled) setView(ready(result.requests, Date.now()));
       },
@@ -330,7 +347,7 @@ export function AgentRequests() {
     return () => {
       cancelled = true;
     };
-  }, [loading]);
+  }, [loading, expectedOwnerId]);
 
   useEffect(() => {
     if (
@@ -368,21 +385,39 @@ export function AgentRequests() {
       setView(ready(view.requests, now, outcome(request, "expired")));
       return;
     }
+    const generation = getOfflineStoreGeneration();
     setView({ ...view, kind: "saving", message: "Saving decision…" });
     try {
-      const result = await resolveAgentRequest(createApiClient(), {
-        id: request.id,
-        decision,
-      });
+      const result = await resolveAgentRequest(
+        createApiClient({ expectedOwnerId }),
+        {
+          id: request.id,
+          decision,
+        },
+      );
+      if (generation !== getOfflineStoreGeneration()) return;
       if (result.id !== request.id) {
         setView({ kind: "decisionError", message: decisionError() });
         return;
       }
+      let message = outcome(request, result.status);
+      if (result.status === "approved") {
+        try {
+          await getOfflineStore().invalidateReviewPlans(
+            removalTarget(request.action),
+          );
+        } catch {
+          message +=
+            " Could not clear offline questions. Refresh Review while online.";
+        }
+        if (generation !== getOfflineStoreGeneration()) return;
+      }
       const updated = view.requests.map((row) =>
         row.id === result.id ? { ...row, ...result } : row,
       );
-      setView(ready(updated, Date.now(), outcome(request, result.status)));
+      setView(ready(updated, Date.now(), message));
     } catch (cause) {
+      if (generation !== getOfflineStoreGeneration()) return;
       setView({ kind: "decisionError", message: decisionError(cause) });
     }
   };
