@@ -1,11 +1,11 @@
 import {
+  DocumentTriageSyncOpSchema,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
   HighlightDeleteSyncOpSchema,
   HighlightUpdateSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   projectMarkdownToReaderText,
-  type ReadingProgressUnit,
   type Result,
 } from "@almetia/schemas";
 import {
@@ -16,6 +16,7 @@ import {
   type LocalDocumentRow,
   type LocalSnapshotRow,
   type LocalSpaceStore,
+  type OutboxItem,
   type SyncFetch,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
@@ -109,6 +110,7 @@ export interface VerifiedDocumentReaderView {
   readonly authorized: boolean;
   readonly spaceId: string | null;
   readonly document: LocalDocumentRow | null;
+  readonly triage: ReaderTriage | null;
   readonly snapshot: LocalSnapshotRow | null;
   readonly highlights: readonly DocumentReaderHighlightRow[];
   readonly media: readonly LocalDocumentMediaRow[];
@@ -327,38 +329,131 @@ export function withAuthorizedMobileSpaceSnapshot<TUnauthorized, TAuthorized>(
   });
 }
 
-function readPendingDocumentProgressMap(
+type TriageSync =
+  | { readonly state: "current"; readonly clientOpId: null }
+  | { readonly state: "failed" | "sent" | "stale"; readonly clientOpId: string }
+  | {
+      readonly state: "pending";
+      readonly clientOpId: string;
+      readonly canCancel: boolean;
+    };
+
+export type ReaderTriage = TriageSync & {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly baseSyncSeq: number;
+  readonly baseUpdatedAt: string;
+  readonly readingStatus: string;
+};
+
+interface DocumentChange {
+  readonly item: OutboxItem;
+  readonly op:
+    | z.infer<typeof DocumentTriageSyncOpSchema>
+    | z.infer<typeof DocumentUpdateProgressSyncOpSchema>;
+}
+
+function documentOverlays(outbox: readonly OutboxItem[]) {
+  const byId = new Map<string, DocumentChange[]>();
+  for (const item of outbox) {
+    if (
+      item.kind !== "document.update_progress" &&
+      item.kind !== "document.triage"
+    ) {
+      continue;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(item.payload_json);
+    } catch {
+      continue;
+    }
+    const schema =
+      item.kind === "document.triage"
+        ? DocumentTriageSyncOpSchema
+        : DocumentUpdateProgressSyncOpSchema;
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) continue;
+    const op = parsed.data;
+    const changes = byId.get(op.documentId) ?? [];
+    changes.push({ item, op });
+    byId.set(op.documentId, changes);
+  }
+  return byId;
+}
+
+function projectDocument(
+  raw: LocalDocumentRow,
+  spaceId: string,
+  changes: readonly DocumentChange[] = [],
+): { readonly document: LocalDocumentRow; readonly triage: ReaderTriage } {
+  let sync: TriageSync = { state: "current", clientOpId: null };
+  let document = raw;
+  for (const { item, op } of changes) {
+    if (op.kind === "document.update_progress") {
+      if (item.status === "queued") {
+        document = {
+          ...document,
+          reading_progress: op.readingProgress,
+          reading_progress_unit: op.readingProgressUnit ?? "scroll",
+        };
+      }
+      continue;
+    }
+    const clientOpId = item.id;
+    const matches =
+      op.baseSyncSeq === raw.sync_seq &&
+      (op.baseUpdatedAt === undefined || op.baseUpdatedAt === raw.updated_at);
+    if (matches && item.status === "queued" && op.brainStatus !== undefined) {
+      document = { ...document, brain_status: op.brainStatus };
+    }
+    if (op.readingStatus === undefined) continue;
+    if (item.status === "failed") {
+      sync = {
+        state: item.error_reason?.startsWith("stale_base") ? "stale" : "failed",
+        clientOpId,
+      };
+    } else if (!matches) {
+      sync = { state: "stale", clientOpId };
+    } else {
+      document = { ...document, reading_status: op.readingStatus };
+      sync =
+        item.dispatched !== 0 || item.attempt_count !== 0
+          ? { state: "sent", clientOpId }
+          : {
+              state: "pending",
+              clientOpId,
+              canCancel:
+                raw.sync_seq > 0 &&
+                op.brainStatus === undefined &&
+                op.baseUpdatedAt === raw.updated_at &&
+                item.id === op.clientOpId &&
+                item.client_op_id === op.clientOpId,
+            };
+    }
+  }
+  return {
+    document,
+    triage: {
+      spaceId,
+      documentId: raw.id,
+      baseSyncSeq: raw.sync_seq,
+      baseUpdatedAt: raw.updated_at,
+      readingStatus: document.reading_status,
+      ...sync,
+    },
+  };
+}
+
+export function readReaderTriage(
   store: LocalSpaceStore,
   spaceId: string,
-): ReadonlyMap<
-  string,
-  {
-    readonly readingProgress: number;
-    readonly readingProgressUnit: ReadingProgressUnit;
-  }
-> {
-  const byDocId = new Map<
-    string,
-    {
-      readonly readingProgress: number;
-      readonly readingProgressUnit: ReadingProgressUnit;
-    }
-  >();
-  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
-    if (outboxItem.kind !== "document.update_progress") continue;
-    try {
-      const parsed = DocumentUpdateProgressSyncOpSchema.safeParse(
-        JSON.parse(outboxItem.payload_json),
-      );
-      if (parsed.success) {
-        byDocId.set(parsed.data.documentId, {
-          readingProgress: parsed.data.readingProgress,
-          readingProgressUnit: parsed.data.readingProgressUnit ?? "scroll",
-        });
-      }
-    } catch {}
-  }
-  return byDocId;
+  documentId: string,
+) {
+  const document = store.getDocumentById(documentId);
+  if (document === null) return null;
+  const changes = documentOverlays(store.listOutbox({ spaceId }));
+  return projectDocument(document, spaceId, changes.get(documentId)).triage;
 }
 
 export function readVerifiedLibraryView(params: {
@@ -371,17 +466,12 @@ export function readVerifiedLibraryView(params: {
     params,
     () => ({ docs: [], failedItems: [] }),
     (store, spaceId) => {
-      const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
-      const docs = store.listDocuments().map((doc) => {
-        const pending = pendingProgress.get(doc.id);
-        return pending !== undefined
-          ? {
-              ...doc,
-              reading_progress: pending.readingProgress,
-              reading_progress_unit: pending.readingProgressUnit,
-            }
-          : doc;
-      });
+      const changes = documentOverlays(store.listOutbox({ spaceId }));
+      const docs = store
+        .listDocuments()
+        .map(
+          (doc) => projectDocument(doc, spaceId, changes.get(doc.id)).document,
+        );
       return {
         docs,
         failedItems: listFailedOutboxEntries(store, spaceId),
@@ -473,6 +563,7 @@ export function readVerifiedDocumentReaderView(params: {
     authorized: false,
     spaceId: null,
     document: null,
+    triage: null,
     snapshot: null,
     highlights: [],
     media: [],
@@ -489,18 +580,16 @@ export function readVerifiedDocumentReaderView(params: {
     emptyView,
     (store, spaceId) => {
       const rawDocument = store.getDocumentById(documentId);
-      const pendingProgress = readPendingDocumentProgressMap(
-        store,
-        spaceId,
-      ).get(documentId);
-      const document =
-        rawDocument !== null && pendingProgress !== undefined
-          ? {
-              ...rawDocument,
-              reading_progress: pendingProgress.readingProgress,
-              reading_progress_unit: pendingProgress.readingProgressUnit,
-            }
-          : rawDocument;
+      const outbox = store.listOutbox({ spaceId });
+      const projected =
+        rawDocument === null
+          ? null
+          : projectDocument(
+              rawDocument,
+              spaceId,
+              documentOverlays(outbox).get(documentId),
+            );
+      const document = projected?.document ?? null;
       const snapshot = store.getLatestSnapshot(documentId);
       const deletedProjectIds = new Set(store.listDeletedProjectIds(spaceId));
       const projectIdsByHighlight = new Map<string, Set<string>>();
@@ -559,10 +648,8 @@ export function readVerifiedDocumentReaderView(params: {
           }),
         ),
       });
-      for (const outboxItem of store.listOutbox({
-        spaceId,
-        status: "queued",
-      })) {
+      for (const outboxItem of outbox) {
+        if (outboxItem.status !== "queued") continue;
         try {
           const raw: unknown = JSON.parse(outboxItem.payload_json);
           if (outboxItem.kind === "highlight.create") {
@@ -747,6 +834,7 @@ export function readVerifiedDocumentReaderView(params: {
         authorized: true,
         spaceId,
         document,
+        triage: projected?.triage ?? null,
         snapshot,
         highlights,
         media,

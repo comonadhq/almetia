@@ -7,9 +7,7 @@ import {
   HighlightAnchorSchema,
   projectMarkdownToReaderText,
   type ReadingProgressUnit,
-  type TriageState,
 } from "@almetia/schemas";
-import { createClientOpId } from "@almetia/sqlite-sync";
 import {
   Stack,
   useFocusEffect,
@@ -55,6 +53,7 @@ import {
   type HighlightColorName,
   type ReaderPreferences,
 } from "@/components/reader/geist-theme";
+import { ReaderArchiveControls } from "@/components/reader/ReaderArchiveControls";
 import { ReaderDualProgressBar } from "@/components/reader/ReaderDualProgressBar";
 import { ReaderFindBar } from "@/components/reader/ReaderFindBar";
 import {
@@ -84,7 +83,6 @@ import {
   ensureDocumentSnapshot,
   getMobileSyncEpoch,
   queueAnchoredHighlight,
-  queueOfflineDocumentTriage,
   queueReadingProgress,
 } from "@/lib/mobile-sync";
 import {
@@ -160,6 +158,7 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   authorized: false,
   spaceId: null,
   document: null,
+  triage: null,
   snapshot: null,
   highlights: [],
   media: [],
@@ -1088,30 +1087,6 @@ export default function MobileDocumentReaderScreen() {
     [projection],
   );
 
-  const handleTriage = useCallback(
-    (readingStatus: TriageState) => {
-      if (documentId === null) return;
-      const store = getMobileSpaceStore();
-      const authorizedSpace = resolveAuthorizedMobileSpaceId({
-        sessionUserId: sessionUserIdRef.current,
-        getStore: () => store,
-      });
-      if (authorizedSpace === null) return;
-      const doc = store.getDocumentById(documentId);
-      queueOfflineDocumentTriage(store, {
-        id: createClientOpId(),
-        documentId,
-        readingStatus,
-        ...(doc !== null
-          ? { baseSyncSeq: doc.sync_seq, baseUpdatedAt: doc.updated_at }
-          : {}),
-        spaceId: authorizedSpace,
-      });
-      setStatusNotice(`Queued move to ${readingStatus}.`);
-    },
-    [documentId],
-  );
-
   const readerDocumentKey =
     activeDocumentId.length > 0 && activeSnapshotId.length > 0
       ? `${activeDocumentId}:${activeSnapshotId}`
@@ -1731,22 +1706,14 @@ export default function MobileDocumentReaderScreen() {
               </Pressable>
             ) : null}
 
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Archive Document"
-              onPress={() => handleTriage("archived")}
-              style={[
-                styles.toolButton,
-                {
-                  borderColor: palette.border,
-                  backgroundColor: palette.surfaceSubtle,
-                },
-              ]}
-            >
-              <Text style={[styles.toolButtonText, { color: palette.text }]}>
-                Archive
-              </Text>
-            </Pressable>
+            {view.triage !== null && view.triage.documentId === documentId ? (
+              <ReaderArchiveControls
+                key={`${view.triage.spaceId}:${documentId}`}
+                triage={view.triage}
+                sessionUserId={sessionUserId}
+                palette={palette}
+              />
+            ) : null}
           </View>
         </View>
       ) : null}
