@@ -793,7 +793,7 @@ async function connectionChanged(
   config: ExtensionConfig,
 ): Promise<boolean> {
   const current = await readExtensionConfig(storage);
-  return current !== null && !sameConnection(current, config);
+  return !current || !sameConnection(current, config);
 }
 
 async function setQueueAuthStatus(
@@ -1300,11 +1300,11 @@ export async function flushOfflineQueue(deps: {
     if (entries.length === 0 || config === null) return EMPTY_SUMMARY;
 
     const before = await readExtensionConfig(storage);
-    if (before && !sameConnection(before, config)) return EMPTY_SUMMARY;
+    if (!before || !sameConnection(before, config)) return EMPTY_SUMMARY;
     let activeConfig = config;
     const stillConnected = async () => {
       const current = await readExtensionConfig(storage);
-      return current ? sameConnection(current, activeConfig) : before === null;
+      return current !== null && sameConnection(current, activeConfig);
     };
     const expired = isExtensionTokenExpired(config, now);
     const lapsed = config.authStatus === "lapsed" && deps.force !== true;
@@ -1338,14 +1338,11 @@ export async function flushOfflineQueue(deps: {
         return { ...EMPTY_SUMMARY, pausedAuth, pausedLapsed };
       }
       const current = await readExtensionConfig(storage);
-      if (
-        !space.id ||
-        (current ? !sameConnection(current, config) : before !== null)
-      ) {
+      if (!space.id || !current || !sameConnection(current, config)) {
         return EMPTY_SUMMARY;
       }
       activeConfig = { ...config, spaceId: space.id, spaceName: space.name };
-      if (current) await saveExtensionConfig(activeConfig, storage);
+      await saveExtensionConfig(activeConfig, storage);
       await resumePausedQueueEntries(
         storage,
         "paused_auth",

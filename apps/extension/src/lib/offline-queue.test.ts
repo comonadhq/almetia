@@ -31,7 +31,7 @@ import {
 } from "./queue-receipts";
 
 function createMemoryStorage(): WebExtStorageArea {
-  const store = new Map<string, unknown>();
+  const store = new Map<string, unknown>([[STORAGE_KEY_CONFIG, VALID_CONFIG]]);
   return {
     async get(keys) {
       const out: Record<string, unknown> = {};
@@ -1230,6 +1230,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(await retryOfflineQueueEntry(storage, mine.id)).toBe(false);
     expect(await discardOfflineQueueEntry(deps, mine.id)).toBe(false);
     const renewed = { ...VALID_CONFIG, tokenId: "new-token" };
+    await storage.set({ [STORAGE_KEY_CONFIG]: renewed });
     expect(
       await retryOfflineQueueEntry(storage, mine.id, Date.now, renewed),
     ).toBe(true);
@@ -1346,10 +1347,12 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         other,
         expect.objectContaining({ id: second.id, status: pausedStatus }),
       ]);
+      await deps.storage.set({ [STORAGE_KEY_CONFIG]: configB });
       await flushOfflineQueue({ ...deps, config: configB, fetchImpl });
       expect(requests).toEqual(
         Array(2).fill(`${VALID_CONFIG.apiBaseUrl}/v1/captures/page`),
       );
+      await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });
       expect(await resume(storage, Date.now, VALID_CONFIG)).toBe(2);
       expect(
         (await readOfflineQueue(storage)).map((entry) => entry.status),
@@ -1383,6 +1386,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       ownerSpaceId: null,
     });
     const config = { ...VALID_CONFIG, spaceId: null };
+    await deps.storage.set({ [STORAGE_KEY_CONFIG]: config });
     const requests: string[] = [];
     await flushOfflineQueue({
       ...deps,
@@ -2017,4 +2021,21 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       true,
     );
   });
+});
+
+test("Disconnect invalidates a captured config before a flush can start [control:queue-disconnect]", async () => {
+  const deps = queueStores();
+  const entry = await enqueuePageCapture(deps, PAGE);
+  await deps.storage.remove(STORAGE_KEY_CONFIG);
+  const calls: string[] = [];
+  await flushOfflineQueue({
+    ...deps,
+    config: VALID_CONFIG,
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json({}, { status: 503 });
+    },
+  });
+  expect(calls).toEqual([]);
+  expect(await readOfflineQueue(deps.storage)).toEqual([entry]);
 });
