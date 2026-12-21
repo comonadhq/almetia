@@ -277,12 +277,21 @@ async function upsertNoteSearchChunk(
   }
 }
 
-async function lockAndVerifyTargets(
+function linkKey(link: {
+  readonly toType: string;
+  readonly toId: string;
+  readonly relation: string;
+}) {
+  return `${link.toType}:${link.toId.toLowerCase()}:${link.relation}`;
+}
+
+async function lockLiveTargets(
   tx: AlmetiaDb,
   spaceId: string,
   sourceNoteId: string,
   desired: readonly NoteLinkInput[],
-): Promise<boolean> {
+): Promise<ReadonlySet<string>> {
+  const live = new Set([`note:${sourceNoteId.toLowerCase()}`]);
   const documentIds = Array.from(
     new Set(
       desired
@@ -318,9 +327,7 @@ async function lockAndVerifyTargets(
       )
       .orderBy(asc(documents.id))
       .for("share");
-    if (foundDocs.length !== documentIds.length) {
-      return false;
-    }
+    for (const { id } of foundDocs) live.add(`document:${id}`);
   }
 
   if (highlightIds.length > 0) {
@@ -336,9 +343,7 @@ async function lockAndVerifyTargets(
       )
       .orderBy(asc(highlights.id))
       .for("share");
-    if (foundHighlights.length !== highlightIds.length) {
-      return false;
-    }
+    for (const { id } of foundHighlights) live.add(`highlight:${id}`);
   }
 
   if (otherNoteIds.length > 0) {
@@ -354,12 +359,10 @@ async function lockAndVerifyTargets(
       )
       .orderBy(asc(notes.id))
       .for("share");
-    if (foundNotes.length !== otherNoteIds.length) {
-      return false;
-    }
+    for (const { id } of foundNotes) live.add(`note:${id}`);
   }
 
-  return true;
+  return live;
 }
 
 /** Locks a Note FOR UPDATE and active same-Space targets FOR SHARE, reconciling user links while leaving related_ai intact. */
@@ -369,6 +372,7 @@ export async function reconcileNoteLinks(
   noteId: string,
   bodyMarkdown: string,
   explicitLinks?: readonly NoteLinkInput[],
+  previousBody?: string,
 ): Promise<NoteOutcome<ReconciledNoteLinks>> {
   const lockedNotes = await tx
     .select({ id: notes.id })
@@ -386,14 +390,8 @@ export async function reconcileNoteLinks(
     return { kind: "not_found", message: "Note not found" };
   }
 
-  const desired = collectUniqueNoteLinks(bodyMarkdown, explicitLinks);
-  const targetsExist = await lockAndVerifyTargets(tx, spaceId, noteId, desired);
-  if (!targetsExist) {
-    return {
-      kind: "not_found",
-      message: "Linked target not found in this Space",
-    };
-  }
+  const requested = collectUniqueNoteLinks(bodyMarkdown, explicitLinks);
+  const live = await lockLiveTargets(tx, spaceId, noteId, requested);
 
   const existingUserRows = await tx
     .select({
@@ -419,7 +417,7 @@ export async function reconcileNoteLinks(
   const deletedByKey = new Map<string, string[]>();
 
   for (const row of existingUserRows) {
-    const key = `${row.toType}:${row.toId.toLowerCase()}:${row.relation}`;
+    const key = linkKey(row);
     const bucket = row.deletedAt === null ? activeByKey : deletedByKey;
     const list = bucket.get(key);
     if (list === undefined) {
@@ -429,6 +427,24 @@ export async function reconcileNoteLinks(
     }
   }
 
+  const desired: NoteLinkInput[] = [];
+  let previousKeys: ReadonlySet<string> | undefined;
+  for (const link of requested) {
+    if (live.has(`${link.toType}:${link.toId}`)) {
+      desired.push(link);
+      continue;
+    }
+    previousKeys ??= new Set(
+      collectUniqueNoteLinks(previousBody ?? "").map(linkKey),
+    );
+    const key = linkKey(link);
+    if (!previousKeys.has(key) || !deletedByKey.has(key)) {
+      return {
+        kind: "not_found",
+        message: "Linked target not found in this Space",
+      };
+    }
+  }
   const desiredKeys = new Set<string>();
   const idsToSoftDelete: string[] = [];
   const reconciledLinks: {
@@ -443,7 +459,7 @@ export async function reconcileNoteLinks(
   let retained = 0;
 
   for (const link of desired) {
-    const key = `${link.toType}:${link.toId}:${link.relation}`;
+    const key = linkKey(link);
     desiredKeys.add(key);
 
     const activeIds = activeByKey.get(key);
@@ -1066,10 +1082,7 @@ export async function updateAgentNote(
     return { kind: "not_found", message: "Note not found" };
   if (input.bodyMarkdown !== undefined) {
     const referenceKeys = (body: string) =>
-      collectUniqueNoteLinks(body)
-        .map(({ toType, toId, relation }) => `${toType}:${toId}:${relation}`)
-        .sort()
-        .join(",");
+      collectUniqueNoteLinks(body).map(linkKey).sort().join(",");
     if (
       referenceKeys(input.bodyMarkdown) !== referenceKeys(existing.bodyMarkdown)
     ) {
@@ -1273,6 +1286,7 @@ export async function updateNoteById(
           updated.id,
           updated.bodyMarkdown,
           input.links,
+          existing.bodyMarkdown,
         );
         if (reconciled.kind !== "ok") {
           abortedOutcome = reconciled;
@@ -1350,7 +1364,6 @@ export async function updateNoteById(
   }
 }
 
-/** Soft-deletes an Evergreen Note and cascades soft-deletes to links, chunks, project items, and recall cards. */
 export async function removeKnowledgeLinks(
   tx: AlmetiaDb,
   spaceId: string,
@@ -1488,6 +1501,7 @@ export async function upsertNoteWithLinks(
   try {
     const written = await tx.transaction(async (sp) => {
       let noteRow: typeof notes.$inferSelect | undefined;
+      let previousBody: string | undefined;
 
       if (input.noteId !== undefined) {
         const byIdRows = await sp
@@ -1507,6 +1521,7 @@ export async function upsertNoteWithLinks(
           abortedOutcome = { kind: "not_found", message: "Note not found" };
           return sp.rollback();
         }
+        previousBody = existingById.bodyMarkdown;
         if (input.slug !== existingById.slug) {
           const colliding = await sp
             .select({ id: notes.id })
@@ -1571,6 +1586,7 @@ export async function upsertNoteWithLinks(
           .limit(1)
           .for("update");
         const existingBySlug = bySlugRows[0];
+        previousBody = existingBySlug?.bodyMarkdown;
         if (existingBySlug === undefined) {
           try {
             const inserted = await sp.transaction(async (inner) =>
@@ -1611,6 +1627,7 @@ export async function upsertNoteWithLinks(
             if (raced[0] === undefined) {
               throw error;
             }
+            previousBody = raced[0].bodyMarkdown;
             const updated = await sp
               .update(notes)
               .set({
@@ -1662,6 +1679,7 @@ export async function upsertNoteWithLinks(
         noteRow.id,
         noteRow.bodyMarkdown,
         input.links,
+        previousBody,
       );
       if (reconciled.kind !== "ok") {
         abortedOutcome = reconciled;

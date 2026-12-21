@@ -13,6 +13,7 @@ import {
   ResolvePendingAgentReviewInputSchema,
 } from "@almetia/schemas";
 import { createInMemoryJobTransport } from "@almetia/jobs";
+import { updateNoteById, upsertNoteWithLinks } from "./notes";
 import { pushSpaceOps } from "./sync";
 import { z } from "zod";
 import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
@@ -811,4 +812,55 @@ test("a discarded parent ends inherited approval access [control:request-parent]
   expect(
     await q`select id from public.highlights where id=${second} and deleted_at is null`,
   ).toHaveLength(1);
+});
+
+test("an independent Note stays editable without reviving a removed citation [control:edit-after-deletion]", async () => {
+  const { note, first, documentId } = await documentFixture();
+  const citation = `[Passage](almetia://highlight/${first}?rel=supports) [Article](almetia://document/${documentId}?rel=supports)`;
+  const edit = (bodyMarkdown: string) =>
+    withSpaceTransaction(db, sessionClaimsForPrincipal(owner), (tx) =>
+      updateNoteById(tx, owner.spaceId, { id: note, bodyMarkdown }),
+    );
+  expect((await edit(citation)).kind).toBe("ok");
+  await confirmRemoval(
+    db,
+    owner,
+    await command({
+      kind: "delete_document",
+      documentId,
+      includeHighlights: true,
+    }),
+  );
+  const edited = "My conclusion. " + citation;
+  expect((await edit(edited)).kind).toBe("ok");
+  const update = await withSpaceTransaction(
+    db,
+    sessionClaimsForPrincipal(owner),
+    (tx) =>
+      upsertNoteWithLinks(tx, owner.spaceId, {
+        slug: note,
+        title: "Independent",
+        bodyMarkdown: edited + " More.",
+      }),
+  );
+  expect(update.kind).toBe("ok");
+  expect(
+    (
+      await edit(
+        edited + ` [Missing](almetia://highlight/${randomUUID()}?rel=supports)`,
+      )
+    ).kind,
+  ).toBe("not_found");
+  expect(
+    await db.client`select id from public.knowledge_links where from_id=${note} and deleted_at is null`,
+  ).toHaveLength(0);
+  expect(
+    z
+      .array(z.object({ body_markdown: z.string() }))
+      .parse(
+        await db.client`select body_markdown from public.notes where id=${note}`,
+      ),
+  ).toEqual([{ body_markdown: edited + " More." }]);
+  expect((await edit("No references")).kind).toBe("ok");
+  expect((await edit(citation)).kind).toBe("not_found");
 });
