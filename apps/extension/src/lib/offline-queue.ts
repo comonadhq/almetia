@@ -95,6 +95,7 @@ export const OfflineQueueEntrySchema = z.object({
   url: z.string().min(1),
   title: z.string().optional(),
   mode: z.enum(["page_as_seen", "url_only"]).optional(),
+  truncatedToUrlOnly: z.boolean().optional(),
   projectId: z.uuid().nullable().default(null),
   fallbackToInbox: z.boolean().default(true),
   readingStatus: z.enum(["inbox", "later", "archived"]).default("inbox"),
@@ -337,6 +338,7 @@ async function appendQueueEntry(
 }
 
 export interface EnqueuePageCaptureInput {
+  readonly truncatedToUrlOnly?: boolean;
   readonly video?: boolean;
   readonly url: string;
   readonly title?: string | undefined;
@@ -415,6 +417,7 @@ export async function enqueuePageCapture(
     url: input.url,
     ...(input.title !== undefined ? { title: input.title } : {}),
     mode: effectiveMode,
+    ...(input.truncatedToUrlOnly ? { truncatedToUrlOnly: true } : {}),
     ...(input.video ? { video: true } : {}),
     projectId: input.projectId ?? null,
     fallbackToInbox: input.fallbackToInbox ?? true,
@@ -1185,6 +1188,17 @@ async function deliverEntry(
     const documentId = progress.documentId;
     let receipt: QueueReceipt = {
       url: progress.url,
+      ...(progress.kind === "page_capture" && progress.mode && !progress.video
+        ? {
+            pageRequest: {
+              key: progress.idempotencyKey,
+              mode: progress.mode,
+              ...(progress.truncatedToUrlOnly
+                ? { truncatedToUrlOnly: true }
+                : {}),
+            },
+          }
+        : {}),
       projectId: progress.resolvedToInbox ? null : progress.projectId,
       documentId,
       highlightId: null,

@@ -60,7 +60,12 @@ import {
   retryOfflineQueueEntry,
   verifyConnectionSpace,
 } from "./lib/offline-queue";
-import { recordQueueReceipt, type QueueReceipt } from "./lib/queue-receipts";
+import {
+  readQueueReceipts,
+  recordQueueReceipt,
+  type QueueReceipt,
+} from "./lib/queue-receipts";
+import type { SaveReply } from "./lib/save-result";
 import { openExtensionSidePanel } from "./lib/webext";
 
 const MENU_SAVE_PAGE = "almetia-save-page";
@@ -626,11 +631,72 @@ export function createBackgroundController(deps: BackgroundDeps) {
     } as const;
   }
 
+  async function findPageSave(
+    config: ExtensionConfig,
+    url: string,
+    key: string,
+  ): Promise<SaveReply | undefined> {
+    const storage = deps.api.storage.local;
+    const entry = (await readOfflineQueue(storage)).find(
+      (row) =>
+        row.kind === "page_capture" &&
+        !row.video &&
+        row.idempotencyKey === key &&
+        row.url === url &&
+        isQueueEntryOwnedByConfig(row, config),
+    );
+    if (entry) {
+      const progress = {
+        mode: entry.mode,
+        truncatedToUrlOnly: entry.truncatedToUrlOnly,
+        queueEntryId: entry.id,
+        captureEventId: entry.captureEventId,
+        documentId: entry.documentId,
+        duplicate: entry.duplicate,
+        resolvedToInbox: entry.resolvedToInbox,
+      };
+      if (entry.status === "pending" || entry.status === "polling")
+        return {
+          ...progress,
+          ok: true,
+          queuedOffline: entry.status === "pending",
+          queuedChainedWork: Boolean(
+            entry.highlightText || entry.transcriptText || entry.pendingReceipt,
+          ),
+        };
+      return {
+        ...progress,
+        ok: false,
+        authExpired: entry.status === "paused_auth",
+        spaceLapsed: entry.status === "paused_lapsed",
+        error: entry.lastError ?? "Check the original save in Queue.",
+      };
+    }
+    const saved = (await readQueueReceipts(storage, config)).find(
+      (row) => row.pageRequest?.key === key && row.url === url,
+    );
+    if (!saved?.pageRequest) return;
+    return {
+      ok: true,
+      mode: saved.pageRequest.mode,
+      truncatedToUrlOnly: saved.pageRequest.truncatedToUrlOnly,
+      captureEventId: saved.captureEventId,
+      documentId: saved.documentId,
+      highlightId: saved.highlightId,
+      highlightCaptureEventId: saved.highlightCaptureEventId,
+      duplicate: saved.duplicate,
+      deduplicated: saved.duplicate,
+      resolvedToInbox: saved.resolvedToInbox,
+    };
+  }
+
+  type PageMessage = Extract<
+    ExtensionRuntimeMessage,
+    { type: "almetia:clip_page" }
+  >;
+  const activePageSaves = new Map<string, Promise<Record<string, unknown>>>();
   async function handleClipPage(
-    msg: Extract<
-      ExtensionRuntimeMessage,
-      { readonly type: "almetia:clip_page" }
-    >,
+    msg: PageMessage,
   ): Promise<Record<string, unknown>> {
     const connection = await captureConnection(msg);
     if (!connection.ok) return connection;
@@ -640,7 +706,32 @@ export function createBackgroundController(deps: BackgroundDeps) {
       await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
       return { ok: false, error: validUrl.reason };
     }
+    if (!msg.idempotencyKey || msg.video)
+      return savePage(config, msg, validUrl.url);
+    const requestId = JSON.stringify([
+      normalizeBaseUrl(config.apiBaseUrl),
+      config.spaceId,
+      validUrl.url,
+      msg.idempotencyKey,
+    ]);
+    const active = activePageSaves.get(requestId);
+    if (active) return active;
+    const pending = findPageSave(config, validUrl.url, msg.idempotencyKey).then(
+      (previous) => previous ?? savePage(config, msg, validUrl.url),
+    );
+    activePageSaves.set(requestId, pending);
+    try {
+      return await pending;
+    } finally {
+      activePageSaves.delete(requestId);
+    }
+  }
 
+  async function savePage(
+    config: ExtensionConfig,
+    msg: PageMessage,
+    url: string,
+  ): Promise<Record<string, unknown>> {
     let mode: "page_as_seen" | "url_only" = msg.mode;
     let html: string | null = null;
     let uploadedMedia: readonly {
@@ -652,7 +743,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
 
     let capturedForUpload: TabDomAndMediaPayload | null = null;
     if (mode === "page_as_seen" && msg.tabId !== undefined) {
-      const captured = await captureTabDomAndMedia(msg.tabId, validUrl.url);
+      const captured = await captureTabDomAndMedia(msg.tabId, url);
       if (captured !== null && captured.snapshot.mode === "page_as_seen") {
         html = captured.snapshot.html;
         capturedForUpload = captured;
@@ -689,7 +780,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         const queued = await enqueueDocumentHighlight(
           { storage, nowMs },
           {
-            url: validUrl.url,
+            url,
             title: msg.title,
             documentId: video.document.id,
             projectId: msg.projectId,
@@ -707,10 +798,11 @@ export function createBackgroundController(deps: BackgroundDeps) {
         return queued.id;
       }
       const input = {
-        url: validUrl.url,
+        url,
         video: msg.video === true,
         title: msg.title,
         mode,
+        truncatedToUrlOnly,
         html: receipt === undefined ? html : null,
         uploadedMedia,
         remoteMediaUrls,
@@ -747,7 +839,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         const result = await clipPageAndOptionalHighlight(
           config,
           {
-            url: validUrl.url,
+            url,
             title: msg.title,
             projectId: msg.projectId,
             selectionText: msg.selectionText,
@@ -778,7 +870,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         }
         networkComplete = true;
         const notice = await complete(config, msg.tabId, {
-          url: validUrl.url,
+          url,
           projectId: video?.resolvedToInbox ? null : (msg.projectId ?? null),
           documentId: result.documentId,
           highlightId: result.highlightId,
@@ -823,7 +915,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
       const submitted = await captureActivePage(
         config,
         {
-          url: validUrl.url,
+          url,
           title: msg.title,
           mode,
           html: html ?? undefined,
@@ -902,7 +994,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
           : undefined;
       networkComplete = true;
       const notice = await complete(config, msg.tabId, {
-        url: validUrl.url,
+        url,
+        pageRequest: { key: idempotencyKey, mode, truncatedToUrlOnly },
         projectId: receipt.resolvedToInbox ? null : (msg.projectId ?? null),
         documentId,
         highlightId: passage?.highlight.id ?? null,

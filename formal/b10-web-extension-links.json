@@ -64,6 +64,7 @@
         "capture-after-write",
         "capture-background",
         "capture-lost-reply",
+        "capture-page-replay",
         "capture-queue-actions",
         "capture-queue-badge",
         "capture-recover",

@@ -21,6 +21,9 @@ A repeated page can still have a new passage. Only the Highlight response determ
 
 The queue records a successful transcript before it sends the Highlight.
 After a lost reply, it repeats the unfinished request with its original key.
+Overlapping requests with the same key share one save in that Space.
+If the popup loses the worker reply, the worker finds the entry or recent result by key in the original Space.
+It does not read a changed page or upload the images again.
 After a failed local receipt write, it repeats only the local write.
 The tests compare the result, first error and order of calls before and after a simulated commit.
 

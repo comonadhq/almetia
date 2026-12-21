@@ -58,6 +58,7 @@
         "capture-restore",
         "capture-note",
         "capture-lost-reply",
+        "capture-page-replay",
         "capture-video-replay",
         "capture-video-status",
         "capture-after-write",

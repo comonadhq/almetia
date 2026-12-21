@@ -1136,6 +1136,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       {
         url: queued.url,
         queueEntryId: queued.id,
+        pageRequest: { key: queued.idempotencyKey, mode: "url_only" },
         projectId: PROJECT_ID,
         documentId: docId,
         highlightId: "hl-retry-ok",
@@ -1316,6 +1317,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       {
         url: PAGE.url,
         queueEntryId: pending.id,
+        pageRequest: { key: pending.idempotencyKey, mode: "url_only" },
         projectId: null,
         documentId: DOCUMENT_ID,
         highlightId: null,
@@ -1865,6 +1867,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       {
         url: PAGE.url,
         queueEntryId: queued.id,
+        pageRequest: { key: queued.idempotencyKey, mode: "url_only" },
         documentId: DOCUMENT_ID,
         captureEventId: EVENT_ID,
         projectId: null,

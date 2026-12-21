@@ -861,6 +861,115 @@ const pending = {
   jobQueued: true,
 };
 
+test("retry after a lost worker reply finds the original page and passage across restarts [control:capture-page-replay]", async () => {
+  for (const stage of ["offline", "processing", "completed"]) {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const payloadStore = createMemoryPayloadStore();
+    let captures = 0;
+    let passages = 0;
+    let online = stage !== "offline";
+    let ready = stage === "completed";
+    const bodies: string[] = [];
+    const request = {
+      ...page,
+      tabId: 7,
+      mode: "page_as_seen",
+      selectionText: "First line",
+    };
+    const worker = () =>
+      createBackgroundController({
+        api: env.api,
+        payloadStore,
+        captureTabDomAndMedia: async () => {
+          captures++;
+          const html = captures === 1 ? "<p>First line</p>" : "<p>New page</p>";
+          return {
+            snapshot: {
+              mode: "page_as_seen",
+              html,
+              htmlByteSize: html.length,
+              candidateImageUrls: ["https://example.invalid/image-" + captures],
+              truncatedToUrlOnly: false,
+            },
+            fetchedImages: [],
+          };
+        },
+        fetchImpl: async (url, init) => {
+          if (url.endsWith("/captures/page")) {
+            const body = String(init?.body);
+            bodies.push(body);
+            if (!online) throw new TypeError("Offline");
+            if (body !== bodies[0])
+              return Response.json(
+                { error: { message: "Changed page" } },
+                { status: 409 },
+              );
+            return Response.json({
+              ...pending,
+              mode: "page_as_seen",
+              documentId: ready ? documentId : null,
+            });
+          }
+          if (url.includes("/captures/detail"))
+            return Response.json({
+              capture: {
+                spaceId: VALID_CONFIG.spaceId,
+                id: eventId,
+                state: ready ? "completed" : "processing",
+                resultDocumentId: ready ? documentId : null,
+              },
+            });
+          if (url.endsWith("/highlights")) {
+            passages++;
+            return Response.json({
+              highlight: {
+                id: highlightId,
+                documentId,
+                text: request.selectionText,
+                note: null,
+              },
+              deduplicated: false,
+              recallCardCreated: false,
+            });
+          }
+          throw Error("Unexpected request");
+        },
+      });
+    const current = worker();
+    const [original, overlapping] = await Promise.all([
+      current.handleMessage(request),
+      current.handleMessage(request),
+    ]);
+    expect(original?.ok).toBe(true);
+    expect(overlapping).toEqual(original);
+    online = true;
+    const repeated = await worker().handleMessage(request);
+    expect(captures).toBe(1);
+    expect(bodies).toHaveLength(1);
+    if (!ready) {
+      expect(repeated).toMatchObject({
+        ok: true,
+        queueEntryId: original?.queueEntryId,
+        queuedOffline: stage === "offline",
+      });
+      expect(await readOfflineQueue(env.storage)).toHaveLength(1);
+      ready = true;
+      await worker().handleFlushQueue(true);
+    }
+    expect(await worker().handleMessage(request)).toMatchObject({
+      ok: true,
+      captureEventId: eventId,
+      documentId,
+      highlightId,
+    });
+    expect(captures).toBe(1);
+    expect(bodies).toHaveLength(stage === "offline" ? 2 : 1);
+    expect(new Set(bodies).size).toBe(1);
+    expect(passages).toBe(1);
+    expect(await readOfflineQueue(env.storage)).toEqual([]);
+  }
+});
+
 test("retains a pending page even without a Highlight and reports the real destination [control:capture-background]", async () => {
   const env = createFakeBackgroundEnv(VALID_CONFIG);
   const controller = createBackgroundController({

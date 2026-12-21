@@ -11,6 +11,13 @@ export const QueueReceiptSchema = z
     url: z.string().min(1),
     projectId: Id.nullable(),
     queueEntryId: Id.optional(),
+    pageRequest: z
+      .object({
+        key: Id,
+        mode: z.enum(["page_as_seen", "url_only"]),
+        truncatedToUrlOnly: z.boolean().optional(),
+      })
+      .optional(),
     documentId: Id.nullable(),
     highlightId: Id.nullable(),
     captureEventId: Id.nullable(),
