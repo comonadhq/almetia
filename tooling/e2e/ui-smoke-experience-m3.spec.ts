@@ -766,6 +766,22 @@ export async function runM3ExtensionJourney(
         throw new Error(`Expected completed replay, got ${replayed.outcome}`);
       }
       const documentId = replayed.resultDocumentId;
+      const flush = await sendRuntimeMessage({
+        type: "almetia:flush_queue",
+        force: true,
+      });
+      expect(flush).toMatchObject({
+        ok: true,
+        summary: { completed: 1, remaining: 0 },
+      });
+      await popupPage.reload();
+      await popupPage.getByRole("tab", { name: /^Queue/ }).click();
+      await expect(
+        popupPage.getByRole("link", { name: "Open saved page" }),
+      ).toHaveAttribute("href", PORTAL_BASE_URL + "/documents/" + documentId);
+      await expect(
+        popupPage.getByText("Saved to M3 Extension Reading."),
+      ).toBeVisible();
 
       await portalPage.goto(`/documents/${documentId}`, {
         waitUntil: "networkidle",
@@ -874,9 +890,14 @@ export async function runM3ExtensionJourney(
         name: "Almetia highlight actions",
       });
       await expect(toolbar).toHaveAttribute("data-visible", "true");
-      await articlePage
-        .getByRole("button", { name: "Highlight", exact: true })
-        .click();
+      await articlePage.bringToFront();
+      await articlePage.keyboard.press("Tab");
+      const highlightButton = toolbar.getByRole("button", {
+        name: "Highlight",
+        exact: true,
+      });
+      await expect(highlightButton).toBeFocused();
+      await articlePage.keyboard.press("Enter");
 
       await expect(
         articlePage.locator("mark[data-almetia-highlight-id]"),
@@ -895,6 +916,31 @@ export async function runM3ExtensionJourney(
         "M3 Extension Reading",
       );
 
+      await popupPage.reload();
+      const excerpt = popupPage.getByLabel("Highlight excerpt (optional)");
+      await expect(excerpt).toBeVisible();
+      const separateText = "A separate passage in the same browser.";
+      await excerpt.fill(separateText);
+      const standalone = popupPage.getByRole("button", {
+        name: "Save highlight only (Standalone)",
+      });
+      await standalone.press("Enter");
+      const result = popupPage.getByRole("status", { name: "Save result" });
+      await expect(result).toHaveText("Saved to Highlights.");
+      const [standaloneRow] = z.array(z.object({ id: z.uuid() })).parse(
+        Array.from(
+          await spaceDb.client`
+        select id::text as id from public.highlights
+        where space_id = ${captureRow.space_id}::uuid and text = ${separateText} and document_id is null
+      `,
+        ),
+      );
+      if (!standaloneRow) throw Error("Missing Standalone Highlight");
+      const standaloneHref =
+        PORTAL_BASE_URL + "/highlights/" + standaloneRow.id;
+      await expect(
+        popupPage.getByRole("link", { name: "Open in Almetia" }),
+      ).toHaveAttribute("href", standaloneHref);
       const offlineUrl = `${cookieHost.baseUrl}/article-offline`;
       const offlinePage = await context.newPage();
       await offlinePage.goto(offlineUrl, { waitUntil: "networkidle" });
@@ -927,13 +973,62 @@ export async function runM3ExtensionJourney(
         sidepanelPage.getByText("Queued", { exact: true }),
       ).toBeVisible();
 
+      const passageHref =
+        PORTAL_BASE_URL +
+        "/documents/" +
+        documentId +
+        "?highlight=" +
+        firstHighlightId;
+      const recent = sidepanelPage.getByRole("region", {
+        name: "Recent saves",
+      });
+      await expect(recent.locator(`a[href="${passageHref}"]`)).toHaveText(
+        "Open saved passage",
+      );
+      await expect(recent.locator(`a[href="${standaloneHref}"]`)).toHaveText(
+        "Open saved passage",
+      );
+
       if (options?.screenshotDir !== undefined) {
         mkdirSync(options.screenshotDir, { recursive: true });
       }
 
       let seriousAxeCount = 0;
       for (const theme of ["light", "dark"] as const) {
-        await applyTheme(sidepanelPage, theme);
+        for (const view of [popupPage, sidepanelPage]) {
+          await applyTheme(view, theme);
+          await view.emulateMedia({ reducedMotion: "reduce" });
+          await view.evaluate(() => {
+            document.documentElement.style.fontSize = "125%";
+          });
+          for (const width of [375, 768, 1440]) {
+            await view.setViewportSize({ width, height: 820 });
+            expect(
+              await view.evaluate(
+                () => document.documentElement.scrollWidth <= window.innerWidth,
+              ),
+              `Overflow at ${width} in ${view.url()}`,
+            ).toBe(true);
+          }
+          await view.setViewportSize({ width: 375, height: 820 });
+        }
+        const syncButton = sidepanelPage.getByRole("button", {
+          name: "Sync now",
+        });
+        await syncButton.focus();
+        await sidepanelPage.keyboard.press("Tab");
+        const retry = sidepanelPage.getByRole("button", {
+          name: "Retry",
+          exact: true,
+        });
+        await expect(retry).toBeFocused();
+        expect(
+          await retry.evaluate(
+            (el) =>
+              el.matches(":focus-visible") &&
+              getComputedStyle(el).transitionDuration === "0s",
+          ),
+        ).toBe(true);
         if (options?.screenshotDir !== undefined) {
           await sidepanelPage.screenshot({
             path: join(
@@ -998,11 +1093,26 @@ export async function runM3ExtensionJourney(
       );
       expect(offlineReplayed.outcome).toBe("completed");
 
-      await sidepanelPage.getByRole("button", { name: "Sync now" }).click();
+      await sidepanelPage
+        .getByRole("button", { name: "Check progress" })
+        .press("Enter");
       await expect(sidepanelPage.getByText("All saves synced")).toBeVisible({
         timeout: 15_000,
       });
 
+      if (
+        offlineReplayed.outcome !== "completed" ||
+        !offlineReplayed.resultDocumentId
+      )
+        throw Error("Missing offline Document");
+      await sidepanelPage.reload();
+      await sidepanelPage.getByRole("tab", { name: /^Queue/ }).click();
+      const recoveredHref =
+        PORTAL_BASE_URL + "/documents/" + offlineReplayed.resultDocumentId;
+      await expect(recent.locator(`a[href="${recoveredHref}"]`)).toHaveText(
+        "Open saved page",
+      );
+      await expect(recent.locator(`a[href="${passageHref}"]`)).toHaveCount(1);
       for (const theme of ["light", "dark"] as const) {
         await applyTheme(popupPage, theme);
         if (options?.screenshotDir !== undefined) {
@@ -1048,7 +1158,7 @@ export async function runM3ExtensionJourney(
 }
 
 test.describe("Almetia UI axe smoke: Milestone M3 live Chromium MV3 WebExtension", () => {
-  test("loads unpacked MV3 extension and verifies PKCE connect, cookie-gated page_as_seen clip with executeCaptureReplay, page Highlights, offline queue drain, and 0 serious axe violations [criterion:B11-E2E-1] [criterion:B11-E2E-2] [criterion:B11-E2E-3] [prop:b11-e2e-m3] [control:b11-e2e-m3]", async () => {
+  test("loads unpacked MV3 extension and verifies PKCE connect, cookie-gated page_as_seen clip with executeCaptureReplay, page Highlights, offline queue drain, and 0 serious axe violations [criterion:B11-E2E-1] [criterion:B11-E2E-2] [criterion:B11-E2E-3] [prop:b11-e2e-m3] [control:b11-e2e-m3] [control:capture-browser]", async () => {
     const screenshotDir = process.env.ALMETIA_M3_SCREENSHOT_DIR?.trim();
     const report = await runM3ExtensionJourney(
       screenshotDir !== undefined && screenshotDir.length > 0
