@@ -289,6 +289,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/projects/suggestions/item",
       "/recall/cards",
       "/recall/daily",
+      "/recall/memorise",
+      "/recall/preview",
       "/recall/review",
       "/recall/upgrade",
       "/review/daily",
@@ -604,6 +606,80 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(byName.has(name)).toBe(false);
   });
 
+  test("only the owner can preview this Note and retry one confirmation across the three doors [control:memorise-doors]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const noteId = randomUUID();
+    await spaceDb.client`insert into public.notes (id,space_id,title,slug,body_markdown)
+      values (${noteId},${space1Id},'Question',${noteId},'Private source')`;
+    const post = (path: string, body: unknown, token = jwt1) =>
+      app.request(path, {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+    const source = { kind: "note", noteId };
+    const preview = { source, mode: "qa" };
+    const mcp = (name: string, args: object, token = jwt1) =>
+      post(
+        "/mcp",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        },
+        token,
+      );
+    const reply = await post("/trpc/recall.preview", { json: preview });
+    expect(reply.status).toBe(200);
+    const { version } = z
+      .object({
+        result: z.object({
+          data: z.object({
+            json: z.object({
+              version: z.string(),
+              text: z.literal("Private source"),
+            }),
+          }),
+        }),
+      })
+      .parse(await reply.json()).result.data.json;
+    const draft = {
+      source,
+      version,
+      operationId: randomUUID(),
+      draft: { mode: "qa", front: "What source?", back: "Private" },
+    };
+    expect((await post("/v1/recall/preview", preview, jwt2)).status).toBe(404);
+    expect(
+      (await post("/trpc/recall.memorise", { json: draft }, jwt2)).status,
+    ).toBe(404);
+    expect(
+      await (await mcp("recall_preview", preview, jwt2)).text(),
+    ).not.toContain("Private source");
+    const result = await post("/v1/recall/memorise", draft);
+    expect(result.status).toBe(200);
+    const saved = z
+      .object({
+        cardId: z.uuid(),
+        subject: z.object({
+          kind: z.literal("note"),
+          noteId: z.literal(noteId),
+        }),
+      })
+      .parse(await result.json());
+    expect(await (await mcp("recall_memorise", draft)).json()).toMatchObject({
+      result: { structuredContent: saved },
+    });
+    expect(
+      await spaceDb.client`select id from public.recall_cards where note_id=${noteId}`,
+    ).toHaveLength(1);
+  });
+
   test("[control:agent-archive] OAuth, bound and personal tokens archive through each door without owner rights", async () => {
     const app = createApiApp({
       spaceDb,
@@ -664,6 +740,10 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
           .result.tools.map((tool) => tool.name);
         expect(tools).toContain("documents_archive");
         expect(tools).toContain("documents_list");
+        if (token !== personal) {
+          expect(tools).not.toContain("recall_memorise");
+          expect(tools).not.toContain("recall_preview");
+        }
         if (token === bound) {
           expect(tools).not.toContain("review_record_events");
         }

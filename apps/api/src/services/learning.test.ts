@@ -1185,4 +1185,234 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
     );
     expect(afterIds).toEqual(beforeIds);
   });
+  test("confirms one selection across concurrent retries, keeps the original and rejects stale drafts [control:memorise-replay]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const post = (route: string, input: unknown, token = jwt) =>
+      app.request("/v1/recall/" + route, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+    const documentId = randomUUID();
+    const snapshotId = randomUUID();
+    const exact = "A small change can have a large effect.";
+    await spaceDb.client`insert into public.documents (id, space_id, kind, title)
+      values (${documentId}, ${spaceId}, 'web', 'Systems')`;
+    await spaceDb.client`insert into public.document_snapshots
+      (id, space_id, document_id, markdown_content, extracted_with, content_hash)
+      values (${snapshotId}, ${spaceId}, ${documentId}, ${exact}, 'test', ${randomUUID()})`;
+    const anchor = {
+      snapshotId,
+      exact,
+      prefix: "",
+      suffix: "",
+      startOffset: 0,
+      endOffset: exact.length,
+    };
+    const source = {
+      kind: "selection",
+      documentId,
+      anchor,
+      note: "Keep this note",
+    };
+    const preview = { source, mode: "qa" };
+    expect((await post("preview", preview, recallReadOnlyPat)).status).toBe(
+      403,
+    );
+    expect(
+      (
+        await post("preview", {
+          ...preview,
+          source: { ...source, anchor: { ...anchor, exact: "stale" } },
+        })
+      ).status,
+    ).toBe(409);
+    const response = await post("preview", preview);
+    expect(response.status).toBe(200);
+    const shown = z
+      .object({
+        version: z.string(),
+        text: z.string(),
+        eligible: z.boolean(),
+        paused: z.boolean(),
+      })
+      .parse(await response.json());
+    expect(shown).toEqual({
+      version: shown.version,
+      text: exact,
+      eligible: false,
+      paused: false,
+    });
+    const operationId = randomUUID();
+    const draft = {
+      mode: "qa",
+      front: "What can change a system?",
+      back: "A small change.",
+    };
+    const input = { source, operationId, version: shown.version, draft };
+    const counts = async () =>
+      (
+        await spaceDb.client`select
+      (select count(*)::int from public.capture_events where space_id = ${spaceId} and idempotency_key = ${"memorise:" + operationId}) as events,
+      count(distinct h.id)::int as highlights, count(distinct c.id)::int as cards,
+      count(distinct l.id)::int as enrolments
+      from public.highlights h left join public.recall_cards c on c.highlight_id = h.id
+      left join public.learning_enrolments l on l.highlight_id = h.id where h.document_id = ${documentId}`
+      )[0];
+    expect((await post("memorise", input, recallWriteOnlyPat)).status).toBe(
+      403,
+    );
+    for (const invalid of [
+      { ...draft, back: " " },
+      { mode: "cloze", front: "{{c1:: }}" },
+      { mode: "cloze", front: "{{c1::not in the passage}}" },
+      { mode: "cloze", front: "Bad {{c2::answer}}" },
+    ]) {
+      expect(
+        (await post("memorise", { ...input, draft: invalid })).status,
+      ).toBe(400);
+    }
+    expect(await counts()).toEqual({
+      events: 0,
+      highlights: 0,
+      cards: 0,
+      enrolments: 0,
+    });
+    const replies = await Promise.all([
+      post("memorise", input),
+      post("memorise", input),
+    ]);
+    const receipt = z
+      .object({
+        cardId: z.uuid(),
+        subject: z.object({
+          kind: z.literal("highlight"),
+          highlightId: z.uuid(),
+        }),
+      })
+      .parse(await replies[0].json());
+    expect(await replies[1].json()).toEqual(receipt);
+    expect(await counts()).toEqual({
+      events: 1,
+      highlights: 1,
+      cards: 1,
+      enrolments: 1,
+    });
+    const rows =
+      await spaceDb.client`select payload, result_summary from public.capture_events where space_id = ${spaceId} and idempotency_key = ${"memorise:" + operationId}`;
+    expect(rows[0]?.payload).toEqual({
+      kind: "memorise",
+      requestDigest: expect.any(String),
+    });
+    expect(rows[0]?.result_summary).toEqual(receipt);
+    await spaceDb.client`update public.learning_enrolments set status = 'paused' where highlight_id = ${receipt.subject.highlightId}`;
+    expect(await (await post("memorise", input)).json()).toEqual(receipt);
+    expect(
+      (
+        await post("memorise", {
+          ...input,
+          draft: { ...draft, front: "Different" },
+        })
+      ).status,
+    ).toBe(409);
+    const saved = { source: receipt.subject, mode: "cloze" };
+    const next = z
+      .object({ version: z.string(), paused: z.boolean() })
+      .parse(await (await post("preview", saved)).json());
+    expect(next.paused).toBe(true);
+    const second = {
+      source: saved.source,
+      operationId: randomUUID(),
+      version: next.version,
+      draft: { mode: "cloze", front: "A {{c1::small}} change." },
+    };
+    await spaceDb.client`update public.highlights set note = 'My revision' where id = ${receipt.subject.highlightId}`;
+    expect((await post("memorise", second)).status).toBe(409);
+    const duplicate = { ...source, note: "Do not overwrite" };
+    const fresh = z
+      .object({ version: z.string(), paused: z.boolean() })
+      .parse(
+        await (
+          await post("preview", { source: duplicate, mode: "cloze" })
+        ).json(),
+      );
+    expect(fresh.paused).toBe(true);
+    expect(
+      (
+        await post("memorise", {
+          ...second,
+          source: duplicate,
+          version: fresh.version,
+        })
+      ).status,
+    ).toBe(200);
+    expect(await counts()).toEqual({
+      events: 1,
+      highlights: 1,
+      cards: 2,
+      enrolments: 1,
+    });
+    expect(
+      Array.from(
+        await spaceDb.client`select h.note, l.status from public.highlights h join public.learning_enrolments l on l.highlight_id=h.id where h.document_id=${documentId}`,
+      ),
+    ).toEqual([{ note: "My revision", status: "active" }]);
+  });
+
+  test("rolls back the Capture Event and card if the enrolment cannot commit [control:memorise-rollback]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const noteId = randomUUID();
+    const operationId = randomUUID();
+    await spaceDb.client`insert into public.notes (id,space_id,title,slug,body_markdown) values (${noteId},${spaceId},'First principles',${noteId},'Start with facts.')`;
+    const source = { kind: "note", noteId };
+    const post = (route: string, input: unknown) =>
+      app.request("/v1/recall/" + route, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${fullPat}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+    const { version } = z
+      .object({ version: z.string() })
+      .parse(await (await post("preview", { source, mode: "qa" })).json());
+    const input = {
+      source,
+      version,
+      operationId,
+      draft: { mode: "qa", front: "Start with what?", back: "Facts." },
+    };
+    const sql = spaceDb.client;
+    await sql`create or replace function public.reject_test_note() returns trigger language plpgsql as $$
+      begin if new.note_id is not null and exists (select 1 from public.notes where id=new.note_id and slug = new.note_id::text and title='First principles') then raise exception 'test enrolment failure'; end if; return new; end $$`;
+    try {
+      await sql`create trigger reject_test before insert on public.learning_enrolments for each row execute function public.reject_test_note()`;
+      expect((await post("memorise", input)).status).toBe(500);
+      expect(
+        await sql`select id from public.recall_cards where note_id = ${noteId}`,
+      ).toHaveLength(0);
+      expect(
+        await sql`select id from public.capture_events where idempotency_key = ${"memorise:" + operationId}`,
+      ).toHaveLength(0);
+    } finally {
+      await sql`drop trigger if exists reject_test on public.learning_enrolments`;
+      await sql`drop function public.reject_test_note()`;
+    }
+    expect((await post("memorise", input)).status).toBe(200);
+    expect(
+      await sql`select id from public.recall_cards where note_id = ${noteId}`,
+    ).toHaveLength(1);
+  });
 });

@@ -97,6 +97,8 @@ import {
   type CaptureUploadProvider,
   classifyListCursor,
   CreateRecallCardInputSchema,
+  PreviewRecallInputSchema,
+  MemoriseInputSchema,
   DailyReviewQueryInputSchema,
   decodeDocumentListCursor,
   DigestPreviewInputSchema,
@@ -176,6 +178,12 @@ import {
   WeeklyLoopInputSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
+import {
+  requireMemoriseAccess,
+  loadMemoriseSource,
+  suggestRecall,
+  memorise,
+} from "../services/memorise";
 import {
   and,
   desc,
@@ -6058,6 +6066,59 @@ export const appRouter = createTRPCRouter({
           });
         }
         return result.value;
+      }),
+
+    preview: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/recall/preview" },
+        mcp: {
+          tool: "recall_preview",
+          access: "personal",
+          title: "Preview a question",
+          description:
+            "Suggest an editable question for a source. This leaves the source and schedule unchanged.",
+          readOnly: false,
+        },
+        scope: "recall:read",
+        lapsedAccess: "block",
+        inputSchema: PreviewRecallInputSchema,
+      })
+      .input(PreviewRecallInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        requireMemoriseAccess(ctx.principal, input.source, false);
+        const preview = await withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          (tx) => loadMemoriseSource(tx, ctx.principal.spaceId, input.source),
+        );
+        return suggestRecall(preview, input.mode);
+      }),
+
+    memorise: scopedProcedure("recall:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/recall/memorise" },
+        mcp: {
+          tool: "recall_memorise",
+          access: "personal",
+          title: "Add a confirmed question to Review",
+          description:
+            "Save one approved draft with its source. Repeat the operation ID only for the same confirmation.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        lapsedAccess: "block",
+        inputSchema: MemoriseInputSchema,
+      })
+      .input(MemoriseInputSchema)
+      .mutation(({ ctx, input }) => {
+        requireMemoriseAccess(ctx.principal, input.source, true);
+        return withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          (tx) => memorise(tx, ctx.principal, input),
+        );
       }),
 
     createCard: scopedProcedure("recall:write")

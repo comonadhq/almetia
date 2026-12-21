@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HighlightAnchorSchema } from "./highlights";
 import { LearningSubjectSchema } from "./subjects";
 
 export const ReviewRatingSchema = z.union([
@@ -245,6 +246,71 @@ export const CreateRecallCardInputSchema = z.strictObject({
   back: z.string().max(20_000).nullable().optional(),
 });
 export type CreateRecallCardInput = z.infer<typeof CreateRecallCardInputSchema>;
+
+export const MemoriseSourceSchema = z.discriminatedUnion("kind", [
+  ...LearningSubjectSchema.options,
+  z.strictObject({
+    kind: z.literal("selection"),
+    documentId: z.uuid(),
+    anchor: HighlightAnchorSchema,
+    note: z.string().max(20_000).nullable().optional(),
+    color: z.string().max(32).nullable().optional(),
+  }),
+]);
+export type MemoriseSource = z.infer<typeof MemoriseSourceSchema>;
+
+const cardText = z.string().trim().min(1).max(20_000);
+export function missingPhrase(front: string): string | null {
+  const match = /\{\{c1::([^{}]+)\}\}/.exec(front);
+  if (
+    !match ||
+    !match[1]?.trim() ||
+    /\{\{|\}\}/.test(front.replace(match[0], ""))
+  )
+    return null;
+  return match[1];
+}
+
+export const MemoriseDraftSchema = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("qa"), front: cardText, back: cardText }),
+  z.strictObject({
+    mode: z.literal("cloze"),
+    front: cardText.refine(
+      (text) => missingPhrase(text) !== null,
+      "Choose one missing phrase.",
+    ),
+  }),
+]);
+export type MemoriseDraft = z.infer<typeof MemoriseDraftSchema>;
+
+export const PreviewRecallInputSchema = z.strictObject({
+  source: MemoriseSourceSchema,
+  mode: CreateRecallCardInputSchema.shape.mode,
+});
+export type PreviewRecallInput = z.infer<typeof PreviewRecallInputSchema>;
+export const PreviewRecallResultSchema = z.strictObject({
+  version: z.string().length(64),
+  text: z.string(),
+  title: z.string(),
+  author: z.string().nullable(),
+  paused: z.boolean(),
+  eligible: z.boolean(),
+  suggestion: MemoriseDraftSchema.nullable(),
+});
+export type PreviewRecallResult = z.infer<typeof PreviewRecallResultSchema>;
+
+export const MemoriseInputSchema = z.strictObject({
+  operationId: z.uuid(),
+  source: MemoriseSourceSchema,
+  version: PreviewRecallResultSchema.shape.version,
+  draft: MemoriseDraftSchema,
+});
+export type MemoriseInput = z.infer<typeof MemoriseInputSchema>;
+export const MemoriseReceiptSchema = z.strictObject({
+  cardId: z.uuid(),
+  subject: LearningSubjectSchema,
+});
+export type MemoriseReceipt = z.infer<typeof MemoriseReceiptSchema>;
 
 export const SyncLearningEnrolmentSchema = z.strictObject({
   id: z.uuid(),
