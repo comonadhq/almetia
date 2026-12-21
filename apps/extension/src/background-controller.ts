@@ -57,6 +57,7 @@ import {
   resumeAuthPausedQueueEntries,
   resumeLapsedPausedQueueEntries,
   retryOfflineQueueEntry,
+  verifyConnectionSpace,
 } from "./lib/offline-queue";
 import { recordQueueReceipt, type QueueReceipt } from "./lib/queue-receipts";
 import { openExtensionSidePanel } from "./lib/webext";
@@ -585,34 +586,55 @@ export function createBackgroundController(deps: BackgroundDeps) {
     );
   }
 
+  async function captureConnection(
+    msg: Extract<
+      ExtensionRuntimeMessage,
+      { type: "almetia:clip_page" | "almetia:create_highlight" }
+    >,
+  ) {
+    const storage = deps.api.storage.local;
+    const config = await readExtensionConfig(storage);
+    if (!config || isExtensionTokenExpired(config, nowMs())) {
+      if (config) await updateExtensionAuthStatus("expired", storage, config);
+      await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
+      return {
+        ok: false,
+        authExpired: true,
+        error: "Reconnect your Almetia extension to save.",
+      } as const;
+    }
+    if (ownsCapture(config, msg.owner)) {
+      if (config.spaceId) return { ok: true, config } as const;
+      try {
+        const verified = await verifyConnectionSpace(
+          storage,
+          config,
+          fetchImpl,
+        );
+        if (verified) return { ok: true, config: verified } as const;
+      } catch {
+        return {
+          ok: false,
+          error:
+            "Could not verify your Space. Check your connection and try again.",
+        } as const;
+      }
+    }
+    return {
+      ok: false,
+      error: "The connected Space changed. Check your destination.",
+    } as const;
+  }
+
   async function handleClipPage(
     msg: Extract<
       ExtensionRuntimeMessage,
       { readonly type: "almetia:clip_page" }
     >,
   ): Promise<Record<string, unknown>> {
-    const config = await readExtensionConfig(deps.api.storage.local);
-    if (config === null || isExtensionTokenExpired(config, nowMs())) {
-      await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
-      if (config !== null) {
-        await updateExtensionAuthStatus(
-          "expired",
-          deps.api.storage.local,
-          config,
-        );
-      }
-      return {
-        ok: false,
-        authExpired: true,
-        error: "Reconnect your Almetia extension to save pages.",
-      };
-    }
-
-    if (!ownsCapture(config, msg.owner))
-      return {
-        ok: false,
-        error: "The connected Space changed. Check your destination.",
-      };
+    const connection = await captureConnection(msg);
+    if (!connection.ok) return connection;
+    const { config } = connection;
     const validUrl = validateClippableUrl(msg.url);
     if (!validUrl.ok) {
       await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
@@ -965,28 +987,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
       { readonly type: "almetia:create_highlight" }
     >,
   ): Promise<Record<string, unknown>> {
-    const config = await readExtensionConfig(deps.api.storage.local);
-    if (config === null || isExtensionTokenExpired(config, nowMs())) {
-      await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
-      if (config !== null) {
-        await updateExtensionAuthStatus(
-          "expired",
-          deps.api.storage.local,
-          config,
-        );
-      }
-      return {
-        ok: false,
-        authExpired: true,
-        error: "Reconnect your Almetia extension to save highlights.",
-      };
-    }
-
-    if (!ownsCapture(config, msg.owner))
-      return {
-        ok: false,
-        error: "The connected Space changed. Check your destination.",
-      };
+    const connection = await captureConnection(msg);
+    if (!connection.ok) return connection;
+    const { config } = connection;
     if (msg.standalone === true) {
       const idempotencyKey =
         msg.idempotencyKey ?? generateQueueIdempotencyKey();

@@ -1,3 +1,4 @@
+import { readQueueReceipts } from "./lib/queue-receipts";
 import { describe, expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import {
@@ -430,6 +431,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
     const env = createFakeBackgroundEnv({
       apiBaseUrl: "https://api.almetia.com",
       token: "alm_pat_space_a",
+      spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
       spaceName: "Space A",
     });
     const payloadStore = createMemoryPayloadStore();
@@ -758,6 +760,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
         apiBaseUrl: "https://api.almetia.com",
         portalBaseUrl: "https://app.almetia.com",
         token: "alm_pat_nav_check",
+        spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
       });
       const apiWithEval: WebExtApi = {
         ...env.api,
@@ -1233,4 +1236,55 @@ test("video saves wait for extraction and retry dispatch by event ID before addi
       expect(await readOfflineQueue(env.storage)).toEqual([]);
     }
   }
+});
+
+test("an unverified Space cannot lose a Standalone receipt on restart [control:capture-verify]", async () => {
+  const env = createFakeBackgroundEnv({
+    ...VALID_CONFIG,
+    spaceId: null,
+    tokenId: "waiting",
+  });
+  const calls: string[] = [];
+  let available = false;
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      if (url.endsWith("/space/me"))
+        return available
+          ? Response.json({
+              id: VALID_CONFIG.spaceId,
+              name: null,
+              inboxSlug: "me",
+              plan: "trial",
+            })
+          : Response.json({}, { status: 503 });
+      return Response.json({
+        highlight: { id: highlightId, text: "One passage", note: null },
+        captureEventId: eventId,
+      });
+    },
+  });
+  const message = {
+    type: "almetia:create_highlight",
+    standalone: true,
+    text: "One passage",
+    url: page.url,
+  };
+  expect(await controller.handleMessage(message)).toMatchObject({ ok: false });
+  expect(calls).toEqual(["/v1/space/me"]);
+  available = true;
+  expect(await controller.handleMessage(message)).toMatchObject({
+    ok: true,
+    highlightId,
+  });
+  expect(calls).toEqual([
+    "/v1/space/me",
+    "/v1/space/me",
+    "/v1/highlights/standalone",
+  ]);
+  expect(await readQueueReceipts(env.storage, VALID_CONFIG)).toMatchObject([
+    { highlightId, captureEventId: eventId },
+  ]);
 });

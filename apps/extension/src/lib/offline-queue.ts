@@ -788,6 +788,19 @@ function sameConnection(
   );
 }
 
+export async function verifyConnectionSpace(
+  storage: WebExtStorageArea,
+  config: ExtensionConfig,
+  fetchImpl: FetchLike,
+): Promise<ExtensionConfig | null> {
+  const space = await testApiConnection(config, fetchImpl);
+  if (!space.id || (await connectionChanged(storage, config))) return null;
+  return saveExtensionConfig(
+    { ...config, spaceId: space.id, spaceName: space.name },
+    storage,
+  );
+}
+
 async function connectionChanged(
   storage: WebExtStorageArea,
   config: ExtensionConfig,
@@ -1317,9 +1330,14 @@ export async function flushOfflineQueue(deps: {
         )
       )
         return EMPTY_SUMMARY;
-      let space;
       try {
-        space = await testApiConnection(config, fetchImpl);
+        const verified = await verifyConnectionSpace(
+          storage,
+          config,
+          fetchImpl,
+        );
+        if (!verified) return EMPTY_SUMMARY;
+        activeConfig = verified;
       } catch (error) {
         const pausedAuth =
           error instanceof ExtensionApiError && error.isAuthError;
@@ -1334,12 +1352,6 @@ export async function flushOfflineQueue(deps: {
         }
         return { ...EMPTY_SUMMARY, pausedAuth, pausedLapsed };
       }
-      const current = await readExtensionConfig(storage);
-      if (!space.id || !current || !sameConnection(current, config)) {
-        return EMPTY_SUMMARY;
-      }
-      activeConfig = { ...config, spaceId: space.id, spaceName: space.name };
-      await saveExtensionConfig(activeConfig, storage);
       await resumePausedQueueEntries(
         storage,
         "paused_auth",

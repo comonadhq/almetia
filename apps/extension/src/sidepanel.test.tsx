@@ -417,6 +417,7 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
       [STORAGE_KEY_CONFIG]: {
         apiBaseUrl: "https://api.almetia.com",
         token: "alm_pat_sidepanel_stale_save",
+        spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
       },
     });
 
