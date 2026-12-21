@@ -10,6 +10,7 @@
     "tooling/e2e/pilot-m6/mcp-client.test.ts",
     "apps/app/src/test/agent-requests.test.tsx",
     "apps/app/src/test/removal.test.tsx",
+    "tooling/e2e/ui-smoke-imports.spec.ts",
     "tooling/e2e/ui-smoke-removal.spec.ts"
   ],
   "links": [
@@ -56,6 +57,7 @@
         "model-deletion",
         "edit-after-deletion",
         "delete-passages",
+        "b16-ui-smoke",
         "keep-passages",
         "removal-inspector",
         "removal-source",

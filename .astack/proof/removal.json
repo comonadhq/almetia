@@ -316,6 +316,10 @@
       "obligation": "DELETE"
     },
     {
+      "path": "tooling/e2e/ui-smoke-imports.spec.ts",
+      "obligation": "DELETE"
+    },
+    {
       "path": "tooling/e2e/ui-smoke-removal.spec.ts",
       "obligation": "IMPACT"
     }
