@@ -32,6 +32,7 @@ import {
   ClearTodayQuoteResultSchema,
   type ClientEventId,
   ClientEventIdSchema,
+  type DailyReviewQueryInput,
   type DigestChannel,
   type DigestPreviewResult,
   DigestPreviewResultSchema,
@@ -2359,6 +2360,7 @@ export function getDailyReview(
     readonly projectId?: string | undefined;
     readonly recallLimit?: number | undefined;
     readonly recallCursor?: string | undefined;
+    readonly resumeReflect?: DailyReviewQueryInput["resumeReflect"];
     readonly rediscoverLimit?: number | undefined;
     readonly reflectLimit?: number | undefined;
     readonly seed?: number | undefined;
@@ -2370,6 +2372,7 @@ export function getDailyReview(
         ...(input?.projectId !== undefined
           ? { projectId: input.projectId }
           : {}),
+        ...(input?.resumeReflect ? { resumeReflect: input.resumeReflect } : {}),
         ...(input?.recallCursor ? { recallCursor: input.recallCursor } : {}),
         recallLimit: input?.recallLimit ?? 10,
         rediscoverLimit: input?.rediscoverLimit ?? 10,

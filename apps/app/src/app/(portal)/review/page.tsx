@@ -1569,14 +1569,31 @@ function DailyReviewWorkspace() {
       try {
         const client = createApiClient();
         startQuoteLoad(client);
+        const space = fetchSpaceMe(client);
+        const origin = resumeRef.current;
+        const query = { projectId: projectIdParam, ...TODAY_REVIEW_LIMITS };
+        const reflections = origin?.reflectDrafts;
+        const review =
+          origin && origin.projectId === targetScope && reflections?.length
+            ? space.then(({ id, ownerId }) => {
+                if (isStaleLoad()) throw new OfflineStoreStaleGenerationError();
+                if (id !== origin.spaceId || ownerId !== origin.ownerId)
+                  return getDailyReview(client, query);
+                return getDailyReview(
+                  createApiClient({ expectedOwnerId: ownerId }),
+                  {
+                    ...query,
+                    resumeReflect: {
+                      seed: origin.resume.seed,
+                      subjects: reflections.map(({ subject }) => subject),
+                    },
+                  },
+                );
+              })
+            : getDailyReview(client, query);
         const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
-          fetchSpaceMe(client),
-          getDailyReview(client, {
-            ...(projectIdParam !== undefined
-              ? { projectId: projectIdParam }
-              : {}),
-            ...TODAY_REVIEW_LIMITS,
-          }),
+          space,
+          review,
           listProjects(client, { status: "active", limit: 100 }),
         ]);
 
@@ -1679,17 +1696,31 @@ function DailyReviewWorkspace() {
           }
         }
 
-        const takeResume = () => {
-          const origin = resumeRef.current;
-          resumeRef.current = null;
-          return origin &&
-            origin.spaceId === resolvedSpaceId &&
-            origin.projectId === targetScope
+        const resume =
+          origin &&
+          origin.ownerId === resolvedOwnerId &&
+          origin.spaceId === resolvedSpaceId &&
+          origin.projectId === targetScope
             ? origin.resume
             : undefined;
+        const loadPlan = (daily: DailyReviewPlan) => {
+          resumeRef.current = null;
+          const plan = applyQueuedEventsToPlan(daily, queuedEvents);
+          if (resume?.seed === plan.seed && origin?.reflectDrafts) {
+            const drafts: Record<string, ReflectCardDraft> = {};
+            for (const { subject, draft } of origin.reflectDrafts) {
+              if (
+                plan.reflect.some((item) =>
+                  isSameLearningSubject(item.subject, subject),
+                )
+              )
+                drafts[reviewItemKey({ kind: "reflect", subject })] = draft;
+            }
+            setReflectDrafts(drafts);
+          }
+          dispatch({ type: "load", plan, resume });
         };
         if (reviewRes.status === "fulfilled") {
-          const resume = takeResume();
           let plan = reviewRes.value;
           if (
             resume &&
@@ -1745,11 +1776,7 @@ function DailyReviewWorkspace() {
           }
           setLoadedProjectScope(targetScope);
           hasLoadedOnceRef.current = true;
-          dispatch({
-            type: "load",
-            plan: applyQueuedEventsToPlan(plan, queuedEvents),
-            resume,
-          });
+          loadPlan(plan);
           return;
         }
 
@@ -1767,11 +1794,7 @@ function DailyReviewWorkspace() {
             updateOfflineMode(true);
             setLoadedProjectScope(targetScope);
             hasLoadedOnceRef.current = true;
-            dispatch({
-              type: "load",
-              plan: applyQueuedEventsToPlan(cached.plan, queuedEvents),
-              resume: takeResume(),
-            });
+            loadPlan(cached.plan);
             return;
           }
         }
@@ -1921,6 +1944,7 @@ function DailyReviewWorkspace() {
     activeLoadSeqRef.current = null;
     deferredScopeLoadRef.current = { pending: false };
     draftOwnerScopeRef.current = null;
+    resumeRef.current = null;
     savingReflectKeysRef.current.clear();
     pendingSubmissionsRef.current = 0;
     submittingRef.current = false;
@@ -2758,6 +2782,7 @@ function DailyReviewWorkspace() {
 
   useRestoreReaderRow(
     saved?.origin.page === "review" &&
+      saved.origin.ownerId === ownerId &&
       saved.origin.spaceId === spaceId &&
       saved.origin.projectId === selectedProjectId &&
       saved.origin.resume.seed === session.plan?.seed &&
@@ -2780,6 +2805,12 @@ function DailyReviewWorkspace() {
         } = scopedSession;
         capture(event, {
           page: "review",
+          ownerId,
+          reflectDrafts: scopedSession.plan.reflect.flatMap(({ subject }) => {
+            const draft =
+              reflectDrafts[reviewItemKey({ kind: "reflect", subject })];
+            return draft ? [{ subject, draft }] : [];
+          }),
           spaceId,
           projectId: selectedProjectId,
           resume: {

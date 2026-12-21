@@ -2868,6 +2868,12 @@ export async function getDailyReviewPlan(
   ];
 
   const plan = planDailyReview({
+    ...(!isAgent && input.resumeReflect?.seed === seed
+      ? {
+          reserveReflectKeys:
+            input.resumeReflect.subjects.map(learningSubjectKey),
+        }
+      : {}),
     after: input.recallCursor
       ? decodeRecallCursor(input.recallCursor)
       : undefined,

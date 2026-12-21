@@ -169,6 +169,7 @@ function ExtraPractice({
         onClickCapture={(event) =>
           capture(event, {
             page: "review",
+            ownerId,
             spaceId,
             projectId: scope,
             resume: {

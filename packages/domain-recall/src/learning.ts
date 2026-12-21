@@ -875,6 +875,7 @@ export function planDailyReview<
   readonly recall: readonly TRecall[];
   readonly rediscover: readonly TRediscover[];
   readonly reflect: readonly TReflect[];
+  readonly reserveReflectKeys?: readonly string[];
   readonly now: Date;
   readonly limits: DailyReviewLimits;
   readonly after?: RecallPosition | undefined;
@@ -897,6 +898,29 @@ export function planDailyReview<
     usedSubjects.add(entry.subjectKey);
   }
 
+  const reflectBySubject = new Map<string, TReflect>();
+  for (const entry of input.reflect) {
+    if (
+      !entry.enrolled ||
+      entry.pausedByProject === true ||
+      isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ) ||
+      usedSubjects.has(entry.subjectKey) ||
+      reflectBySubject.has(entry.subjectKey)
+    ) {
+      continue;
+    }
+    reflectBySubject.set(entry.subjectKey, entry);
+  }
+
+  const reserved = new Set<string>();
+  for (const key of input.reserveReflectKeys ?? []) {
+    if (reserved.size >= input.limits.reflect) break;
+    if (reflectBySubject.has(key)) reserved.add(key);
+  }
+
   const rediscoverBySubject = new Map<string, TRediscover>();
   for (const entry of input.rediscover) {
     if (
@@ -907,6 +931,7 @@ export function planDailyReview<
         entry.documentBrainStatus,
       ) ||
       usedSubjects.has(entry.subjectKey) ||
+      reserved.has(entry.subjectKey) ||
       rediscoverBySubject.has(entry.subjectKey)
     ) {
       continue;
@@ -937,24 +962,7 @@ export function planDailyReview<
     .slice(0, Math.max(0, input.limits.rediscover))
     .map((scored) => scored.entry);
   for (const entry of selectedRediscover) {
-    usedSubjects.add(entry.subjectKey);
-  }
-
-  const reflectBySubject = new Map<string, TReflect>();
-  for (const entry of input.reflect) {
-    if (
-      !entry.enrolled ||
-      entry.pausedByProject === true ||
-      isUnreadNoneDocument(
-        entry.documentReadingStatus,
-        entry.documentBrainStatus,
-      ) ||
-      usedSubjects.has(entry.subjectKey) ||
-      reflectBySubject.has(entry.subjectKey)
-    ) {
-      continue;
-    }
-    reflectBySubject.set(entry.subjectKey, entry);
+    reflectBySubject.delete(entry.subjectKey);
   }
 
   const scoredReflect = [...reflectBySubject.values()].map((entry) => {
@@ -968,6 +976,10 @@ export function planDailyReview<
   });
 
   scoredReflect.sort((a, b) => {
+    const priority =
+      Number(reserved.has(b.entry.subjectKey)) -
+      Number(reserved.has(a.entry.subjectKey));
+    if (priority !== 0) return priority;
     const scoreDelta = b.score - a.score;
     if (scoreDelta !== 0) return scoreDelta;
     if (a.entry.subjectKey < b.entry.subjectKey) return -1;

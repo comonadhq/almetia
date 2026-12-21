@@ -1842,8 +1842,10 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(ownerBoundFetchCalls).toBe(0);
   });
 
-  test("preserves unfinished Reflection title and answer when switching review modes and clears them on sign-out", async () => {
+  test("preserves unfinished Reflection title and answer across modes and source navigation and clears them on sign-out [control:reflect-source-draft]", async () => {
     const user = userEvent.setup();
+    const writes: string[] = [];
+    let seed = makePlan().seed;
     globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
       const url =
         typeof input === "string"
@@ -1862,7 +1864,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         });
       }
       if (url.includes("/trpc/review.daily")) {
-        return trpcOk(makePlan());
+        return trpcOk({ ...makePlan(), seed });
       }
       if (url.includes("/trpc/today.quote")) {
         return trpcOk({ quote: null });
@@ -1879,12 +1881,38 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/documents.list")) {
         return trpcOk({ documents: [] });
       }
+      if (
+        url.includes("/trpc/review.recordEvents") ||
+        url.includes("/trpc/notes.create")
+      )
+        writes.push(url);
       return trpcOk({});
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
       await import("@/app/(portal)/review/page");
-    render(<DailyRecallPage />);
+    const { ReaderReturnProvider } =
+      await import("@/components/reader/reader-return");
+    testNavigation.pathname = "/review";
+    const review = (
+      <ReaderReturnProvider>
+        <DailyRecallPage />
+      </ReaderReturnProvider>
+    );
+    const view = render(review);
+    async function visitSource() {
+      const link = screen.getByRole("link", { name: /Make It Stick/ });
+      expect(link.getAttribute("href")).toBe(
+        `/highlights/${HIGHLIGHT_1}?from=%2Freview`,
+      );
+      link.addEventListener("click", (event) => event.preventDefault());
+      await user.click(link);
+      testNavigation.pathname = "/highlights/" + HIGHLIGHT_1;
+      view.rerender(<ReaderReturnProvider>Passage</ReaderReturnProvider>);
+      testNavigation.pathname = "/review";
+      view.rerender(review);
+      await screen.findByRole("textbox", { name: "Reflection Note title" });
+    }
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
     await user.click(screen.getByRole("tab", { name: /Reflect/i }));
@@ -1917,6 +1945,25 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(restoredTitle.value).toBe("My Preserved Reflection");
     expect(restoredAnswer.textContent).toBe("Draft synthesis across modes.");
 
+    await visitSource();
+    expect(screen.getByDisplayValue("My Preserved Reflection")).toBeTruthy();
+    expect(
+      screen.getByRole("textbox", { name: "Reflection answer" }).textContent,
+    ).toBe("Draft synthesis across modes.");
+    expect(writes).toEqual([]);
+
+    seed += 1;
+    await visitSource();
+    expect(screen.queryByDisplayValue("My Preserved Reflection")).toBeNull();
+    expect(
+      screen.getByRole("textbox", { name: "Reflection answer" }).textContent,
+    ).toBe("");
+    const nextTitle = screen.getByRole("textbox", {
+      name: "Reflection Note title",
+    });
+    await user.clear(nextTitle);
+    await user.type(nextTitle, "My Preserved Reflection");
+    expect(screen.getByDisplayValue("My Preserved Reflection")).toBeTruthy();
     await act(async () => {
       await clearOfflineStore();
     });

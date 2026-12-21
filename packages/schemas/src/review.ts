@@ -264,6 +264,12 @@ export function decodeRecallCursor(raw: string) {
 }
 
 export const DailyReviewQueryInputSchema = z.strictObject({
+  resumeReflect: z
+    .strictObject({
+      seed: z.number().int(),
+      subjects: z.array(LearningSubjectSchema).min(1).max(20),
+    })
+    .optional(),
   recallCursor: z
     .string()
     .max(200)

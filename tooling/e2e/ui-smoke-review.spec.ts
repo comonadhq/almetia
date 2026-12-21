@@ -492,6 +492,17 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
         await betaOption.click();
 
         await expect(page.getByText("2 canonical links")).toBeVisible();
+        const title = page.getByRole("textbox", {
+          name: "Reflection Note title",
+        });
+        await title.fill("Retrieval and spacing");
+        const answer = await reflectAnswer.innerText();
+        await page.locator("a[data-reader-row]").click();
+        await page.getByRole("link", { name: "Back to Review" }).click();
+        await expect(title).toHaveValue("Retrieval and spacing");
+        await expect(reflectAnswer).toHaveText(answer);
+        await expect(page.getByText("2 canonical links")).toBeVisible();
+        expect(trpcRequests).not.toContain("/trpc/notes.create");
         await page
           .getByRole("button", { name: "Save Reflection Note" })
           .click();

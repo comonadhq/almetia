@@ -30,7 +30,8 @@
         "review-mode-return",
         "practice-source-return",
         "review-stale-skips",
-        "review-offline-batch"
+        "review-offline-batch",
+        "reflect-source-draft"
       ]
     },
     {

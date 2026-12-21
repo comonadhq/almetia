@@ -355,6 +355,48 @@ describe("@almetia/domain-recall learning", () => {
     }
   });
 
+  test("reserves an eligible unfinished reflection before Rediscover can claim it [control:reflect-reserved]", () => {
+    const now = new Date("2026-12-01T12:00:00Z");
+    const subjects = ["paused", "draft", "other"].map((subjectKey) => ({
+      subjectKey,
+      enrolled: true,
+      pausedByProject: subjectKey === "paused",
+      lastReflectedAt: subjectKey === "draft" ? now : null,
+      lastSeenAt: subjectKey === "other" ? now : null,
+      createdAt: now,
+    }));
+    const daily = {
+      now,
+      seed: 20261201,
+      limits: { recall: 0, rediscover: 1, reflect: 1 },
+      recall: [],
+      rediscover: subjects,
+      reflect: subjects,
+    };
+    expect(
+      planDailyReview(daily).rediscover.map((item) => item.subjectKey),
+    ).toEqual(["draft"]);
+    const resumed = planDailyReview({
+      ...daily,
+      reserveReflectKeys: ["paused", "draft"],
+    });
+    expect(resumed.rediscover.map((item) => item.subjectKey)).toEqual([
+      "other",
+    ]);
+    expect(resumed.reflect.map((item) => item.subjectKey)).toEqual(["draft"]);
+    expect(
+      planDailyReview({ ...daily, reserveReflectKeys: ["paused"] }),
+    ).toEqual(planDailyReview(daily));
+    const withoutRediscover = planDailyReview({
+      ...daily,
+      limits: { ...daily.limits, rediscover: 0 },
+      reserveReflectKeys: ["draft"],
+    });
+    expect(withoutRediscover.reflect.map((item) => item.subjectKey)).toEqual([
+      "draft",
+    ]);
+  });
+
   test("plans strictly disjoint Recall, Rediscover, and Reflect lists excluding unenrolled and paused subjects", () => {
     const now = new Date("2026-12-01T12:00:00.000Z");
     const plan = planDailyReview({

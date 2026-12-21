@@ -92,6 +92,9 @@
     {
       "criterion": "RETURN",
       "controls": [
+        "reflect-source-draft",
+        "reflect-reserved",
+        "b14-ui-smoke",
         "reader-return",
         "reader-return-review",
         "practice-source-return",
@@ -307,11 +310,6 @@
       "control": "library-search-list-subset",
       "kind": "regression",
       "reason": "This shared suite also tests other API capabilities and grants."
-    },
-    {
-      "control": "b14-ui-smoke",
-      "kind": "regression",
-      "reason": "This shared suite also tests the existing Review, quote and offline flows."
     },
     {
       "control": "b21-ui-pending-grades",
