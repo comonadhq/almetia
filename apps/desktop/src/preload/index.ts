@@ -1,7 +1,10 @@
 import { contextBridge, ipcRenderer } from "electron";
+import { createDesktopBridge } from "./bridge";
 
-contextBridge.exposeInMainWorld("almetiaDesktop", {
-  openKindleSync: () => ipcRenderer.invoke("almetia:open-kindle-sync"),
-  getCompanionConnection: () =>
-    ipcRenderer.invoke("almetia:get-companion-connection"),
+const bridge = createDesktopBridge({
+  origin: window.location.origin,
+  isMainFrame: process.isMainFrame,
+  argv: process.argv,
+  ipcRenderer,
 });
+if (bridge) contextBridge.exposeInMainWorld("almetiaDesktop", bridge);

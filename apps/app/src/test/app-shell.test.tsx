@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   buildReverseImportGraph,
   loadFullSuiteInputsConfig,
@@ -155,8 +155,27 @@ function clearSidebarCookie(): void {
   document.cookie = `${SIDEBAR_COOKIE}=; Path=/; Max-Age=0`;
 }
 
+function installDesktopShortcut() {
+  const listeners = new Set<() => void>();
+  Reflect.set(window, "almetiaDesktop", {
+    onQuickCapture(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  return {
+    listeners,
+    press() {
+      act(() => {
+        for (const listener of listeners) listener();
+      });
+    },
+  };
+}
+
 afterEach(() => {
   cleanup();
+  Reflect.deleteProperty(window, "almetiaDesktop");
   clearSidebarCookie();
   window.matchMedia = ORIGINAL_MATCH_MEDIA;
   globalThis.fetch = ORIGINAL_FETCH;
@@ -408,6 +427,74 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
       ).toBeNull();
     });
     expect(document.activeElement).toBe(toggleButton);
+  });
+
+  test("Desktop Save keeps one layer over a Document and returns to the draft on Escape [control:desktop-save]", async () => {
+    const user = userEvent.setup();
+    const { AppShell } = await import("../components/app-shell");
+    const shortcut = installDesktopShortcut();
+    using readText = spyOn(navigator.clipboard, "readText");
+    using read = spyOn(navigator.clipboard, "read");
+    const requests = mock(() => Promise.resolve(new Response()));
+    Reflect.set(globalThis, "fetch", requests);
+    testNavigation.pathname = `/documents/${DOCUMENT_ID}`;
+    const view = render(
+      <AppShell userEmail="reader@example.com">
+        <Textarea aria-label="Passage note" />
+      </AppShell>,
+    );
+    const draft = screen.getByRole("textbox", { name: "Passage note" });
+    await user.type(draft, "A draft from the train.");
+    shortcut.press();
+    const dialog = screen.getByRole("dialog", { name: "Save" });
+    const actions = within(dialog);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        actions.getByRole("button", { name: "Save link" }),
+      ),
+    );
+    await user.tab();
+    const passage = actions.getByRole("button", { name: "Save passage" });
+    expect(document.activeElement).toBe(passage);
+    shortcut.press();
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(document.activeElement).toBe(passage);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(draft));
+    expect(screen.getByDisplayValue("A draft from the train.")).toBe(draft);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(testNavigation.pushed).toEqual([]);
+    expect(requests.mock.calls).toEqual([]);
+    expect(readText.mock.calls).toEqual([]);
+    expect(read.mock.calls).toEqual([]);
+    view.unmount();
+    expect(shortcut.listeners.size).toBe(0);
+  });
+
+  test("The keyboard opens either Save destination after dismissal and remount [control:desktop-save-actions]", async () => {
+    const user = userEvent.setup();
+    const { AppShell } = await import("../components/app-shell");
+    const shortcut = installDesktopShortcut();
+    testNavigation.pathname = "/library";
+    const shell = <AppShell userEmail="reader@example.com">Library</AppShell>;
+    render(shell).unmount();
+    render(shell);
+    expect(shortcut.listeners.size).toBe(1);
+    shortcut.press();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(testNavigation.pushed).toEqual([]);
+    shortcut.press();
+    await user.keyboard("{Enter}");
+    expect(testNavigation.pushed).toEqual(["/inbox?save=link"]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    shortcut.press();
+    await user.keyboard("{Tab}{Enter}");
+    expect(testNavigation.pushed).toEqual([
+      "/inbox?save=link",
+      "/highlights?save=passage",
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   test("Save offers direct link and passage capture from the library [control:passage-entry]", async () => {
