@@ -69,9 +69,10 @@ function missing(): never {
 
 async function sourceDetail(
   tx: AlmetiaDb,
-  spaceId: string,
+  actor: SpacePrincipal,
   source: MemoriseSource,
 ) {
+  const { spaceId } = actor;
   switch (source.kind) {
     case "note": {
       const [note] = await tx
@@ -123,11 +124,14 @@ async function sourceDetail(
       const doc = row.documentId
         ? await readDocument(tx, spaceId, row.documentId)
         : null;
+      const visible = !doc || principalHasScope(actor, "documents:read");
       return {
         subject: source,
         text: row.text,
-        title: doc?.title ?? row.title ?? "Standalone Highlight",
-        author: doc?.author ?? row.author,
+        title: visible
+          ? (doc?.title ?? row.title ?? "Standalone Highlight")
+          : "Highlight",
+        author: visible ? (doc?.author ?? row.author) : null,
         revision: row.revision,
         eligible: !isUnreadNoneDocument(doc?.readingStatus, doc?.brainStatus),
       };
@@ -227,10 +231,11 @@ async function readDocument(tx: AlmetiaDb, spaceId: string, id: string) {
 
 export async function loadMemoriseSource(
   tx: AlmetiaDb,
-  spaceId: string,
+  actor: SpacePrincipal,
   source: MemoriseSource,
 ) {
-  const detail = await sourceDetail(tx, spaceId, source);
+  const { spaceId } = actor;
+  const detail = await sourceDetail(tx, actor, source);
   const { subject, text, title, author, eligible } = detail;
   const [enrolment] = subject
     ? await tx
@@ -305,7 +310,7 @@ export async function memorise(
       message: "This confirmation already belongs to another request.",
     });
   }
-  const current = await loadMemoriseSource(tx, spaceId, source);
+  const current = await loadMemoriseSource(tx, actor, source);
   if (current.version !== version) return stale();
   const back = draft.mode === "qa" ? draft.back : missingPhrase(draft.front);
   if (!back || (draft.mode === "cloze" && !current.text.includes(back))) {

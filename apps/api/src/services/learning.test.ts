@@ -57,6 +57,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
   let jwt: string;
   let spaceId: string;
   let recallReadOnlyPat: string;
+  let highlightPreviewPat: string;
   let recallWriteOnlyPat: string;
   let fullPat: string;
 
@@ -125,6 +126,10 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
     };
 
     recallReadOnlyPat = await createPat("recall-read-only", ["recall:read"]);
+    highlightPreviewPat = await createPat("highlight-preview", [
+      "recall:read",
+      "highlights:read",
+    ]);
     recallWriteOnlyPat = await createPat("recall-write-only", ["recall:write"]);
     fullPat = await createPat("b13-full", [...API_SCOPES]);
   });
@@ -1203,8 +1208,8 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
     const documentId = randomUUID();
     const snapshotId = randomUUID();
     const exact = "A small change can have a large effect.";
-    await spaceDb.client`insert into public.documents (id, space_id, kind, title)
-      values (${documentId}, ${spaceId}, 'web', 'Systems')`;
+    await spaceDb.client`insert into public.documents (id, space_id, kind, title, author)
+      values (${documentId}, ${spaceId}, 'web', 'Systems', 'Private author')`;
     await spaceDb.client`insert into public.document_snapshots
       (id, space_id, document_id, markdown_content, extracted_with, content_hash)
       values (${snapshotId}, ${spaceId}, ${documentId}, ${exact}, 'test', ${randomUUID()})`;
@@ -1323,8 +1328,20 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       ).status,
     ).toBe(409);
     const saved = { source: receipt.subject, mode: "cloze" };
+    const limited = await post("preview", saved, highlightPreviewPat);
+    expect(limited.status).toBe(200);
+    expect(await limited.json()).toMatchObject({
+      title: "Highlight",
+      author: null,
+      text: exact,
+    });
     const next = z
-      .object({ version: z.string(), paused: z.boolean() })
+      .object({
+        version: z.string(),
+        paused: z.boolean(),
+        title: z.literal("Systems"),
+        author: z.literal("Private author"),
+      })
       .parse(await (await post("preview", saved)).json());
     expect(next.paused).toBe(true);
     const second = {

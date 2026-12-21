@@ -6092,7 +6092,7 @@ export const appRouter = createTRPCRouter({
         const preview = await withSpaceTransaction(
           ctx.spaceDb,
           sessionClaimsForPrincipal(ctx.principal),
-          (tx) => loadMemoriseSource(tx, ctx.principal.spaceId, input.source),
+          (tx) => loadMemoriseSource(tx, ctx.principal, input.source),
         );
         return suggestRecall(preview, input.mode);
       }),
