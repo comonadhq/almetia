@@ -355,6 +355,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const unconfirmed = useRef(
     new Map<string, { signature: string; key: string }>(),
   );
+  const clipTab = useRef<HTMLButtonElement>(null);
   const queueTab = useRef<HTMLButtonElement>(null);
 
   const [existingDoc, setExistingDoc] = useState<DocumentSummaryItem | null>(
@@ -1610,7 +1611,11 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               aria-label="Extension views"
               className="h-auto w-full flex-wrap"
             >
-              <TabsTab value="clip" className="h-auto flex-1 px-2 py-1">
+              <TabsTab
+                ref={clipTab}
+                value="clip"
+                className="h-auto flex-1 px-2 py-1"
+              >
                 Clip
               </TabsTab>
               <TabsTab value="highlights" className="h-auto flex-1 px-2 py-1">
@@ -2110,6 +2115,40 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                                 {entry.lastError}
                               </p>
                             )}
+                            {entry.status === "failed" &&
+                              entry.highlightText &&
+                              (entry.url === activeTab.url &&
+                              !selectionText &&
+                              !note &&
+                              !saving ? (
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => {
+                                    edits.current.clip += 1;
+                                    setSelectionText(entry.highlightText ?? "");
+                                    setNote(entry.highlightNote ?? "");
+                                    setOutcome(null);
+                                    setActiveTabKey("clip");
+                                    clipTab.current?.focus();
+                                  }}
+                                >
+                                  Restore draft
+                                </Button>
+                              ) : (
+                                <Collapsible>
+                                  <CollapsibleTrigger className="py-1 font-medium underline">
+                                    Show draft
+                                  </CollapsibleTrigger>
+                                  <CollapsiblePanel className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                                    <p>{entry.highlightText}</p>
+                                    {entry.highlightNote && (
+                                      <p>{entry.highlightNote}</p>
+                                    )}
+                                  </CollapsiblePanel>
+                                </Collapsible>
+                              ))}
                             <div className="flex items-center justify-end gap-2">
                               {!entry.discarded && (
                                 <Button

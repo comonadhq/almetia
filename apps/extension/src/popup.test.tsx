@@ -1264,3 +1264,42 @@ test("a pending acknowledgement without a queue entry keeps the draft [control:c
     Reflect.set(globalThis, "fetch", previous);
   }
 });
+
+test("a rejected offline passage can return to Clip with its note [control:capture-restore]", async () => {
+  let offline = true;
+  const requests: string[] = [];
+  const user = mountCapture(null, async (url) => {
+    requests.push(new URL(url).pathname);
+    if (offline) throw new TypeError("Offline");
+    return Response.json(
+      { message: "Project no longer exists" },
+      { status: 404 },
+    );
+  });
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "Original excerpt",
+  );
+  await user.type(screen.getByLabelText("Note (optional)"), "My note");
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  offline = false;
+  await user.click(screen.getByRole("button", { name: "View queue" }));
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  await user.click(screen.getByRole("button", { name: "Restore draft" }));
+  expect(screen.getByDisplayValue("Original excerpt")).toBeTruthy();
+  expect(screen.getByDisplayValue("My note")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("tab", { name: "Clip" }),
+  );
+  expect(requests).toEqual([
+    "/v1/highlights/standalone",
+    "/v1/highlights/standalone",
+  ]);
+  await user.click(screen.getByRole("tab", { name: /Queue/ }));
+  expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Show draft" }));
+  expect(screen.getByText("Original excerpt")).toBeTruthy();
+  expect(screen.getByText("My note")).toBeTruthy();
+});

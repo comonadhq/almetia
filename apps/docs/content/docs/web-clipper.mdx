@@ -47,6 +47,9 @@ Open **Queue** in the popup or side panel. You can close either view while Almet
 - **Queued** means this browser holds the request. It tries again when the connection returns.
 - **Syncing** means Almetia has work to finish. Select **Check progress** to check the current request.
 - **Failed** shows the reason. Select **Retry** to continue that save. A discarded server copy cannot restart.
+- **Restore draft** copies a failed passage and its note into an empty Clip form on the original page.
+  Choose a valid Project and save the corrected passage. Discard the failed entry after the new save succeeds.
+  On another page or with a draft in progress, **Show draft** lets you copy the text.
 - **Reconnect** pauses delivery. Connect to the original Space on the same server to continue.
 - **Recent saves** lists completed results for the connected Space. Open the passage or page from its link.
 
@@ -89,7 +92,7 @@ The canonical Privacy Policy URL for Chrome Web Store, Microsoft Edge Add-ons, a
 | ------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `activeTab`                                | Active tab on user gesture    | Reads the current tab URL, title, selection, and optional `page_as_seen` DOM only when the reader clicks Save, triggers a shortcut, uses a context menu, or refreshes the Sidepanel. |
 | `scripting`                                | Active tab on user gesture    | Extracts sanitized DOM HTML, readable in-tab images, visible YouTube transcript lines, and injects on-demand page Highlight marks and the Shadow DOM highlight toolbar.              |
-| `storage`                                  | Extension local storage       | Stores the Space connection settings, scoped revocable PAT, capture preferences, cached Project list, pending saves and recent results.                                                    |
+| `storage`                                  | Extension local storage       | Stores the Space connection settings, scoped revocable PAT, capture preferences, cached Project list, pending saves and recent results.                                              |
 | `alarms`                                   | Background service worker     | Schedules exponential-backoff offline queue retries and clears temporary toolbar badges without keeping a persistent background page open.                                           |
 | `contextMenus`                             | Page and selection menus      | Adds right-click actions to save a page, save a Highlight, save a Standalone Highlight, or open the Sidepanel.                                                                       |
 | `identity`                                 | Exact `/almetia` redirect URI | Runs S256 PKCE sign-in through `/extension/connect` (`identity.launchWebAuthFlow`) to mint a scoped 180-day revocable PAT.                                                           |
