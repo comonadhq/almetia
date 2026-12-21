@@ -1288,3 +1288,40 @@ test("an unverified Space cannot lose a Standalone receipt on restart [control:c
     { highlightId, captureEventId: eventId },
   ]);
 });
+
+test("automatic Space checks stop at the limit and a manual check resumes delivery [control:queue-verification-limit]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  let available = false;
+  let probes = 0;
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/space/me")) {
+        probes++;
+        if (available)
+          return Response.json({
+            id: VALID_CONFIG.spaceId,
+            name: null,
+            inboxSlug: "reader",
+            plan: "trial",
+          });
+        return Response.json({}, { status: 503 });
+      }
+      if (!available) throw new TypeError("Offline");
+      return Response.json({ ...pending, documentId });
+    },
+  });
+  await controller.handleMessage(page);
+  await env.storage.set({
+    almetia_clipper_config_v1: { ...VALID_CONFIG, spaceId: null },
+  });
+  for (let step = 0; step < 10; step++)
+    await controller.handleFlushQueue(false);
+  expect(probes).toBe(8);
+  expect(env.alarmsCleared).toContain(OFFLINE_QUEUE_ALARM_NAME);
+  expect(await readOfflineQueue(env.storage)).toHaveLength(1);
+  available = true;
+  expect((await controller.handleFlushQueue(true)).completed).toBe(1);
+  expect(probes).toBe(9);
+});

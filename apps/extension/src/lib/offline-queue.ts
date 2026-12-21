@@ -788,6 +788,25 @@ function sameConnection(
   );
 }
 
+export function needsSpaceCheck(
+  config: ExtensionConfig,
+  entries: readonly OfflineQueueEntry[],
+): boolean {
+  return (
+    !config.spaceId &&
+    config.authStatus !== "expired" &&
+    config.authStatus !== "lapsed" &&
+    (config.spaceCheckFailures ?? 0) < DEFAULT_QUEUE_MAX_ATTEMPTS &&
+    entries.some(
+      (entry) =>
+        entry.ownerApiBaseUrl === normalizeBaseUrl(config.apiBaseUrl) &&
+        (entry.ownerSpaceId !== null ||
+          (entry.ownerTokenId !== null &&
+            entry.ownerTokenId === config.tokenId)),
+    )
+  );
+}
+
 export async function verifyConnectionSpace(
   storage: WebExtStorageArea,
   config: ExtensionConfig,
@@ -1307,7 +1326,9 @@ export async function flushOfflineQueue(deps: {
     const selected = (entry: OfflineQueueEntry) =>
       entryId === undefined || entry.id === entryId;
     let entries = (await readOfflineQueue(storage)).filter(selected);
-    if (entries.length === 0 || config === null) return EMPTY_SUMMARY;
+    if (!config) return EMPTY_SUMMARY;
+    const manualCheck = deps.force === true && !config.spaceId && !entryId;
+    if (entries.length === 0 && !manualCheck) return EMPTY_SUMMARY;
 
     const before = await readExtensionConfig(storage);
     if (!before || !sameConnection(before, config)) return EMPTY_SUMMARY;
@@ -1322,12 +1343,7 @@ export async function flushOfflineQueue(deps: {
       if (
         expired ||
         lapsed ||
-        !entries.some(
-          (entry) =>
-            entry.ownerApiBaseUrl === normalizeBaseUrl(config.apiBaseUrl) &&
-            (entry.ownerSpaceId !== null ||
-              entry.ownerTokenId === config.tokenId),
-        )
+        (!manualCheck && !needsSpaceCheck(config, entries))
       )
         return EMPTY_SUMMARY;
       try {
@@ -1348,6 +1364,14 @@ export async function flushOfflineQueue(deps: {
             storage,
             config,
             pausedAuth ? "expired" : "lapsed",
+          );
+        } else if (!(await connectionChanged(storage, config))) {
+          await saveExtensionConfig(
+            {
+              ...config,
+              spaceCheckFailures: (config.spaceCheckFailures ?? 0) + 1,
+            },
+            storage,
           );
         }
         return { ...EMPTY_SUMMARY, pausedAuth, pausedLapsed };

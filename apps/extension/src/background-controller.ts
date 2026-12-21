@@ -50,6 +50,7 @@ import {
   flushOfflineQueue,
   generateQueueIdempotencyKey,
   OFFLINE_QUEUE_ALARM_NAME,
+  needsSpaceCheck,
   reconcileQueueOwnership,
   isQueueEntryOwnedByConfig,
   type QueuePayloadStore,
@@ -520,15 +521,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         (entry.status === "pending" || entry.status === "polling"),
     );
     const awaitingSpaceVerification =
-      config !== null &&
-      config.authStatus === "valid" &&
-      (config.spaceId === undefined || config.spaceId === null) &&
-      entries.some(
-        (entry) =>
-          entry.ownerApiBaseUrl === normalizeBaseUrl(config.apiBaseUrl) &&
-          (entry.ownerSpaceId !== null ||
-            entry.ownerTokenId === config.tokenId),
-      );
+      config !== null && needsSpaceCheck(config, entries);
     if (hasActive || awaitingSpaceVerification) {
       await deps.api.alarms.create(OFFLINE_QUEUE_ALARM_NAME, {
         delayInMinutes: 0.5,

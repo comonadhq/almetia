@@ -30,6 +30,7 @@ export const ExtensionConfigSchema = z.object({
   browser: z.enum(["chrome", "edge", "firefox"]).optional(),
   scopes: z.array(z.string()).optional(),
   spaceId: z.string().min(1).nullable().optional(),
+  spaceCheckFailures: z.number().int().nonnegative().optional(),
   spaceName: z.string().nullable().optional(),
   authStatus: z.enum(["valid", "expired", "lapsed"]).optional(),
 });

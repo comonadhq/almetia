@@ -2054,11 +2054,19 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                     type="button"
                     variant="secondary"
                     size="sm"
-                    disabled={syncingQueue || queueEntries.length === 0}
+                    disabled={
+                      syncingQueue ||
+                      (Boolean(activeConfig?.spaceId) &&
+                        queueEntries.length === 0)
+                    }
                     onClick={() => void syncQueue()}
                   >
                     <RefreshCw className="size-3.5" aria-hidden="true" />
-                    {syncingQueue ? "Syncing..." : "Sync now"}
+                    {syncingQueue
+                      ? "Syncing..."
+                      : activeConfig?.spaceId
+                        ? "Sync now"
+                        : "Check connection"}
                   </Button>
                 </div>
 
@@ -2069,7 +2077,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                 >
                   {queueError}
                 </div>
-                {queueEntries.length === 0 ? (
+                {!activeConfig?.spaceId ? (
+                  <EmptyState
+                    title="Check your Space"
+                    description="Connect to Almetia to see the saves for this Space."
+                  />
+                ) : queueEntries.length === 0 ? (
                   <EmptyState
                     title="All saves synced"
                     description="Almetia checks pending saves automatically."
