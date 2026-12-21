@@ -120,6 +120,7 @@ async function createSeededStore() {
 
 afterEach(() => {
   cleanup();
+  resetMobileSpaceVerificationState();
 });
 
 describe("DocumentRow, NativeContextMenu, and revision-bound UndoToast [criterion:ROW-1] [criterion:ROW-2] [criterion:ROW-3] [prop:reading-s1-state] [control:document-row-undo]", () => {

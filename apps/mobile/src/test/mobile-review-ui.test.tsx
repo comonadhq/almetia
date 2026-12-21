@@ -1,4 +1,11 @@
-import { afterEach, expect, mock, setSystemTime, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  mock,
+  setSystemTime,
+  test,
+} from "bun:test";
 import { ReviewEventRecordSyncOpSchema } from "@almetia/schemas";
 import {
   createLocalSpaceStore,
@@ -7,10 +14,7 @@ import {
 } from "@almetia/sqlite-sync";
 import { readVerifiedMobileTodayView } from "../lib/mobile-parity";
 import { resetMobileSpaceVerificationState } from "../lib/mobile-space-view";
-import {
-  resetMobileSessionUser,
-  syncMobileSessionUser,
-} from "../lib/sync-lifecycle";
+import { syncMobileSessionUser } from "../lib/sync-lifecycle";
 import {
   act,
   cleanup,
@@ -177,13 +181,14 @@ async function openReview(
   return store;
 }
 
+beforeEach(resetMobileSpaceVerificationState);
+
 afterEach(() => {
   cleanup();
   activeStore?.close();
   activeStore = undefined;
   resetMobileTestHarness();
   resetMobileSpaceVerificationState();
-  resetMobileSessionUser();
   setSystemTime();
 });
 

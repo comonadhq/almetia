@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -170,6 +170,8 @@ function archiveOp(store: LocalSpaceStore) {
   if (item === undefined) throw new Error("Missing Archive");
   return DocumentTriageSyncOpSchema.parse(JSON.parse(item.payload_json));
 }
+
+beforeEach(resetMobileSpaceVerificationState);
 
 afterEach(() => {
   cleanup();

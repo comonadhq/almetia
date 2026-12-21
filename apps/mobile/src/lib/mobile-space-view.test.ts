@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,9 +134,8 @@ async function createPopulatedSpaceAStore(dbPath = ":memory:") {
 }
 
 describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
-  beforeEach(() => {
-    resetMobileSpaceVerificationState();
-  });
+  beforeEach(resetMobileSpaceVerificationState);
+  afterEach(resetMobileSpaceVerificationState);
 
   test("never exposes Space A cached documents or failed ops to User B after HTTP 401 or failed /v1/space/me lookup", async () => {
     const store = await createPopulatedSpaceAStore();
