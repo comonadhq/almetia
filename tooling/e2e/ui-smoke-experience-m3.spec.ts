@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   cpSync,
   mkdirSync,
@@ -20,6 +20,14 @@ import {
   createRehostStorageClient,
   rasterizeInlineSvgToPng,
 } from "@almetia/domain-ingestion";
+import { syncMobileSpace } from "@almetia/mobile/sync";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  planRemoval,
+  queueRemoval,
+  readRemoval,
+} from "../../apps/mobile/src/lib/mobile-removal";
+import { connectMcpClient } from "./pilot-m6/sdk-client";
 import { executeCaptureReplay } from "@almetia/tasks/captures";
 import { chromium, expect, test } from "@playwright/test";
 import { z } from "zod";
@@ -1129,6 +1137,132 @@ export async function runM3ExtensionJourney(
         ).toEqual([]);
       }
 
+      const owner = async (path: string, body: object): Promise<unknown> => {
+        const response = await fetch(API_BASE_URL + "/v1/" + path, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify(body),
+        });
+        expect(response.status, path).toBe(200);
+        return response.json();
+      };
+      const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+      const sync = () =>
+        syncMobileSpace({
+          apiBaseUrl: API_BASE_URL,
+          authToken: verified.access_token,
+          userId: created.id,
+          spaceId: captureRow.space_id,
+          store,
+        });
+      try {
+        store.initSchema();
+        await sync();
+        const passage = {
+          id: firstHighlightId,
+          document_id: documentId,
+          text: FIRST_HIGHLIGHT_TEXT,
+        };
+        expect(
+          store.getHighlightById(firstHighlightId, captureRow.space_id),
+        ).toMatchObject(passage);
+        expect(store.listLearningEnrolments()).toEqual([]);
+        expect(store.listRecallCards()).toEqual([]);
+        const subject = {
+          kind: "highlight",
+          highlightId: firstHighlightId,
+        } as const;
+        await owner("recall/cards", {
+          subject,
+          mode: "qa",
+          front: "What does deliberate capture preserve?",
+          back: FIRST_HIGHLIGHT_TEXT,
+        });
+        await sync();
+        expect(store.listRecallCards()).toHaveLength(1);
+        const scope = { sessionUserId: created.id, getStore: () => store };
+        const facts = readRemoval(scope, {
+          action: { kind: "end_learning", subject },
+          clientOpId: randomUUID(),
+        });
+        if (!facts.ok) throw new Error(facts.error.message);
+        expect(queueRemoval(scope, planRemoval(facts.value))).toMatchObject({
+          ok: true,
+          value: { kind: "queued" },
+        });
+        expect(store.listOutbox()).toHaveLength(1);
+        expect(await sync()).toMatchObject({
+          flushedCount: 1,
+          failedCount: 0,
+          queuedCount: 0,
+        });
+        expect(store.listRecallCards()).toEqual([]);
+        expect(store.listLearningEnrolments()).toEqual([]);
+        expect(
+          store.getHighlightById(firstHighlightId, captureRow.space_id),
+        ).toMatchObject(passage);
+      } finally {
+        store.close();
+      }
+
+      const operations = ["documents:read", "highlights:read", "projects:read"];
+      const label = "Browser passage";
+      const credential = z
+        .object({
+          token: z.object({ id: z.uuid() }),
+          rawToken: z.string().min(1),
+        })
+        .parse(
+          await owner("space/tokens", { name: label, scopes: operations }),
+        );
+      await owner("grants", {
+        label,
+        credential: { kind: "pat", apiTokenId: credential.token.id },
+        scopeKind: "selected_projects",
+        projectIds: [createdProject.project.id],
+        operations,
+        expiresAt: new Date(Date.now() + 86400000).toISOString(),
+      });
+      const assistant = await connectMcpClient(
+        API_BASE_URL + "/mcp",
+        credential.rawToken,
+      );
+      try {
+        const answer = await assistant.client.callTool({
+          name: "highlights_list",
+          arguments: { highlightId: firstHighlightId },
+        });
+        expect(answer.structuredContent).toMatchObject({
+          highlights: [
+            {
+              id: firstHighlightId,
+              text: FIRST_HIGHLIGHT_TEXT,
+              appUrl: passageHref,
+              citation: {
+                highlightId: firstHighlightId,
+                documentId,
+                projectIds: [createdProject.project.id],
+              },
+            },
+          ],
+        });
+      } finally {
+        await assistant.close();
+      }
+      await portalPage.goto("/highlights/" + firstHighlightId);
+      await expect(portalPage.getByRole("blockquote")).toHaveText(
+        FIRST_HIGHLIGHT_TEXT,
+      );
+      await portalPage
+        .locator(
+          `a[href="/documents/${documentId}?highlight=${firstHighlightId}"]`,
+        )
+        .click();
+      await expect(portalPage).toHaveURL(passageHref);
+      await expect(
+        portalPage.getByText(FIRST_HIGHLIGHT_TEXT, { exact: false }).first(),
+      ).toBeVisible();
+
       return {
         extensionId: loadedExtensionId,
         documentId,
@@ -1158,7 +1292,7 @@ export async function runM3ExtensionJourney(
 }
 
 test.describe("Almetia UI axe smoke: Milestone M3 live Chromium MV3 WebExtension", () => {
-  test("loads unpacked MV3 extension and verifies PKCE connect, cookie-gated page_as_seen clip with executeCaptureReplay, page Highlights, offline queue drain, and 0 serious axe violations [criterion:B11-E2E-1] [criterion:B11-E2E-2] [criterion:B11-E2E-3] [prop:b11-e2e-m3] [control:b11-e2e-m3] [control:capture-browser]", async () => {
+  test("loads unpacked MV3 extension and verifies PKCE connect, cookie-gated page_as_seen clip with executeCaptureReplay, page Highlights, offline queue drain, and 0 serious axe violations [criterion:B11-E2E-1] [criterion:B11-E2E-2] [criterion:B11-E2E-3] [prop:b11-e2e-m3] [control:b11-e2e-m3] [control:capture-browser] [control:capture-device-browser]", async () => {
     const screenshotDir = process.env.ALMETIA_M3_SCREENSHOT_DIR?.trim();
     const report = await runM3ExtensionJourney(
       screenshotDir !== undefined && screenshotDir.length > 0
