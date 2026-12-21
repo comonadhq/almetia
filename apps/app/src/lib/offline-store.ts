@@ -2,7 +2,7 @@
 
 import {
   allocateAvailableNoteSlug,
-  type LearningSubject,
+  remainingReview,
   type NoteLinkInput,
   NoteLinkInputSchema,
   parseNoteReferences,
@@ -463,19 +463,6 @@ export function computeNextReflectRecoveryStep(params: {
   }
 }
 
-function reviewSubjectKey(subject: LearningSubject): string {
-  switch (subject.kind) {
-    case "highlight":
-      return `highlight:${subject.highlightId}`;
-    case "note":
-      return `note:${subject.noteId}`;
-    default: {
-      const unhandled: never = subject;
-      return unhandled;
-    }
-  }
-}
-
 export function pruneDailyReviewPlan(
   plan: DailyReviewPlan,
   events: readonly ReviewEventInput[],
@@ -483,56 +470,14 @@ export function pruneDailyReviewPlan(
   if (events.length === 0) {
     return plan;
   }
-  const doneRecallCardIds = new Set<string>();
-  const doneRediscoverKeys = new Set<string>();
-  const doneReflectKeys = new Set<string>();
-
-  for (const event of events) {
-    switch (event.mode) {
-      case "recall":
-        doneRecallCardIds.add(event.cardId);
-        break;
-      case "rediscover":
-        doneRediscoverKeys.add(reviewSubjectKey(event.subject));
-        break;
-      case "reflect":
-        doneReflectKeys.add(reviewSubjectKey(event.subject));
-        break;
-      case "exposure":
-        break;
-      default: {
-        const unhandled: never = event;
-        return unhandled;
-      }
-    }
-  }
-
-  const remainingRecall = plan.recall.filter(
-    (card) => !doneRecallCardIds.has(card.cardId),
-  );
-  const remainingRediscover = plan.rediscover.filter(
-    (item) => !doneRediscoverKeys.has(reviewSubjectKey(item.subject)),
-  );
-  const remainingReflect = plan.reflect.filter(
-    (item) => !doneReflectKeys.has(reviewSubjectKey(item.subject)),
-  );
-
-  const removedRecallCount = plan.recall.length - remainingRecall.length;
+  const remaining = remainingReview(plan, events);
   if (
-    removedRecallCount === 0 &&
-    remainingRediscover.length === plan.rediscover.length &&
-    remainingReflect.length === plan.reflect.length
-  ) {
+    remaining.recall.length === plan.recall.length &&
+    remaining.rediscover.length === plan.rediscover.length &&
+    remaining.reflect.length === plan.reflect.length
+  )
     return plan;
-  }
-
-  return {
-    ...plan,
-    totalDueRecall: Math.max(0, plan.totalDueRecall - removedRecallCount),
-    recall: remainingRecall,
-    rediscover: remainingRediscover,
-    reflect: remainingReflect,
-  };
+  return { ...plan, ...remaining };
 }
 
 function createDraftOpId(): string {

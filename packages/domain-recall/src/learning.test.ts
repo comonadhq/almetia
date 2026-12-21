@@ -322,6 +322,39 @@ describe("@almetia/domain-recall learning", () => {
     ).toBe("conflict");
   });
 
+  test("counts each due card at the cutoff before limiting a batch [prop:due-remainder] [control:due-cutoff]", () => {
+    const now = new Date("2026-12-21T10:00:00Z");
+    const recall = Array.from({ length: 11 }, (_, index) => ({
+      subjectKey: "highlight:h1",
+      enrolled: true,
+      card: createInitialRecallCardState(
+        makeSeed({ id: makeUuid(index), createdAt: now }),
+      ),
+    }));
+    for (const [delta, total] of [
+      [-1, 0],
+      [0, 11],
+      [1, 11],
+    ] as const) {
+      for (const limit of [0, 1, 10, 11, 50]) {
+        const plan = planDailyReview({
+          now: new Date(now.getTime() + delta),
+          seed: 1,
+          limits: { recall: limit, rediscover: 0, reflect: 0 },
+          recall: [...recall].reverse(),
+          rediscover: [],
+          reflect: [],
+        });
+        expect(plan.totalDueRecall).toBe(total);
+        expect(plan.recall.map((entry) => entry.card.id)).toEqual(
+          Array.from({ length: Math.min(total, limit) }, (_, index) =>
+            makeUuid(index),
+          ),
+        );
+      }
+    }
+  });
+
   test("plans strictly disjoint Recall, Rediscover, and Reflect lists excluding unenrolled and paused subjects", () => {
     const now = new Date("2026-12-01T12:00:00.000Z");
     const plan = planDailyReview({

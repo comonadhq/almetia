@@ -102,14 +102,18 @@ export function learningSubjectKey(subject: LearningSubject): string {
 export function reviewItemKey(
   item:
     | { readonly kind: "rediscover"; readonly subject: LearningSubject }
-    | { readonly kind: "recall"; readonly cardId: string }
+    | {
+        readonly kind: "recall";
+        readonly cardId: string;
+        readonly dueAt: string;
+      }
     | { readonly kind: "reflect"; readonly subject: LearningSubject },
 ): string {
   switch (item.kind) {
     case "rediscover":
       return `rediscover:${learningSubjectKey(item.subject)}`;
     case "recall":
-      return `recall:${item.cardId}`;
+      return `recall:${item.cardId}:${item.dueAt}`;
     case "reflect":
       return `reflect:${learningSubjectKey(item.subject)}`;
     default: {
@@ -165,7 +169,11 @@ export function buildReviewSessionItems(
   for (const item of plan.recall) {
     items.push({
       kind: "recall",
-      key: reviewItemKey({ kind: "recall", cardId: item.cardId }),
+      key: reviewItemKey({
+        kind: "recall",
+        cardId: item.cardId,
+        dueAt: item.dueAt,
+      }),
       item,
     });
   }
@@ -200,6 +208,25 @@ export function selectCurrentReviewItem(
 ): ReviewSessionItem | null {
   const items = selectVisibleSessionItems(state);
   return items.find((item) => item.key === state.resumeKey) ?? items[0] ?? null;
+}
+
+export function recallRemainder(state: ReviewSessionState) {
+  const completed = new Set(state.completedKeys);
+  const skips = new Set(state.skippedKeys);
+  let skipped = 0;
+  let graded = 0;
+  const cards = state.plan?.recall ?? [];
+  for (const { cardId, dueAt } of cards) {
+    const key = reviewItemKey({ kind: "recall", cardId, dueAt });
+    if (completed.has(key)) graded++;
+    else if (skips.has(key)) skipped++;
+  }
+  const total = state.plan?.totalDueRecall ?? 0;
+  return {
+    due: Math.max(0, total - graded),
+    unseen: Math.max(0, total - cards.length),
+    skipped,
+  };
 }
 
 export function countRemainingByMode(state: ReviewSessionState): {

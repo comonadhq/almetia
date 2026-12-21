@@ -2782,15 +2782,6 @@ export async function getDailyReviewPlan(
     }),
   ];
 
-  const allDueRecall = planDailyReview({
-    recall: recallCandidates,
-    rediscover: [],
-    reflect: [],
-    now,
-    limits: { recall: recallCandidates.length, rediscover: 0, reflect: 0 },
-    seed,
-  }).recall;
-
   const plan = planDailyReview({
     recall: recallCandidates,
     rediscover: rediscoverCandidates,
@@ -2810,7 +2801,7 @@ export async function getDailyReviewPlan(
       projectId: input.projectId ?? null,
       projectPaused: false,
       seed,
-      totalDueRecall: allDueRecall.length,
+      totalDueRecall: plan.totalDueRecall,
       recall: plan.recall.map((item) => ({
         cardId: item.card.id,
         subject: item.subject,

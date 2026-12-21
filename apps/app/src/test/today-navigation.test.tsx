@@ -263,7 +263,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       await Promise.resolve();
     });
 
-    await screen.findByText("3 due");
+    await screen.findByText("6 due");
     expect(
       screen
         .getByRole("link", { name: /Modules should be deep/ })

@@ -294,14 +294,19 @@ function learningSubjectKey(subject: LearningSubject): string {
   }
 }
 
-/**
- * Counts the Today Review plan that remains after the given Review Events.
- * Pass the Review Events still queued offline so Today matches `/review`.
- */
-export function countTodayReview(
-  review: TodayReview,
+export function remainingReview<
+  C extends TodayReview["recall"][number],
+  D extends TodayReview["rediscover"][number],
+  F extends TodayReview["reflect"][number],
+>(
+  review: {
+    readonly totalDueRecall: number;
+    readonly recall: readonly C[];
+    readonly rediscover: readonly D[];
+    readonly reflect: readonly F[];
+  },
   completedEvents: readonly ReviewEventInput[],
-): TodayReviewCounts {
+) {
   const doneCardIds = new Set<string>();
   const doneRediscoverKeys = new Set<string>();
   const doneReflectKeys = new Set<string>();
@@ -327,19 +332,35 @@ export function countTodayReview(
 
   const recall = review.recall.filter(
     (entry) => !doneCardIds.has(entry.cardId),
-  ).length;
+  );
   const rediscover = review.rediscover.filter(
     (entry) => !doneRediscoverKeys.has(learningSubjectKey(entry.subject)),
-  ).length;
+  );
   const reflect = review.reflect.filter(
     (entry) => !doneReflectKeys.has(learningSubjectKey(entry.subject)),
-  ).length;
-  const completedRecall = review.recall.length - recall;
+  );
+  const completedRecall = review.recall.length - recall.length;
   return {
     recall,
     rediscover,
     reflect,
-    dueTotal: recall + rediscover + reflect,
     totalDueRecall: Math.max(0, review.totalDueRecall - completedRecall),
+  };
+}
+
+export function countTodayReview(
+  review: TodayReview,
+  completedEvents: readonly ReviewEventInput[],
+): TodayReviewCounts {
+  const { recall, rediscover, reflect, totalDueRecall } = remainingReview(
+    review,
+    completedEvents,
+  );
+  return {
+    recall: recall.length,
+    rediscover: rediscover.length,
+    reflect: reflect.length,
+    totalDueRecall,
+    dueTotal: totalDueRecall + rediscover.length + reflect.length,
   };
 }

@@ -744,6 +744,7 @@ export interface DailyReviewPlan<
   TRediscover extends DailyRediscoverCandidate,
   TReflect extends DailyReflectCandidate,
 > {
+  readonly totalDueRecall: number;
   readonly recall: readonly TRecall[];
   readonly rediscover: readonly TRediscover[];
   readonly reflect: readonly TReflect[];
@@ -770,21 +771,20 @@ function daysSince(nowMs: number, previous: Date | null): number {
   return Math.max(0, (nowMs - previous.getTime()) / 86_400_000);
 }
 
-export function planDailyReview<
-  TRecall extends DailyRecallCandidate,
-  TRediscover extends DailyRediscoverCandidate,
-  TReflect extends DailyReflectCandidate,
->(input: {
-  readonly recall: readonly TRecall[];
-  readonly rediscover: readonly TRediscover[];
-  readonly reflect: readonly TReflect[];
+export interface DueInput<T extends DailyRecallCandidate> {
+  readonly recall: readonly T[];
   readonly now: Date;
-  readonly limits: DailyReviewLimits;
-  readonly seed: number;
-}): DailyReviewPlan<TRecall, TRediscover, TReflect> {
-  const nowMs = input.now.getTime();
-  const usedSubjects = new Set<string>();
+  readonly limit: number;
+}
+export interface DueSummary<T extends DailyRecallCandidate> {
+  readonly totalDueRecall: number;
+  readonly recall: readonly T[];
+}
 
+export function countDueRecall<T extends DailyRecallCandidate>(
+  input: DueInput<T>,
+): DueSummary<T> {
+  const nowMs = input.now.getTime();
   const eligibleRecall = input.recall
     .filter(
       (entry) =>
@@ -803,10 +803,32 @@ export function planDailyReview<
       return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
     });
 
-  const selectedRecall = eligibleRecall.slice(
-    0,
-    Math.max(0, input.limits.recall),
-  );
+  return {
+    totalDueRecall: eligibleRecall.length,
+    recall: eligibleRecall.slice(0, Math.max(0, input.limit)),
+  };
+}
+
+export function planDailyReview<
+  TRecall extends DailyRecallCandidate,
+  TRediscover extends DailyRediscoverCandidate,
+  TReflect extends DailyReflectCandidate,
+>(input: {
+  readonly recall: readonly TRecall[];
+  readonly rediscover: readonly TRediscover[];
+  readonly reflect: readonly TReflect[];
+  readonly now: Date;
+  readonly limits: DailyReviewLimits;
+  readonly seed: number;
+}): DailyReviewPlan<TRecall, TRediscover, TReflect> {
+  const nowMs = input.now.getTime();
+  const usedSubjects = new Set<string>();
+
+  const { totalDueRecall, recall: selectedRecall } = countDueRecall({
+    recall: input.recall,
+    limit: input.limits.recall,
+    now: input.now,
+  });
   for (const entry of selectedRecall) {
     usedSubjects.add(entry.subjectKey);
   }
@@ -894,6 +916,7 @@ export function planDailyReview<
     .map((scored) => scored.entry);
 
   return {
+    totalDueRecall,
     recall: selectedRecall,
     rediscover: selectedRediscover,
     reflect: selectedReflect,

@@ -28,6 +28,7 @@ import {
   applyReviewAction,
   countRemainingByMode,
   countRemainingForMode,
+  recallRemainder,
   createInitialReviewSessionState,
   type ReviewSessionState,
   selectCurrentReviewItem,
@@ -160,7 +161,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     const revealed = applyReviewAction(state, { type: "reveal_recall" });
     const resume = {
       seed: plan.seed,
-      key: `recall:${CARD_1}`,
+      key: `recall:${CARD_1}:2026-12-01T08:00:00.000Z`,
       modeFilter: revealed.modeFilter,
       completedKeys: [],
       skippedKeys: [],
@@ -177,6 +178,21 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     );
     expect(returned.revealed).toBe(true);
     expect(returned.completedCount).toBe(3);
+    const nextDue = applyReviewAction(returned, {
+      type: "load",
+      plan: {
+        ...plan,
+        recall: plan.recall.map((card) => ({
+          ...card,
+          dueAt: "2026-12-01T08:05:00.000Z",
+        })),
+      },
+      resume,
+    });
+    expect(nextDue.revealed).toBe(false);
+    expect(selectCurrentReviewItem(nextDue)?.key).toBe(
+      `recall:${CARD_1}:2026-12-01T08:05:00.000Z`,
+    );
     const tomorrow = applyReviewAction(returned, {
       type: "load",
       plan: { ...plan, seed: plan.seed + 1 },
@@ -1749,6 +1765,55 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
 });
 
 describe("Review session skip-undo and per-mode counts [control:b03-skip-undo-counts]", () => {
+  test("a skip and an unseen card both remain due after nine grades [control:review-remainder]", () => {
+    const base = makePlan();
+    const first = base.recall[0];
+    if (!first) throw new Error("Expected a Recall Card");
+    const plan = {
+      ...base,
+      totalDueRecall: 11,
+      recall: Array.from({ length: 10 }, (_, n) => ({
+        ...first,
+        cardId: `44444444-4444-4444-8444-${String(n).padStart(12, "0")}`,
+      })),
+    };
+    let state = applyReviewAction(createInitialReviewSessionState(1), {
+      type: "load",
+      plan,
+      modeFilter: "recall",
+    });
+    for (let n = 0; n < 9; n++) {
+      const current = selectCurrentReviewItem(state);
+      if (current?.kind !== "recall") throw new Error("Expected Recall");
+      state = applyReviewAction(state, { type: "reveal_recall" });
+      state = applyReviewAction(state, {
+        type: "complete_current",
+        key: current.key,
+        event: {
+          mode: "recall",
+          cardId: current.item.cardId,
+          clientEventId: createClientEventId(),
+          rating: 3,
+          reviewedAt: "2026-12-01T08:01:00.000Z",
+        },
+      });
+    }
+    const next = selectCurrentReviewItem(state);
+    if (!next) throw new Error("Expected final batch card");
+    state = applyReviewAction(state, { type: "skip_current", key: next.key });
+    expect(recallRemainder(state)).toEqual({ due: 2, unseen: 1, skipped: 1 });
+    expect(selectCurrentReviewItem(state)).toBeNull();
+    const refreshed = applyReviewAction(state, {
+      type: "load",
+      plan: { ...plan, recall: plan.recall.slice(-1), totalDueRecall: 2 },
+    });
+    expect(recallRemainder(refreshed)).toEqual({
+      due: 2,
+      unseen: 1,
+      skipped: 0,
+    });
+  });
+
   test("restores the last skipped item on undo_skip and keeps exact per-mode counts", () => {
     const basePlan = makePlan();
     const extraRediscover = basePlan.rediscover[0];

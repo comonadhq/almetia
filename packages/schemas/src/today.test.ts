@@ -57,7 +57,7 @@ describe("countTodayReview [control:b02-today-review-unit]", () => {
       recall: 2,
       rediscover: 2,
       reflect: 1,
-      dueTotal: 5,
+      dueTotal: 10,
       totalDueRecall: 7,
     });
   });
@@ -85,7 +85,7 @@ describe("countTodayReview [control:b02-today-review-unit]", () => {
       recall: 1,
       rediscover: 1,
       reflect: 1,
-      dueTotal: 3,
+      dueTotal: 8,
       totalDueRecall: 6,
     });
   });
@@ -99,7 +99,25 @@ describe("countTodayReview [control:b02-today-review-unit]", () => {
       },
       4,
     );
-    expect(countTodayReview(review, [outside]).dueTotal).toBe(5);
+    expect(countTodayReview(review, [outside]).dueTotal).toBe(10);
+  });
+
+  test("a repeated grade leaves the unlisted card due [control:today-unseen]", () => {
+    const graded = event({ mode: "recall", cardId: CARD_A, rating: 3 }, 1);
+    const current = {
+      ...review,
+      totalDueRecall: 2,
+      recall: review.recall.slice(0, 1),
+      rediscover: [],
+      reflect: [],
+    };
+    expect(countTodayReview(current, [graded, graded])).toEqual({
+      recall: 0,
+      rediscover: 0,
+      reflect: 0,
+      dueTotal: 1,
+      totalDueRecall: 1,
+    });
   });
 });
 
