@@ -1351,6 +1351,29 @@ export async function updateNoteById(
 }
 
 /** Soft-deletes an Evergreen Note and cascades soft-deletes to links, chunks, project items, and recall cards. */
+export async function removeKnowledgeLinks(
+  tx: AlmetiaDb,
+  spaceId: string,
+  kind: KnowledgeEntityType,
+  id: string,
+  now: Date,
+) {
+  return tx
+    .update(knowledgeLinks)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(knowledgeLinks.spaceId, spaceId),
+        isNull(knowledgeLinks.deletedAt),
+        or(
+          and(eq(knowledgeLinks.fromType, kind), eq(knowledgeLinks.fromId, id)),
+          and(eq(knowledgeLinks.toType, kind), eq(knowledgeLinks.toId, id)),
+        ),
+      ),
+    )
+    .returning({ id: knowledgeLinks.id });
+}
+
 export async function deleteNoteById(
   tx: AlmetiaDb,
   spaceId: string,
@@ -1375,26 +1398,13 @@ export async function deleteNoteById(
 
   const now = new Date();
 
-  const deletedLinks = await tx
-    .update(knowledgeLinks)
-    .set({ deletedAt: now })
-    .where(
-      and(
-        eq(knowledgeLinks.spaceId, spaceId),
-        isNull(knowledgeLinks.deletedAt),
-        or(
-          and(
-            eq(knowledgeLinks.fromType, "note"),
-            eq(knowledgeLinks.fromId, existing.id),
-          ),
-          and(
-            eq(knowledgeLinks.toType, "note"),
-            eq(knowledgeLinks.toId, existing.id),
-          ),
-        ),
-      ),
-    )
-    .returning({ id: knowledgeLinks.id });
+  const deletedLinks = await removeKnowledgeLinks(
+    tx,
+    spaceId,
+    "note",
+    existing.id,
+    now,
+  );
 
   const deletedChunks = await tx
     .update(chunks)

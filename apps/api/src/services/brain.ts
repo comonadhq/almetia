@@ -6,7 +6,6 @@ import {
   documentSnapshots,
   documents,
   highlights,
-  knowledgeLinks,
   learningEnrolments,
   notes,
   projectItems,
@@ -52,7 +51,6 @@ import {
   isNotNull,
   isNull,
   ne,
-  or,
   sql,
   TransactionRollbackError,
 } from "drizzle-orm";
@@ -67,7 +65,7 @@ import {
   setLearningEnrolment,
   subjectKeyFromColumns,
 } from "./learning";
-import { upsertNoteWithLinks } from "./notes";
+import { removeKnowledgeLinks, upsertNoteWithLinks } from "./notes";
 
 const StoredReviewCardSchema = z.object({
   id: z.string(),
@@ -1159,28 +1157,7 @@ export async function deleteHighlightById(
       ),
     );
 
-  const linkMatch = or(
-    and(
-      eq(knowledgeLinks.fromType, "highlight"),
-      eq(knowledgeLinks.fromId, existing.id),
-    ),
-    and(
-      eq(knowledgeLinks.toType, "highlight"),
-      eq(knowledgeLinks.toId, existing.id),
-    ),
-  );
-  if (linkMatch !== undefined) {
-    await tx
-      .update(knowledgeLinks)
-      .set({ deletedAt: now })
-      .where(
-        and(
-          eq(knowledgeLinks.spaceId, spaceId),
-          linkMatch,
-          isNull(knowledgeLinks.deletedAt),
-        ),
-      );
-  }
+  await removeKnowledgeLinks(tx, spaceId, "highlight", existing.id, now);
 
   await clearDailyQuoteForSubject(tx, spaceId, {
     kind: "highlight",
@@ -1310,6 +1287,8 @@ export async function deleteDocumentConvertingHighlights(
         isNull(projectItems.deletedAt),
       ),
     );
+
+  await removeKnowledgeLinks(tx, spaceId, "document", doc.id, now);
 
   await tx
     .update(documents)
