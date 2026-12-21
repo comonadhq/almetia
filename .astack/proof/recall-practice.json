@@ -172,6 +172,10 @@
       "obligation": "PREVIEW"
     },
     {
+      "path": "apps/mobile/src/test/highlight-actions-ui.test.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
       "path": "docs/plans/reading-memory/B04.md",
       "obligation": "RETURN"
     },

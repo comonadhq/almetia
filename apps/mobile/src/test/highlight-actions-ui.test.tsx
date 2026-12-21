@@ -1896,11 +1896,9 @@ console.log("PROJECT_AND_TODAY_PROMOTE_OK");
     });
   });
 
-  function buildCoexistingEditorsScript(
-    casesCode: string,
-    okMarker: string,
-  ): string {
-    return `
+  function checkCoexistingEditors(casesCode: string, okMarker: string) {
+    const mobileRoot = new URL("../..", import.meta.url).pathname;
+    const script = `
 import { mock } from "bun:test";
 import * as React from "react";
 import { projectMarkdownToReaderText, SyncPushInputSchema } from "@almetia/schemas";
@@ -2352,19 +2350,41 @@ ${casesCode}
 console.error = origError;
 console.log(${JSON.stringify(okMarker)});
 `;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: mobileRoot,
+      env: process.env,
+    });
+    const stdout = proc.stdout.toString();
+    const stderr = proc.stderr.toString();
+    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: expect.stringContaining(okMarker),
+      stderr: expect.any(String),
+    });
   }
 
-  test("preserves open Highlight editors on either server or draft row when coexisting rows collapse via dedup or replayed ack in Reader drawers", () => {
-    const mobileRoot = new URL("../..", import.meta.url).pathname;
-    const script = buildCoexistingEditorsScript(
-      `
-for (const surface of ["reader_live", "reader_offline"]) {
-  await runCase(surface, "dedup", "server");
-  await runCase(surface, "dedup", "draft");
-}
-await runCase("reader_live", "lost_ack", "server");
-await runCase("reader_live", "lost_ack", "draft");
+  test.each([
+    ["reader_live", "dedup"],
+    ["reader_offline", "dedup"],
+    ["reader_live", "lost_ack"],
+  ])(
+    "preserves server and draft editors when coexisting rows collapse in %s via %s",
+    (surface, mode) => {
+      checkCoexistingEditors(
+        `
+const surface = ${JSON.stringify(surface)};
+const mode = ${JSON.stringify(mode)};
+await runCase(surface, mode, "server");
+await runCase(surface, mode, "draft");
+`,
+        "COEXISTING_READER_EDITORS_OK",
+      );
+    },
+  );
 
+  test("preserves the open Reader editor when the Highlight ID resolver throws", () => {
+    checkCoexistingEditors(
+      `
 {
   consoleErrors.length = 0;
   const store = await seedBaseStore({ withSnapshot: true, includeExistingServer: true });
@@ -2408,44 +2428,22 @@ await runCase("reader_live", "lost_ack", "draft");
 `,
       "COEXISTING_READER_EDITORS_OK",
     );
-    const proc = Bun.spawnSync(["bun", "-e", script], {
-      cwd: mobileRoot,
-      env: process.env,
-    });
-    const stdout = proc.stdout.toString();
-    const stderr = proc.stderr.toString();
-    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
-      exitCode: 0,
-      stdout: expect.stringContaining("COEXISTING_READER_EDITORS_OK"),
-      stderr: expect.any(String),
-    });
   });
 
-  test("preserves open Highlight editors on either server or draft row when coexisting rows collapse via dedup or replayed ack across Project, Today, and Highlights", () => {
-    const mobileRoot = new URL("../..", import.meta.url).pathname;
-    const script = buildCoexistingEditorsScript(
-      `
-for (const surface of ["project", "today", "highlights"]) {
-  await runCase(surface, "dedup", "server");
-  await runCase(surface, "dedup", "draft");
-}
-await runCase("project", "lost_ack", "server");
-await runCase("today", "lost_ack", "server");
+  test.each(["project", "today", "highlights"])(
+    "preserves server and draft editors when coexisting rows collapse in %s",
+    (surface) => {
+      checkCoexistingEditors(
+        `
+const surface = ${JSON.stringify(surface)};
+await runCase(surface, "dedup", "server");
+await runCase(surface, "dedup", "draft");
+if (surface !== "highlights") await runCase(surface, "lost_ack", "server");
 `,
-      "COEXISTING_LIST_EDITORS_OK",
-    );
-    const proc = Bun.spawnSync(["bun", "-e", script], {
-      cwd: mobileRoot,
-      env: process.env,
-    });
-    const stdout = proc.stdout.toString();
-    const stderr = proc.stderr.toString();
-    expect({ exitCode: proc.exitCode, stdout, stderr }).toEqual({
-      exitCode: 0,
-      stdout: expect.stringContaining("COEXISTING_LIST_EDITORS_OK"),
-      stderr: expect.any(String),
-    });
-  });
+        "COEXISTING_LIST_EDITORS_OK",
+      );
+    },
+  );
 
   test("blocks deleting or removing Projects from an existing server Highlight when a menu or picker opened on draft D collapses via deduplicated ack", () => {
     const mobileRoot = new URL("../..", import.meta.url).pathname;
