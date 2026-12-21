@@ -197,6 +197,7 @@
     "tooling/e2e/ui-smoke-imports.spec.ts": 7800,
     "tooling/e2e/ui-smoke-interactions.spec.ts": 20800,
     "tooling/e2e/ui-smoke-passages.spec.ts": 48500,
+    "tooling/e2e/ui-smoke-removal.spec.ts": 19800,
     "tooling/e2e/ui-smoke-review.spec.ts": 40500,
     "tooling/e2e/ui-smoke-routes-notes.spec.ts": 17600,
     "tooling/e2e/ui-smoke-routes-projects.spec.ts": 10100,
