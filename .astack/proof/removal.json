@@ -72,7 +72,151 @@
       "obligation": "ACCESS"
     },
     {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "KEEP"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/[id]/page.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/library/page.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/[id]/page.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/page.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/review/page.tsx",
+      "obligation": "PAUSE"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/search/page.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/settings/page.tsx",
+      "obligation": "REQUEST"
+    },
+    {
+      "path": "apps/app/src/components/document-list-card.tsx",
+      "obligation": "KEEP"
+    },
+    {
+      "path": "apps/app/src/components/notes/note-editor.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "DELETE"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-return.tsx",
+      "obligation": "KEEP"
+    },
+    {
+      "path": "apps/app/src/components/removal-dialog.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/components/review/learning-controls.tsx",
+      "obligation": "PAUSE"
+    },
+    {
+      "path": "apps/app/src/components/review/paused-subjects.tsx",
+      "obligation": "PAUSE"
+    },
+    {
+      "path": "apps/app/src/components/review/review-finish.tsx",
+      "obligation": "PAUSE"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grant-form.tsx",
+      "obligation": "REQUEST"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grants-manager.tsx",
+      "obligation": "REQUEST"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-requests.tsx",
+      "obligation": "REQUEST"
+    },
+    {
       "path": "apps/app/src/lib/api.ts",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/lib/offline-store.ts",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/lib/removal-impact.ts",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/test/agent-grants.test.tsx",
+      "obligation": "REQUEST"
+    },
+    {
+      "path": "apps/app/src/test/agent-requests.test.tsx",
+      "obligation": "REQUEST"
+    },
+    {
+      "path": "apps/app/src/test/imports-edit.test.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/test/learning-controls.test.tsx",
+      "obligation": "END"
+    },
+    {
+      "path": "apps/app/src/test/portal-polish.test.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/test/removal-fixture.ts",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/test/removal.test.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/test/today-navigation.test.tsx",
+      "obligation": "IMPACT"
+    },
+    {
+      "path": "apps/app/src/test/web-reader-finish.test.tsx",
+      "obligation": "KEEP"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "KEEP"
+    },
+    {
+      "path": "apps/docs/content/docs/api-and-mcp.mdx",
+      "obligation": "REQUEST"
+    },
+    {
+      "path": "apps/docs/content/docs/quickstart.mdx",
       "obligation": "IMPACT"
     },
     {
@@ -158,6 +302,10 @@
     {
       "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
       "obligation": "REQUEST"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-removal.spec.ts",
+      "obligation": "IMPACT"
     }
   ],
   "domain": {
