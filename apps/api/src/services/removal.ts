@@ -74,6 +74,11 @@ async function inspectRemoval(
   lock: boolean,
 ) {
   const { doc, passage, note } = targetIds(action);
+  if (passage && lock) {
+    await tx.execute(sql`select d.id from public.documents d
+     join public.highlights h on h.space_id=d.space_id and h.document_id=d.id
+     where h.id=${passage} and h.space_id=${spaceId} and h.deleted_at is null for share of d`);
+  }
   const clause = lock ? sql`for update` : sql`for share`;
   const [row] = doc
     ? await tx.execute(sql`

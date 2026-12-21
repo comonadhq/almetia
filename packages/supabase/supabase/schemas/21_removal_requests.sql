@@ -154,8 +154,14 @@ begin
   if doc is not null and not exists (select 1 from public.documents where id=doc and space_id=tenant
     and deleted_at is null and reading_status<>'discarded') then return false; end if;
   if note is not null and not exists (select 1 from public.notes where id=note and space_id=tenant and deleted_at is null) then return false; end if;
-  if parent is not null and not exists (select 1 from public.documents where id=parent and space_id=tenant
-    and deleted_at is null and reading_status<>'discarded') then parent:=null; if consent.scope_kind='entire_library' then return false; end if; end if;
+  if parent is not null then
+    perform 1 from public.documents where id=parent and space_id=tenant
+      and deleted_at is null and reading_status<>'discarded' for share;
+    if not found then
+      if consent.scope_kind='entire_library' then return false; end if;
+      parent:=null;
+    end if;
+  end if;
   if consent.scope_kind='selected_projects' then
     perform 1 from public.agent_grant_projects g
       join public.projects p on p.space_id=tenant and p.id=g.project_id and p.deleted_at is null

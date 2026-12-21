@@ -788,3 +788,27 @@ test("approval waits for rotation of the requesting OAuth credential [control:re
     await q`delete from private.oauth_clients where client_id=${clientId}`;
   }
 });
+
+test("a discarded parent ends inherited approval access [control:request-parent]", async () => {
+  const { project, documentId, second } = await documentFixture();
+  const q = db.client;
+  await q`insert into public.project_items(space_id,project_id,document_id) values(${owner.spaceId},${project},${documentId})`;
+  const agent = await assistant(project);
+  const { id } = await proposeRemoval(db, agent, {
+    action: { kind: "delete_highlight", highlightId: second },
+    operationId: randomUUID(),
+  });
+  const { decision } = await q.begin(async (writer) => {
+    await writer`update public.documents set reading_status='discarded' where id=${documentId}`;
+    const decision = resolveAgentRequest(db, owner, {
+      id,
+      decision: "approve",
+    });
+    await waitForBlock(writer);
+    return { decision };
+  });
+  expect((await decision).status).toBe("revoked");
+  expect(
+    await q`select id from public.highlights where id=${second} and deleted_at is null`,
+  ).toHaveLength(1);
+});
