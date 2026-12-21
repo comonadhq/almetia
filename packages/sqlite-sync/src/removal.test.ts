@@ -357,6 +357,12 @@ test("[control:sqlite-restore-index] [criterion:IMPACT] Undo restores the same D
 
     const note = confirmation(store, deleteNote, "remove-note");
     store.enqueueSyncOp(note);
+    expect(
+      store.getPendingDeletionTitle(spaceId, note.clientOpId, deleteNote),
+    ).toBe("Orchard");
+    expect(
+      store.getPendingDeletionTitle(otherId, note.clientOpId, deleteNote),
+    ).toBeNull();
     expect(store.getNoteById(noteId)).toBeNull();
     expect(store.listNotes()).toEqual([]);
     expect(ids(store.listLearningEnrolments("active"))).toEqual([enrolmentId]);
@@ -368,6 +374,9 @@ test("[control:sqlite-restore-index] [criterion:IMPACT] Undo restores the same D
       otherId,
     ]);
     store.markFailed(note.clientOpId, "stale_base");
+    expect(
+      store.getPendingDeletionTitle(spaceId, note.clientOpId, deleteNote),
+    ).toBeNull();
     expect(store.searchLocalLibrary(search)).toEqual(original);
   } finally {
     store.close();
@@ -487,8 +496,12 @@ test("[control:sqlite-lost-reply] [criterion:END] [criterion:REPLAY] a lost repl
 test("[control:sqlite-stale-receipt] [criterion:ORIGIN] stale confirmation keeps the original origin and rejects a misdirected receipt", async () => {
   const store = await library();
   try {
-    const op = confirmation(store, { kind: "delete_highlight", highlightId });
+    const action = { kind: "delete_highlight", highlightId } as const;
+    const op = confirmation(store, action);
     store.enqueueSyncOp(op);
+    expect(store.getPendingDeletionTitle(spaceId, op.clientOpId, action)).toBe(
+      "Orchard",
+    );
     const result = receipt(op, highlightId);
     const wrong = await send(store, async () =>
       Response.json({ results: [{ ...result, entityId: otherId }] }),
@@ -507,6 +520,9 @@ test("[control:sqlite-stale-receipt] [criterion:ORIGIN] stale confirmation keeps
       ],
     });
     expect(ids(store.listHighlights())).toEqual([highlightId, otherId]);
+    expect(
+      store.getPendingDeletionTitle(spaceId, op.clientOpId, action),
+    ).toBeNull();
     const sent: SyncPushOp[] = [];
     const report = await send(
       store,

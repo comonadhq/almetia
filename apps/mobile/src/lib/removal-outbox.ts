@@ -1,16 +1,23 @@
 import { RemovalActionSchema, type RemovalAction } from "@almetia/schemas";
 import type { OutboxItem } from "@almetia/sqlite-sync";
 
-export function removalLabel(action: RemovalAction): string {
+export function removalLabel(
+  action: RemovalAction,
+  context: "action" | "discard" = "action",
+): string {
+  const verb =
+    context === "discard" ? "Discard pending deletion of " : "Delete ";
   switch (action.kind) {
     case "delete_document":
-      return "Delete Document";
+      return verb + "Document";
     case "delete_highlight":
-      return "Delete Highlight";
+      return verb + "Highlight";
     case "delete_note":
-      return "Delete Note";
+      return verb + "Note";
     case "end_learning":
-      return "Remove from memory";
+      return context === "discard"
+        ? "Discard pending removal from memory"
+        : "Remove from memory";
     default: {
       const unreachable: never = action;
       return unreachable;

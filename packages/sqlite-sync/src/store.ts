@@ -19,6 +19,7 @@ import {
   readRemovalOverlay,
   readRemovalRevisions,
   removalSchema,
+  removalTarget,
   saveRemovalEffects,
 } from "./removals";
 import {
@@ -1162,6 +1163,11 @@ export interface LocalSpaceStore {
   readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
   readonly getTableRowCounts: () => LocalTableCounts;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
+  readonly getPendingDeletionTitle: (
+    spaceId: string,
+    opId: string,
+    action: Exclude<RemovalAction, { kind: "end_learning" }>,
+  ) => string | null;
   readonly removalOverlay: (
     spaceId: string,
   ) => ReturnType<typeof readRemovalOverlay>;
@@ -7224,6 +7230,18 @@ export function createLocalSpaceStore(
     assignUnassignedOutboxSpace,
     getTableRowCounts,
     applyDelta,
+    getPendingDeletionTitle(spaceId, opId, action) {
+      const target = removalTarget(action);
+      const [row] = driver.all(
+        `select t.${target.kind === "highlight" ? "text" : "title"} as title
+         from active_removals r join ${target.kind}s t on t.space_id=r.space_id
+           and t.id=r.entity_id and t.sync_seq=r.sync_seq
+         where r.space_id=? and r.op_id=? and r.kind=? and r.entity_id=?
+           and r.applied_at is null and r.converting=0 and t.deleted_at is null`,
+        [spaceId, opId, target.kind, target.id],
+      );
+      return row === undefined ? null : z.string().parse(row.title);
+    },
     removalOverlay(spaceId) {
       return readRemovalOverlay(
         driver,

@@ -32,13 +32,27 @@ export function PendingRemovals({
     scope,
     () => [],
     (store, spaceId) =>
-      store.listOutbox({ spaceId, status: "queued" }).flatMap((item) => {
+      store.listOutbox({ spaceId, status: "queued" }).flatMap((item, index) => {
         const action = removalFromOutbox(item);
         if (!action) return [];
+        const source =
+          action.kind !== "end_learning"
+            ? store.getPendingDeletionTitle(spaceId, item.id, action)
+            : action.subject.kind === "highlight"
+              ? store.getHighlightById(action.subject.highlightId, spaceId)
+                  ?.text
+              : store.getNoteById(action.subject.noteId)?.title;
+        const title = source?.trim() || "Unavailable item " + (index + 1);
+        const included =
+          action.kind === "delete_document" && action.includeHighlights
+            ? " and Highlights"
+            : "";
         return [
           {
             id: item.id,
-            label: removalLabel(action),
+            label: removalLabel(action) + included,
+            title,
+            discard: removalLabel(action, "discard") + included,
             canDiscard:
               item.dispatched === 0 &&
               item.attempt_count === 0 &&
@@ -63,16 +77,31 @@ export function PendingRemovals({
         Pending sync
       </Text>
       {pending.map((item) => (
-        <View key={item.id} style={styles.actions}>
-          <Text style={[styles.itemLabel, { color: tokens.colors.text }]}>
-            {item.label}
-          </Text>
+        <View key={item.id} style={styles.pendingRow}>
+          <View style={styles.pendingSource}>
+            <Text style={[styles.itemLabel, { color: tokens.colors.text }]}>
+              {item.label}
+            </Text>
+            <Text
+              numberOfLines={2}
+              style={[styles.itemDetail, { color: tokens.colors.textMuted }]}
+            >
+              {item.title}
+            </Text>
+          </View>
           {item.canDiscard ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={"Discard pending " + item.label}
+              accessibilityLabel={item.discard + ", " + item.title}
               onPress={() => discardPendingRemoval(scope, item.id)}
-              style={styles.discardButton}
+              style={[
+                styles.discardButton,
+                styles.pendingDiscard,
+                {
+                  borderColor: tokens.colors.border,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
             >
               <Text
                 style={[styles.discardText, { color: tokens.colors.accent }]}
@@ -261,6 +290,9 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
   },
+  pendingRow: { flexDirection: "row", alignItems: "center", gap: 12 },
+  pendingSource: { flex: 1, gap: 2 },
+  pendingDiscard: { minHeight: 44, justifyContent: "center" },
   itemCard: {
     borderWidth: 1,
     padding: 10,

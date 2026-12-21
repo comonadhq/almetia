@@ -20,6 +20,7 @@ import {
   resetMobileSpaceVerificationState,
   subscribeMobileSpaceView,
 } from "../lib/mobile-space-view";
+import { planRemoval, queueRemoval, readRemoval } from "../lib/mobile-removal";
 import { changeReaderArchive } from "../lib/reader-archive";
 import { subscribeMobileOutboxEnqueued } from "../lib/sync-lifecycle";
 import {
@@ -48,6 +49,7 @@ mock.module("expo-file-system", () => ({
   Paths: {},
 }));
 const { MobileThemeProvider } = await import("../theme/theme-context");
+const { PendingRemovals } = await import("../components/FailedSyncBanner");
 const { default: Reader } = await import("../../app/document/[id]");
 
 const userId = "user-mobile-test";
@@ -656,4 +658,58 @@ test("Document actions cancel deletion without changing the Reader [control:read
   expect(readDocument(store)).toEqual(before);
   expect(store.listOutbox()).toEqual([]);
   expect(screen.getByRole("button", { name: "Mark as read" })).toBeTruthy();
+});
+
+test("Today names each pending Document so Discard restores only the selected one", async () => {
+  const { store } = await openReaderStore();
+  const secondId = "22222222-2222-4222-8222-222222222208";
+  store.applyDelta({
+    ...emptyDelta,
+    documents: [
+      {
+        ...train,
+        id: secondId,
+        title: "At the station",
+        syncSeq: 9,
+        syncXid: 2,
+      },
+    ],
+  });
+  setMockMobileSpaceStore(store);
+  const scope = { sessionUserId: userId, getStore: () => store };
+  for (const id of [documentId, secondId]) {
+    const read = readRemoval(scope, {
+      clientOpId: "delete-" + id,
+      action: {
+        kind: "delete_document",
+        documentId: id,
+        includeHighlights: false,
+      },
+    });
+    if (!read.ok) throw new Error(read.error.message);
+    expect(queueRemoval(scope, planRemoval(read.value))).toEqual({
+      ok: true,
+      value: { kind: "queued", clientOpId: "delete-" + id },
+    });
+  }
+  expect(store.listDocuments()).toHaveLength(0);
+  render(
+    <MobileThemeProvider>
+      <PendingRemovals sessionUserId={userId} />
+    </MobileThemeProvider>,
+  );
+  expect(screen.getByText("On the train")).toBeTruthy();
+  expect(screen.getByText("At the station")).toBeTruthy();
+  expect(
+    screen.getByRole("button", {
+      name: "Discard pending deletion of Document, On the train",
+    }),
+  ).toBeTruthy();
+  press("Discard pending deletion of Document, At the station");
+  expect(store.listOutbox().map((item) => item.id)).toEqual([
+    "delete-" + documentId,
+  ]);
+  expect(store.listDocuments().map((doc) => doc.title)).toEqual([
+    "At the station",
+  ]);
 });
