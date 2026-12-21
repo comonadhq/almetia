@@ -13,6 +13,7 @@ import {
   type RediscoverReviewEventInput,
   type ReviewEventInput,
   type ReviewRating,
+  TODAY_REVIEW_LIMITS,
   type TodayQuote,
 } from "@almetia/schemas";
 import {
@@ -372,6 +373,49 @@ function deriveMentionTargetsFromPlan(
     addSubject(item.subject, item.text, item.title ?? "Reflect");
   }
   return targets;
+}
+
+async function extendRecallPlan(
+  initial: DailyReviewPlan,
+  ownerId: string | null,
+  stale: () => boolean,
+  remaining: (plan: DailyReviewPlan) => number,
+): Promise<DailyReviewPlan | null> {
+  const client = createApiClient({ expectedOwnerId: ownerId });
+  let plan = initial;
+  do {
+    const limit = remaining(plan);
+    if (limit <= 0) break;
+    const page = await getDailyReview(client, {
+      projectId: plan.projectId ?? undefined,
+      recallCursor: plan.nextRecallCursor,
+      recallLimit: Math.min(50, limit),
+      rediscoverLimit: 0,
+      reflectLimit: 0,
+    });
+    if (
+      stale() ||
+      page.seed !== plan.seed ||
+      page.projectId !== plan.projectId ||
+      page.projectPaused ||
+      page.recall.length === 0 ||
+      (page.nextRecallCursor && page.nextRecallCursor === plan.nextRecallCursor)
+    )
+      return null;
+    const recall = [...plan.recall, ...page.recall];
+    if (
+      recall.length > page.totalDueRecall ||
+      new Set(recall.map((card) => card.cardId)).size !== recall.length
+    )
+      return null;
+    plan = {
+      ...plan,
+      recall,
+      nextRecallCursor: page.nextRecallCursor,
+      totalDueRecall: page.totalDueRecall,
+    };
+  } while (plan.nextRecallCursor);
+  return plan;
 }
 
 async function recordReviewEventWithOfflineFallback(params: {
@@ -1530,9 +1574,7 @@ function DailyReviewWorkspace() {
             ...(projectIdParam !== undefined
               ? { projectId: projectIdParam }
               : {}),
-            recallLimit: 10,
-            rediscoverLimit: 5,
-            reflectLimit: 3,
+            ...TODAY_REVIEW_LIMITS,
           }),
           listProjects(client, { status: "active", limit: 100 }),
         ]);
@@ -1656,31 +1698,14 @@ function DailyReviewWorkspace() {
           ) {
             const limit = resume.depth;
             try {
-              while (plan.nextRecallCursor && plan.recall.length < limit) {
-                const page = await getDailyReview(
-                  createApiClient({ expectedOwnerId: resolvedOwnerId }),
-                  {
-                    projectId: projectIdParam,
-                    recallCursor: plan.nextRecallCursor,
-                    recallLimit: Math.min(50, limit - plan.recall.length),
-                    rediscoverLimit: 0,
-                    reflectLimit: 0,
-                  },
-                );
-                if (isStaleLoad()) return;
-                if (
-                  page.seed !== plan.seed ||
-                  page.projectId !== plan.projectId ||
-                  page.recall.length === 0
-                )
-                  break;
-                plan = {
-                  ...plan,
-                  recall: [...plan.recall, ...page.recall],
-                  nextRecallCursor: page.nextRecallCursor,
-                  totalDueRecall: page.totalDueRecall,
-                };
-              }
+              const restored = await extendRecallPlan(
+                plan,
+                resolvedOwnerId,
+                isStaleLoad,
+                (current) => limit - current.recall.length,
+              );
+              if (isStaleLoad()) return;
+              if (restored) plan = restored;
             } catch (error) {
               if (isStaleLoad()) return;
               toast.error(
@@ -1803,27 +1828,36 @@ function DailyReviewWorkspace() {
       generation !== getOfflineStoreGeneration();
     setLoading(true);
     try {
-      const page = await getDailyReview(
-        createApiClient({ expectedOwnerId: ownerId }),
+      const queued = await listOfflineReviewEvents(spaceId);
+      if (stale()) return;
+      const prefix =
+        recallRemainder(scopedSession).skipped +
+        queued.filter(
+          (entry) => entry.status === "queued" && entry.event.mode === "recall",
+        ).length;
+      const page = await extendRecallPlan(
         {
-          projectId: activeProjectId,
-          recallCursor: plan.nextRecallCursor,
-          recallLimit: 10,
-          rediscoverLimit: 0,
-          reflectLimit: 0,
+          ...plan,
+          recall: [],
+          nextRecallCursor: prefix ? undefined : plan.nextRecallCursor,
+        },
+        ownerId,
+        stale,
+        (current) => {
+          if (current.recall.length < prefix)
+            return prefix - current.recall.length;
+          const visible = countRemainingByMode({
+            ...scopedSession,
+            plan: applyQueuedEventsToPlan(current, queued),
+          });
+          return TODAY_REVIEW_LIMITS.recallLimit - visible.recall;
         },
       );
       if (stale()) return;
-      if (
-        page.seed !== plan.seed ||
-        page.projectPaused ||
-        page.recall.length === 0
-      ) {
+      if (!page) {
         await loadDailySession(activeProjectId);
         return;
       }
-      const queued = await listOfflineReviewEvents(spaceId);
-      if (stale()) return;
       dispatch({
         type: "more",
         plan: applyQueuedEventsToPlan(page, queued),

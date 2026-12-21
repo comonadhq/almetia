@@ -152,6 +152,7 @@ function reviewDeck(size: number) {
 
 function mockPractice(deck: ReturnType<typeof reviewDeck>, practiceSize = 5) {
   const grades: string[] = [];
+  const gradedElsewhere = new Set<string>();
   const requests: unknown[] = [];
   const topics: unknown[] = [];
   const questions = reviewDeck(practiceSize).map(
@@ -184,17 +185,34 @@ function mockPractice(deck: ReturnType<typeof reviewDeck>, practiceSize = 5) {
       });
     if (url.includes("/trpc/review.daily")) {
       const query = z
-        .object({ recallCursor: z.string().optional() })
+        .object({
+          recallCursor: z.string().optional(),
+          recallLimit: z.number().int().min(1).max(50),
+        })
         .parse(readTrpcInput(url, init));
       requests.push(query);
+      const due = deck.filter(
+        (card) =>
+          !grades.includes(card.cardId) && !gradedElsewhere.has(card.cardId),
+      );
+      const cursor = (index: number) =>
+        index === 9 ? "next-batch" : "after-" + (index + 1);
+      const after = query.recallCursor
+        ? deck.findIndex((_, index) => cursor(index) === query.recallCursor)
+        : -1;
+      if (query.recallCursor && after < 0)
+        throw new Error("Unexpected Recall cursor");
+      const rest = due.filter((card) => deck.indexOf(card) > after);
+      const recall = rest.slice(0, query.recallLimit);
+      const last = recall.at(-1);
       return trpcOk({
         ...makePlan(),
         rediscover: [],
         reflect: [],
-        totalDueRecall: deck.length - grades.length,
-        recall: query.recallCursor ? deck.slice(10) : deck.slice(0, 10),
-        ...(!query.recallCursor && deck.length > 10
-          ? { nextRecallCursor: "next-batch" }
+        totalDueRecall: due.length,
+        recall,
+        ...(last && recall.length < rest.length
+          ? { nextRecallCursor: cursor(deck.indexOf(last)) }
           : {}),
       });
     }
@@ -226,7 +244,7 @@ function mockPractice(deck: ReturnType<typeof reviewDeck>, practiceSize = 5) {
     throw new Error("Unexpected request " + url);
   };
   globalThis.fetch = Object.assign(handler, originalFetch);
-  return { grades, requests, topics };
+  return { grades, gradedElsewhere, requests, topics };
 }
 
 describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-web-review]", () => {
@@ -251,8 +269,78 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     await screen.findByText("Question 1");
     await user.click(screen.getByRole("tab", { name: /Reflect/ }));
     await user.click(screen.getByRole("button", { name: "Continue" }));
-    expect(requests).toEqual([{}]);
+    expect(requests).toEqual([{ recallLimit: 10 }]);
     expect(screen.getByText("Question 1")).toBeTruthy();
+    expect(grades).toEqual([]);
+  });
+
+  async function reviewQuestions(
+    user: ReturnType<typeof userEvent.setup>,
+    first: number,
+    last: number,
+    skipThrough = 0,
+  ) {
+    for (let n = first; n <= last; n++) {
+      await screen.findByText("Question " + n);
+      if (n <= skipThrough)
+        await user.click(screen.getByRole("button", { name: "Skip" }));
+      else {
+        await user.click(screen.getByRole("button", { name: "Reveal Answer" }));
+        await user.click(screen.getByRole("button", { name: /Good/ }));
+      }
+    }
+  }
+
+  test("Continue drops skips graded elsewhere and keeps the last unseen card reachable [control:review-stale-skips]", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(21);
+    const { grades, gradedElsewhere } = mockPractice(deck);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await reviewQuestions(user, 1, 10, 1);
+    for (const card of deck.slice(0, 1)) gradedElsewhere.add(card.cardId);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await reviewQuestions(user, 11, 20);
+    expect(screen.getByText("1 Recall card due")).toBeTruthy();
+    expect(screen.getByText("1 unseen · 0 skipped")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Review skipped" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText("Question 21");
+    expect(grades).toEqual(deck.slice(1, 20).map((card) => card.cardId));
+  });
+
+  test("only the last skip counts when another device grades both earlier skips", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(11);
+    const { gradedElsewhere } = mockPractice(deck);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await reviewQuestions(user, 1, 10, 2);
+    for (const card of deck.slice(0, 2)) gradedElsewhere.add(card.cardId);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await reviewQuestions(user, 11, 11, 11);
+    expect(screen.getByText("0 unseen · 1 skipped")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Review skipped" }));
+    await screen.findByText("Question 11");
+  });
+
+  test("Continue retains 60 valid skips across the 50 card limit and lets the reader undo the last one", async () => {
+    const user = userEvent.setup();
+    const { grades, requests } = mockPractice(reviewDeck(61));
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    for (let first = 1; first <= 51; first += 10) {
+      await reviewQuestions(user, first, first + 9, 60);
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+    }
+    await screen.findByText("Question 61");
+    expect(requests.slice(-3)).toEqual([
+      { recallLimit: 50 },
+      { recallLimit: 10, recallCursor: "after-50" },
+      { recallLimit: 10, recallCursor: "after-60" },
+    ]);
+    await user.click(screen.getByRole("button", { name: "Undo skip" }));
+    await screen.findByText("Question 60");
     expect(grades).toEqual([]);
   });
 
@@ -264,17 +352,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       const { default: ReviewPage } =
         await import("@/app/(portal)/review/page");
       render(<ReviewPage />);
-      for (let n = 1; n <= 10; n++) {
-        await screen.findByText("Question " + n);
-        if (n <= skipCount)
-          await user.click(screen.getByRole("button", { name: "Skip" }));
-        else {
-          await user.click(
-            screen.getByRole("button", { name: "Reveal Answer" }),
-          );
-          await user.click(screen.getByRole("button", { name: /Good/ }));
-        }
-      }
+      await reviewQuestions(user, 1, 10, skipCount);
       expect(screen.queryByText(/Session complete|All caught up/)).toBeNull();
       expect(
         screen.getByText(
@@ -286,7 +364,14 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       expect(screen.getByText(`1 unseen · ${skipCount} skipped`)).toBeTruthy();
       await user.click(screen.getByRole("button", { name: "Continue" }));
       await screen.findByText("Question 11");
-      expect(requests.at(-1)).toMatchObject({ recallCursor: "next-batch" });
+      expect(requests).toEqual([
+        { recallLimit: 10 },
+        ...(skipCount ? [{ recallLimit: skipCount }] : []),
+        {
+          recallLimit: 10,
+          recallCursor: skipCount === 1 ? "after-1" : "next-batch",
+        },
+      ]);
       expect(grades).toHaveLength(10 - skipCount);
       await user.click(screen.getByRole("button", { name: "Skip" }));
       await user.click(screen.getByRole("button", { name: "Review skipped" }));
@@ -2019,6 +2104,36 @@ describe("Review session skip-undo and per-mode counts [control:b03-skip-undo-co
         nowMs: 4,
       }).itemStartedAtMs,
     ).toBe(4);
+  });
+
+  test("Continue clears stale Undo when the same card has another due time", () => {
+    const plan = makePlan();
+    const loaded = applyReviewAction(createInitialReviewSessionState(0), {
+      type: "load",
+      plan,
+      modeFilter: "recall",
+    });
+    const first = selectCurrentReviewItem(loaded);
+    if (!first) throw new Error("Missing first question");
+    const skipped = applyReviewAction(loaded, {
+      type: "skip_current",
+      key: first.key,
+    });
+    const dueAt = "2026-12-01T08:15:00.000Z";
+    const next = applyReviewAction(skipped, {
+      type: "more",
+      plan: {
+        ...plan,
+        recall: plan.recall.map((card) => ({ ...card, dueAt })),
+      },
+      nowMs: 2,
+    });
+    expect(next.skippedKeys).toEqual([]);
+    expect(next.lastSkippedKey).toBeNull();
+    expect(next.skipToken).toBeGreaterThan(skipped.skipToken);
+    expect(selectCurrentReviewItem(next)?.key).toBe(
+      `recall:${CARD_1}:${dueAt}`,
+    );
   });
 
   test("a skip and an unseen card both remain due after nine grades [control:review-remainder]", () => {

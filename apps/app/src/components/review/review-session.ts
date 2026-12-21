@@ -313,22 +313,17 @@ export function applyReviewAction(
           plan: action.plan,
           nowMs: action.nowMs,
         });
-      const seen = new Set(action.plan.recall.map((card) => card.cardId));
-      const skipped = new Set(state.skippedKeys);
-      const prior = state.plan.recall.filter(
-        (card) =>
-          !seen.has(card.cardId) &&
-          skipped.has(reviewItemKey({ kind: "recall", ...card })),
+      const eligible = new Set(
+        buildReviewSessionItems(action.plan).map((item) => item.key),
       );
-      const plan = {
-        ...action.plan,
-        recall: [...prior, ...action.plan.recall],
-        rediscover: state.plan.rediscover,
-        reflect: state.plan.reflect,
-      };
+      const keepUndo =
+        state.lastSkippedKey !== null && eligible.has(state.lastSkippedKey);
       return {
         ...state,
-        plan,
+        plan: action.plan,
+        skippedKeys: state.skippedKeys.filter((key) => eligible.has(key)),
+        lastSkippedKey: keepUndo ? state.lastSkippedKey : null,
+        skipToken: keepUndo ? state.skipToken : state.skipToken + 1,
         modeFilter: state.modeFilter === "all" ? "all" : "recall",
         resumeKey: undefined,
         revealed: false,
