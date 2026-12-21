@@ -500,7 +500,11 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
       ).toBeNull();
     });
     expect(bulkPauseMutations).toEqual([
-      { projectId: PROJECT_ID, status: "paused" },
+      {
+        projectId: PROJECT_ID,
+        status: "paused",
+        enrolmentIds: enrolments.map((row) => row.id),
+      },
     ]);
     expect(tracker.urls.some((u) => u.includes("/v1/"))).toBe(false);
   });

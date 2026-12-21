@@ -976,6 +976,18 @@ export async function bulkPauseProjectLearning(
       and(
         eq(learningEnrolments.spaceId, spaceId),
         isNull(learningEnrolments.deletedAt),
+        eq(
+          learningEnrolments.status,
+          input.status === "active" ? "paused" : "active",
+        ),
+        input.enrolmentIds
+          ? sql`${learningEnrolments.id} = any(${sql.param(input.enrolmentIds)}::uuid[])`
+          : sql`not exists (
+              select 1 from public.learning_enrolments retired
+              where retired.space_id = ${spaceId} and retired.deleted_at is not null
+                and (retired.highlight_id = ${learningEnrolments.highlightId}
+                  or retired.note_id = ${learningEnrolments.noteId})
+            )`,
         or(...subjectFilters),
       ),
     )

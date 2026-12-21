@@ -225,6 +225,14 @@ export type LearningListEnrolmentsInput = z.infer<
 >;
 
 export const LearningBulkPauseProjectInputSchema = z.strictObject({
+  enrolmentIds: z
+    .array(z.uuid())
+    .min(1)
+    .refine(
+      (ids) => new Set(ids).size === ids.length,
+      "Choose each enrolment once",
+    )
+    .optional(),
   projectId: z.uuid(),
   status: LearningEnrolmentStatusSchema.default("paused"),
 });

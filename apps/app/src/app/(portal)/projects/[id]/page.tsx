@@ -918,7 +918,7 @@ function ProjectLearningControlsCard({
               <AlertDialogTrigger
                 variant="outline"
                 size="sm"
-                disabled={busyKey === "bulk-learning"}
+                disabled={busyKey === "bulk-learning" || !activeEnrolmentCount}
               >
                 <PauseCircle className="size-3.5" aria-hidden="true" />
                 <span>Bulk pause enrolments</span>
@@ -939,7 +939,9 @@ function ProjectLearningControlsCard({
                   <Button
                     type="button"
                     variant="destructive"
-                    disabled={busyKey === "bulk-learning"}
+                    disabled={
+                      busyKey === "bulk-learning" || !activeEnrolmentCount
+                    }
                     onClick={() => onBulkPauseStatus("paused")}
                   >
                     {busyKey === "bulk-learning"
@@ -1186,10 +1188,15 @@ export default function ProjectDetailPage() {
 
   async function handleBulkPauseStatus(nextStatus: "paused" | "active") {
     if (detail === null) return;
+    const enrolmentIds = enrolments
+      .filter((row) => row.status !== nextStatus)
+      .map((row) => row.id);
+    if (enrolmentIds.length === 0) return;
     setBusyKey("bulk-learning");
     try {
       const client = createApiClient();
       const res = await bulkPauseProjectLearning(client, {
+        enrolmentIds,
         projectId: detail.project.id,
         status: nextStatus,
       });

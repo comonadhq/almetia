@@ -2474,6 +2474,7 @@ async function executeOnePushOp(
 
     case "learning.enrolment.bulk_pause": {
       const outcome = await bulkPauseProjectLearning(sp, spaceId, {
+        enrolmentIds: op.enrolmentIds,
         projectId: op.projectId,
         status: op.status,
       });

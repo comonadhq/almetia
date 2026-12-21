@@ -4,6 +4,7 @@ import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import {
   SyncPushInputSchema,
   API_SCOPES,
+  LearningBulkPauseProjectInputSchema,
   RecordReviewEventsInputSchema,
   AGENT_FULL_OPERATIONS,
   AgentGrantIdSchema,
@@ -18,6 +19,7 @@ import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
 import {
   recordReviewEvents,
   setLearningEnrolment,
+  bulkPauseProjectLearning,
   createRecallCard,
   getDailyReviewPlan,
   getExtraPractice,
@@ -669,4 +671,52 @@ test("Pause needs a live enrolment after practice ends [control:pause-retired]",
   expect(
     await db.client`select id from public.learning_enrolments where highlight_id=${first} and deleted_at is null`,
   ).toHaveLength(0);
+});
+
+test("Project Resume skips replaced enrolments until the reader selects the new ID [control:project-resume]", async () => {
+  const { first, project } = await documentFixture();
+  const subject = { kind: "highlight", highlightId: first } as const;
+  const [original] =
+    await db.client`select id from public.learning_enrolments where highlight_id=${first}`;
+  const originalId = z.uuid().parse(original?.id);
+  await confirmRemoval(
+    db,
+    owner,
+    await command({ kind: "end_learning", subject }),
+  );
+  const freshId = randomUUID();
+  await db.client`insert into public.learning_enrolments(id,space_id,highlight_id,status) values (${freshId},${owner.spaceId},${first},'paused')`;
+  const resume = (enrolmentIds?: string[]) =>
+    withSpaceTransaction(db, sessionClaimsForPrincipal(owner), (tx) =>
+      bulkPauseProjectLearning(
+        tx,
+        owner.spaceId,
+        LearningBulkPauseProjectInputSchema.parse({
+          projectId: project,
+          status: "active",
+          enrolmentIds,
+        }),
+      ),
+    );
+  const unchanged: Awaited<ReturnType<typeof resume>> = {
+    kind: "ok",
+    value: {
+      projectId: project,
+      status: "active",
+      updatedCount: 0,
+      enrolmentIds: [],
+    },
+  };
+  expect(await resume([originalId])).toEqual(unchanged);
+  expect(await resume()).toEqual(unchanged);
+  expect(await resume([freshId])).toEqual({
+    kind: "ok",
+    value: {
+      projectId: project,
+      status: "active",
+      updatedCount: 1,
+      enrolmentIds: [freshId],
+    },
+  });
+  expect(await resume([freshId])).toEqual(unchanged);
 });
