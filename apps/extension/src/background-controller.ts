@@ -471,16 +471,20 @@ export function createBackgroundController(deps: BackgroundDeps) {
     text: string,
     color: string,
     persistent = false,
-  ): Promise<void> {
-    const details = tabId === undefined ? { text } : { text, tabId };
-    const colorDetails = tabId === undefined ? { color } : { color, tabId };
-    await deps.api.action.setBadgeBackgroundColor(colorDetails);
-    await deps.api.action.setBadgeText(details);
-    if (!persistent && deps.api.alarms !== undefined) {
-      await deps.api.alarms.create(
-        `${BADGE_CLEAR_ALARM_PREFIX}${tabId ?? "global"}`,
-        { delayInMinutes: 0.08 },
-      );
+  ): Promise<string | undefined> {
+    try {
+      const details = tabId === undefined ? { text } : { text, tabId };
+      const colorDetails = tabId === undefined ? { color } : { color, tabId };
+      await deps.api.action.setBadgeBackgroundColor(colorDetails);
+      await deps.api.action.setBadgeText(details);
+      if (!persistent && deps.api.alarms !== undefined) {
+        await deps.api.alarms.create(
+          `${BADGE_CLEAR_ALARM_PREFIX}${tabId ?? "global"}`,
+          { delayInMinutes: 0.08 },
+        );
+      }
+    } catch {
+      return "The browser could not update the toolbar.";
     }
   }
 
@@ -502,7 +506,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         return;
       notice = "The browser could not update the toolbar.";
       await recoverLapsedAuthIfNeeded(config);
-      await flashBadge(tabId, "OK", GEIST_TOKENS.badgeColors.ok);
+      return await flashBadge(tabId, "OK", GEIST_TOKENS.badgeColors.ok);
     } catch {
       return notice;
     }
@@ -854,9 +858,14 @@ export function createBackgroundController(deps: BackgroundDeps) {
       }
       if (receipt.state === "pending") {
         const queueEntryId = await queuePage("polling");
-        await flashBadge(msg.tabId, "...", GEIST_TOKENS.badgeColors.warn);
+        const notice = await flashBadge(
+          msg.tabId,
+          "...",
+          GEIST_TOKENS.badgeColors.warn,
+        );
         return {
           ...result,
+          notice,
           ok: true,
           queueEntryId,
           queuedOffline: false,
@@ -948,7 +957,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
           nowMs,
         });
       }
-      await flashBadge(
+      const notice = await flashBadge(
         msg.tabId,
         expired ? "KEY" : retryable ? "QUE" : "ERR",
         retryable || expired
@@ -958,6 +967,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
       );
       return {
         ok: retryable,
+        notice,
         authExpired: expired,
         spaceLapsed: lapsed,
         error: reason,
@@ -1057,9 +1067,14 @@ export function createBackgroundController(deps: BackgroundDeps) {
             },
           );
           await scheduleQueueAlarmIfNeeded();
-          await flashBadge(msg.tabId, "QUE", GEIST_TOKENS.badgeColors.warn);
+          const notice = await flashBadge(
+            msg.tabId,
+            "QUE",
+            GEIST_TOKENS.badgeColors.warn,
+          );
           return {
             ok: true,
+            notice,
             queuedOffline: true,
             standalone: true,
             queueEntryId: queued.id,
@@ -1171,9 +1186,14 @@ export function createBackgroundController(deps: BackgroundDeps) {
             },
           );
           await scheduleQueueAlarmIfNeeded();
-          await flashBadge(msg.tabId, "QUE", GEIST_TOKENS.badgeColors.warn);
+          const notice = await flashBadge(
+            msg.tabId,
+            "QUE",
+            GEIST_TOKENS.badgeColors.warn,
+          );
           return {
             ok: true,
+            notice,
             queuedOffline: true,
             documentId,
             queueEntryId: queued.id,

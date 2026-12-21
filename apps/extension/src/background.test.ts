@@ -1325,3 +1325,28 @@ test("automatic Space checks stop at the limit and a manual check resumes delive
   expect((await controller.handleFlushQueue(true)).completed).toBe(1);
   expect(probes).toBe(9);
 });
+
+test("a closed tab cannot undo a confirmed queue entry [control:capture-queue-badge]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const controller = createBackgroundController({
+    api: {
+      ...env.api,
+      action: {
+        ...env.api.action,
+        async setBadgeText() {
+          throw Error("closed");
+        },
+      },
+    },
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async () => Response.json(pending),
+  });
+  const reply = await controller.handleMessage(page);
+  const entries = await readOfflineQueue(env.storage);
+  expect(entries).toHaveLength(1);
+  expect(reply).toMatchObject({
+    ok: true,
+    queueEntryId: entries[0]?.id,
+    notice: "The browser could not update the toolbar.",
+  });
+});

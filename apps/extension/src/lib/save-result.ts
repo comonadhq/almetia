@@ -98,7 +98,9 @@ export function describeSave(
       ...progress,
       state: "queued",
       message: "Saved to offline queue. Will sync automatically.",
-      detail: urlOnly ? prefix + " Only the URL is queued." : detail,
+      detail:
+        reply.notice ??
+        (urlOnly ? prefix + " Only the URL is queued." : detail),
     };
   }
   const documentId = reply.documentId ?? null;
@@ -114,7 +116,9 @@ export function describeSave(
       ...progress,
       state: "pending",
       message: "Saving to " + target + ".",
-      detail: urlOnly ? prefix + " Almetia will fetch the URL." : detail,
+      detail:
+        reply.notice ??
+        (urlOnly ? prefix + " Almetia will fetch the URL." : detail),
     };
   }
   if (
