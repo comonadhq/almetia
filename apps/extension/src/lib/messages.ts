@@ -13,6 +13,17 @@ export type PageHighlightRenderItem = z.infer<
   typeof PageHighlightRenderItemSchema
 >;
 
+const captureRequest = {
+  idempotencyKey: z.string().min(1).max(250).optional(),
+  owner: z
+    .object({
+      apiBaseUrl: HttpUrlSchema,
+      spaceId: z.string().nullable(),
+      tokenId: z.string().optional(),
+    })
+    .optional(),
+};
+
 export const ExtensionRuntimeMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("almetia:authenticate"),
@@ -23,6 +34,7 @@ export const ExtensionRuntimeMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("almetia:clip_page"),
+    ...captureRequest,
     tabId: z.number().int().optional(),
     url: z.string().min(1),
     title: z.string().optional(),
@@ -36,6 +48,7 @@ export const ExtensionRuntimeMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("almetia:create_highlight"),
+    ...captureRequest,
     tabId: z.number().int().optional(),
     url: z.string().min(1),
     title: z.string().optional(),

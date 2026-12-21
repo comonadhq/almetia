@@ -13,6 +13,7 @@ import {
   type PageCaptureUploadedMedia,
 } from "@almetia/schemas";
 import { z } from "zod";
+import type { CaptureReceipt } from "./capture-receipt";
 
 export const DEFAULT_API_BASE_URL = "https://api.almetia.com";
 export const DEFAULT_PORTAL_BASE_URL = "https://app.almetia.com";
@@ -151,7 +152,9 @@ export const CaptureDetailResponseSchema = z.object({
     z.object({
       id: z.string(),
       state: CaptureEventStateSchema,
-      resultDocumentId: z.string().nullable(),
+      resultDocumentId: z.string().min(1).nullable(),
+      resolvedToInbox: z.boolean().optional(),
+      spaceId: z.string().optional(),
       errorCode: z.string().nullable().optional(),
       errorMessage: z.string().nullable().optional(),
     }),
@@ -174,6 +177,7 @@ export const CreateHighlightResponseSchema = z.object({
   }),
   deduplicated: z.boolean(),
   recallCardCreated: z.boolean(),
+  captureEventId: z.string().min(1).optional(),
 });
 export type CreateHighlightResponse = z.infer<
   typeof CreateHighlightResponseSchema
@@ -642,9 +646,11 @@ export async function finalizeMediaUpload(
   );
 }
 
-export async function submitPageCapture(
+export type CaptureIntent = PageCaptureInput;
+
+export async function submitCapture(
   config: ExtensionConfig,
-  input: PageCaptureInput,
+  input: CaptureIntent,
   fetchImpl: FetchLike = fetch,
 ): Promise<PageCaptureResult> {
   const validConfig = ExtensionConfigSchema.parse(config);
@@ -670,6 +676,60 @@ export async function getCaptureDetail(
     CaptureDetailResponseSchema,
     fetchImpl,
   );
+}
+
+export async function checkCapture(
+  config: ExtensionConfig,
+  receipt: CaptureReceipt,
+  fetchImpl: FetchLike = fetch,
+): Promise<CaptureReceipt> {
+  if (receipt.state !== "pending") return receipt;
+  const { capture } = await getCaptureDetail(
+    config,
+    receipt.captureEventId,
+    fetchImpl,
+  );
+  if (
+    capture.id !== receipt.captureEventId ||
+    (config.spaceId && capture.spaceId && capture.spaceId !== config.spaceId)
+  ) {
+    throw new Error("The reply belongs to another save.");
+  }
+  const identity = {
+    captureEventId: receipt.captureEventId,
+    duplicate: receipt.duplicate,
+    resolvedToInbox:
+      receipt.resolvedToInbox || capture.resolvedToInbox === true,
+  };
+  switch (capture.state) {
+    case "received":
+    case "processing":
+      return { ...identity, state: "pending", documentId: null };
+    case "completed":
+      if (capture.resultDocumentId === null)
+        throw new Error("The server returned no Document for this save.");
+      return {
+        ...identity,
+        state: "completed",
+        documentId: capture.resultDocumentId,
+      };
+    case "failed":
+    case "discarded":
+      return {
+        ...identity,
+        state: capture.state,
+        documentId: null,
+        error:
+          capture.errorMessage ??
+          (capture.state === "discarded"
+            ? "The server discarded this save."
+            : "The server could not save this page."),
+      };
+    default: {
+      const exhaustive: never = capture.state;
+      return exhaustive;
+    }
+  }
 }
 
 export async function retryCaptureEvent(
@@ -712,13 +772,16 @@ export async function createDocumentHighlight(
   if (input.idempotencyKey !== undefined) {
     body.idempotencyKey = input.idempotencyKey;
   }
-  return apiJsonRequest(
+  const created = await apiJsonRequest(
     validConfig,
     "/v1/highlights",
     { method: "POST", body },
     CreateHighlightResponseSchema,
     fetchImpl,
   );
+  if (created.highlight.documentId !== input.documentId)
+    throw new Error("The passage belongs to another Document.");
+  return created;
 }
 
 export async function createStandaloneHighlight(
@@ -908,7 +971,7 @@ export async function captureActivePage(
           mode: "url_only",
         };
 
-  const res = await submitPageCapture(validConfig, payload, fetchImpl);
+  const res = await submitCapture(validConfig, payload, fetchImpl);
   const portalBase = derivePortalBaseUrl(validConfig);
   return {
     captureEventId: res.captureEventId,

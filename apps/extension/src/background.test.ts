@@ -833,3 +833,187 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
     }
   });
 });
+
+const projectId = "afc18ecc-5713-414b-b43c-374ed23306ee";
+const eventId = "75691876-1111-4111-8111-111111111111";
+const documentId = "ac712234-1111-4111-8111-111111111111";
+const highlightId = "aa881199-1111-4111-8111-111111111111";
+const page = {
+  type: "almetia:clip_page",
+  url: "https://example.invalid/passage",
+  mode: "url_only",
+  idempotencyKey: "ext:reader-choice",
+  projectId,
+};
+const pending = {
+  mode: "url_only",
+  documentId: null,
+  uploadId: null,
+  captureEventId: eventId,
+  duplicate: false,
+  resolvedToInbox: false,
+  jobQueued: true,
+};
+
+test("retains a pending page even without a Highlight and reports the real destination [control:capture-background]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async () => Response.json(pending),
+  });
+  const result = await controller.handleMessage(page);
+  const [queued] = await readOfflineQueue(env.storage);
+  expect(queued).toMatchObject({
+    status: "polling",
+    projectId,
+    captureEventId: eventId,
+    idempotencyKey: page.idempotencyKey,
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    queuedOffline: false,
+    queueEntryId: queued?.id,
+    captureEventId: eventId,
+    duplicate: false,
+    resolvedToInbox: false,
+    documentId: null,
+  });
+  expect(env.badgeTexts).toEqual(["..."]);
+  expect(env.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
+});
+
+test("returns duplicate, fallback and Highlight capture IDs without replacing the page event [control:capture-background-ids]", async () => {
+  const env = createFakeBackgroundEnv(VALID_CONFIG);
+  const highlightEventId = "ab439551-1111-4111-8111-111111111111";
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) =>
+      url.endsWith("/captures/page")
+        ? Response.json({
+            ...pending,
+            documentId,
+            duplicate: true,
+            resolvedToInbox: true,
+            jobQueued: false,
+          })
+        : Response.json({
+            highlight: {
+              id: highlightId,
+              documentId,
+              text: "One line",
+              note: null,
+            },
+            captureEventId: highlightEventId,
+            deduplicated: true,
+            recallCardCreated: false,
+          }),
+  });
+  expect(
+    await controller.handleMessage({ ...page, selectionText: "One line" }),
+  ).toMatchObject({
+    ok: true,
+    duplicate: true,
+    resolvedToInbox: true,
+    captureEventId: eventId,
+    documentId,
+    highlightId,
+    highlightCaptureEventId: highlightEventId,
+    deduplicated: true,
+  });
+  expect(
+    await controller.handleMessage({
+      ...page,
+      type: "almetia:create_highlight",
+      text: "One line",
+      standalone: true,
+    }),
+  ).toMatchObject({
+    ok: true,
+    standalone: true,
+    highlightId,
+    captureEventId: highlightEventId,
+    deduplicated: true,
+  });
+  expect(await readOfflineQueue(env.storage)).toEqual([]);
+});
+
+test("a mismatched capture cannot receive a passage and a stale Space cannot start a save [control:capture-owner]", async () => {
+  const env = createFakeBackgroundEnv({ ...VALID_CONFIG, spaceId: "space-a" });
+  const calls: string[] = [];
+  const controller = createBackgroundController({
+    api: env.api,
+    payloadStore: createMemoryPayloadStore(),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (url.endsWith("/captures/page")) return Response.json(pending);
+      return Response.json({
+        capture: {
+          id: "other-event",
+          state: "completed",
+          resultDocumentId: documentId,
+        },
+      });
+    },
+  });
+  const request = { ...page, selectionText: "Private" };
+  const rejected = await controller.handleMessage({
+    ...request,
+    owner: { spaceId: "space-b", apiBaseUrl: VALID_CONFIG.apiBaseUrl },
+  });
+  expect(rejected?.ok).toBe(false);
+  expect(calls).toEqual([]);
+  await controller.handleMessage(request);
+  expect(calls).toEqual([
+    VALID_CONFIG.apiBaseUrl + "/v1/captures/page",
+    VALID_CONFIG.apiBaseUrl + "/v1/captures/detail?id=" + eventId,
+  ]);
+  expect((await readOfflineQueue(env.storage))[0]).toMatchObject({
+    documentId: null,
+    captureEventId: eventId,
+    ownerSpaceId: "space-a",
+  });
+});
+
+test("a failed or discarded Capture Event cannot attach a Highlight [control:capture-terminal]", async () => {
+  for (const state of ["failed", "discarded"]) {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const calls: string[] = [];
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore: createMemoryPayloadStore(),
+      fetchImpl: async (url) => {
+        calls.push(url);
+        return url.endsWith("/captures/page")
+          ? Response.json({ ...pending, duplicate: true, jobQueued: false })
+          : Response.json({
+              capture: {
+                id: eventId,
+                state,
+                resultDocumentId: documentId,
+                errorMessage: "No page.",
+              },
+            });
+      },
+    });
+    const result = await controller.handleMessage({
+      ...page,
+      selectionText: "My passage",
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      captureEventId: eventId,
+      error: "No page.",
+    });
+    expect(calls).toHaveLength(2);
+    const queue = await readOfflineQueue(env.storage);
+    if (state === "failed")
+      expect(queue[0]).toMatchObject({
+        serverCaptureFailed: true,
+        status: "failed",
+        captureEventId: eventId,
+      });
+    else expect(queue).toEqual([]);
+  }
+});

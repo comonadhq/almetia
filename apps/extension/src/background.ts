@@ -1,3 +1,4 @@
+import { type CaptureReceipt, resolveCapture } from "./lib/capture-receipt";
 import { GEIST_TOKENS } from "@almetia/ui/tokens";
 import { z } from "zod";
 import {
@@ -19,7 +20,7 @@ import {
   ExtensionPreferencesSchema,
   type FetchLike,
   findDocumentByUrl,
-  getCaptureDetail,
+  checkCapture,
   getDocumentDetail,
   isRetryableCaptureError,
   listProjects,
@@ -524,6 +525,22 @@ export function createBackgroundController(deps: BackgroundDeps) {
     }
   }
 
+  function ownsCapture(
+    config: ExtensionConfig,
+    owner: Extract<
+      ExtensionRuntimeMessage,
+      { type: "almetia:clip_page" }
+    >["owner"],
+  ) {
+    return (
+      owner === undefined ||
+      (normalizeBaseUrl(owner.apiBaseUrl) ===
+        normalizeBaseUrl(config.apiBaseUrl) &&
+        owner.spaceId === (config.spaceId ?? null) &&
+        owner.tokenId === config.tokenId)
+    );
+  }
+
   async function handleClipPage(
     msg: Extract<
       ExtensionRuntimeMessage,
@@ -543,6 +560,11 @@ export function createBackgroundController(deps: BackgroundDeps) {
       };
     }
 
+    if (!ownsCapture(config, msg.owner))
+      return {
+        ok: false,
+        error: "The connected Space changed. Check your destination.",
+      };
     const validUrl = validateClippableUrl(msg.url);
     if (!validUrl.ok) {
       await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
@@ -573,13 +595,51 @@ export function createBackgroundController(deps: BackgroundDeps) {
       mode = "url_only";
     }
 
-    const idempotencyKey = generateQueueIdempotencyKey();
+    const idempotencyKey = msg.idempotencyKey ?? generateQueueIdempotencyKey();
     const hasHighlight =
       msg.selectionText !== undefined && msg.selectionText.trim().length > 0;
     const hasTranscript =
       msg.transcriptText !== undefined && msg.transcriptText.trim().length > 0;
-    let submittedCaptureEventId: string | null = null;
+    let receipt: CaptureReceipt | undefined;
     let transcriptAttached = false;
+    const storage = deps.api.storage.local;
+    let networkComplete = false;
+    const queuePage = async (
+      status: "pending" | "polling" | "failed",
+      reason?: string,
+    ) => {
+      const input = {
+        url: validUrl.url,
+        title: msg.title,
+        mode,
+        html: receipt === undefined ? html : null,
+        uploadedMedia,
+        remoteMediaUrls,
+        projectId: msg.projectId ?? null,
+        fallbackToInbox: msg.fallbackToInbox ?? true,
+        readingStatus: msg.readingStatus ?? "inbox",
+        highlightText: msg.selectionText,
+        highlightNote: msg.note,
+        transcriptText: transcriptAttached ? undefined : msg.transcriptText,
+        idempotencyKey,
+        ownerSpaceId: config.spaceId ?? null,
+        ownerTokenId: config.tokenId ?? null,
+        ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
+        captureEventId: receipt?.captureEventId ?? null,
+        duplicate: receipt?.duplicate ?? false,
+        resolvedToInbox: receipt?.resolvedToInbox ?? false,
+        documentId: receipt?.documentId ?? null,
+        serverCaptureFailed: receipt?.state === "failed",
+        initialStatus: status,
+        lastError: reason,
+      };
+      const queued = await enqueuePageCapture(
+        { storage, payloadStore: deps.payloadStore, nowMs },
+        input,
+      );
+      await scheduleQueueAlarmIfNeeded();
+      return queued.id;
+    };
 
     try {
       if (
@@ -614,80 +674,55 @@ export function createBackgroundController(deps: BackgroundDeps) {
         },
         fetchImpl,
       );
-      submittedCaptureEventId = submitted.captureEventId;
-
-      if (
-        submitted.documentId === null &&
-        !submitted.jobQueued &&
-        !submitted.duplicate
-      ) {
-        await enqueuePageCapture(
-          {
-            storage: deps.api.storage.local,
-            payloadStore: deps.payloadStore,
-            nowMs,
-          },
-          {
-            url: validUrl.url,
-            title: msg.title,
-            mode,
-            projectId: msg.projectId ?? null,
-            fallbackToInbox: msg.fallbackToInbox ?? true,
-            readingStatus: msg.readingStatus ?? "inbox",
-            highlightText: msg.selectionText,
-            highlightNote: msg.note,
-            transcriptText: transcriptAttached ? undefined : msg.transcriptText,
-            idempotencyKey,
-            ownerSpaceId: config.spaceId ?? null,
-            ownerTokenId: config.tokenId ?? null,
-            ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
-            captureEventId: submitted.captureEventId,
-            serverCaptureFailed: true,
-            initialStatus: "failed",
-            lastError:
-              "Capture dispatch failed on server. Click Retry to re-dispatch.",
-          },
-        );
+      receipt = resolveCapture(submitted);
+      if (hasHighlight || hasTranscript || receipt.duplicate) {
+        receipt = await checkCapture(config, receipt, fetchImpl);
+      }
+      const result = {
+        mode: submitted.mode,
+        truncatedToUrlOnly,
+        duplicate: receipt.duplicate,
+        resolvedToInbox: receipt.resolvedToInbox,
+        captureEventId: receipt.captureEventId,
+        documentId: receipt.documentId,
+        uploadedImageCount: uploadedMedia.length,
+        remoteImageCount: remoteMediaUrls.length,
+      };
+      networkComplete = receipt.state !== "completed";
+      if (receipt.state === "failed" || receipt.state === "discarded") {
+        const queueEntryId =
+          receipt.state === "failed"
+            ? await queuePage("failed", receipt.error)
+            : undefined;
         await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
+        return { ...result, ok: false, error: receipt.error, queueEntryId };
+      }
+      if (receipt.state === "pending") {
+        const queueEntryId = await queuePage("polling");
+        await flashBadge(msg.tabId, "...", GEIST_TOKENS.badgeColors.warn);
         return {
-          ok: false,
-          queuedOffline: true,
-          captureEventId: submitted.captureEventId,
-          error: "Capture dispatch failed on server. Saved in Queue for retry.",
+          ...result,
+          ok: true,
+          queueEntryId,
+          queuedOffline: false,
+          queuedChainedWork: hasHighlight || hasTranscript,
+          highlightId: null,
+          portalUrl: null,
         };
       }
 
-      let documentId = submitted.documentId;
-      let highlightId: string | null = null;
-      let queuedChainedWork = false;
-
-      if ((hasHighlight || hasTranscript) && documentId === null) {
-        try {
-          const detail = await getCaptureDetail(
-            config,
-            submitted.captureEventId,
-            fetchImpl,
-          );
-          if (detail.capture.state === "completed") {
-            documentId = detail.capture.resultDocumentId;
-          }
-        } catch {
-          documentId = null;
-        }
+      const documentId = receipt.documentId;
+      if (hasTranscript && msg.transcriptText !== undefined) {
+        await attachDocumentTranscript(
+          config,
+          { documentId, transcript: msg.transcriptText },
+          fetchImpl,
+        );
+        transcriptAttached = true;
       }
-
-      if (hasHighlight || hasTranscript) {
-        if (documentId !== null) {
-          if (hasTranscript && msg.transcriptText !== undefined) {
-            await attachDocumentTranscript(
-              config,
-              { documentId, transcript: msg.transcriptText },
-              fetchImpl,
-            );
-            transcriptAttached = true;
-          }
-          if (hasHighlight && msg.selectionText !== undefined) {
-            const hl = await createDocumentHighlight(
+      const passage =
+        hasHighlight && msg.selectionText !== undefined
+          ? await createDocumentHighlight(
               config,
               {
                 documentId,
@@ -696,164 +731,81 @@ export function createBackgroundController(deps: BackgroundDeps) {
                 idempotencyKey: `${idempotencyKey}:hl`,
               },
               fetchImpl,
-            );
-            highlightId = hl.highlight.id;
-          }
-        } else {
-          await enqueuePageCapture(
-            {
-              storage: deps.api.storage.local,
-              payloadStore: deps.payloadStore,
-              nowMs,
-            },
-            {
-              url: validUrl.url,
-              title: msg.title,
-              mode,
-              projectId: msg.projectId ?? null,
-              fallbackToInbox: msg.fallbackToInbox ?? true,
-              readingStatus: msg.readingStatus ?? "inbox",
-              highlightText: msg.selectionText,
-              highlightNote: msg.note,
-              transcriptText: msg.transcriptText,
-              idempotencyKey,
-              ownerSpaceId: config.spaceId ?? null,
-              ownerTokenId: config.tokenId ?? null,
-              ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
-              captureEventId: submitted.captureEventId,
-              initialStatus: "polling",
-            },
-          );
-          queuedChainedWork = true;
-          await scheduleQueueAlarmIfNeeded();
-        }
-      }
-
+            )
+          : undefined;
+      networkComplete = true;
       await recoverLapsedAuthIfNeeded(config);
       await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
-      const resolvedPortalUrl =
-        submitted.portalUrl ??
-        (documentId !== null
-          ? buildPortalDocumentUrl(documentId, derivePortalBaseUrl(config))
-          : null);
       return {
+        ...result,
         ok: true,
         queuedOffline: false,
-        queuedChainedWork,
-        truncatedToUrlOnly,
-        captureEventId: submitted.captureEventId,
-        documentId,
-        portalUrl: resolvedPortalUrl,
-        highlightId,
-        mode: submitted.mode,
-        uploadedImageCount: uploadedMedia.length,
-        remoteImageCount: remoteMediaUrls.length,
+        queuedChainedWork: false,
+        portalUrl: buildPortalDocumentUrl(
+          documentId,
+          derivePortalBaseUrl(config),
+        ),
+        highlightId: passage?.highlight.id ?? null,
+        highlightCaptureEventId: passage?.captureEventId,
+        deduplicated: passage?.deduplicated,
       };
     } catch (error) {
-      if (error instanceof ExtensionApiError && error.isAuthError) {
-        await updateExtensionAuthStatus("expired", deps.api.storage.local);
-        await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
-        await enqueuePageCapture(
-          {
-            storage: deps.api.storage.local,
-            payloadStore: deps.payloadStore,
-            nowMs,
-          },
-          {
-            url: validUrl.url,
-            title: msg.title,
-            mode,
-            html: submittedCaptureEventId !== null ? null : html,
-            uploadedMedia,
-            remoteMediaUrls,
-            projectId: msg.projectId ?? null,
-            fallbackToInbox: msg.fallbackToInbox ?? true,
-            readingStatus: msg.readingStatus ?? "inbox",
-            highlightText: msg.selectionText,
-            highlightNote: msg.note,
-            transcriptText: transcriptAttached ? undefined : msg.transcriptText,
-            idempotencyKey,
-            ownerSpaceId: config.spaceId ?? null,
-            ownerTokenId: config.tokenId ?? null,
-            ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
-            captureEventId: submittedCaptureEventId,
-            initialStatus:
-              submittedCaptureEventId !== null ? "polling" : "pending",
-            lastError: error.message,
-          },
-        );
+      if (networkComplete) throw error;
+      const reason =
+        error instanceof Error ? error.message : "Failed to clip page.";
+      const expired = error instanceof ExtensionApiError && error.isAuthError;
+      const lapsed = error instanceof ExtensionApiError && error.isLapsedError;
+      const retryable = isRetryableCaptureError(error);
+      if (expired || lapsed) {
+        const current = await readExtensionConfig(storage);
+        if (current?.token === config.token)
+          await updateExtensionAuthStatus(
+            expired ? "expired" : "lapsed",
+            storage,
+          );
+      }
+      const queued = expired || retryable || receipt !== undefined;
+      const queueEntryId = queued
+        ? await queuePage(
+            !expired && !retryable
+              ? "failed"
+              : receipt === undefined
+                ? "pending"
+                : "polling",
+            reason,
+          )
+        : undefined;
+      if (expired) {
         await flushOfflineQueue({
           config: { ...config, authStatus: "expired" },
-          storage: deps.api.storage.local,
+          storage,
           payloadStore: deps.payloadStore,
           fetchImpl,
           nowMs,
         });
-        return {
-          ok: false,
-          authExpired: true,
-          queuedOffline: true,
-          error: error.message,
-        };
       }
-
-      if (error instanceof ExtensionApiError && error.isLapsedError) {
-        await updateExtensionAuthStatus("lapsed", deps.api.storage.local);
-        await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
-        return {
-          ok: false,
-          spaceLapsed: true,
-          error: error.message,
-        };
-      }
-
-      if (isRetryableCaptureError(error)) {
-        const queued = await enqueuePageCapture(
-          {
-            storage: deps.api.storage.local,
-            payloadStore: deps.payloadStore,
-            nowMs,
-          },
-          {
-            url: validUrl.url,
-            title: msg.title,
-            mode,
-            html: submittedCaptureEventId !== null ? null : html,
-            uploadedMedia,
-            remoteMediaUrls,
-            projectId: msg.projectId ?? null,
-            fallbackToInbox: msg.fallbackToInbox ?? true,
-            readingStatus: msg.readingStatus ?? "inbox",
-            highlightText: msg.selectionText,
-            highlightNote: msg.note,
-            transcriptText: transcriptAttached ? undefined : msg.transcriptText,
-            idempotencyKey,
-            ownerSpaceId: config.spaceId ?? null,
-            ownerTokenId: config.tokenId ?? null,
-            ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
-            captureEventId: submittedCaptureEventId,
-            initialStatus:
-              submittedCaptureEventId !== null ? "polling" : "pending",
-            lastError:
-              error instanceof Error ? error.message : "Queued for retry",
-          },
-        );
-        await scheduleQueueAlarmIfNeeded();
-        await flashBadge(msg.tabId, "QUE", GEIST_TOKENS.badgeColors.warn);
-        return {
-          ok: true,
-          queuedOffline: true,
-          truncatedToUrlOnly,
-          mode,
-          queueEntryId: queued.id,
-          idempotencyKey: queued.idempotencyKey,
-        };
-      }
-
-      await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
+      await flashBadge(
+        msg.tabId,
+        expired ? "KEY" : retryable ? "QUE" : "ERR",
+        retryable || expired
+          ? GEIST_TOKENS.badgeColors.warn
+          : GEIST_TOKENS.badgeColors.error,
+        expired,
+      );
       return {
-        ok: false,
-        error: error instanceof Error ? error.message : "Failed to clip page.",
+        ok: retryable,
+        authExpired: expired,
+        spaceLapsed: lapsed,
+        error: reason,
+        queuedOffline: queued,
+        queueEntryId,
+        mode,
+        truncatedToUrlOnly,
+        idempotencyKey,
+        captureEventId: receipt?.captureEventId,
+        documentId: receipt?.documentId ?? null,
+        duplicate: receipt?.duplicate,
+        resolvedToInbox: receipt?.resolvedToInbox,
       };
     }
   }
@@ -877,8 +829,14 @@ export function createBackgroundController(deps: BackgroundDeps) {
       };
     }
 
+    if (!ownsCapture(config, msg.owner))
+      return {
+        ok: false,
+        error: "The connected Space changed. Check your destination.",
+      };
     if (msg.standalone === true) {
-      const idempotencyKey = generateQueueIdempotencyKey();
+      const idempotencyKey =
+        msg.idempotencyKey ?? generateQueueIdempotencyKey();
       try {
         const created = await createStandaloneHighlight(
           config,
@@ -898,7 +856,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
         return {
           ok: true,
           standalone: true,
+          deduplicated: created.deduplicated ?? false,
           highlightId: created.highlight.id,
+          captureEventId: created.captureEventId,
         };
       } catch (error) {
         if (error instanceof ExtensionApiError && error.isAuthError) {
@@ -971,7 +931,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
     }
 
     if (documentId !== null) {
-      const idempotencyKey = generateQueueIdempotencyKey();
+      const idempotencyKey =
+        msg.idempotencyKey ?? generateQueueIdempotencyKey();
       try {
         const created = await createDocumentHighlight(
           config,
@@ -990,6 +951,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
           ok: true,
           documentId,
           highlightId: created.highlight.id,
+          captureEventId: created.captureEventId,
           deduplicated: created.deduplicated,
         };
       } catch (error) {
@@ -1049,6 +1011,12 @@ export function createBackgroundController(deps: BackgroundDeps) {
       title: msg.title,
       mode: msg.mode ?? (await resolveDefaultCaptureMode()),
       projectId: msg.projectId ?? null,
+      idempotencyKey: msg.idempotencyKey,
+      owner: {
+        spaceId: config.spaceId ?? null,
+        apiBaseUrl: config.apiBaseUrl,
+        tokenId: config.tokenId,
+      },
       selectionText: msg.text,
       note: msg.note,
     });
