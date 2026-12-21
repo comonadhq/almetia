@@ -16,6 +16,7 @@ import { ClientEventIdSchema, SyncPushInputSchema } from "@almetia/schemas";
 import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
+import { waitForSyncVisibility } from "../../../../tooling/e2e/sync-visibility";
 import { createApiApp } from "../app";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
@@ -682,6 +683,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       expect(pushRes.results[1].reason).toBe("not_enrolled");
     }
 
+    await waitForSyncVisibility(spaceDb);
     const pulled = await withSpaceTransaction(
       spaceDb,
       { userId: USER_ID, role: "authenticated" },
