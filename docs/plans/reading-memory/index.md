@@ -15,14 +15,14 @@ terms: [Space, Document, Snapshot, Highlight, Standalone Highlight, Evergreen No
 # Readers choose what to keep, practise and share
 
 A reader finishes a Document. One sentence is worth remembering. Every journey below follows that sentence.
-The [removal brief](B06.md) covers the end of practice, content deletion and Agent Requests.
+The [mobile brief](B07.md) covers the same choices after a disconnect.
 
 ## Context
 
 - The web Reader now opens in one column. Details appear on demand.
 - Search, Projects, Notes and assistant citations open saved passages. The [passage checks](../../../formal/passage-navigation-contract.md) cover return paths.
 - The [practice checks](../../../formal/recall-practice-contract.md) cover card confirmation, due work and Extra Practice.
-- Web Review offers a session skip. The mobile switch pauses a subject. Neither action ends learning.
+- The [removal checks](../../../formal/removal-contract.md) cover the end of practice, deletion and Agent Requests.
 - Mobile hides Delete on a Standalone Highlight. Its sync operation rejects a Highlight without a Document.
 - Each connection has a separate content scope and set of actions. New library connections can save unfiled material.
 - An assistant with offline access can renew within the approved deadline.
@@ -132,7 +132,6 @@ For deletion or an end to practice, the client can only send an Agent Request.
 Almetia shows the client, action, target, counts and expiry. Approve or decline each request in the app.
 If the grant expires or the impact changes, apply nothing. Never expose an approval tool to agents.
 
-B06 covers the following approval test.
 [criterion:REQUEST-1] Propose deletion of a Document with two passages. Add a third before approval. Apply nothing.
 Reissue with the correct impact. Two concurrent approvals commit once. Decline, expiry and revocation make no content change.
 
@@ -186,23 +185,17 @@ Demo. Two local clients save, cite and revoke access independently. The [renewal
 
 ### M3 Capture and review without losing control of saved material
 
-State. now
+State. exited
 Demo. Save two passages, practise one, end its learning, delete the source and find only the retained text.
-Proof. `bun test apps/api/src/services/learning.test.ts`
-Depends on. M2.
-Blocks.
-- B04 Link capture, search, Projects and Notes to a passage. Lane. web. Brief. done.
-- B05 Preview cards and separate due work from Extra Practice. Lane. recall. Depends on. B04. Brief. done.
-- B06 End learning or delete selected content, including through approved Agent Requests. Lane. platform. Depends on. B05. Brief. B06.md.
 
 ### M4 Complete the same tasks on every device
 
-State. next
+State. now
 Demo. Clip a passage, read on mobile, change learning offline and verify the result on web and through the permitted agent.
 Proof. `bun test apps/mobile/src/test/mobile-s3-flows.test.tsx`
 Depends on. M3.
 Blocks.
-- B07 Apply the same commands and conflict rules to offline sync and mobile. Lane. mobile. Depends on. B06. Brief. stub.
+- B07 Apply the same commands and conflict rules to offline sync and mobile. Lane. mobile. Brief. B07.md.
 - B08 Verify capture channels, desktop, keyboard, motion and accessible recovery. Lane. web. Depends on. B07. Brief. stub.
 
 ## Not yet specified

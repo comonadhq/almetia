@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "specs": ["docs/plans/reading-memory/B06.md"],
+  "specs": ["formal/removal-contract.md"],
   "tests": [
     "formal/Removal.tla",
     "packages/schemas/src/removal.test.ts",
