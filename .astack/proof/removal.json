@@ -312,6 +312,10 @@
       "obligation": "REQUEST"
     },
     {
+      "path": "tooling/e2e/ui-smoke-evergreen-notes.spec.ts",
+      "obligation": "DELETE"
+    },
+    {
       "path": "tooling/e2e/ui-smoke-removal.spec.ts",
       "obligation": "IMPACT"
     }

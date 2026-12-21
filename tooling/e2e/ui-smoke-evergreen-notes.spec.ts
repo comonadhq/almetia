@@ -45,8 +45,14 @@ smokeTest.describe("Almetia UI axe smoke: evergreen notes", () => {
 
       const editor = page.getByRole("textbox", { name: "Note body" });
       await editor.click();
-      await editor.press("End");
+      await editor.press("ControlOrMeta+a");
+      await editor.press("ArrowRight");
       await editor.pressSequentially(" See @Spaced");
+      await expect(
+        editor.locator(
+          `a[href="almetia://document/${seeded.documentId}?rel=supports"]`,
+        ),
+      ).toHaveText("Spaced Memory and Commonplace Reading");
       const mentionOption = page.getByRole("option", {
         name: /Spaced Memory and Commonplace Reading.*Document$/i,
       });
