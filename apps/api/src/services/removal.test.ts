@@ -741,3 +741,50 @@ test("a write scope includes the matching read for a proposal but a read cannot 
     (await resolveAgentRequest(db, owner, { id, decision: "approve" })).status,
   ).toBe("approved");
 });
+
+test("approval waits for rotation of the requesting OAuth credential [control:request-rotation]", async () => {
+  const { first } = await documentFixture();
+  const q = db.client;
+  const clientId = randomUUID(),
+    tokenId = randomUUID(),
+    grantId = AgentGrantIdSchema.parse(randomUUID());
+  const { spaceId } = owner;
+  const agent: SpacePrincipal = {
+    ...owner,
+    kind: "oauth",
+    tokenId,
+    oauthClientId: clientId,
+    grantId,
+    grantScopeKind: "entire_library",
+    grantOperations: AGENT_FULL_OPERATIONS,
+  };
+  await q`insert into private.oauth_clients(client_id,name,redirect_uris) values (${clientId},'Assistant',array['https://example.test/cb'])`;
+  try {
+    await q`insert into private.oauth_tokens(id,token_hash,client_id,user_id,space_id,scopes,expires_at)
+ values(${tokenId},${randomUUID()},${clientId},${userId},${spaceId},${[...API_SCOPES]},now()+interval '1 hour')`;
+    await q`insert into public.agent_grants(id,space_id,oauth_client_id,label,operations,expires_at,scope_kind)
+ values (${grantId},${spaceId},${clientId},'Assistant',${[...AGENT_FULL_OPERATIONS]},now()+interval '1 day','entire_library')`;
+    await q`insert into private.oauth_refresh_tokens(token_hash,space_id,client_id,access_token_id,grant_id,resource,expires_at)
+ values (${randomUUID()},${spaceId},${clientId},${tokenId},${grantId},'https://api.test/mcp',now()+interval '1 day')`;
+    const { id } = await proposeRemoval(db, agent, {
+      action: { kind: "delete_highlight", highlightId: first },
+      operationId: randomUUID(),
+    });
+    const { decision } = await q.begin(async (writer) => {
+      await writer`update private.oauth_refresh_tokens set consumed_at=now() where access_token_id=${tokenId}`;
+      const decision = resolveAgentRequest(db, owner, {
+        id,
+        decision: "approve",
+      });
+      await waitForBlock(writer);
+      return { decision };
+    });
+    expect((await decision).status).toBe("revoked");
+    expect(
+      await q`select id from public.highlights where id=${first} and deleted_at is null`,
+    ).toHaveLength(1);
+  } finally {
+    await q`delete from public.agent_grants where id=${grantId}`;
+    await q`delete from private.oauth_clients where client_id=${clientId}`;
+  }
+});

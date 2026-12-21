@@ -117,6 +117,8 @@ declare
   parent uuid;
 begin
   if num_nonnulls(doc,passage,note) <> 1 or tenant not in (select private.space_ids_for_user()) then return false; end if;
+  perform 1 from private.oauth_refresh_tokens
+    where space_id=tenant and access_token_id=credential for share;
   select * into consent from public.agent_grants where space_id=tenant and id=agent and revoked_at is null for share;
   if not found then return false; end if;
   required := case action->>'kind'
