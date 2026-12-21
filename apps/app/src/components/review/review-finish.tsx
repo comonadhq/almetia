@@ -86,7 +86,9 @@ function ExtraPractice({
   spaceId,
   scope,
   offline,
+  onDaily,
 }: {
+  readonly onDaily?: (() => void) | undefined;
   readonly session: ReviewSessionState;
   readonly ownerId: string | null;
   readonly spaceId: string;
@@ -193,7 +195,7 @@ function ExtraPractice({
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => setState({ kind: "ready" })}
+            onClick={onDaily ?? (() => setState({ kind: "ready" }))}
           >
             End practice
           </Button>
@@ -236,9 +238,11 @@ function ExtraPractice({
       ? state.count === 1
         ? "1 question practised"
         : `${state.count} questions practised`
-      : session.completedCount
-        ? `Session complete · ${session.completedCount} reviewed`
-        : "All caught up for today";
+      : onDaily
+        ? "Extra Practice"
+        : session.completedCount
+          ? `Session complete · ${session.completedCount} reviewed`
+          : "All caught up for today";
   return (
     <form
       className="flex flex-col gap-4"
@@ -278,6 +282,11 @@ function ExtraPractice({
         <Link className={buttonVariants({ variant: "secondary" })} href="/">
           Done
         </Link>
+        {onDaily ? (
+          <Button type="button" variant="outline" onClick={onDaily}>
+            Back to daily Review
+          </Button>
+        ) : null}
         {!offline ? (
           <Button type="submit" disabled={busy}>
             {busy ? "Getting questions…" : "Practise five more"}
@@ -318,7 +327,7 @@ export function ReviewFinish({
   return (
     <Card className="mx-auto w-full max-w-2xl motion-safe:animate-in motion-safe:fade-in">
       <CardContent className="flex flex-col gap-4 py-6">
-        {hasMore ? (
+        {hasMore && !session.practiceResume ? (
           <>
             <div role="status">
               {session.completedCount > 0 ? (
@@ -384,6 +393,7 @@ export function ReviewFinish({
             ownerId={ownerId}
             scope={scope}
             offline={offline}
+            onDaily={hasMore ? onAll : undefined}
           />
         ) : null}
       </CardContent>

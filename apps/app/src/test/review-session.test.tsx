@@ -30,6 +30,7 @@ import {
   countRemainingForMode,
   recallRemainder,
   createInitialReviewSessionState,
+  type ReviewResume,
   type ReviewSessionState,
   selectCurrentReviewItem,
 } from "@/components/review/review-session";
@@ -339,6 +340,42 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       screen.getByRole("link", { name: "Flight school" }).getAttribute("href"),
     ).toBe(`/highlights/${HIGHLIGHT_2}?from=%2Freview`);
     expect(grades).toEqual([]);
+  });
+
+  test("a fresh Rediscover suggestion waits for the reader to leave Extra Practice [control:practice-source-return]", () => {
+    const plan = makePlan();
+    const practice = { cardId: CARD_1, topic: "Retrieval", revealed: true };
+    const resume: ReviewResume = {
+      seed: plan.seed,
+      key: "practice:" + CARD_1,
+      modeFilter: "all",
+      completedKeys: [],
+      skippedKeys: [],
+      revealed: false,
+      completedCount: 1,
+      practice,
+    };
+    const returned = applyReviewAction(createInitialReviewSessionState(0), {
+      type: "load",
+      plan,
+      resume,
+    });
+    expect(selectCurrentReviewItem(returned)).toBeNull();
+    expect(returned.practiceResume).toEqual(practice);
+    expect(countRemainingByMode(returned).rediscover).toBe(1);
+    const daily = applyReviewAction(returned, {
+      type: "set_mode",
+      mode: "all",
+    });
+    expect(daily.practiceResume).toBeUndefined();
+    expect(selectCurrentReviewItem(daily)?.kind).toBe("rediscover");
+    const tomorrow = applyReviewAction(returned, {
+      type: "load",
+      plan: { ...plan, seed: plan.seed + 1 },
+      resume,
+    });
+    expect(tomorrow.practiceResume).toBeUndefined();
+    expect(selectCurrentReviewItem(tomorrow)?.kind).toBe("rediscover");
   });
 
   test("return from a source restores the same question and reveal state only while eligible [control:reader-return-review]", () => {

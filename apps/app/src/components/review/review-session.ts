@@ -219,6 +219,7 @@ export function selectVisibleSessionItems(
 export function selectCurrentReviewItem(
   state: ReviewSessionState,
 ): ReviewSessionItem | null {
+  if (state.practiceResume) return null;
   const items = selectVisibleSessionItems(state);
   return items.find((item) => item.key === state.resumeKey) ?? items[0] ?? null;
 }
@@ -361,12 +362,13 @@ export function applyReviewAction(
       return next;
     }
     case "set_mode":
-      if (action.mode === state.modeFilter) {
+      if (action.mode === state.modeFilter && !state.practiceResume) {
         return state;
       }
       return {
         ...state,
         modeFilter: action.mode,
+        practiceResume: undefined,
         resumeKey: undefined,
         revealed: false,
         itemStartedAtMs: action.nowMs ?? Date.now(),
