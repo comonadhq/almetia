@@ -2,8 +2,7 @@ import { z } from "zod";
 import { buildPortalDocumentUrl } from "./clipper";
 
 const targetId = z.string().trim().min(1).nullable().optional();
-export const SaveReplySchema = z.object({
-  ok: z.boolean(),
+const replyFields = z.object({
   mode: z.enum(["page_as_seen", "url_only"]).optional(),
   truncatedToUrlOnly: z.boolean().optional(),
   queuedOffline: z.boolean().optional(),
@@ -22,6 +21,18 @@ export const SaveReplySchema = z.object({
   error: z.string().optional(),
   notice: z.string().optional(),
 });
+export const SaveReplySchema = z.discriminatedUnion("ok", [
+  replyFields.extend({ ok: z.literal(false) }),
+  replyFields.extend({ ok: z.literal(true) }).refine((reply) => {
+    if (reply.queuedOffline || reply.queuedChainedWork)
+      return Boolean(reply.queueEntryId);
+    return Boolean(
+      reply.documentId ||
+      reply.highlightId ||
+      (reply.captureEventId && reply.queueEntryId),
+    );
+  }),
+]);
 export type SaveReply = z.infer<typeof SaveReplySchema>;
 
 export function savedUrl(
@@ -82,10 +93,6 @@ export function describeSave(
   const prefix = reply.truncatedToUrlOnly
     ? "Page exceeded 5 MB."
     : "Page DOM unavailable.";
-  if ((reply.queuedOffline || reply.queuedChainedWork) && !queueEntryId)
-    return failed(
-      "Could not confirm this save. Check Almetia before you retry.",
-    );
   if (reply.queuedOffline) {
     return {
       ...progress,

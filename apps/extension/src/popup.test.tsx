@@ -1224,3 +1224,39 @@ test("a note needs a passage before a page save [control:capture-note]", async (
     "Add a Highlight excerpt to save this note.",
   );
 });
+
+test("a pending acknowledgement without a queue entry keeps the draft [control:capture-incomplete]", async () => {
+  installMockChrome({
+    stored: {
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_test",
+        spaceId: "space-b",
+      },
+    },
+    onSendMessage: async () => ({ ok: true, captureEventId }),
+  });
+  const previous = globalThis.fetch;
+  Reflect.set(
+    globalThis,
+    "fetch",
+    async () => new Response("{}", { status: 404 }),
+  );
+  try {
+    const user = userEvent.setup();
+    render(<ClipperPopup />);
+    await user.type(
+      await screen.findByLabelText("Highlight excerpt (optional)"),
+      "Preserve me",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save page and highlight" }),
+    );
+    expect(
+      screen.getByRole("status", { name: "Save result" }).textContent,
+    ).toContain("Could not confirm");
+    expect(screen.getByDisplayValue("Preserve me")).toBeTruthy();
+  } finally {
+    Reflect.set(globalThis, "fetch", previous);
+  }
+});
