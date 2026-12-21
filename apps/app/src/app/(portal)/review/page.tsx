@@ -1824,7 +1824,11 @@ function DailyReviewWorkspace() {
       }
       const queued = await listOfflineReviewEvents(spaceId);
       if (stale()) return;
-      dispatch({ type: "more", plan: applyQueuedEventsToPlan(page, queued) });
+      dispatch({
+        type: "more",
+        plan: applyQueuedEventsToPlan(page, queued),
+        nowMs: Date.now(),
+      });
     } catch (error) {
       if (!stale())
         toast.error(
@@ -2908,7 +2912,7 @@ function DailyReviewWorkspace() {
               scope={selectedProjectId}
               offline={offlineMode || browserOffline}
               onMore={() => void continueRecall()}
-              onSkipped={() => dispatch({ type: "revisit" })}
+              onSkipped={() => dispatch({ type: "revisit", nowMs: Date.now() })}
               onAll={() => dispatch({ type: "set_mode", mode: "all" })}
               onContinueRediscover={() => void handleRediscoverContinue()}
               onRevealRecall={() => dispatch({ type: "reveal_recall" })}

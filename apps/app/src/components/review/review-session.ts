@@ -61,8 +61,12 @@ export type ReviewResume = Pick<
 };
 
 export type ReviewSessionCommand =
-  | { readonly type: "more"; readonly plan: DailyReviewPlan }
-  | { readonly type: "revisit" }
+  | {
+      readonly type: "more";
+      readonly plan: DailyReviewPlan;
+      readonly nowMs: number;
+    }
+  | { readonly type: "revisit"; readonly nowMs: number }
   | {
       readonly type: "load";
       readonly resume?: ReviewResume | undefined;
@@ -298,13 +302,17 @@ export function applyReviewAction(
         modeFilter: "all",
         resumeKey: state.skippedKeys[0],
         revealed: false,
-        itemStartedAtMs: Date.now(),
+        itemStartedAtMs: action.nowMs,
       };
     case "more": {
       if (!state.plan || state.plan.projectId !== action.plan.projectId)
         return state;
       if (state.plan.seed !== action.plan.seed || action.plan.projectPaused)
-        return applyReviewAction(state, { type: "load", plan: action.plan });
+        return applyReviewAction(state, {
+          type: "load",
+          plan: action.plan,
+          nowMs: action.nowMs,
+        });
       const seen = new Set(action.plan.recall.map((card) => card.cardId));
       const skipped = new Set(state.skippedKeys);
       const prior = state.plan.recall.filter(
@@ -324,7 +332,7 @@ export function applyReviewAction(
         modeFilter: state.modeFilter === "all" ? "all" : "recall",
         resumeKey: undefined,
         revealed: false,
-        itemStartedAtMs: Date.now(),
+        itemStartedAtMs: action.nowMs,
       };
     }
     case "load": {

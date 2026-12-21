@@ -2000,6 +2000,27 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
 });
 
 describe("Review session skip-undo and per-mode counts [control:b03-skip-undo-counts]", () => {
+  test("Continue and Review skipped use the time of the action, including a day change", () => {
+    const plan = makePlan();
+    const state = applyReviewAction(createInitialReviewSessionState(0), {
+      type: "load",
+      plan,
+      nowMs: 1,
+    });
+    const more = applyReviewAction(state, { type: "more", plan, nowMs: 2 });
+    expect(more.itemStartedAtMs).toBe(2);
+    expect(
+      applyReviewAction(more, { type: "revisit", nowMs: 3 }).itemStartedAtMs,
+    ).toBe(3);
+    expect(
+      applyReviewAction(more, {
+        type: "more",
+        plan: { ...plan, seed: plan.seed + 1 },
+        nowMs: 4,
+      }).itemStartedAtMs,
+    ).toBe(4);
+  });
+
   test("a skip and an unseen card both remain due after nine grades [control:review-remainder]", () => {
     const base = makePlan();
     const first = base.recall[0];
