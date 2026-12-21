@@ -646,3 +646,27 @@ test("sync waits for the subject before it locks an enrolment [control:sync-lock
   expect(available).toBe(1);
   expect(sync.results[0]?.status).toBe("applied");
 });
+
+test("Pause needs a live enrolment after practice ends [control:pause-retired]", async () => {
+  const { first } = await documentFixture();
+  const subject = { kind: "highlight", highlightId: first } as const;
+  await confirmRemoval(
+    db,
+    owner,
+    await command({ kind: "end_learning", subject }),
+  );
+  const pause = await withSpaceTransaction(
+    db,
+    sessionClaimsForPrincipal(owner),
+    (tx) =>
+      setLearningEnrolment(tx, owner.spaceId, {
+        subject,
+        status: "paused",
+        enrolmentId: null,
+      }),
+  );
+  expect(pause.kind).toBe("not_found");
+  expect(
+    await db.client`select id from public.learning_enrolments where highlight_id=${first} and deleted_at is null`,
+  ).toHaveLength(0);
+});

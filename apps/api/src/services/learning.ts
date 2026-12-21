@@ -796,6 +796,7 @@ export async function setLearningEnrolment(
       return serializeEnrolment(row);
     }
 
+    if (input.status === "paused") return undefined;
     const inserted = await db
       .insert(learningEnrolments)
       .values({
