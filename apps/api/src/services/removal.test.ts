@@ -413,6 +413,41 @@ test("a refusal, expiry, revocation, scope loss and a different owner cannot rem
   ).toHaveLength(1);
 });
 
+type Writer = Parameters<Parameters<SpaceDb["client"]["begin"]>[1]>[0];
+
+async function waitForBlock(writer: Writer) {
+  const deadline = performance.now() + 2000;
+  while (performance.now() < deadline) {
+    const [lock] = await writer`
+      select exists(select 1 from pg_locks where not granted
+        and pg_backend_pid()=any(pg_blocking_pids(pid))) as blocked`;
+    if (lock?.blocked === true) return;
+  }
+  throw new Error("The competing operation did not wait for the row lock.");
+}
+
+test("a Snapshot update in progress must finish before the impact comparison [control:snapshot-impact]", async () => {
+  const { documentId } = await documentFixture();
+  const q = db.client;
+  await q`insert into public.document_snapshots(space_id,document_id,markdown_content,sanitized_html,extracted_with,content_hash)
+    values (${owner.spaceId},${documentId},'First','<p>First</p>','defuddle',${randomUUID()})`;
+  const input = await command({
+    kind: "delete_document",
+    documentId,
+    includeHighlights: false,
+  });
+  const { result } = await q.begin(async (writer) => {
+    await writer`update public.document_snapshots set sanitized_html='<p>Changed</p>' where document_id=${documentId}`;
+    const result = confirmRemoval(db, owner, input);
+    await waitForBlock(writer);
+    return { result };
+  });
+  await expect(result).rejects.toMatchObject({ code: "CONFLICT" });
+  expect(
+    await q`select id from public.document_snapshots where document_id=${documentId} and deleted_at is null`,
+  ).toHaveLength(1);
+});
+
 test("approval waits for an in-flight revocation and keeps the passage [control:revocation-race]", async () => {
   const { first } = await documentFixture();
   const agent = await assistant();
@@ -427,14 +462,8 @@ test("approval waits for an in-flight revocation and keeps the passage [control:
       id,
       decision: "approve",
     });
-    const deadline = performance.now() + 2000;
-    while (performance.now() < deadline) {
-      const [lock] = await writer`
-        select exists(select 1 from pg_locks where not granted
-          and pg_backend_pid()=any(pg_blocking_pids(pid))) as blocked`;
-      if (lock?.blocked === true) return { decision };
-    }
-    throw new Error("Approval did not wait for the grant lock.");
+    await waitForBlock(writer);
+    return { decision };
   });
   expect((await decision).status).toBe("revoked");
   expect(

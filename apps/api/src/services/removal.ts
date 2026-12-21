@@ -97,6 +97,10 @@ async function inspectRemoval(
       ? [passage]
       : [];
   if (lock) {
+    if (doc) {
+      await tx.execute(sql`select id from public.document_snapshots
+        where space_id=${spaceId} and document_id=${doc} and deleted_at is null order by id for update`);
+    }
     const match = sql`space_id=${spaceId} and (note_id=${note}::uuid or highlight_id=any(${sql.param(passages)}::uuid[]))`;
     await tx.execute(
       sql`select id from public.pending_agent_reviews where ${match} and status='pending' order by id for update`,
