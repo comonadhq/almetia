@@ -7044,31 +7044,33 @@ export function createLocalSpaceStore(
     for (const row of rows) {
       const parsedRow = PayloadJsonRowSchema.safeParse(row);
       if (!parsedRow.success) continue;
+      let raw: unknown;
       try {
-        const parsedPayload = enrolmentPayloadSchema.safeParse(
-          JSON.parse(parsedRow.data.payload_json),
+        raw = JSON.parse(parsedRow.data.payload_json);
+      } catch {
+        continue;
+      }
+      const parsedPayload = enrolmentPayloadSchema.safeParse(raw);
+      if (!parsedPayload.success) continue;
+      const { subject, enrolmentId, baseSyncSeq } = parsedPayload.data;
+      if (enrolmentId !== undefined || baseSyncSeq !== undefined) {
+        const current = learningRevision(
+          activeSpaceId ?? "",
+          subject.kind === "highlight" ? subject.highlightId : null,
+          subject.kind === "note" ? subject.noteId : null,
         );
-        if (!parsedPayload.success) continue;
-        const { subject, enrolmentId, baseSyncSeq } = parsedPayload.data;
-        if (enrolmentId !== undefined || baseSyncSeq !== undefined) {
-          const current = learningRevision(
-            activeSpaceId ?? "",
-            subject.kind === "highlight" ? subject.highlightId : null,
-            subject.kind === "note" ? subject.noteId : null,
-          );
-          if (
-            current === null ||
-            current.sync_seq !== baseSyncSeq ||
-            (enrolmentId !== undefined && current.id !== enrolmentId)
-          )
-            continue;
-        }
-        const subjectKey =
-          parsedPayload.data.subject.kind === "highlight"
-            ? `highlight:${parsedPayload.data.subject.highlightId}`
-            : `note:${parsedPayload.data.subject.noteId}`;
-        statusBySubject.set(subjectKey, parsedPayload.data.status);
-      } catch {}
+        if (
+          current === null ||
+          current.sync_seq !== baseSyncSeq ||
+          (enrolmentId !== undefined && current.id !== enrolmentId)
+        )
+          continue;
+      }
+      const subjectKey =
+        parsedPayload.data.subject.kind === "highlight"
+          ? `highlight:${parsedPayload.data.subject.highlightId}`
+          : `note:${parsedPayload.data.subject.noteId}`;
+      statusBySubject.set(subjectKey, parsedPayload.data.status);
     }
     return statusBySubject;
   }

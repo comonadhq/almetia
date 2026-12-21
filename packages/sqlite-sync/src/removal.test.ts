@@ -760,6 +760,50 @@ test("[control:sqlite-origin-change] [criterion:ORIGIN] a revisionless create ca
   }
 });
 
+test("a failure to read an enrolment stops the due count without dropping Pause [criterion:END]", async () => {
+  const driver = await openAutoSqlite(":memory:");
+  const failure = new Error("Cannot read the practice revision");
+  let failRead = false;
+  const store = createLocalSpaceStore({
+    ...driver,
+    all(query, values) {
+      if (
+        failRead &&
+        values?.includes(highlightId) &&
+        query.includes("retained_learning_enrolments")
+      )
+        throw failure;
+      return driver.all(query, values);
+    },
+  });
+  try {
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, "owner");
+    store.applyDelta({
+      ...emptyDelta,
+      highlights: [passage],
+      learningEnrolments: [enrolment],
+      recallCards: [card],
+    });
+    expect(ids(store.listDueRecallCards(now))).toEqual([cardId]);
+    store.enqueueSyncOp({
+      kind: "learning.enrolment.set",
+      clientOpId: "pause",
+      subject,
+      status: "paused",
+      baseSyncSeq: 6,
+      enrolmentId,
+    });
+    failRead = true;
+    expect(() => store.listDueRecallCards(now)).toThrow(failure);
+    failRead = false;
+    expect(store.listDueRecallCards(now)).toEqual([]);
+    expect(store.listOutbox().map((item) => item.id)).toEqual(["pause"]);
+  } finally {
+    store.close();
+  }
+});
+
 test("[control:sqlite-pause-receipt] [criterion:END] Pause binds only the matching enrolment and a late receipt cannot replace fresh practice", async () => {
   const store = await library();
   try {
