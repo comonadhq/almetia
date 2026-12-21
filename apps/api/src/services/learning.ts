@@ -1512,7 +1512,8 @@ async function recordSingleReviewEvent(
                 isNull(recallCards.deletedAt),
               ),
             )
-            .limit(1);
+            .limit(1)
+            .for("share");
           const card = cardRows[0];
           if (card === undefined) {
             return {

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import {
   API_SCOPES,
+  RecordReviewEventsInputSchema,
   AGENT_FULL_OPERATIONS,
   AgentGrantIdSchema,
   type RemovalAction,
@@ -10,8 +11,9 @@ import {
   ResolvePendingAgentReviewInputSchema,
 } from "@almetia/schemas";
 import { z } from "zod";
-import { type SpacePrincipal } from "../auth/jwks";
+import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
 import {
+  recordReviewEvents,
   setLearningEnrolment,
   createRecallCard,
   getDailyReviewPlan,
@@ -566,4 +568,50 @@ test("Pause preserves schedules and an old grade cannot reach a fresh card [cont
   expect(
     await q`select id from public.review_events where highlight_id=${first}`,
   ).toHaveLength(1);
+});
+
+test("a pending grade waits for retirement and cannot outlive its card [control:pending-retirement]", async () => {
+  const { first } = await documentFixture();
+  const agent = await assistant();
+  const q = db.client;
+  const [card] =
+    await q`select id from public.recall_cards where highlight_id=${first} and not muted`;
+  const cardId = z.uuid().parse(card?.id);
+  const event = RecordReviewEventsInputSchema.parse({
+    events: [
+      {
+        mode: "recall",
+        clientEventId: randomUUID(),
+        cardId,
+        rating: 3,
+        reviewedAt: new Date().toISOString(),
+        evidence: {
+          prompt: "Question",
+          userResponse: "Maybe",
+          rationale: "Unsure",
+          confidence: "unclear",
+        },
+      },
+    ],
+  });
+  const { result } = await q.begin(async (writer) => {
+    await writer`select id from public.recall_cards where id=${cardId} for update`;
+    await writer`update public.recall_cards set deleted_at=now() where id=${cardId}`;
+    const result = withSpaceTransaction(
+      db,
+      sessionClaimsForPrincipal(agent),
+      (tx) =>
+        recordReviewEvents(tx, owner.spaceId, event, new Date(), {
+          grantId: agent.grantId,
+        }),
+    );
+    await waitForBlock(writer);
+    return { result };
+  });
+  expect((await result).outcomes).toMatchObject([
+    { status: "rejected", reason: "card_not_found" },
+  ]);
+  expect(
+    await q`select id from public.pending_agent_reviews where card_id=${cardId}`,
+  ).toHaveLength(0);
 });
