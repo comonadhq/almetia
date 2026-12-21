@@ -24,7 +24,8 @@
         "library-search-owner-pat-scopes",
         "library-search-project-no-oracle",
         "library-search-hnsw-isolation",
-        "e2e-library-search-scope-fixtures"
+        "e2e-library-search-scope-fixtures",
+        "agent-search-plan"
       ]
     },
     {
@@ -45,7 +46,13 @@
         "search-stale-filter",
         "search-url-history",
         "search-filters-paging",
-        "e2e-library-search-query-lists"
+        "e2e-library-search-query-lists",
+        "agent-citation",
+        "passage-entry",
+        "passage-project",
+        "passage-search",
+        "reader-paged-return",
+        "search-passage"
       ]
     },
     {
@@ -175,6 +182,51 @@
       "control": "reader-projects-parallel-load",
       "kind": "regression",
       "reason": "Preserves existing Reader parallel Project load tests in portal-m2.test.tsx."
+    },
+    {
+      "control": "agent-archive",
+      "kind": "shared",
+      "reason": "The API tests also cover the separate archive permission."
+    },
+    {
+      "control": "conflict-page-composition",
+      "kind": "shared",
+      "reason": "The portal tests also check the order and bounds of duplicate lookup."
+    },
+    {
+      "control": "conflict-page-limit",
+      "kind": "shared",
+      "reason": "The portal tests also open a duplicate by ID outside the first page."
+    },
+    {
+      "control": "consent-discovery",
+      "kind": "shared",
+      "reason": "The API tests also check which tools a grant exposes."
+    },
+    {
+      "control": "desktop-save",
+      "kind": "shared",
+      "reason": "The desktop shortcut opens Save. The shell also hosts library search."
+    },
+    {
+      "control": "desktop-save-actions",
+      "kind": "shared",
+      "reason": "The desktop shortcut opens Save. The shell also hosts library search."
+    },
+    {
+      "control": "memorise-doors",
+      "kind": "shared",
+      "reason": "The API tests also cover explicit learning across all three API surfaces."
+    },
+    {
+      "control": "reader-archive",
+      "kind": "shared",
+      "reason": "The API tests also cover the Reader archive operation."
+    },
+    {
+      "control": "reading-s3-sync-ops-sql",
+      "kind": "shared",
+      "reason": "The database suite also checks acceptance of mobile sync operations."
     }
   ]
 }

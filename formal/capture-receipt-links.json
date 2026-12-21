@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "specs": ["formal/capture-receipt-contract.md"],
+  "tests": [
+    "formal/CaptureReceipt.tla",
+    "apps/app/src/test/app-shell.test.tsx",
+    "apps/desktop/src/main/quick-capture.test.ts",
+    "apps/extension/src/background.test.ts",
+    "apps/extension/src/lib/auth.test.ts",
+    "apps/extension/src/lib/capture-receipt.test.ts",
+    "apps/extension/src/lib/offline-queue.test.ts",
+    "apps/extension/src/lib/page-highlights.test.ts",
+    "apps/extension/src/popup.test.tsx",
+    "apps/extension/src/sidepanel.test.tsx",
+    "tooling/e2e/pilot-m6/mcp-client.test.ts",
+    "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+    "apps/mobile/src/lib/share-capture.test.ts",
+    "apps/api/src/services/captures.test.ts",
+    "tooling/e2e/pilot-m5/imports.test.ts",
+    "tooling/e2e/pilot-m7/feeds.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "RESULT",
+      "controls": [
+        "receipt-page-model",
+        "receipt-linked-model",
+        "receipt-standalone-model",
+        "capture-destination",
+        "capture-background",
+        "capture-background-ids",
+        "capture-video-status",
+        "capture-standalone",
+        "capture-fallback",
+        "capture-pending",
+        "capture-terminal",
+        "queue-result",
+        "queue-passage-result",
+        "notice-by-event",
+        "read-now",
+        "sync-receipt",
+        "b23-poll-lifecycle",
+        "b23-portal-feeds-ui",
+        "b16-cross-source-match",
+        "agent-receipt",
+        "capture-browser"
+      ]
+    },
+    {
+      "criterion": "RETRY",
+      "controls": [
+        "receipt-page-model",
+        "receipt-linked-model",
+        "receipt-standalone-model",
+        "capture-order",
+        "capture-recover",
+        "capture-rejection",
+        "capture-restore",
+        "capture-note",
+        "capture-lost-reply",
+        "capture-video-replay",
+        "capture-video-status",
+        "capture-after-write",
+        "capture-queue-badge",
+        "capture-incomplete",
+        "capture-transcript",
+        "queue-retry",
+        "queue-local-retry",
+        "queue-verification-limit",
+        "b10-offline-queue",
+        "b10-background-controller",
+        "b16-repeat-import-identity",
+        "b16-unified-replay",
+        "android-replay",
+        "retry-same-event",
+        "captures-idempotent",
+        "captures-replay-bounds",
+        "agent-receipt-retry"
+      ]
+    },
+    {
+      "criterion": "ISOLATION",
+      "controls": [
+        "receipt-linked-model",
+        "queue-isolation",
+        "queue-disconnect",
+        "capture-late-disconnect",
+        "capture-owner",
+        "capture-verify",
+        "capture-queue-actions",
+        "capture-reply-scope",
+        "capture-draft",
+        "capture-keep-drafts",
+        "b10-extension-auth",
+        "b10-sidepanel-ui",
+        "held-share",
+        "verified-resume",
+        "agent-receipt-race",
+        "agent-receipt-scope",
+        "private-duplicate",
+        "b16-capture-uploads-rls"
+      ]
+    },
+    {
+      "criterion": "SHORTCUT",
+      "controls": [
+        "receipt-shortcut-model",
+        "desktop-save",
+        "desktop-save-actions",
+        "desktop-save-live",
+        "desktop-save-origin",
+        "desktop-save-startup",
+        "desktop-save-remount",
+        "desktop-save-taken"
+      ]
+    },
+    {
+      "criterion": "ACCESSIBLE",
+      "controls": [
+        "desktop-save",
+        "capture-keyboard",
+        "capture-announce",
+        "capture-browser",
+        "b11-e2e-m3",
+        "capture-rejection",
+        "capture-pending",
+        "b10-popup-ui",
+        "b10-sidepanel-ui"
+      ]
+    },
+    {
+      "criterion": "CONTINUE",
+      "controls": [
+        "receipt-linked-model",
+        "capture-device-browser",
+        "capture-continue",
+        "capture-linked-identity",
+        "capture-explicit-learning",
+        "capture-offline-retirement",
+        "capture-scoped-citation",
+        "capture-mark",
+        "b10-page-highlights",
+        "b20-cited-scoped-reads",
+        "b20-source-read-redaction",
+        "b20-mcp-sdk-client",
+        "b20-agent-capture-routing",
+        "library-client",
+        "sync-receipt",
+        "b16-repeat-import-identity"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b01-sidebar-ssr-collapse",
+      "kind": "shared",
+      "reason": "The shell test also checks server rendering of the sidebar cookie."
+    },
+    {
+      "control": "b16-empty-note-merge",
+      "kind": "shared",
+      "reason": "The import suite also checks how existing notes survive empty fields."
+    },
+    {
+      "control": "b23-parse-ssrf",
+      "kind": "shared",
+      "reason": "The feed suite also checks the allowed source addresses and formats."
+    },
+    {
+      "control": "b23-sql-constraints",
+      "kind": "shared",
+      "reason": "Feed subscription names and URL uniqueness have independent database checks."
+    },
+    {
+      "control": "cmdk-abort-focus",
+      "kind": "shared",
+      "reason": "The shell also tests cancelling a command menu search."
+    },
+    {
+      "control": "cmdk-library-search",
+      "kind": "shared",
+      "reason": "The shell also runs command menu queries for the library search contract."
+    },
+    {
+      "control": "passage-entry",
+      "kind": "shared",
+      "reason": "The shell also tests navigation to an existing search result."
+    },
+    {
+      "control": "renewal-capture",
+      "kind": "shared",
+      "reason": "The MCP tests also cover client renewal and the original grant deadline."
+    },
+    {
+      "control": "request-sdk",
+      "kind": "shared",
+      "reason": "The MCP tests also cover approval of Agent Requests in the removal contract."
+    }
+  ]
+}

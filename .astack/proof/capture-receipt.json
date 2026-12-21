@@ -1,0 +1,743 @@
+{
+  "version": 1,
+  "change": "capture-receipt",
+  "base": "11fecedd58c99ff09801960de71a163d7b386369",
+  "scope": [
+    {
+      "path": ".astack/proof/capture-receipt.json",
+      "obligation": "RESULT"
+    },
+    {
+      "path": ".astack/proof/offline-removal.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/app/src/test/app-shell.test.tsx",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/desktop/src/main/index.ts",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/desktop/src/main/portal.ts",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/desktop/src/main/quick-capture.test.ts",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/desktop/src/preload/bridge.ts",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/desktop/src/preload/index.ts",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/docs/content/docs/desktop.mdx",
+      "obligation": "SHORTCUT"
+    },
+    {
+      "path": "apps/docs/content/docs/web-clipper.mdx",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/background-controller.ts",
+      "obligation": "ISOLATION"
+    },
+    {
+      "path": "apps/extension/src/background.test.ts",
+      "obligation": "ISOLATION"
+    },
+    {
+      "path": "apps/extension/src/background.ts",
+      "obligation": "ISOLATION"
+    },
+    {
+      "path": "apps/extension/src/components/extension-shell.tsx",
+      "obligation": "ACCESSIBLE"
+    },
+    {
+      "path": "apps/extension/src/content-highlights.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/auth.test.ts",
+      "obligation": "ISOLATION"
+    },
+    {
+      "path": "apps/extension/src/lib/auth.ts",
+      "obligation": "ISOLATION"
+    },
+    {
+      "path": "apps/extension/src/lib/capture-receipt.test.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/capture-receipt.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/clipper.test.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/clipper.ts",
+      "obligation": "RETRY"
+    },
+    {
+      "path": "apps/extension/src/lib/messages.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/offline-queue.test.ts",
+      "obligation": "RETRY"
+    },
+    {
+      "path": "apps/extension/src/lib/offline-queue.ts",
+      "obligation": "RETRY"
+    },
+    {
+      "path": "apps/extension/src/lib/page-highlights.test.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/page-highlights.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/lib/queue-receipts.ts",
+      "obligation": "RETRY"
+    },
+    {
+      "path": "apps/extension/src/lib/save-result.ts",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/popup.test.tsx",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "apps/extension/src/sidepanel.test.tsx",
+      "obligation": "ACCESSIBLE"
+    },
+    {
+      "path": "apps/extension/src/styles/extension.css",
+      "obligation": "ACCESSIBLE"
+    },
+    {
+      "path": "docs/plans/reading-memory/B07.md",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/CaptureReceipt.cfg",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "formal/CaptureReceipt.tla",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "formal/agent-renewal-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/b01-shell-links.json",
+      "obligation": "ACCESSIBLE"
+    },
+    {
+      "path": "formal/b10-web-extension-links.json",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "formal/b11-extension-release-links.json",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "formal/b20-mcp-client-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/b26-youtube-links.json",
+      "obligation": "RETRY"
+    },
+    {
+      "path": "formal/capture-receipt-contract.md",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "formal/capture-receipt-links.json",
+      "obligation": "RESULT"
+    },
+    {
+      "path": "formal/library-consent-links.json",
+      "obligation": "ISOLATION"
+    },
+    {
+      "path": "formal/library-search-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/offline-removal-contract.md",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/offline-removal-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/passage-navigation-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/reading-memory-plan-contract.md",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/recall-practice-contract.md",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/recall-practice-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/removal-contract.md",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "formal/removal-links.json",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/sdk-client.ts",
+      "obligation": "CONTINUE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+      "obligation": "CONTINUE"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/extension/src/lib/capture-receipt.ts",
+      "symbol": "CaptureFacts"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Capture Event",
+      "Learning Enrolment",
+      "Recall Card",
+      "Agent Grant"
+    ],
+    "invariants": [
+      {
+        "name": "The same request key produces at most one page, one transcript attachment and one passage.",
+        "modelRef": "Once"
+      },
+      {
+        "name": "Only the original Space receives the write or can open the saved citation.",
+        "modelRef": "Scope"
+      },
+      {
+        "name": "The completed receipt opens the returned passage, even after retirement.",
+        "modelRef": "Exact"
+      },
+      {
+        "name": "A late receipt never clears a different tab, Space or edited draft.",
+        "modelRef": "Draft"
+      },
+      {
+        "name": "Automatic checks stop at the limit. An explicit retry starts a new round.",
+        "modelRef": "Bounded"
+      },
+      {
+        "name": "Only an explicit learning choice creates a card. Ending practice retires it.",
+        "modelRef": "Choice"
+      },
+      {
+        "name": "Shortcut presses open one dialog after readiness. Escape restores focus. The shortcut writes no content.",
+        "modelRef": "Layer"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0003-electron-runs-a-local-companion-server-and-isolated-kindle-session.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0007-a-standalone-highlight-has-no-document-and-keeps-its-provenance.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0018-readers-can-end-practice-and-delete-content-independently.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/capture-receipt-links.json",
+      "criteria": [
+        "RESULT",
+        "RETRY",
+        "ISOLATION",
+        "SHORTCUT",
+        "ACCESSIBLE",
+        "CONTINUE"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "Error",
+      "observation": "Compare the receipt or first rejection and the exact sequence of requests and commits.",
+      "rejection": "Stop on the first rejection. A lost reply can leave a committed page. Reuse the original key."
+    },
+    "objects": [
+      {
+        "name": "CaptureIntent",
+        "link": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "CaptureIntent"
+        }
+      },
+      {
+        "name": "CaptureFacts",
+        "link": {
+          "path": "apps/extension/src/lib/capture-receipt.ts",
+          "symbol": "CaptureFacts"
+        }
+      },
+      {
+        "name": "CaptureReceipt",
+        "link": {
+          "path": "apps/extension/src/lib/capture-receipt.ts",
+          "symbol": "CaptureReceipt"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "submitCapture",
+        "from": "CaptureIntent",
+        "to": "CaptureFacts",
+        "link": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "submitCapture"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "resolveCapture",
+        "from": "CaptureFacts",
+        "to": "CaptureReceipt",
+        "link": {
+          "path": "apps/extension/src/lib/capture-receipt.ts",
+          "symbol": "resolveCapture"
+        },
+        "effects": []
+      },
+      {
+        "name": "checkCapture",
+        "from": "CaptureReceipt",
+        "to": "CaptureReceipt",
+        "link": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "checkCapture"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["submitCapture", "resolveCapture", "checkCapture"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Fix the connection and transport. Lift the pure decision into success. Preserve the receipt or first error and ordered effects under both identities and regrouping.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:capture-order"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:capture-order"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:capture-order"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:capture-order"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:capture-order"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:capture-order"
+      }
+    ],
+    "typedWitness": "apps/extension/src/lib/capture-receipt.test.ts"
+  },
+  "abstraction": {
+    "hides": "The receipt distinguishes server acceptance from a completed save. The queue retains the owner, event, request key and next unfinished step.",
+    "callersKnow": [
+      "Open only a returned Document or Highlight. Display the actual destination and any Inbox fallback.",
+      "Retry in the original Space. Clear only the submitted draft. Start practice only on a separate choice."
+    ],
+    "deletionTest": "A success flag cannot distinguish an accepted page from a saved passage. Repeating the page after a lost Highlight reply can repeat an attachment.",
+    "alternatives": [
+      {
+        "name": "Resolve by URL or text",
+        "rejectedBecause": "Two passages with the same words can belong to different Projects."
+      },
+      {
+        "name": "Replay the draft with the current connection",
+        "rejectedBecause": "A change of Space would redirect a queued write."
+      }
+    ],
+    "relation": [
+      {
+        "modelAction": "Submit",
+        "concrete": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "submitCapture"
+        }
+      },
+      {
+        "modelAction": "Submit",
+        "concrete": {
+          "path": "apps/extension/src/lib/capture-receipt.ts",
+          "symbol": "resolveCapture"
+        }
+      },
+      {
+        "modelAction": "Check",
+        "concrete": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "checkCapture"
+        }
+      },
+      {
+        "modelAction": "Check",
+        "concrete": {
+          "path": "apps/extension/src/lib/offline-queue.ts",
+          "symbol": "captureProgress"
+        }
+      },
+      {
+        "modelAction": "Retry",
+        "concrete": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "retryCaptureEvent"
+        }
+      },
+      {
+        "modelAction": "Attach",
+        "concrete": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "attachDocumentTranscript"
+        }
+      },
+      {
+        "modelAction": "SavePassage",
+        "concrete": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "createDocumentHighlight"
+        }
+      },
+      {
+        "modelAction": "SavePassage",
+        "concrete": {
+          "path": "apps/extension/src/lib/clipper.ts",
+          "symbol": "createStandaloneHighlight"
+        }
+      },
+      {
+        "modelAction": "Replay",
+        "concrete": {
+          "path": "apps/extension/src/lib/offline-queue.ts",
+          "symbol": "deliverEntry"
+        }
+      },
+      {
+        "modelAction": "Store",
+        "concrete": {
+          "path": "apps/extension/src/lib/offline-queue.ts",
+          "symbol": "saveProgress"
+        }
+      },
+      {
+        "modelAction": "Store",
+        "concrete": {
+          "path": "apps/extension/src/lib/queue-receipts.ts",
+          "symbol": "queueReceiptUpdate"
+        }
+      },
+      {
+        "modelAction": "Store",
+        "concrete": {
+          "path": "apps/extension/src/components/extension-shell.tsx",
+          "symbol": "saveDraft"
+        }
+      },
+      {
+        "modelAction": "Switch",
+        "concrete": {
+          "path": "apps/extension/src/components/extension-shell.tsx",
+          "symbol": "sameDraftOwner"
+        }
+      },
+      {
+        "modelAction": "Switch",
+        "concrete": {
+          "path": "apps/extension/src/lib/offline-queue.ts",
+          "symbol": "isQueueEntryOwnedByConfig"
+        }
+      },
+      {
+        "modelAction": "Edit",
+        "concrete": {
+          "path": "apps/extension/src/components/extension-shell.tsx",
+          "symbol": "saveDraft"
+        }
+      },
+      {
+        "modelAction": "Practise",
+        "concrete": {
+          "path": "apps/api/src/services/learning.ts",
+          "symbol": "createRecallCard"
+        }
+      },
+      {
+        "modelAction": "End",
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-removal.ts",
+          "symbol": "queueRemoval"
+        }
+      },
+      {
+        "modelAction": "End",
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-sync.ts",
+          "symbol": "syncMobileSpace"
+        }
+      },
+      {
+        "modelAction": "Cite",
+        "concrete": {
+          "path": "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+          "symbol": "runM3ExtensionJourney"
+        }
+      },
+      {
+        "modelAction": "Press",
+        "concrete": {
+          "path": "apps/desktop/src/main/portal.ts",
+          "symbol": "startPortal"
+        }
+      },
+      {
+        "modelAction": "Ready",
+        "concrete": {
+          "path": "apps/desktop/src/preload/bridge.ts",
+          "symbol": "createDesktopBridge"
+        }
+      },
+      {
+        "modelAction": "Escape",
+        "concrete": {
+          "path": "apps/app/src/components/app-shell.tsx",
+          "symbol": "DesktopSaveDialog"
+        }
+      }
+    ],
+    "omitted": [
+      "The model represents the verified host and Space as one owner. Tests cover transport errors, account changes and storage failure.",
+      "The model counts two checks per round. The implementation permits eight. The browser tests check the exact URL and accessible status.",
+      "The model represents retirement by zero active cards. The sync and MCP tests compare the actual identifiers, attribution and stored rows."
+    ]
+  },
+  "model": {
+    "module": "formal/CaptureReceipt.tla",
+    "config": "formal/CaptureReceipt.cfg",
+    "dependencies": [],
+    "bounds": [
+      "One page, linked passage, standalone passage or desktop shortcut per run. Two Spaces, tabs, keys and possible passage IDs.",
+      "One edit, one lost reply, two automatic checks per round, one explicit retry, two shortcut presses and one readiness event."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "Once",
+      "Scope",
+      "Exact",
+      "Draft",
+      "Bounded",
+      "Choice",
+      "Layer"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Retry",
+      "original": "!.pageWrites = state.pageWrites",
+      "replacement": "!.pageWrites = state.pageWrites + 1",
+      "defect": "Retry submits a new page instead of using the existing event.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Once"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Replay",
+      "original": "key == Original",
+      "replacement": "key == Other",
+      "defect": "Retry uses a new key after a lost response.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Once"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Replay",
+      "original": "!.attachments = state.attachments",
+      "replacement": "!.attachments = state.attachments + 1",
+      "defect": "A linked save repeats the transcript after a lost Highlight response.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Once"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Submit",
+      "original": "state.space = Original",
+      "replacement": "TRUE",
+      "defect": "A queued save follows a switch to another Space.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Scope"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Cite",
+      "original": "IF state.space = state.owner THEN state.space ELSE 0",
+      "replacement": "state.space",
+      "defect": "Another Space gets the citation.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Scope"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Store",
+      "original": "IF available THEN state.returned ELSE 0",
+      "replacement": "IF available /\\ state.returned # 0 THEN Original ELSE 0",
+      "defect": "A link opens the first matching text instead of the returned passage.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Exact"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Store",
+      "original": "clear == available /\\ ~stale",
+      "replacement": "clear == available",
+      "defect": "An older reply clears a later draft.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Draft"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Check",
+      "original": "state.checks = 1",
+      "replacement": "state.checks = 2",
+      "defect": "The queue still waits after the final automatic check.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Bounded"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "SavePassage",
+      "original": "!.cards = state.cards",
+      "replacement": "!.cards = 1",
+      "defect": "Saving a passage starts practice without a choice.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Choice"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "Press",
+      "original": "IF state.ready THEN 1 ELSE 0",
+      "replacement": "IF state.ready THEN state.layers + 1 ELSE 0",
+      "defect": "Two shortcut presses stack Save dialogs.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Layer"
+      }
+    },
+    {
+      "file": "formal/CaptureReceipt.tla",
+      "action": "End",
+      "original": "!.link = state.link",
+      "replacement": "!.link = 0",
+      "defect": "Retiring the card also removes access to the passage.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Exact"
+      }
+    }
+  ],
+  "limits": [
+    "Finite safety checks do not prove eventual delivery, storage availability or global shortcut registration.",
+    "The desktop test invokes the registered callback. Chromium, SQLite and the MCP SDK use local fixtures. Tests exclude physical devices, external accounts and store publication."
+  ]
+}

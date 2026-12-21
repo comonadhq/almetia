@@ -1,8 +1,9 @@
 # Which actions change a saved passage?
 
-The web Reader has six acceptance criteria below.
-The [programme](../docs/plans/reading-memory/index.md) and [connection contract](library-consent-contract.md) describe the later changes.
-The model covers three rules. The team proposes library grants and new ways to practise.
+The Reader keeps the reading position and the choice to practise independent.
+The [capture checks](capture-receipt-contract.md) follow the same Highlight from a browser to a phone and back.
+The [connection checks](library-consent-contract.md) and [renewal checks](agent-renewal-contract.md) cover what an assistant can see and do.
+The [passage checks](passage-navigation-contract.md) cover the return to a search result, Project or Note.
 
 - [criterion:PLAN-READ] Archive changes only the queue. Ending practice keeps the passage. Extra Practice never grades a card.
 - [criterion:PLAN-SCOPE] A library grant includes unfiled material. A Project grant loses visibility on removal of the last membership.
@@ -42,7 +43,9 @@ Before the fix, all four tests passed on 18 December. One failed on 19 December 
 The mobile test created a Highlight after its fixed edits. The digest card became due during a Rediscover test.
 The tests now use their existing dates for creation, edits, token signatures and daily review. All four pass.
 
-B05 still needs a check at the due time. B07 still needs a check across devices with different clocks.
+The [practice checks](recall-practice-contract.md) include the due time and the batch boundary.
+The [offline checks](offline-removal-contract.md) cover changes on devices with clocks in 2024 and 2030.
+The [removal checks](removal-contract.md) cover a late grade, a replacement passage and concurrent approvals.
 
 ## Bounds
 
@@ -59,13 +62,13 @@ The model treats a revision as a counter. The application compares actual previo
 
 ## Verification
 
-Run `astack check spec-drift formal/reading-memory-plan-links.json` and `astack check proof`.
+Run `astack check spec-drift formal/reading-memory-plan-links.json` for this contract. The current change has its own proof manifest.
 CI uses the [astack 0.6.0 release](https://github.com/vahaah/astack/releases/tag/v0.6.0).
 The earlier pin accepted a single negative control. The current pin runs each of the six in a separate model copy.
 
 The negative controls change Archive, grade Extra Practice, widen a Project grant and accept a stale request.
 Two more allow stale Undo or advance a receipt across another device change.
-The model covers the proposed rules. It cannot establish UI usability, client interoperability, database isolation or implementation correctness.
+The model checks the rules above within these bounds. It cannot establish UI usability, client interoperability, database isolation or implementation correctness.
 
 ## Acceptance criteria
 

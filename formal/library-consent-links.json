@@ -61,7 +61,10 @@
         "rest-consent",
         "b19-source-gate",
         "project-picker",
-        "empty-selection"
+        "empty-selection",
+        "capture-continue",
+        "capture-linked-identity",
+        "capture-scoped-citation"
       ]
     },
     {
@@ -317,6 +320,16 @@
       "control": "b31-routing-no-auto-endorsement",
       "kind": "regression",
       "reason": "Preserves existing b31-routing-no-auto-endorsement behaviour on the same surface."
+    },
+    {
+      "control": "capture-explicit-learning",
+      "kind": "shared",
+      "reason": "The same MCP journey checks explicit card creation and offline retirement in the capture contract."
+    },
+    {
+      "control": "capture-offline-retirement",
+      "kind": "shared",
+      "reason": "The same MCP journey checks explicit card creation and offline retirement in the capture contract."
     }
   ]
 }

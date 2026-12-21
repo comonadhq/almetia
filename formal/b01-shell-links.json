@@ -9,7 +9,7 @@
   "links": [
     {
       "criterion": "B01-HOTKEYS-1",
-      "controls": ["b01-hotkeys-focus-policy"]
+      "controls": ["b01-hotkeys-focus-policy", "usehotkeys-commit-sync"]
     },
     {
       "criterion": "B01-HELP-1",
@@ -21,7 +21,15 @@
     },
     {
       "criterion": "B01-SHELL-1",
-      "controls": ["b01-sidebar-ssr-collapse", "raw-controls"]
+      "controls": [
+        "b01-sidebar-ssr-collapse",
+        "raw-controls",
+        "cmdk-abort-focus",
+        "cmdk-library-search",
+        "desktop-save",
+        "desktop-save-actions",
+        "passage-entry"
+      ]
     }
   ],
   "exemptions": []

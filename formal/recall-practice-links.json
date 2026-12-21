@@ -45,7 +45,8 @@
         "memorise-rollback",
         "memorise-replay",
         "memorise-doors",
-        "memorise-retry"
+        "memorise-retry",
+        "capture-explicit-learning"
       ]
     },
     {
@@ -115,7 +116,28 @@
         "consent-discovery",
         "agent-archive",
         "memorise-sign-out",
-        "request-sdk"
+        "request-sdk",
+        "capture-continue",
+        "capture-linked-identity",
+        "capture-offline-retirement",
+        "capture-scoped-citation"
+      ]
+    },
+    {
+      "criterion": "DRAFT-1",
+      "controls": [
+        "memorise-rollback",
+        "memorise-replay",
+        "memorise-concurrent"
+      ]
+    },
+    {
+      "criterion": "REVIEW-1",
+      "controls": [
+        "today-unseen",
+        "review-remainder",
+        "review-queued-batches",
+        "practice-browser"
       ]
     }
   ],

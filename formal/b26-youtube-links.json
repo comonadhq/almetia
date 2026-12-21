@@ -23,8 +23,64 @@
     },
     {
       "criterion": "B26-UI-1",
-      "controls": ["b26-youtube-ui"]
+      "controls": ["b26-youtube-ui", "b10-popup-ui"]
     }
   ],
-  "exemptions": []
+  "exemptions": [
+    {
+      "control": "capture-announce",
+      "kind": "shared",
+      "reason": "The popup tests also cover announcements after restart."
+    },
+    {
+      "control": "capture-draft",
+      "kind": "shared",
+      "reason": "The popup tests also cover edits during a save."
+    },
+    {
+      "control": "capture-fallback",
+      "kind": "shared",
+      "reason": "The popup tests also cover Inbox fallback and duplicate links."
+    },
+    {
+      "control": "capture-incomplete",
+      "kind": "shared",
+      "reason": "The popup tests also cover incomplete acknowledgements."
+    },
+    {
+      "control": "capture-lost-reply",
+      "kind": "shared",
+      "reason": "The popup tests also cover keys for independent drafts."
+    },
+    {
+      "control": "capture-note",
+      "kind": "shared",
+      "reason": "The popup tests also cover notes without a passage."
+    },
+    {
+      "control": "capture-pending",
+      "kind": "shared",
+      "reason": "The popup tests also cover pending Project saves."
+    },
+    {
+      "control": "capture-recover",
+      "kind": "shared",
+      "reason": "The popup tests also cover page recovery by event ID."
+    },
+    {
+      "control": "capture-rejection",
+      "kind": "shared",
+      "reason": "The popup tests also cover a rejected Standalone Highlight."
+    },
+    {
+      "control": "capture-restore",
+      "kind": "shared",
+      "reason": "The popup tests also cover draft recovery after a rejected save."
+    },
+    {
+      "control": "capture-standalone",
+      "kind": "shared",
+      "reason": "The popup tests also cover Standalone Highlight links."
+    }
+  ]
 }
