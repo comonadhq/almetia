@@ -82,7 +82,7 @@ const VALID_CONFIG: ExtensionConfig = {
   apiBaseUrl: "https://api.almetia.com",
   token: "alm_pat_queue_test_token",
   tokenId: "token-a",
-  spaceId: "space-a",
+  spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
   expiresAt: null,
   authStatus: "valid",
 };
@@ -171,6 +171,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
           return new Response(
             JSON.stringify({
               capture: {
+                spaceId: VALID_CONFIG.spaceId,
                 id: "aaaaaaaa-1111-4111-8111-111111111111",
                 state: "processing",
                 resultDocumentId: null,
@@ -182,6 +183,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: "aaaaaaaa-1111-4111-8111-111111111111",
               state: "completed",
               resultDocumentId: "cccccccc-3333-4333-8333-333333333333",
@@ -600,6 +602,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: serverState,
@@ -620,6 +623,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "processing",
@@ -910,6 +914,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "completed",
@@ -1035,6 +1040,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "completed",
@@ -1168,7 +1174,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(await reconcileQueueOwnership(storage, VALID_CONFIG)).toBe(0);
     expect(await readOfflineQueue(storage)).toEqual([
       ...privateEntries,
-      { ...same, ownerSpaceId: "space-a" },
+      { ...same, ownerSpaceId: VALID_CONFIG.spaceId },
     ]);
     const posts: unknown[] = [];
     const summary = await flushOfflineQueue({
@@ -1265,6 +1271,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         requests.push(url);
         return Response.json({
           capture: {
+            spaceId: VALID_CONFIG.spaceId,
             id: EVENT_ID,
             state: "completed",
             resultDocumentId: DOCUMENT_ID,
@@ -1294,6 +1301,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       fetchImpl: async () =>
         Response.json({
           capture: {
+            spaceId: VALID_CONFIG.spaceId,
             id: EVENT_ID,
             state: "completed",
             resultDocumentId: DOCUMENT_ID,
@@ -1406,7 +1414,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         requests.push(url);
         return url.endsWith("/space/me")
           ? Response.json({
-              id: "space-a",
+              id: VALID_CONFIG.spaceId,
               name: null,
               plan: "trial",
               inboxSlug: "inbox",
@@ -1420,7 +1428,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       "/v1/captures/page",
     ]);
     expect((await readOfflineQueue(deps.storage))[0]?.ownerSpaceId).toBe(
-      "space-a",
+      VALID_CONFIG.spaceId,
     );
   });
 
@@ -1444,7 +1452,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         requests.push(url);
         await storage.set({ [STORAGE_KEY_CONFIG]: newConfig });
         return Response.json({
-          id: "space-a",
+          id: VALID_CONFIG.spaceId,
           name: null,
           plan: "trial",
           inboxSlug: "inbox",
@@ -1479,7 +1487,11 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
                 return Response.json({}, { status: 409 });
               return Response.json({
                 capture: {
-                  id: state === "completed" ? "other-event" : EVENT_ID,
+                  spaceId: VALID_CONFIG.spaceId,
+                  id:
+                    state === "completed"
+                      ? "4da99a56-176d-433c-ba46-fdc321d54b2c"
+                      : EVENT_ID,
                   state,
                   resultDocumentId: DOCUMENT_ID,
                 },
@@ -1539,6 +1551,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
           requests.push(url);
           return Response.json({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: EVENT_ID,
               state:
                 requests.length > entry.maxAttempts
@@ -1586,6 +1599,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
         await discardOfflineQueueEntry(deps, entry.id, VALID_CONFIG);
         return Response.json({
           capture: {
+            spaceId: VALID_CONFIG.spaceId,
             id: EVENT_ID,
             state: "completed",
             resultDocumentId: DOCUMENT_ID,
@@ -1896,6 +1910,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
           await storage.set({ [STORAGE_KEY_CONFIG]: next });
           return Response.json({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: EVENT_ID,
               state: "completed",
               resultDocumentId: DOCUMENT_ID,
@@ -1908,7 +1923,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(requests).toEqual(["/v1/captures/detail"]);
     expect((await readOfflineQueue(storage))[0]).toMatchObject({
       id: entry.id,
-      ownerSpaceId: "space-a",
+      ownerSpaceId: VALID_CONFIG.spaceId,
       documentId: DOCUMENT_ID,
     });
     await storage.set({ [STORAGE_KEY_CONFIG]: VALID_CONFIG });

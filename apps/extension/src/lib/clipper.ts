@@ -1,6 +1,5 @@
 import {
   CaptureEventDetailSchema,
-  CaptureEventStateSchema,
   type ExtensionBrowser,
   ExtensionTokenExchangeSuccessSchema,
   HttpUrlSchema,
@@ -162,17 +161,23 @@ export const CreateProjectResponseSchema = z.object({
 });
 
 export const CaptureDetailResponseSchema = z.object({
-  capture: CaptureEventDetailSchema.or(
-    z.object({
-      id: z.string(),
-      state: CaptureEventStateSchema,
-      resultDocumentId: z.string().min(1).nullable(),
-      resolvedToInbox: z.boolean().optional(),
-      spaceId: z.string().optional(),
-      errorCode: z.string().nullable().optional(),
-      errorMessage: z.string().nullable().optional(),
-    }),
-  ),
+  capture: CaptureEventDetailSchema.pick({
+    id: true,
+    spaceId: true,
+    state: true,
+    resultDocumentId: true,
+    destinationProjectId: true,
+    resolvedToInbox: true,
+    errorMessage: true,
+    errorCode: true,
+  })
+    .partial({
+      destinationProjectId: true,
+      resolvedToInbox: true,
+      errorMessage: true,
+      errorCode: true,
+    })
+    .strip(),
 });
 export type CaptureDetailResponse = z.infer<typeof CaptureDetailResponseSchema>;
 
@@ -705,7 +710,7 @@ export async function checkCapture(
   );
   if (
     capture.id !== receipt.captureEventId ||
-    (config.spaceId && capture.spaceId && capture.spaceId !== config.spaceId)
+    capture.spaceId !== config.spaceId
   ) {
     throw new Error("The reply belongs to another save.");
   }

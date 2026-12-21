@@ -131,7 +131,7 @@ function createFakeBackgroundEnv(initialConfig?: ExtensionConfig) {
 }
 
 const VALID_CONFIG: ExtensionConfig = {
-  spaceId: "space-a",
+  spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
   apiBaseUrl: "https://api.almetia.com",
   token: "alm_pat_bg_test_token",
   expiresAt: "2027-06-01T00:00:00.000Z",
@@ -325,6 +325,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
       apiBaseUrl: "https://api.almetia.com",
       portalBaseUrl: "https://app.almetia.com",
       token: "alm_pat_bg_f13",
+      spaceId: VALID_CONFIG.spaceId,
     });
     const payloadStore = createMemoryPayloadStore();
 
@@ -348,6 +349,7 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
         return new Response(
           JSON.stringify({
             capture: {
+              spaceId: VALID_CONFIG.spaceId,
               id: captureId,
               provider: "web_clip",
               state: "completed",
@@ -941,7 +943,10 @@ test("returns duplicate, fallback and Highlight capture IDs without replacing th
 });
 
 test("a mismatched capture cannot receive a passage and a stale Space cannot start a save [control:capture-owner]", async () => {
-  const env = createFakeBackgroundEnv({ ...VALID_CONFIG, spaceId: "space-a" });
+  const env = createFakeBackgroundEnv({
+    ...VALID_CONFIG,
+    spaceId: VALID_CONFIG.spaceId,
+  });
   const calls: string[] = [];
   const controller = createBackgroundController({
     api: env.api,
@@ -951,7 +956,8 @@ test("a mismatched capture cannot receive a passage and a stale Space cannot sta
       if (url.endsWith("/captures/page")) return Response.json(pending);
       return Response.json({
         capture: {
-          id: "other-event",
+          spaceId: VALID_CONFIG.spaceId,
+          id: "4da99a56-176d-433c-ba46-fdc321d54b2c",
           state: "completed",
           resultDocumentId: documentId,
         },
@@ -973,7 +979,7 @@ test("a mismatched capture cannot receive a passage and a stale Space cannot sta
   expect((await readOfflineQueue(env.storage))[0]).toMatchObject({
     documentId: null,
     captureEventId: eventId,
-    ownerSpaceId: "space-a",
+    ownerSpaceId: VALID_CONFIG.spaceId,
   });
 });
 
@@ -990,6 +996,7 @@ test("a failed or discarded Capture Event cannot attach a Highlight [control:cap
           ? Response.json({ ...pending, duplicate: true, jobQueued: false })
           : Response.json({
               capture: {
+                spaceId: VALID_CONFIG.spaceId,
                 id: eventId,
                 state,
                 resultDocumentId: documentId,

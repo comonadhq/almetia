@@ -868,9 +868,7 @@ function captureProgress(
 ): OfflineQueueEntry {
   if (
     capture.id !== entry.captureEventId ||
-    ("spaceId" in capture &&
-      capture.spaceId !== undefined &&
-      capture.spaceId !== config.spaceId)
+    capture.spaceId !== config.spaceId
   ) {
     return {
       ...entry,
@@ -883,7 +881,6 @@ function captureProgress(
     ...entry,
     serverCaptureFailed: false,
     projectId:
-      "destinationProjectId" in capture &&
       capture.destinationProjectId !== undefined
         ? capture.destinationProjectId
         : entry.projectId,

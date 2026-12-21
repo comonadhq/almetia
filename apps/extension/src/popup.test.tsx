@@ -12,6 +12,7 @@ import {
 } from "./lib/offline-queue";
 import { cleanup, render, screen, userEvent, waitFor } from "./test/setup";
 
+const testSpaceId = "29c41eff-c271-4b00-9bf2-51072f2183b7";
 const { ClipperPopup } = await import("./popup");
 
 afterEach(cleanup);
@@ -155,7 +156,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
-          spaceId: "space-a",
+          spaceId: testSpaceId,
         },
       },
     });
@@ -202,7 +203,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
-          spaceId: "space-a",
+          spaceId: testSpaceId,
         },
       },
     });
@@ -310,7 +311,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
-          spaceId: "space-a",
+          spaceId: testSpaceId,
         },
       },
     });
@@ -353,7 +354,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_stored_token",
-          spaceId: "space-a",
+          spaceId: testSpaceId,
         },
       },
       tab: {
@@ -575,7 +576,7 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
           token: "alm_pat_yt_offline_test",
-          spaceId: "space-a",
+          spaceId: testSpaceId,
         },
       },
       tab: {
@@ -911,7 +912,7 @@ function mountCapture(reply: unknown, override?: FetchLike) {
   installMockChrome({
     stored: {
       [STORAGE_KEY_CONFIG]: {
-        spaceId: "space-a",
+        spaceId: testSpaceId,
         apiBaseUrl: "https://api.almetia.com",
         token: "alm_pat_local_fixture",
       },
@@ -1147,6 +1148,7 @@ test("check progress and retry follow the original page through Inbox recovery [
     if (path.endsWith("/detail"))
       return Response.json({
         capture: {
+          spaceId: testSpaceId,
           id: captureEventId,
           state: "failed",
           resultDocumentId: null,
@@ -1162,6 +1164,7 @@ test("check progress and retry follow the original page through Inbox recovery [
     )
       return Response.json({
         capture: {
+          spaceId: testSpaceId,
           id: captureEventId,
           state: "completed",
           resultDocumentId: documentId,

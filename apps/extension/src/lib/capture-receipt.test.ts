@@ -11,7 +11,11 @@ import {
   submitCapture,
 } from "./clipper";
 
-const config = { apiBaseUrl: "https://api.example.test", token: "local" };
+const config = {
+  spaceId: "29c41eff-c271-4b00-9bf2-51072f2183b7",
+  apiBaseUrl: "https://api.example.test",
+  token: "local",
+};
 const intent: CaptureIntent = {
   url: "https://example.test",
   mode: "url_only",
@@ -56,7 +60,12 @@ test("submission alone cannot establish a completed page [control:capture-destin
   }
   const partial = await checkCapture(config, resolveCapture(facts), async () =>
     Response.json({
-      capture: { id: eventId, state: "processing", resultDocumentId: docId },
+      capture: {
+        spaceId: config.spaceId,
+        id: eventId,
+        state: "processing",
+        resultDocumentId: docId,
+      },
     }),
   );
   expect(partial).toEqual(resolveCapture(facts));
@@ -84,6 +93,7 @@ test("identity and grouping keep the first error and the request order [control:
       if (failure === "read") throw Error("read");
       return Response.json({
         capture: {
+          spaceId: config.spaceId,
           id: eventId,
           state: "completed",
           resultDocumentId: docId,
@@ -124,5 +134,25 @@ test("identity and grouping keep the first error and the request order [control:
             : [submitPath, "commit", detailPath],
       );
     }
+  }
+});
+
+test("rejects an unscoped or malformed detail before opening the Document [control:capture-reply-scope]", async () => {
+  const current = {
+    ...config,
+    spaceId: "70fc7ad6-9e8f-408b-91a3-af0858b0467b",
+  };
+  for (const fields of [
+    { resultDocumentId: docId },
+    { spaceId: current.spaceId, resultDocumentId: "wrong-document" },
+    { spaceId: docId, resultDocumentId: docId },
+  ]) {
+    await expect(
+      checkCapture(current, resolveCapture(facts), async () =>
+        Response.json({
+          capture: { id: eventId, state: "completed", ...fields },
+        }),
+      ),
+    ).rejects.toThrow();
   }
 });
