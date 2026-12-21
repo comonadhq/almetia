@@ -30,6 +30,7 @@ import {
   listFailedOutboxEntries,
 } from "./failed-outbox";
 import {
+  emptyMobileReviewSession,
   readVerifiedMobileReviewSession,
   type VerifiedMobileReviewSession,
 } from "./mobile-review";
@@ -814,23 +815,8 @@ export function readVerifiedMobileTodayView(
     readonly pinnedHighlightIds?: readonly string[] | undefined;
   },
 ): MobileTodayView {
-  const emptyReviewSession = (): VerifiedMobileReviewSession => ({
-    authorized: false,
-    spaceId: null,
-    projectId: null,
-    projectPaused: false,
-    projects: [],
-    totalDueRecall: 0,
-    rediscover: [],
-    recall: [],
-    reflect: [],
-    items: [],
-    activeEnrolmentKeys: new Set(),
-    linkCandidates: [],
-    pendingReviewEventCount: 0,
-  });
   const emptyTodayView = (
-    reviewSession: VerifiedMobileReviewSession = emptyReviewSession(),
+    reviewSession: VerifiedMobileReviewSession = emptyMobileReviewSession(),
   ): MobileTodayView => ({
     authorized: false,
     spaceId: null,
@@ -915,7 +901,10 @@ export function readVerifiedMobileTodayView(
           recall: reviewSession.recall.length,
           rediscover: reviewSession.rediscover.length,
           reflect: reviewSession.reflect.length,
-          dueTotal: reviewSession.items.length,
+          dueTotal:
+            reviewSession.totalDueRecall +
+            reviewSession.rediscover.length +
+            reviewSession.reflect.length,
           totalDueRecall: reviewSession.totalDueRecall,
         },
         reviewSession,

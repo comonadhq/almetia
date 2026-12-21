@@ -20,7 +20,9 @@ import {
   EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
   ensureMobileReflectSourceCitation,
   formatMobileClozePrompt,
+  mobileExtraPractice,
   mobileReviewOwnerKey,
+  mobileReviewRemainder,
   parseWidgetExposureDeepLink,
   previewMobileRecallGrade,
   readMobileReflectDraftForItem,
@@ -30,6 +32,7 @@ import {
   reconcileMobileReflectDraft,
   recordMobileReviewEvent,
   recordMobileWidgetExposure,
+  resumeMobileReviewSession,
   saveMobileReflectNote,
   toggleMobileLearningEnrolment,
   updateMobileReflectDraftForItem,
@@ -581,6 +584,9 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     expect(globalSession.recall.some((item) => item.cardId === CARD_ID)).toBe(
       true,
     );
+    expect(
+      mobileExtraPractice(globalSession, "ROEDIGER").map((q) => q.cardId),
+    ).toEqual([CARD_ID]);
 
     // Paused Project view reports projectPaused=true with zero items
     const pausedProjectSession = readVerifiedMobileReviewSession({
@@ -591,6 +597,7 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     });
     expect(pausedProjectSession.projectPaused).toBe(true);
     expect(pausedProjectSession.items).toHaveLength(0);
+    expect(mobileExtraPractice(pausedProjectSession, "")).toEqual([]);
 
     // Pausing HL_RECALL_ID offline immediately removes it from the queue
     const pauseOutcome = toggleMobileLearningEnrolment({
@@ -608,6 +615,7 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       seed: 20261201,
     });
     expect(afterPause.recall).toHaveLength(0);
+    expect(mobileExtraPractice(afterPause, "")).toEqual([]);
 
     const signedOut = readVerifiedMobileReviewSession({
       sessionUserId: null,
@@ -616,7 +624,326 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     });
     expect(signedOut.authorized).toBe(false);
     expect(signedOut.items).toHaveLength(0);
+    expect(mobileExtraPractice(signedOut, "")).toEqual([]);
 
+    store.close();
+  });
+
+  test("a changed enrolment rejects stale Resume and Recall even when the replacement clock is older [control:mobile-review-fresh-learning]", async () => {
+    const store = await seedMobileStore();
+    const scope = {
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+    };
+    const initial = readVerifiedMobileReviewSession(scope);
+    const subject = { kind: "highlight" as const, highlightId: HL_RECALL_ID };
+    const key = `highlight:${HL_RECALL_ID}`;
+    const first = initial.enrolments.get(key);
+    const item = initial.recall[0];
+    if (!first || !item) throw new Error("Expected an active enrolment");
+    const skipped = { ...initial, skippedKeys: new Set([item.key]) };
+    expect(mobileReviewRemainder(skipped)).toEqual({ skipped: 1, unseen: 0 });
+    const paused = toggleMobileLearningEnrolment({
+      ...scope,
+      subject,
+      status: "paused",
+      expected: first,
+    });
+    if (paused.kind !== "ok") throw new Error("Expected a queued pause");
+    const queued = readVerifiedMobileReviewSession(scope).enrolments.get(key);
+    if (!queued) throw new Error("Expected a paused enrolment");
+    expect(queued.status).toBe("paused");
+    store.markOutboxDispatched([paused.clientOpId]);
+    expect(
+      toggleMobileLearningEnrolment({
+        ...scope,
+        subject,
+        status: "active",
+        expected: queued,
+      }),
+    ).toEqual({ kind: "conflict" });
+    expect(
+      mobileReviewRemainder(
+        resumeMobileReviewSession(
+          skipped,
+          readVerifiedMobileReviewSession(scope),
+        ),
+      ),
+    ).toEqual({ skipped: 0, unseen: 0 });
+    const grade = () =>
+      recordMobileReviewEvent({
+        ...scope,
+        expectedRecall: { item, enrolment: first, projectId: null },
+        event: {
+          clientEventId: ClientEventIdSchema.parse(
+            "90000000-0000-4000-8000-000000000088",
+          ),
+          mode: "recall",
+          cardId: CARD_ID,
+          rating: 3,
+          reviewedAt: NOW_ISO,
+        },
+      });
+    expect(grade()).toEqual({
+      kind: "invalid",
+      message: "This card is no longer due. Refresh Review.",
+    });
+    const replacement = "70000000-0000-4000-8000-000000000016";
+    const older = "2026-10-01T00:00:00.000Z";
+    const next = {
+      cursorSeq: 31,
+      cursorXid: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      notes: [],
+      highlights: [],
+      recallCards: [],
+      learningEnrolments: [
+        {
+          id: replacement,
+          spaceId: SPACE_ID,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          status: "active" as const,
+          enrolledAt: older,
+          syncSeq: 31,
+          syncXid: 2,
+          updatedAt: older,
+          deletedAt: null,
+        },
+      ],
+    };
+    store.applyDelta(next);
+    const fresh = readVerifiedMobileReviewSession(scope);
+    expect(fresh.enrolments.get(key)).toMatchObject({
+      status: "active",
+      pendingOpId: null,
+      row: { id: replacement },
+    });
+    const staleUnboundId = "89000000-0000-4000-8000-000000000088";
+    store.enqueueSyncOp(
+      {
+        kind: "learning.enrolment.set",
+        clientOpId: staleUnboundId,
+        subject,
+        status: "paused",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2027-02-01T12:00:00.000Z" },
+    );
+    expect(
+      readVerifiedMobileReviewSession(scope).enrolments.get(key)?.status,
+    ).toBe("active");
+    store.deleteOutboxItem(staleUnboundId);
+    expect(grade()).toEqual({
+      kind: "invalid",
+      message: "This card is no longer due. Refresh Review.",
+    });
+    expect(
+      toggleMobileLearningEnrolment({
+        ...scope,
+        subject,
+        status: "paused",
+        expected: first,
+      }),
+    ).toEqual({ kind: "conflict" });
+    store.applyDelta({
+      ...next,
+      cursorSeq: 32,
+      learningEnrolments: next.learningEnrolments.map((row) => ({
+        ...row,
+        status: "paused",
+        syncSeq: 32,
+        updatedAt: "2027-02-01T12:00:00.000Z",
+      })),
+    });
+    expect(
+      readVerifiedMobileReviewSession(scope).enrolments.get(key)?.row.id,
+    ).toBe(replacement);
+    expect(
+      toggleMobileLearningEnrolment({
+        ...scope,
+        subject,
+        status: "active",
+        expected: queued,
+      }),
+    ).toEqual({ kind: "conflict" });
+    store.applyDelta({
+      ...next,
+      cursorSeq: 34,
+      learningEnrolments: next.learningEnrolments.flatMap((row) => [
+        { ...row, id: first.row.id, syncSeq: 33, deletedAt: NOW_ISO },
+        { ...row, syncSeq: 34, deletedAt: NOW_ISO },
+      ]),
+    });
+    const retired = readVerifiedMobileReviewSession(scope);
+    expect(retired.enrolments.has(key)).toBe(false);
+    expect(mobileExtraPractice(retired, "")).toEqual([]);
+    expect(grade()).toEqual({
+      kind: "invalid",
+      message: "This card is no longer due. Refresh Review.",
+    });
+    expect(store.listOutbox().map((row) => row.id)).toEqual([
+      paused.clientOpId,
+    ]);
+    expect(store.listRecallCards()[0]?.due_at).toBe("2026-12-01T09:00:00.000Z");
+    store.applyDelta({
+      ...next,
+      cursorSeq: 35,
+      learningEnrolments: next.learningEnrolments.map((row) => ({
+        ...row,
+        id: "70000000-0000-4000-8000-000000000017",
+        syncSeq: 0,
+        syncXid: 0,
+      })),
+    });
+    const pending = readVerifiedMobileReviewSession(scope);
+    expect(pending.enrolments.get(key)?.canChange).toBe(false);
+    expect(pending.dueRecallIds).toEqual([]);
+    expect(mobileExtraPractice(pending, "")).toEqual([]);
+    expect(
+      toggleMobileLearningEnrolment({ ...scope, subject, status: "paused" }),
+    ).toEqual({ kind: "conflict" });
+    expect(store.listOutbox().map((row) => row.id)).toEqual([
+      paused.clientOpId,
+    ]);
+    store.close();
+  });
+
+  test("offline Archive releases a chosen question. A future card stays in practice, outside scheduled Recall [control:mobile-review-eligibility]", async () => {
+    const store = await seedMobileStore();
+    const scope = {
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+    };
+    const questionId = "50000000-0000-4000-8000-000000000099";
+    const future = "50000000-0000-4000-8000-000000000098";
+    const card = {
+      spaceId: SPACE_ID,
+      mode: "qa",
+      front: "How many?",
+      back: "Five",
+      reps: 0,
+      muted: false,
+      dueAt: NOW_ISO,
+      createdAt: "2026-11-21T12:00:00.000Z",
+      updatedAt: NOW_ISO,
+      deletedAt: null,
+    };
+    store.applyDelta({
+      cursorSeq: 32,
+      cursorXid: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      notes: [],
+      highlights: [],
+      recallCards: [
+        { ...card, id: questionId, highlightId: HL_UNREAD_ID, syncSeq: 29 },
+        {
+          ...card,
+          id: future,
+          highlightId: HL_REFLECT_ID,
+          syncSeq: 30,
+          dueAt: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          ...card,
+          id: "50000000-0000-4000-8000-000000000097",
+          highlightId: HL_RECALL_ID,
+          syncSeq: 31,
+          muted: true,
+        },
+        {
+          ...card,
+          id: "50000000-0000-4000-8000-000000000096",
+          highlightId: "40000000-0000-4000-8000-000000000096",
+          syncSeq: 32,
+        },
+      ],
+    });
+    const initial = readVerifiedMobileReviewSession(scope);
+    expect(initial.dueRecallIds).toEqual([CARD_ID]);
+    expect(mobileExtraPractice(initial, "").map((q) => q.cardId)).toEqual([
+      CARD_ID,
+      future,
+    ]);
+    expect(
+      recordMobileReviewEvent({
+        ...scope,
+        event: {
+          clientEventId: ClientEventIdSchema.parse(
+            "90000000-0000-4000-8000-000000000089",
+          ),
+          mode: "recall",
+          cardId: future,
+          rating: 3,
+          reviewedAt: NOW_ISO,
+        },
+      }),
+    ).toEqual({
+      kind: "invalid",
+      message: "This card is no longer due. Refresh Review.",
+    });
+    expect(store.listOutbox()).toEqual([]);
+    const opId = "80000000-0000-4000-8000-000000000096";
+    store.enqueueSyncOp(
+      {
+        kind: "document.triage",
+        documentId: UNREAD_DOC_ID,
+        readingStatus: "archived",
+        clientOpId: opId,
+      },
+      { spaceId: SPACE_ID },
+    );
+    const archived = readVerifiedMobileReviewSession(scope);
+    expect(archived.dueRecallIds).toEqual([CARD_ID, questionId]);
+    expect(
+      mobileExtraPractice(archived, " Unread Inbox ").map((q) => q.cardId),
+    ).toEqual([questionId]);
+    store.deleteOutboxItem(opId);
+    expect(readVerifiedMobileReviewSession(scope).dueRecallIds).toEqual([
+      CARD_ID,
+    ]);
+    const reviewAt = "2026-11-24T12:00:00.000Z";
+    store.applyDelta({
+      cursorSeq: 34,
+      cursorXid: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      notes: [],
+      highlights: [],
+      recallCards: [],
+      reviewEvents: [
+        {
+          id: "93000000-0000-4000-8000-000000000089",
+          clientEventId: "90000000-0000-4000-8000-000000000089",
+          spaceId: SPACE_ID,
+          mode: "recall",
+          highlightId: HL_REFLECT_ID,
+          noteId: null,
+          cardId: future,
+          rating: 1,
+          surface: null,
+          reviewedAt: reviewAt,
+          clientReviewedAt: reviewAt,
+          receivedAt: reviewAt,
+          durationMs: null,
+          syncSeq: 34,
+          syncXid: 2,
+          createdAt: reviewAt,
+        },
+      ],
+    });
+    const ranked = readVerifiedMobileReviewSession(scope);
+    expect(mobileExtraPractice(ranked, "").map((q) => q.cardId)).toEqual([
+      future,
+      CARD_ID,
+    ]);
+    expect(ranked.dueRecallIds).toEqual([CARD_ID]);
     store.close();
   });
 
