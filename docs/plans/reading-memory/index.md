@@ -15,7 +15,7 @@ terms: [Space, Document, Snapshot, Highlight, Standalone Highlight, Evergreen No
 # Readers choose what to keep, practise and share
 
 A reader finishes a Document. One sentence is worth remembering. Every journey below follows that sentence.
-The [mobile brief](B07.md) covers the same choices after a disconnect.
+The [capture brief](B08.md) follows the passage from the browser to the phone, web and a connected assistant.
 
 ## Context
 
@@ -23,7 +23,7 @@ The [mobile brief](B07.md) covers the same choices after a disconnect.
 - Search, Projects, Notes and assistant citations open saved passages. The [passage checks](../../../formal/passage-navigation-contract.md) cover return paths.
 - The [practice checks](../../../formal/recall-practice-contract.md) cover card confirmation, due work and Extra Practice.
 - The [removal checks](../../../formal/removal-contract.md) cover the end of practice, deletion and Agent Requests.
-- Mobile checks the original passage and revision before deletion. The [offline checks](../../../formal/offline-removal-links.json) cover both kinds of Standalone Highlight.
+- Mobile checks the original passage and revision before deletion. The [offline checks](../../../formal/offline-removal-contract.md) cover both kinds of Standalone Highlight.
 - Each connection has a separate content scope and set of actions. New library connections can save unfiled material.
 - An assistant with offline access can renew within the approved deadline.
 
@@ -195,8 +195,8 @@ Demo. Clip a passage, read on mobile, change learning offline and verify the res
 Proof. `bun test apps/mobile/src/test/mobile-s3-flows.test.tsx`
 Depends on. M3.
 Blocks.
-- B07 Apply the same commands and conflict rules to offline sync and mobile. Lane. mobile. Brief. B07.md.
-- B08 Verify capture channels, desktop, keyboard, motion and accessible recovery. Lane. web. Depends on. B07. Brief. stub.
+- B07 Apply the same commands and conflict rules to offline sync and mobile. Lane. mobile. Brief. done.
+- B08 Verify capture channels, desktop, keyboard, motion and accessible recovery. Lane. web. Depends on. B07. Brief. B08.md.
 
 ## Not yet specified
 
