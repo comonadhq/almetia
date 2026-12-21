@@ -27,6 +27,7 @@ import {
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type SpacePrincipal, sha256Hex } from "../auth/jwks";
+import { waitForSyncVisibility } from "../../../../tooling/e2e/sync-visibility";
 import { pullSpaceDelta, pushSpaceOps, validatePushOpScope } from "./sync";
 
 const DB_URL =
@@ -592,6 +593,7 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       expect(capRow?.errorCode).toBe("dispatch_failed");
     }
 
+    await waitForSyncVisibility(spaceDb);
     const delta = await withSpaceTransaction(
       spaceDb,
       { userId: USER_ID, role: "authenticated" },

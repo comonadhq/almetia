@@ -33,6 +33,7 @@ import {
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
+import { waitForSyncVisibility } from "../sync-visibility";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -980,6 +981,7 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
     expect(storedCapture?.resolvedToInbox).toBe(true);
     expect(storedCapture?.payload).not.toBeNull();
 
+    await waitForSyncVisibility(spaceDb);
     const pullResp = await app.request(
       "/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=500",
       {

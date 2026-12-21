@@ -28,6 +28,7 @@ import {
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
+import { waitForSyncVisibility } from "../../../../tooling/e2e/sync-visibility";
 import {
   createNote,
   deleteNoteById,
@@ -575,6 +576,7 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       expect(pushed.results[3].reason).toBe("not_found");
     }
 
+    await waitForSyncVisibility(spaceDb);
     const pulled = await withSpaceTransaction(
       spaceDb,
       { userId: USER_A, role: "authenticated" },
