@@ -1025,6 +1025,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       return;
     const text = (form === "clip" ? selectionText : quickHighlightText).trim();
     const comment = (form === "clip" ? note : quickHighlightNote).trim();
+    if (!text && comment) {
+      setOutcome({
+        state: "failed",
+        message: "Add a Highlight excerpt to save this note.",
+      });
+      return;
+    }
     if (!text && kind !== "page") return;
     const generation = tabGenRef.current;
     const draft = edits.current[form];

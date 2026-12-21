@@ -1196,3 +1196,31 @@ test("check progress and retry follow the original page through Inbox recovery [
     "/v1/captures/retry",
   ]);
 });
+
+test("a note needs a passage before a page save [control:capture-note]", async () => {
+  const requests: string[] = [];
+  const user = mountCapture(null, async (url) => {
+    requests.push(url);
+    return Response.json({
+      mode: "url_only",
+      captureEventId,
+      jobQueued: true,
+      duplicate: false,
+      resolvedToInbox: false,
+      uploadId: null,
+      documentId: null,
+    });
+  });
+  await user.type(
+    await screen.findByLabelText("Note (optional)"),
+    "Keep this thought",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Save page to Almetia" }),
+  );
+  expect(requests).toEqual([]);
+  expect(screen.getByDisplayValue("Keep this thought")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "Save result" }).textContent).toBe(
+    "Add a Highlight excerpt to save this note.",
+  );
+});
