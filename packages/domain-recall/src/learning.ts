@@ -712,6 +712,49 @@ export interface DailyRecallCandidate {
   readonly documentBrainStatus?: BrainState | string | null;
 }
 
+export interface PracticeCandidate extends DailyRecallCandidate {
+  readonly recentMissCount: number;
+}
+
+export type PracticeInput<T extends PracticeCandidate = PracticeCandidate> =
+  readonly T[];
+export type PracticeSelection<T extends PracticeCandidate = PracticeCandidate> =
+  readonly T[];
+
+function eligibleForRecall(entry: DailyRecallCandidate) {
+  return (
+    entry.enrolled &&
+    entry.pausedByProject !== true &&
+    !entry.card.muted &&
+    !isUnreadNoneDocument(
+      entry.documentReadingStatus,
+      entry.documentBrainStatus,
+    )
+  );
+}
+
+function byDueTime(a: DailyRecallCandidate, b: DailyRecallCandidate) {
+  const dueDelta = a.card.dueAt.getTime() - b.card.dueAt.getTime();
+  if (dueDelta !== 0) return dueDelta;
+  return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
+}
+
+export const selectExtraPractice = <T extends PracticeCandidate>(
+  candidates: PracticeInput<T>,
+): PracticeSelection<T> => {
+  const ranked = candidates
+    .filter(eligibleForRecall)
+    .sort((a, b) => b.recentMissCount - a.recentMissCount || byDueTime(a, b));
+
+  const selected = new Map<string, T>();
+  for (const entry of ranked) {
+    if (selected.has(entry.card.id)) continue;
+    selected.set(entry.card.id, entry);
+    if (selected.size === 5) break;
+  }
+  return [...selected.values()];
+};
+
 export interface DailyRediscoverCandidate {
   readonly subjectKey: string;
   readonly enrolled: boolean;
@@ -788,20 +831,9 @@ export function countDueRecall<T extends DailyRecallCandidate>(
   const eligibleRecall = input.recall
     .filter(
       (entry) =>
-        entry.enrolled &&
-        entry.pausedByProject !== true &&
-        !isUnreadNoneDocument(
-          entry.documentReadingStatus,
-          entry.documentBrainStatus,
-        ) &&
-        !entry.card.muted &&
-        entry.card.dueAt.getTime() <= nowMs,
+        eligibleForRecall(entry) && entry.card.dueAt.getTime() <= nowMs,
     )
-    .sort((a, b) => {
-      const dueDelta = a.card.dueAt.getTime() - b.card.dueAt.getTime();
-      if (dueDelta !== 0) return dueDelta;
-      return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
-    });
+    .sort(byDueTime);
 
   return {
     totalDueRecall: eligibleRecall.length,
