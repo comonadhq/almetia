@@ -6,6 +6,8 @@ import {
   SYNC_PUSH_OP_KINDS,
   SYNC_PUSH_WRITE_SCOPES,
   SyncCaptureEventSchema,
+  McpSyncPushInputSchema,
+  type SyncPushOpInput,
   SyncPushInputSchema,
   SyncPushOpResultSchema,
   SyncPushOpSchema,
@@ -161,6 +163,16 @@ function makeSampleOps() {
         reviewedAt: ISO_TS,
       },
     },
+    {
+      clientOpId: "op-19",
+      kind: "removal.confirm",
+      spaceId: UUID_A,
+      action: { kind: "delete_note", noteId: UUID_B },
+      basis: {
+        kind: "cached",
+        rows: [{ kind: "note", id: UUID_B, syncSeq: 12 }],
+      },
+    },
   ] as const;
 }
 
@@ -191,7 +203,7 @@ describe("sync.push and capture_events pull schemas", () => {
     );
   });
 
-  test("parses all 20 discriminated op kinds, rejects empty highlight.update patches, rejects missing triage statuses, and rejects unknown keys [criterion:OPS-2]", () => {
+  test("parses all discriminated op kinds, rejects empty highlight.update patches, rejects missing triage statuses, and rejects unknown keys [criterion:OPS-2]", () => {
     const sample = makeSampleOps();
     const parsed = SyncPushInputSchema.parse({ ops: [...sample] });
     expect(parsed.ops.map((op) => op.kind)).toEqual([...SYNC_PUSH_OP_KINDS]);
@@ -436,5 +448,73 @@ describe("sync.push and capture_events pull schemas", () => {
         payload: { secretHtml: "never synced" },
       }).success,
     ).toBe(false);
+  });
+});
+
+test("offline confirmations bind the Space, target, origin and revision without exposing removal to MCP [control:offline-command]", () => {
+  const row = {
+    kind: "highlight",
+    id: UUID_B,
+    documentId: null,
+    convertedFromDocumentId: UUID_A,
+    syncSeq: 10,
+  } as const;
+  const op = {
+    clientOpId: "confirmed",
+    kind: "removal.confirm",
+    spaceId: UUID_A,
+    action: { kind: "delete_highlight", highlightId: UUID_B },
+    basis: { kind: "cached", rows: [row] },
+  } satisfies SyncPushOpInput;
+  expect(SyncPushOpSchema.parse(op)).toEqual(op);
+  expect(McpSyncPushInputSchema.safeParse({ ops: [op] }).success).toBe(false);
+  for (const rows of [
+    [],
+    [row, row],
+    [{ ...row, syncSeq: 0 }],
+    [{ ...row, documentId: UUID_A }],
+    [{ ...row, convertedFromDocumentId: undefined }],
+    [{ ...row, id: UUID_A }],
+  ]) {
+    expect(
+      SyncPushOpSchema.safeParse({ ...op, basis: { ...op.basis, rows } })
+        .success,
+    ).toBe(false);
+  }
+  const preview = {
+    ...op,
+    action: {
+      kind: "delete_document",
+      documentId: UUID_B,
+      includeHighlights: true,
+    },
+    basis: { kind: "preview", expiresAt: ISO_TS, previewKey: "a".repeat(64) },
+  };
+  expect(requiredScopesForSyncPushOp(SyncPushOpSchema.parse(preview))).toEqual([
+    "documents:write",
+    "highlights:write",
+  ]);
+  const pause = {
+    kind: "learning.enrolment.set",
+    clientOpId: "p",
+    status: "paused",
+    subject: { kind: "highlight", highlightId: UUID_B },
+    enrolmentId: UUID_A,
+  } satisfies SyncPushOpInput;
+  expect(SyncPushOpSchema.safeParse(pause).success).toBe(false);
+  expect(SyncPushOpSchema.parse({ ...pause, baseSyncSeq: 2 })).toEqual({
+    ...pause,
+    baseSyncSeq: 2,
+  });
+  const deletion = {
+    kind: "highlight.delete",
+    id: UUID_A,
+    clientOpId: "delete",
+    origin: { documentId: null, convertedFromDocumentId: UUID_B },
+  } satisfies SyncPushOpInput;
+  expect(SyncPushOpSchema.safeParse(deletion).success).toBe(false);
+  expect(SyncPushOpSchema.parse({ ...deletion, baseSyncSeq: 2 })).toEqual({
+    ...deletion,
+    baseSyncSeq: 2,
   });
 });

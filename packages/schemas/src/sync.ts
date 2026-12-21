@@ -15,6 +15,7 @@ import {
   NoteSlugSchema,
 } from "./notes";
 import { ProjectStatusSchema } from "./projects";
+import { RemovalActionSchema, RemovalPreviewSchema } from "./removal";
 import { ReadingProgressUnitSchema } from "./reader-text";
 import {
   LearningBulkPauseProjectInputSchema,
@@ -82,6 +83,7 @@ export const SYNC_PUSH_OP_KINDS = [
   "learning.enrolment.bulk_pause",
   "project.learning_pause.set",
   "review.event.record",
+  "removal.confirm",
 ] as const;
 export type SyncPushOpKind = (typeof SYNC_PUSH_OP_KINDS)[number];
 
@@ -165,11 +167,94 @@ export const HighlightUpdateSyncOpSchema = z
     },
   );
 
-export const HighlightDeleteSyncOpSchema = z.strictObject({
-  clientOpId: ClientOpIdSchema,
-  kind: z.literal("highlight.delete"),
-  id: z.uuid(),
-});
+const hasOneOrigin = (origin: {
+  documentId: string | null;
+  convertedFromDocumentId: string | null;
+}) => origin.documentId === null || origin.convertedFromDocumentId === null;
+const HighlightOriginSchema = z
+  .strictObject({
+    documentId: z.uuid().nullable(),
+    convertedFromDocumentId: z.uuid().nullable(),
+  })
+  .refine(hasOneOrigin);
+
+export const HighlightDeleteSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("highlight.delete"),
+    id: z.uuid(),
+    baseSyncSeq: z.int().positive().optional(),
+    origin: HighlightOriginSchema.optional(),
+  })
+  .refine((op) => (op.origin === undefined) === (op.baseSyncSeq === undefined));
+
+const revisionFields = { id: z.uuid(), syncSeq: z.int().positive() };
+export const RemovalRevisionSchema = z.discriminatedUnion("kind", [
+  z
+    .strictObject({
+      kind: z.literal("highlight"),
+      ...revisionFields,
+      ...HighlightOriginSchema.shape,
+    })
+    .refine(hasOneOrigin),
+  z.strictObject({
+    kind: z.enum([
+      "document",
+      "note",
+      "card",
+      "enrolment",
+      "project",
+      "snapshot",
+      "link",
+    ]),
+    ...revisionFields,
+  }),
+]);
+export type RemovalRevision = z.infer<typeof RemovalRevisionSchema>;
+export const RemovalBasisSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("cached"),
+    rows: z
+      .array(RemovalRevisionSchema)
+      .min(1)
+      .max(2000)
+      .refine(
+        (rows) =>
+          new Set(rows.map((row) => row.kind + ":" + row.id)).size ===
+          rows.length,
+      ),
+  }),
+  z.strictObject({
+    kind: z.literal("preview"),
+    previewKey: RemovalPreviewSchema.shape.previewKey,
+    expiresAt: RemovalPreviewSchema.shape.expiresAt,
+  }),
+]);
+export type RemovalBasis = z.infer<typeof RemovalBasisSchema>;
+export const RemovalConfirmSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("removal.confirm"),
+    spaceId: z.uuid(),
+    action: RemovalActionSchema,
+    basis: RemovalBasisSchema,
+  })
+  .refine(({ action, basis }) => {
+    if (basis.kind === "preview") return true;
+    const subject = action.kind === "end_learning" ? action.subject : action;
+    if ("documentId" in subject)
+      return basis.rows.some(
+        (row) => row.kind === "document" && row.id === subject.documentId,
+      );
+    if ("highlightId" in subject)
+      return basis.rows.some(
+        (row) => row.kind === "highlight" && row.id === subject.highlightId,
+      );
+    return basis.rows.some(
+      (row) => row.kind === "note" && row.id === subject.noteId,
+    );
+  });
+export type RemovalConfirmSyncOp = z.infer<typeof RemovalConfirmSyncOpSchema>;
 
 export const StandaloneHighlightCreateSyncOpSchema =
   StandaloneHighlightCreateInputSchema.extend({
@@ -258,14 +343,21 @@ export const CaptureCreateSyncOpSchema = z.strictObject({
   fallbackToInbox: z.boolean().default(true),
 });
 
-export const LearningEnrolmentSetSyncOpSchema = z.strictObject({
-  clientOpId: ClientOpIdSchema,
-  kind: z.literal("learning.enrolment.set"),
-  subject: LearningSubjectSchema,
-  status: LearningEnrolmentStatusSchema,
-  baseUpdatedAt: BaseUpdatedAtSchema,
-  baseSyncSeq: BaseSyncSeqSchema,
-});
+export const LearningEnrolmentSetSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("learning.enrolment.set"),
+    subject: LearningSubjectSchema,
+    status: LearningEnrolmentStatusSchema,
+    enrolmentId: z.uuid().optional(),
+    baseUpdatedAt: BaseUpdatedAtSchema,
+    baseSyncSeq: BaseSyncSeqSchema,
+  })
+  .refine(
+    (op) =>
+      op.enrolmentId === undefined ||
+      (op.baseSyncSeq !== undefined && op.baseSyncSeq > 0),
+  );
 
 export const LearningEnrolmentBulkPauseSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,
@@ -327,6 +419,7 @@ export const SyncPushOpSchema = z.discriminatedUnion("kind", [
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentBulkPauseSyncOpSchema,
   ProjectLearningPauseSetSyncOpSchema,
+  RemovalConfirmSyncOpSchema,
 ]);
 export type SyncPushOp = z.infer<typeof SyncPushOpSchema>;
 export type SyncPushOpInput = z.input<typeof SyncPushOpSchema>;
@@ -436,6 +529,23 @@ export function requiredScopesForSyncPushOp(
       return op.projectId !== undefined
         ? ["highlights:write", "projects:write"]
         : ["highlights:write"];
+    case "removal.confirm":
+      switch (op.action.kind) {
+        case "delete_document":
+          return op.action.includeHighlights
+            ? ["documents:write", "highlights:write"]
+            : ["documents:write"];
+        case "delete_highlight":
+          return ["highlights:write"];
+        case "delete_note":
+          return ["brain:write"];
+        case "end_learning":
+          return ["recall:write"];
+        default: {
+          const unreachable: never = op.action;
+          return unreachable;
+        }
+      }
     case "document.triage":
     case "document.update_progress":
     case "document.delete":
