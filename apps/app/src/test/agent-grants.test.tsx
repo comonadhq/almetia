@@ -240,6 +240,14 @@ function mockDoors(
               occurredAt: grant.createdAt,
             },
             {
+              id: secondProjectId,
+              kind: "write",
+              operation: "update",
+              tableName: "removal_requests",
+              rowId: secondProjectId,
+              occurredAt: grant.createdAt,
+            },
+            {
               id: secondTokenId,
               kind: "write",
               operation: "update",
@@ -331,6 +339,7 @@ test("[control:project-picker] creates a grant from the Share Preview, reads aud
   );
   await screen.findByText("documents.list · allowed");
   await screen.findByText("Updated Highlight · A short history of clocks");
+  expect(screen.getByText("Reviewed Agent Request")).toBeDefined();
   expect(document.body.textContent).not.toContain(secondProjectId);
   await user.click(button("Revoke Field notes agent"));
   await screen.findByText(/keep a copy/);

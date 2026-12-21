@@ -94,7 +94,7 @@ test("Settings separates pending Agent Requests from recent decisions and shows 
     "Keep 2 Highlights with their attribution and notes.",
   );
   expect(pending.textContent).toContain(
-    "Keep 1 Learning Enrolment and 3 Recall Cards",
+    "Keep 1 enrolment and 3 cards. Schedules stay the same.",
   );
   expect(pending.textContent).toContain("Expires 2099-12-21 10:15:00 UTC");
   const recent = card.getByRole("region", { name: "Recent decisions" });
@@ -130,9 +130,7 @@ test("only explicit approval applies the reviewed request, with Cancel and Escap
   expect(dialog.textContent).toContain(
     "Delete 2 Highlights with the Document.",
   );
-  expect(dialog.textContent).toContain(
-    "End 1 Learning Enrolment and retire 3 Recall Cards.",
-  );
+  expect(dialog.textContent).toContain("End 1 enrolment and retire 3 cards.");
   expect(dialog.textContent).toContain("Expires 2099-12-21 10:15:00 UTC");
   await waitFor(() => expect(document.activeElement).toBe(button("Cancel")));
   await user.keyboard("{Escape}");
@@ -356,7 +354,7 @@ test.each([
     "Delete Highlight",
     { kind: "delete_highlight", highlightId },
     `/highlights/${highlightId}`,
-    "Delete 1 Highlight.",
+    "Delete this Highlight and its note.",
     "Clear its Project links and daily pin.",
   ],
   [
@@ -405,12 +403,35 @@ test.each([
     const dialog = screen.getByRole("alertdialog", { name: `${label}?` });
     expect(dialog.textContent).toContain(effect);
     expect(dialog.textContent).toContain(consequence);
-    expect(dialog.textContent).toContain(
-      "End 1 Learning Enrolment and retire 1 Recall Card.",
-    );
+    expect(dialog.textContent).toContain("End 1 enrolment and retire 1 card.");
     expect(calls).toEqual([
       ["/trpc/agentRequests.list", {}],
       ["/trpc/agentRequests.list", {}],
     ]);
   },
 );
+
+test("a passage without practice has no schedule to retire [control:agent-request-impact]", async () => {
+  mockRequests(
+    trpcOk({
+      requests: [
+        {
+          ...request,
+          action: { kind: "delete_highlight", highlightId },
+          title: "The tide returns.",
+          highlightCount: 1,
+          cardCount: 0,
+          enrolmentCount: 0,
+        },
+      ],
+    }),
+  );
+  render(<AgentRequests />);
+  await userEvent
+    .setup()
+    .click(await screen.findByRole("button", { name: /^Review / }));
+  const dialog = screen.getByRole("alertdialog");
+  expect(dialog.textContent).toContain("No Recall Cards will change.");
+  expect(dialog.textContent).not.toContain("End 0");
+  expect(dialog.textContent).toContain("The tide returns.");
+});

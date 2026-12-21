@@ -36,6 +36,7 @@ import {
   isAuthRejectedError,
   subscribeOfflineStoreClear,
 } from "@/lib/offline-store";
+import { removalImpact } from "@/lib/removal-impact";
 
 type Stage =
   | { readonly kind: "loading" | "failed" | "stale" | "unavailable" }
@@ -106,33 +107,6 @@ const labels = {
   end_learning: "Remove from memory",
 } satisfies Record<RemovalAction["kind"], string>;
 
-function impact({
-  action,
-  highlightCount,
-  cardCount,
-  enrolmentCount,
-}: RemovalPreview) {
-  const passages = `${highlightCount} Highlight${highlightCount === 1 ? "" : "s"}`;
-  const cards = `${cardCount} card${cardCount === 1 ? "" : "s"}`;
-  const enrolments = `${enrolmentCount} enrolment${enrolmentCount === 1 ? "" : "s"}`;
-  switch (action.kind) {
-    case "delete_document":
-      return action.includeHighlights
-        ? `Delete ${passages} and their notes. End ${enrolments} and retire ${cards}. Separate Evergreen Notes stay saved.`
-        : `Keep ${passages} as Standalone Highlights with their attribution and notes. Keep ${enrolments} and ${cards} on their current schedules.`;
-    case "delete_highlight":
-      return `Delete this Highlight and its note. End ${enrolments} and retire ${cards}. Other Highlights and Evergreen Notes stay saved.`;
-    case "delete_note":
-      return `Delete this Evergreen Note and its links. End ${enrolments} and retire ${cards}. Cited passages stay saved.`;
-    case "end_learning":
-      return `End ${enrolments} and retire ${cards} from all practice. Keep the saved text, daily pin and review history. Search and permitted apps can still find the text. Starting again creates a new schedule.`;
-    default: {
-      const unhandled: never = action;
-      return unhandled;
-    }
-  }
-}
-
 interface RemovalProps {
   readonly action: RemovalAction;
   readonly onApplied: (receipt: RemovalReceipt) => void;
@@ -173,11 +147,12 @@ function RemovalImpact({
             <p className="border-l-2 border-evergreen pl-3 font-serif text-base leading-relaxed">
               {stage.preview.title}
             </p>
-            <p>{impact(stage.preview)}</p>
+            <p>{removalImpact(stage.preview)}</p>
           </>
         )}
       </div>
       {action.kind === "delete_document" &&
+        (!("preview" in stage) || stage.preview.highlightCount > 0) &&
         stage.kind !== "unavailable" &&
         stage.kind !== "stale" && (
           <Field className="min-h-11 flex-row items-center gap-2">

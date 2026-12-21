@@ -27,7 +27,7 @@ import {
   resolveAgentRequest,
 } from "@/lib/api";
 import type { PassageHref } from "@/lib/passage";
-import { formatCount } from "@/lib/portal-m2";
+import { removalImpact } from "@/lib/removal-impact";
 import { GrantTime } from "./agent-grant-form";
 
 const outcomes = {
@@ -55,16 +55,8 @@ function proposal(request: AgentRequest): {
   label: string;
   impact: string;
 } {
-  const { action, highlightCount, enrolmentCount, cardCount } = request;
-  const highlights = formatCount(highlightCount, "Highlight", "Highlights");
-  const enrolments = formatCount(
-    enrolmentCount,
-    "Learning Enrolment",
-    "Learning Enrolments",
-  );
-  const cards = formatCount(cardCount, "Recall Card", "Recall Cards");
-  const retire = `End ${enrolments} and retire ${cards}.`;
-  const removeLinks = "Clear its Project links and daily pin.";
+  const { action } = request;
+  const impact = removalImpact(request);
   switch (action.kind) {
     case "delete_document":
       return {
@@ -72,21 +64,19 @@ function proposal(request: AgentRequest): {
         label: action.includeHighlights
           ? "Delete Document and Highlights"
           : "Delete Document",
-        impact: action.includeHighlights
-          ? `Delete ${highlights} with the Document. ${retire} Clear their Project links and daily pins. Keep independent Evergreen Notes.`
-          : `Keep ${highlights} with their attribution and notes. Keep ${enrolments} and ${cards} on their current schedules.`,
+        impact,
       };
     case "delete_highlight":
       return {
         href: `/highlights/${action.highlightId}`,
         label: "Delete Highlight",
-        impact: `Delete ${highlights}. ${retire} ${removeLinks} Keep other passages and independent Evergreen Notes.`,
+        impact,
       };
     case "delete_note":
       return {
         href: `/notes/${action.noteId}`,
         label: "Delete Evergreen Note",
-        impact: `${retire} ${removeLinks} Keep the Highlights this Note cites.`,
+        impact,
       };
     case "end_learning":
       return {
@@ -98,7 +88,7 @@ function proposal(request: AgentRequest): {
           action.subject.kind === "note"
             ? "Remove Evergreen Note from memory"
             : "Remove Highlight from memory",
-        impact: `${retire} Keep the text in search, past reviews, Project links and any daily pin. New practice starts fresh.`,
+        impact,
       };
     default: {
       const exhaustive: never = action;
@@ -153,13 +143,19 @@ function DecisionButtons({
         <AlertDialogContent className="max-h-[90dvh] overflow-y-auto [overflow-wrap:anywhere] motion-reduce:transition-none">
           <AlertDialogTitle>{label}?</AlertDialogTitle>
           <AlertDialogDescription>
-            <bdi>{request.clientName}</bdi> requested this change to “
-            <bdi>{request.title}</bdi>”. {impact} Expires{" "}
-            <GrantTime value={request.expiresAt} />.
+            <bdi>{request.clientName}</bdi> requested this change.
           </AlertDialogDescription>
+          <p className="border-l-2 border-evergreen pl-3 font-serif text-base leading-relaxed">
+            <bdi>{request.title}</bdi>
+          </p>
+          <p className="text-sm">{impact}</p>
+          <p className="text-xs text-muted-foreground">
+            Expires <GrantTime value={request.expiresAt} />
+          </p>
           <div className="flex flex-wrap justify-end gap-2">
-            <AlertDialogClose>Cancel</AlertDialogClose>
+            <AlertDialogClose className="min-h-11">Cancel</AlertDialogClose>
             <AlertDialogClose
+              className="min-h-11"
               value="confirm"
               variant="destructive"
               data-agent-confirm={impact}

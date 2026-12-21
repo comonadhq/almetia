@@ -502,7 +502,7 @@ test.each(["Highlight", "Note"])(
     const name = "Delete " + kind;
     await user.click(await screen.findByRole("button", { name }));
     const dialog = within(await screen.findByRole("alertdialog"));
-    await dialog.findByText(/retire 0 cards/);
+    await dialog.findByText(/No Recall Cards will change/);
     await user.click(dialog.getByRole("button", { name }));
     await waitFor(() =>
       expect(testNavigation.pushed).toEqual([
