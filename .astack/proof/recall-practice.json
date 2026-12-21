@@ -204,12 +204,20 @@
       "obligation": "REMAIN"
     },
     {
+      "path": "tooling/e2e/m1.test.ts",
+      "obligation": "REMAIN"
+    },
+    {
       "path": "tooling/e2e/pilot-m2/portal.test.ts",
       "obligation": "PREVIEW"
     },
     {
       "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
       "obligation": "ACCESS"
+    },
+    {
+      "path": "tooling/e2e/sync-visibility.ts",
+      "obligation": "REMAIN"
     },
     {
       "path": "tooling/e2e/ui-smoke-review.spec.ts",
@@ -379,7 +387,7 @@
     "hides": "The server binds a confirmed draft to a source revision and one receipt. Eligibility applies to both queues. Only a grade moves the schedule.",
     "callersKnow": [
       "Preview a saved subject or a selection. Reuse the operation ID for an identical confirmation.",
-      "Continue from the last due time and ID. Show optional answers locally."
+      "Recheck skipped cards by ID and due time. Cache each batch before the first grade. Show optional answers locally."
     ],
     "deletionTest": "A reader skips ten questions and reaches the end of the page. Without the full count the eleventh question disappears.",
     "alternatives": [
@@ -599,7 +607,7 @@
     }
   ],
   "limits": [
-    "The bounded model omits remote suggestion latency and client storage. The mounted tests exercise retry and cancellation.",
+    "The bounded model omits remote suggestion latency and client storage. Mounted tests exercise retry, cancellation, offline recovery and 60 skips.",
     "The browser and PostgreSQL checks use disposable accounts. They do not exercise a hosted AI provider or mobile sync."
   ]
 }

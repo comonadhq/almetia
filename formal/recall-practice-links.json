@@ -41,6 +41,7 @@
       "controls": [
         "model-confirm",
         "memorise-browser",
+        "memorise-concurrent",
         "memorise-rollback",
         "memorise-replay",
         "memorise-doors",
@@ -67,6 +68,8 @@
         "b02-today-review-unit",
         "review-remainder",
         "review-mode-return",
+        "review-stale-skips",
+        "review-offline-batch",
         "review-continue",
         "practice-schedule",
         "practice-browser",

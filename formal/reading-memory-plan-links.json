@@ -28,7 +28,9 @@
         "extra-short",
         "memorise-doors",
         "review-mode-return",
-        "practice-source-return"
+        "practice-source-return",
+        "review-stale-skips",
+        "review-offline-batch"
       ]
     },
     {
