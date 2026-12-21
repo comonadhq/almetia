@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "specs": ["docs/plans/reading-memory/B05.md"],
+  "specs": ["formal/recall-practice-contract.md"],
   "tests": [
     "formal/RecallPractice.tla",
     "packages/domain-recall/src/practice.test.ts",

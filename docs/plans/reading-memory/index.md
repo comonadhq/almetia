@@ -15,13 +15,13 @@ terms: [Space, Document, Snapshot, Highlight, Standalone Highlight, Evergreen No
 # Readers choose what to keep, practise and share
 
 A reader finishes a Document. One sentence is worth remembering. Every journey below follows that sentence.
-The [practice brief](B05.md) connects a saved passage to a question and a schedule.
+The [removal brief](B06.md) covers the end of practice, content deletion and Agent Requests.
 
 ## Context
 
 - The web Reader now opens in one column. Details appear on demand.
 - Search, Projects, Notes and assistant citations open saved passages. The [passage checks](../../../formal/passage-navigation-contract.md) cover return paths.
-- The Reader reports a card count after promotion. The copy implies automatic practice. Promotion creates zero cards.
+- The [practice checks](../../../formal/recall-practice-contract.md) cover card confirmation, due work and Extra Practice.
 - Web Review offers a session skip. The mobile switch pauses a subject. Neither action ends learning.
 - Mobile hides Delete on a Standalone Highlight. Its sync operation rejects a Highlight without a Document.
 - Each connection has a separate content scope and set of actions. New library connections can save unfiled material.
@@ -192,8 +192,8 @@ Proof. `bun test apps/api/src/services/learning.test.ts`
 Depends on. M2.
 Blocks.
 - B04 Link capture, search, Projects and Notes to a passage. Lane. web. Brief. done.
-- B05 Preview cards and separate due work from Extra Practice. Lane. recall. Depends on. B04. Brief. B05.md.
-- B06 End learning or delete selected content, including through approved Agent Requests. Lane. platform. Depends on. B05. Brief. stub.
+- B05 Preview cards and separate due work from Extra Practice. Lane. recall. Depends on. B04. Brief. done.
+- B06 End learning or delete selected content, including through approved Agent Requests. Lane. platform. Depends on. B05. Brief. B06.md.
 
 ### M4 Complete the same tasks on every device
 
@@ -214,7 +214,7 @@ Blocks.
 ## Premises
 
 The [model and test notes](../../../formal/reading-memory-plan-contract.md) cover the proposed decisions, the Reader tests and two clock fixes.
-B05 must test Recall at the due time. B07 must test offline edits when device clocks disagree.
+B07 must test offline edits when device clocks disagree.
 
 - A clean Reader still needs visible controls. Reject a layout if readers must scroll up to leave or finish.
 - A direct library grant reaches unfiled material. An unfiled Highlight missing from permitted search disproves this claim.
