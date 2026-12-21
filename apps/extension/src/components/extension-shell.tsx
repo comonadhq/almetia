@@ -1250,6 +1250,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         setOutcome((previous) =>
           previous?.queueEntryId === action.entryId ? null : previous,
         );
+      else if (action?.type === "almetia:retry_queue_entry") {
+        setOutcome({
+          queueEntryId: action.entryId,
+          state: "pending",
+          message: "Saving. Check the queue for progress.",
+        });
+      }
       const config = await readExtensionConfig(webext.storage.local);
       if (!current() || config?.token !== activeConfig.token) return;
       setActiveConfig(config);

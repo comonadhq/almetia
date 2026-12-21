@@ -1303,3 +1303,46 @@ test("a rejected offline passage can return to Clip with its note [control:captu
   expect(screen.getByText("Original excerpt")).toBeTruthy();
   expect(screen.getByText("My note")).toBeTruthy();
 });
+
+test("a reopened queue announces rejection and recovery once [control:capture-announce]", async () => {
+  const user = mountCapture(null, async () => {
+    throw new TypeError("offline");
+  });
+  await user.type(
+    await screen.findByLabelText("Highlight excerpt (optional)"),
+    "Saved offline",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Save highlight only (Standalone)" }),
+  );
+  cleanup();
+  let valid = false;
+  const fetchImpl: FetchLike = async (url) => {
+    if (url.includes("/projects"))
+      return Response.json({ projects: [project] });
+    if (!url.endsWith("/standalone"))
+      return Response.json({ documents: [], nextCursor: null });
+    if (!valid)
+      return Response.json(
+        { message: "Project unavailable." },
+        { status: 404 },
+      );
+    return Response.json({
+      highlight: { id: highlightId, text: "Saved offline", note: null },
+      captureEventId,
+    });
+  };
+  render(<ClipperPopup fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("tab", { name: /Queue/ }));
+  const status = screen.getByRole("status", { name: "Save result" });
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(status.textContent).toBe("Project unavailable.");
+  valid = true;
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(status.textContent).toBe("Saved to Field notes.");
+  expect(
+    screen
+      .getAllByRole("status")
+      .filter((node) => node.textContent?.includes("Saved to Field notes.")),
+  ).toHaveLength(1);
+});
