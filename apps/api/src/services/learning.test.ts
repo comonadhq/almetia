@@ -1412,11 +1412,56 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       draft: { mode: "qa", front: "Start with what?", back: "Facts." },
     };
     const sql = spaceDb.client;
-    await sql`create or replace function public.reject_test_note() returns trigger language plpgsql as $$
-      begin if new.note_id is not null and exists (select 1 from public.notes where id=new.note_id and slug = new.note_id::text and title='First principles') then raise exception 'test enrolment failure'; end if; return new; end $$`;
+    const documentId = randomUUID();
+    const snapshotId = randomUUID();
+    const exact = "Start with facts.";
+    await sql`insert into public.documents (id,space_id,kind,title)
+      values (${documentId},${spaceId},'web','Principles')`;
+    await sql`insert into public.document_snapshots (id,space_id,document_id,markdown_content,extracted_with,content_hash)
+      values (${snapshotId},${spaceId},${documentId},${exact},'test',${randomUUID()})`;
+    const selection = {
+      kind: "selection",
+      documentId,
+      anchor: {
+        snapshotId,
+        exact,
+        prefix: "",
+        suffix: "",
+        startOffset: 0,
+        endOffset: exact.length,
+      },
+    };
+    const preview = z
+      .object({ version: z.string() })
+      .parse(
+        await (await post("preview", { source: selection, mode: "qa" })).json(),
+      );
+    const passage = {
+      ...input,
+      operationId: randomUUID(),
+      source: selection,
+      version: preview.version,
+    };
+    await sql`create function public.reject_test_enrolment() returns trigger language plpgsql as $$
+      begin
+        if exists (
+          select 1 from public.recall_cards c
+          where c.space_id=new.space_id and c.front='Start with what?'
+          and (c.note_id=new.note_id or c.highlight_id=new.highlight_id)
+        ) then raise exception 'test enrolment failure';
+        end if;
+        return new;
+      end $$`;
     try {
-      await sql`create trigger reject_test before insert on public.learning_enrolments for each row execute function public.reject_test_note()`;
+      await sql`create trigger reject_test before insert on public.learning_enrolments for each row execute function public.reject_test_enrolment()`;
       expect((await post("memorise", input)).status).toBe(500);
+      expect((await post("memorise", passage)).status).toBe(500);
+      expect(
+        await sql`select id from public.highlights where document_id=${documentId}`,
+      ).toHaveLength(0);
+      expect(
+        await sql`select id from public.capture_events where space_id=${spaceId} and idempotency_key=${"memorise:" + passage.operationId}`,
+      ).toHaveLength(0);
       expect(
         await sql`select id from public.recall_cards where note_id = ${noteId}`,
       ).toHaveLength(0);
@@ -1425,9 +1470,13 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       ).toHaveLength(0);
     } finally {
       await sql`drop trigger if exists reject_test on public.learning_enrolments`;
-      await sql`drop function public.reject_test_note()`;
+      await sql`drop function public.reject_test_enrolment()`;
     }
     expect((await post("memorise", input)).status).toBe(200);
+    expect((await post("memorise", passage)).status).toBe(200);
+    expect(
+      await sql`select c.id from public.recall_cards c join public.highlights h on h.id=c.highlight_id where h.document_id=${documentId}`,
+    ).toHaveLength(1);
     expect(
       await sql`select id from public.recall_cards where note_id = ${noteId}`,
     ).toHaveLength(1);

@@ -679,6 +679,22 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(
       await spaceDb.client`select id from public.recall_cards where note_id=${noteId}`,
     ).toHaveLength(1);
+    const practice = { topic: "What source?" };
+    const expected = {
+      questions: [
+        { cardId: saved.cardId, front: "What source?", back: "Private" },
+      ],
+    };
+    expect(await (await mcp("review_practice", practice)).json()).toMatchObject(
+      {
+        result: { structuredContent: expected },
+      },
+    );
+    expect(
+      await (await mcp("review_practice", practice, jwt2)).json(),
+    ).toMatchObject({
+      result: { structuredContent: { questions: [] } },
+    });
   });
 
   test("[control:agent-archive] OAuth, bound and personal tokens archive through each door without owner rights", async () => {

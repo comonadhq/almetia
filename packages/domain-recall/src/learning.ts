@@ -721,15 +721,18 @@ export type PracticeInput<T extends PracticeCandidate = PracticeCandidate> =
 export type PracticeSelection<T extends PracticeCandidate = PracticeCandidate> =
   readonly T[];
 
-function eligibleForRecall(entry: DailyRecallCandidate) {
-  return (
-    entry.enrolled &&
-    entry.pausedByProject !== true &&
-    !entry.card.muted &&
-    !isUnreadNoneDocument(
-      entry.documentReadingStatus,
-      entry.documentBrainStatus,
-    )
+export function eligibleRecall<T extends DailyRecallCandidate>(
+  candidates: readonly T[],
+): readonly T[] {
+  return candidates.filter(
+    (entry) =>
+      entry.enrolled &&
+      entry.pausedByProject !== true &&
+      !entry.card.muted &&
+      !isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ),
   );
 }
 
@@ -739,13 +742,17 @@ function byDueTime(a: DailyRecallCandidate, b: DailyRecallCandidate) {
   return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
 }
 
-export const selectExtraPractice = <T extends PracticeCandidate>(
+export function rankPractice<T extends PracticeCandidate>(
   candidates: PracticeInput<T>,
-): PracticeSelection<T> => {
-  const ranked = candidates
-    .filter(eligibleForRecall)
-    .sort((a, b) => b.recentMissCount - a.recentMissCount || byDueTime(a, b));
+): PracticeInput<T> {
+  return candidates.toSorted(
+    (a, b) => b.recentMissCount - a.recentMissCount || byDueTime(a, b),
+  );
+}
 
+export function firstFiveDistinct<T extends PracticeCandidate>(
+  ranked: PracticeInput<T>,
+): PracticeSelection<T> {
   const selected = new Map<string, T>();
   for (const entry of ranked) {
     if (selected.has(entry.card.id)) continue;
@@ -753,7 +760,13 @@ export const selectExtraPractice = <T extends PracticeCandidate>(
     if (selected.size === 5) break;
   }
   return [...selected.values()];
-};
+}
+
+export function selectExtraPractice<T extends PracticeCandidate>(
+  candidates: PracticeInput<T>,
+): PracticeSelection<T> {
+  return firstFiveDistinct(rankPractice(eligibleRecall(candidates)));
+}
 
 export interface DailyRediscoverCandidate {
   readonly subjectKey: string;
@@ -832,28 +845,25 @@ export function countDueRecall<T extends DailyRecallCandidate>(
   input: DueInput<T>,
 ): DueSummary<T> {
   const nowMs = input.now.getTime();
-  const eligibleRecall = input.recall
-    .filter(
-      (entry) =>
-        eligibleForRecall(entry) && entry.card.dueAt.getTime() <= nowMs,
-    )
+  const due = eligibleRecall(input.recall)
+    .filter((entry) => entry.card.dueAt.getTime() <= nowMs)
     .sort(byDueTime);
 
   const { after } = input;
   const offset = after
-    ? eligibleRecall.findIndex(
+    ? due.findIndex(
         ({ card }) =>
           card.dueAt.getTime() > after.dueAt.getTime() ||
           (card.dueAt.getTime() === after.dueAt.getTime() &&
             card.id > after.id),
       )
     : 0;
-  const start = offset < 0 ? eligibleRecall.length : offset;
+  const start = offset < 0 ? due.length : offset;
   const end = start + Math.max(0, input.limit);
   return {
-    totalDueRecall: eligibleRecall.length,
-    hasMoreRecall: end < eligibleRecall.length,
-    recall: eligibleRecall.slice(start, end),
+    totalDueRecall: due.length,
+    hasMoreRecall: end < due.length,
+    recall: due.slice(start, end),
   };
 }
 

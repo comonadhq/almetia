@@ -1,0 +1,605 @@
+{
+  "version": 1,
+  "change": "recall-practice",
+  "base": "c1995f1e503d5a8c5153e9782d9cccbb91715c6c",
+  "scope": [
+    {
+      "path": ".astack/proof/passage-navigation.json",
+      "obligation": "RETURN"
+    },
+    {
+      "path": ".astack/proof/recall-practice.json",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "ACCESS"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "COMMIT"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "COMMIT"
+    },
+    {
+      "path": "apps/api/src/services/learning.test.ts",
+      "obligation": "COMMIT"
+    },
+    {
+      "path": "apps/api/src/services/learning.ts",
+      "obligation": "ELIGIBLE"
+    },
+    {
+      "path": "apps/api/src/services/memorise.ts",
+      "obligation": "COMMIT"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/[id]/page.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/[id]/page.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/page.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/review/page.tsx",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/components/review/memorise-dialog.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/components/review/recall-card.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/components/review/rediscover-card.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/components/review/reflect-card.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/components/review/review-finish.tsx",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "apps/app/src/components/review/review-session.ts",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/app/src/components/review/review-source.tsx",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/lib/offline-store.ts",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/app/src/test/learning-controls.test.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/test/notes-editor.test.tsx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "apps/app/src/test/portal-m2.test.tsx",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/app/src/test/review-hotkeys.test.tsx",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "apps/app/src/test/review-session.test.tsx",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/app/src/test/today-navigation.test.tsx",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "apps/docs/content/docs/api-and-mcp.mdx",
+      "obligation": "ACCESS"
+    },
+    {
+      "path": "apps/docs/content/docs/quickstart.mdx",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "docs/plans/reading-memory/B04.md",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "docs/plans/reading-memory/B05.md",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "docs/plans/reading-memory/index.md",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "formal/RecallPractice.cfg",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "formal/RecallPractice.tla",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "formal/passage-navigation-contract.md",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "formal/passage-navigation-links.json",
+      "obligation": "RETURN"
+    },
+    {
+      "path": "formal/reading-memory-plan-links.json",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "formal/recall-practice-links.json",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "packages/domain-recall/src/learning.test.ts",
+      "obligation": "ELIGIBLE"
+    },
+    {
+      "path": "packages/domain-recall/src/learning.ts",
+      "obligation": "ELIGIBLE"
+    },
+    {
+      "path": "packages/domain-recall/src/practice.test.ts",
+      "obligation": "EXTRA"
+    },
+    {
+      "path": "packages/schemas/src/review.ts",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "packages/schemas/src/today.test.ts",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "packages/schemas/src/today.ts",
+      "obligation": "REMAIN"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/portal.test.ts",
+      "obligation": "PREVIEW"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
+      "obligation": "ACCESS"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-review.spec.ts",
+      "obligation": "EXTRA"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-recall/src/learning.ts",
+      "symbol": "DailyRecallCandidate"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Evergreen Note",
+      "Project",
+      "Capture Event",
+      "Learning Enrolment",
+      "Recall Card",
+      "Review Event",
+      "Extra Practice"
+    ],
+    "invariants": [
+      {
+        "name": "Preview, Cancel and rollback leave the passage and enrolment unchanged.",
+        "modelRef": "OnlyConfirmed"
+      },
+      {
+        "name": "One confirmation stores one card and one receipt, including after a lost reply.",
+        "modelRef": "OneCard"
+      },
+      {
+        "name": "An unread Document with no Brain State holds its card until Archive.",
+        "modelRef": "UnreadWaits"
+      },
+      {
+        "name": "The total counts each eligible card until a grade removes it. Skipping leaves it due.",
+        "modelRef": "StillDue"
+      },
+      {
+        "name": "An extra answer creates no grade and moves no due date.",
+        "modelRef": "ExtraUnchanged"
+      },
+      {
+        "name": "The source round trip restores the same question and answer state.",
+        "modelRef": "SameQuestion"
+      },
+      {
+        "name": "A preview cannot expose text to another Space or to a caller without permission.",
+        "modelRef": "Access"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/recall-practice-links.json",
+      "criteria": [
+        "PREVIEW",
+        "COMMIT",
+        "ELIGIBLE",
+        "REMAIN",
+        "EXTRA",
+        "RETURN",
+        "ACCESS"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PracticeInput",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "PracticeInput"
+        }
+      },
+      {
+        "name": "PracticeSelection",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "PracticeSelection"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "eligibleRecall",
+        "from": "PracticeInput",
+        "to": "PracticeInput",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "eligibleRecall"
+        },
+        "effects": []
+      },
+      {
+        "name": "rankPractice",
+        "from": "PracticeInput",
+        "to": "PracticeInput",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "rankPractice"
+        },
+        "effects": []
+      },
+      {
+        "name": "firstFiveDistinct",
+        "from": "PracticeInput",
+        "to": "PracticeSelection",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "firstFiveDistinct"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["firstFiveDistinct", "rankPractice", "eligibleRecall"],
+        "op": "o"
+      }
+    ],
+    "equality": "Compare ordered card IDs, question fields and every schedule field. Filtering, ranking and selecting leave the input unchanged and perform no writes.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:practice-composition"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:practice-composition"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:practice-composition"
+      }
+    ],
+    "typedWitness": "packages/domain-recall/src/practice.test.ts"
+  },
+  "abstraction": {
+    "hides": "The server binds a confirmed draft to a source revision and one receipt. Eligibility applies to both queues. Only a grade moves the schedule.",
+    "callersKnow": [
+      "Preview a saved subject or a selection. Reuse the operation ID for an identical confirmation.",
+      "Continue from the last due time and ID. Show optional answers locally."
+    ],
+    "deletionTest": "A reader skips ten questions and reaches the end of the page. Without the full count the eleventh question disappears.",
+    "alternatives": [
+      {
+        "name": "Save a selection and its card in two requests",
+        "rejectedBecause": "A lost reply can leave a passage without a card or create a second card."
+      },
+      {
+        "name": "Add an optional flag to a grade",
+        "rejectedBecause": "Dropping the flag changes the schedule during optional practice."
+      }
+    ],
+    "relation": [
+      {
+        "modelAction": "Preview",
+        "concrete": {
+          "path": "apps/api/src/services/memorise.ts",
+          "symbol": "loadMemoriseSource"
+        }
+      },
+      {
+        "modelAction": "Confirm",
+        "concrete": {
+          "path": "apps/api/src/services/memorise.ts",
+          "symbol": "memorise"
+        }
+      },
+      {
+        "modelAction": "Retry",
+        "concrete": {
+          "path": "apps/api/src/services/memorise.ts",
+          "symbol": "memorise"
+        }
+      },
+      {
+        "modelAction": "Archive",
+        "concrete": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "eligibleRecall"
+        }
+      },
+      {
+        "modelAction": "Skip",
+        "concrete": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "recallRemainder"
+        }
+      },
+      {
+        "modelAction": "Continue",
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/review/page.tsx",
+          "symbol": "continueRecall"
+        }
+      },
+      {
+        "modelAction": "Revisit",
+        "concrete": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "applyReviewAction"
+        }
+      },
+      {
+        "modelAction": "Extra",
+        "concrete": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "selectExtraPractice"
+        }
+      },
+      {
+        "modelAction": "Extra",
+        "concrete": {
+          "path": "apps/app/src/components/review/review-finish.tsx",
+          "symbol": "ExtraPractice"
+        }
+      },
+      {
+        "modelAction": "Source",
+        "concrete": {
+          "path": "apps/app/src/components/review/review-source.tsx",
+          "symbol": "ReviewSource"
+        }
+      },
+      {
+        "modelAction": "Back",
+        "concrete": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "applyReviewAction"
+        }
+      }
+    ],
+    "omitted": [
+      "The model commits the Capture Event and its result atomically. PostgreSQL tests exercise concurrent requests and a failed enrolment.",
+      "Browser tests exercise eleven due cards, five extra answers, Project scope and focus."
+    ]
+  },
+  "model": {
+    "module": "formal/RecallPractice.tla",
+    "config": "formal/RecallPractice.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces and two card IDs. One selection can fail, commit, lose its reply and retry.",
+      "One batch boundary, a revealed or hidden answer and up to two extra questions."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "OnlyConfirmed",
+      "OneCard",
+      "UnreadWaits",
+      "StillDue",
+      "ExtraUnchanged",
+      "SameQuestion",
+      "Access"
+    ],
+    "properties": []
+  },
+  "negative": [
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Preview",
+      "original": "!.text = CanRead",
+      "replacement": "!.text = TRUE",
+      "defect": "A preview returns text from a different Space.",
+      "expect": {
+        "kind": "invariant",
+        "name": "Access"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Cancel",
+      "original": "!.page = \"cancel\"",
+      "replacement": "!.page = \"cancel\", !.active = TRUE",
+      "defect": "Cancel enrols the source.",
+      "expect": {
+        "kind": "invariant",
+        "name": "OnlyConfirmed"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Confirm",
+      "original": "!.passages = IF result = \"rollback\" THEN 0 ELSE 1",
+      "replacement": "!.passages = 1",
+      "defect": "A failed card insert leaves an orphan passage.",
+      "expect": {
+        "kind": "invariant",
+        "name": "OnlyConfirmed"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Retry",
+      "original": "!.cards = current.cards",
+      "replacement": "!.cards = current.cards + 1",
+      "defect": "A retry creates another card after a lost reply.",
+      "expect": {
+        "kind": "invariant",
+        "name": "OneCard"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Archive",
+      "original": "!.due = {1}",
+      "replacement": "!.due = {}",
+      "defect": "An archived Document never releases its card.",
+      "expect": {
+        "kind": "invariant",
+        "name": "UnreadWaits"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Skip",
+      "original": "!.total = current.total",
+      "replacement": "!.total = current.total - 1",
+      "defect": "A skip counts as a grade.",
+      "expect": {
+        "kind": "invariant",
+        "name": "StillDue"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Extra",
+      "original": "!.moved = FALSE",
+      "replacement": "!.moved = TRUE",
+      "defect": "An extra answer changes the schedule.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ExtraUnchanged"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Extra",
+      "original": "!.grades = current.grades",
+      "replacement": "!.grades = {c}",
+      "defect": "An extra answer creates a grade.",
+      "expect": {
+        "kind": "invariant",
+        "name": "ExtraUnchanged"
+      }
+    },
+    {
+      "file": "formal/RecallPractice.tla",
+      "action": "Back",
+      "original": "!.answer = current.savedAnswer",
+      "replacement": "!.answer = FALSE",
+      "defect": "Opening a source loses the revealed answer.",
+      "expect": {
+        "kind": "invariant",
+        "name": "SameQuestion"
+      }
+    }
+  ],
+  "limits": [
+    "The bounded model omits remote suggestion latency and client storage. The mounted tests exercise retry and cancellation.",
+    "The browser and PostgreSQL checks use disposable accounts. They do not exercise a hosted AI provider or mobile sync."
+  ]
+}

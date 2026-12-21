@@ -395,6 +395,13 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(toolNames).toContain("highlights_list");
       expect(toolNames).toContain("notes_get");
       expect(toolNames).toContain("review_daily");
+      expect(toolNames).not.toContain("review_practice");
+      expect(toolNames).not.toContain("recall_preview");
+      expect(toolNames).not.toContain("recall_memorise");
+      const restricted = await fetch(`${baseUrl}/v1/review/practice`, {
+        headers: { authorization: `Bearer ${oauthAccessToken}` },
+      });
+      expect(restricted.status).toBe(403);
       expect(toolNames).toContain("library_search");
       expect(toolNames).toContain("brain_related_highlights");
       expect(toolNames).not.toContain("space_me");

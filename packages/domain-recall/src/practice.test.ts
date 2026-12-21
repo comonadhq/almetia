@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { type PracticeSelection, selectExtraPractice } from "./learning";
+import {
+  eligibleRecall,
+  rankPractice,
+  firstFiveDistinct,
+  type PracticeInput,
+  type PracticeSelection,
+  selectExtraPractice,
+} from "./learning";
 import type { RecallCardState } from "./scheduler";
 
 function candidate(id: string, recentMissCount = 0, dueAt = "2099-01-01") {
@@ -85,5 +92,34 @@ test("Extra Practice keeps five distinct cards in the same order without changin
       expect(selection[0]).toBe(mostMissed);
       expect(shuffled).toEqual(before);
     }
+  }
+});
+
+type PracticeStep = (items: PracticeInput) => PracticeSelection;
+function compose(g: PracticeStep, f: PracticeStep): PracticeStep {
+  return (input) => g(f(input));
+}
+
+test("eligibility, rank and selection compose without changing a card [control:practice-composition]", () => {
+  const identity = (items: PracticeInput) => items;
+  const order = compose(rankPractice, eligibleRecall);
+  const pick = compose(firstFiveDistinct, rankPractice);
+  for (const batch of [
+    [],
+    [candidate("a")],
+    [
+      candidate("b"),
+      { ...candidate("x", 10), enrolled: false },
+      candidate("b", 3),
+      candidate("a", 1),
+    ],
+  ]) {
+    const original = structuredClone(batch);
+    expect(compose(identity, order)(batch)).toEqual(order(batch));
+    expect(compose(order, identity)(batch)).toEqual(order(batch));
+    const first = compose(firstFiveDistinct, order)(batch);
+    expect(first).toEqual(compose(pick, eligibleRecall)(batch));
+    expect(first).toEqual(selectExtraPractice(batch));
+    expect(batch).toEqual(original);
   }
 });

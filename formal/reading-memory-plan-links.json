@@ -18,7 +18,18 @@
   "links": [
     {
       "criterion": "PLAN-READ",
-      "controls": ["read-and-practise", "consent-discovery", "agent-archive"]
+      "controls": [
+        "read-and-practise",
+        "consent-discovery",
+        "agent-archive",
+        "review-remainder",
+        "review-continue",
+        "extra-local",
+        "extra-short",
+        "memorise-doors",
+        "review-mode-return",
+        "practice-source-return"
+      ]
     },
     {
       "criterion": "PLAN-SCOPE",

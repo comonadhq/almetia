@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { bootSpaceDb } from "@almetia/db";
 import { API_SCOPES } from "@almetia/schemas";
 import { expect } from "@playwright/test";
 import { z } from "zod";
@@ -19,11 +20,258 @@ import {
   deleteSeededUser,
   generateMagicLinkHash,
   mirrorSeededUser,
+  seedLongReaderDocument,
   signInPortal,
   smokeTest,
 } from "./ui-smoke-helpers";
 
+function openReviewDb() {
+  return bootSpaceDb({
+    connectionString:
+      process.env.ALMETIA_TEST_DATABASE_URL ??
+      process.env.DATABASE_URL ??
+      "postgresql://postgres:postgres@127.0.0.1:54922/postgres",
+    max: 1,
+  });
+}
+
 smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
+  smokeTest(
+    "cancel keeps the Reader selection, then an edited card waits for Archive [control:memorise-browser]",
+    async ({ page, seeded }) => {
+      const { documentId } = await seedLongReaderDocument(seeded.documentId);
+      const db = openReviewDb();
+      const reader = "/documents/" + documentId;
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      const note = page.getByRole("textbox", { name: "Selection note" });
+      const question = page.getByRole("textbox", {
+        name: "Question",
+        exact: true,
+      });
+      const answer = page.getByRole("textbox", { name: "Answer", exact: true });
+      const front = "What should the controls protect?";
+      const back = "Focus and reading progress.";
+      const reflection = "Use this in my next essay";
+      const rows = async () =>
+        Array.from(
+          await db.client`
+        select h.text,h.note,h.anchor->>'exact' as exact, c.front,c.back,c.id,l.status
+        from public.highlights h left join public.recall_cards c on c.highlight_id=h.id
+        left join public.learning_enrolments l on l.highlight_id=h.id where h.document_id=${documentId}`,
+        );
+      const readDue = async () => {
+        const reply = page.waitForResponse(
+          (response) =>
+            response.url().includes("/trpc/review.daily") && response.ok(),
+        );
+        await page.goto("/review", { waitUntil: "networkidle" });
+        const { result } = z
+          .object({
+            result: z.object({
+              data: z.object({
+                json: z.object({
+                  recall: z.array(z.object({ front: z.string() })),
+                }),
+              }),
+            }),
+          })
+          .parse(await (await reply).json());
+        return result.data.json.recall.map((card) => card.front);
+      };
+      try {
+        await signInPortal(page, seeded.email);
+        await page.setViewportSize({ width: 375, height: 812 });
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await page.goto(reader, { waitUntil: "networkidle" });
+        const exact = await page
+          .locator("[data-reader-block-id]")
+          .filter({ hasText: "Long-form reading needs" })
+          .evaluate((node) => {
+            const selection = window.getSelection();
+            selection?.selectAllChildren(node);
+            document.dispatchEvent(
+              new MouseEvent("mouseup", { bubbles: true }),
+            );
+            return selection?.toString();
+          });
+        expect(exact).toContain("Long-form reading needs");
+        await note.fill(reflection);
+        await button("Memorise").click();
+        await expect(question).toBeVisible();
+        await button("Cancel").click();
+        await expect(note).toHaveValue(reflection);
+        await expect(
+          page.locator('[data-slot="selection-highlight-popover"] blockquote'),
+        ).toHaveText(exact ?? "");
+        expect(await rows()).toEqual([]);
+        await button("Memorise").click();
+        await question.fill(front);
+        await answer.fill(back);
+        await expect(button("Add to Review")).toBeEnabled();
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(page, theme);
+          expect(
+            await applyViewportAndCheck(page, {
+              viewport: { width: theme === "light" ? 375 : 1440, height: 812 },
+            }),
+          ).toEqual([]);
+        }
+        await button("Add to Review").click();
+        await expect(page.locator("mark[data-highlight-id]")).toHaveText(
+          exact ?? "",
+        );
+        const saved = await rows();
+        expect(saved).toEqual([
+          {
+            text: exact,
+            exact,
+            note: reflection,
+            front,
+            back,
+            id: expect.any(String),
+            status: "active",
+          },
+        ]);
+        expect(await readDue()).not.toContain(front);
+        await page.goto(reader, { waitUntil: "networkidle" });
+        await button("Mark as read").click();
+        await expect(page.getByText("Moved to Archive")).toBeVisible();
+        expect(await readDue()).toContain(front);
+        expect(await rows()).toEqual(saved);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  smokeTest(
+    "a skipped card stays due across batches and five extra answers leave every schedule unchanged [control:practice-browser]",
+    async ({ page, seeded }) => {
+      const db = openReviewDb();
+      const projectId = randomUUID();
+      try {
+        const { spaceId } = z
+          .object({ spaceId: z.uuid() })
+          .parse(
+            (
+              await db.client`select space_id as "spaceId" from public.notes where id=${seeded.noteId}`
+            )[0],
+          );
+        await db.client`insert into public.projects (id,space_id,name) values (${projectId},${spaceId},'Study set')`;
+        await db.client`insert into public.project_items (space_id,project_id,note_id) values (${spaceId},${projectId},${seeded.noteId})`;
+        await db.client`insert into public.learning_enrolments (space_id,note_id,status) values (${spaceId},${seeded.noteId},'active')`;
+        await db.client`insert into public.recall_cards (space_id,note_id,mode,front,back,due_at)
+          select ${spaceId},${seeded.noteId},'qa','Orbit '||n,'Answer '||n, now()-interval '1 hour'+n*interval '1 second'
+          from generate_series(1,11) as n`;
+        const snapshot = async () => ({
+          cards: Array.from(
+            await db.client`select * from public.recall_cards where note_id=${seeded.noteId} order by id`,
+          ),
+          events: Array.from(
+            await db.client`select * from public.review_events where note_id=${seeded.noteId} order by id`,
+          ),
+        });
+        await signInPortal(page, seeded.email);
+        await page.setViewportSize({ width: 375, height: 812 });
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        const gradeRequests: string[] = [];
+        page.on("request", (request) => {
+          if (request.url().includes("/trpc/review.recordEvents"))
+            gradeRequests.push(request.url());
+        });
+        await page.goto(`/review?projectId=${projectId}`, {
+          waitUntil: "networkidle",
+        });
+        const button = (name: string) =>
+          page.getByRole("button", { name, exact: true });
+        const reveal = button("Reveal Answer");
+        const good = page.getByRole("button", { name: /Good/ });
+        await expect(page.getByText("Orbit 1", { exact: true })).toBeVisible();
+        await button("Skip").click();
+        for (let n = 2; n <= 10; n++) {
+          await expect(
+            page.getByText("Orbit " + n, { exact: true }),
+          ).toBeVisible();
+          await reveal.click();
+          await good.click();
+        }
+        await expect(page.getByText("2 Recall cards due")).toBeVisible();
+        await expect(page.getByText("1 unseen · 1 skipped")).toBeVisible();
+        expect(gradeRequests).toHaveLength(9);
+        await button("Continue").click();
+        await expect(page.getByText("Orbit 11", { exact: true })).toBeVisible();
+        await reveal.click();
+        await page
+          .getByRole("link", { name: "Commonplace Synthesis", exact: true })
+          .click();
+        await page.getByRole("link", { name: "Back to Review" }).click();
+        await expect(
+          page.getByText("Answer 11", { exact: true }),
+        ).toBeVisible();
+        await good.click();
+        await button("Review skipped").click();
+        await expect(page.getByText("Orbit 1", { exact: true })).toBeVisible();
+        await reveal.click();
+        await good.click();
+        await expect(button("Practise five more")).toBeVisible();
+        const before = await snapshot();
+        expect(before.cards).toHaveLength(11);
+        expect(before.events).toHaveLength(11);
+        await page
+          .getByRole("textbox", { name: "Topic (optional)" })
+          .fill("Orbit");
+        await button("Practise five more").click();
+        const questions = new Set<string>();
+        for (let n = 1; n <= 5; n++) {
+          await expect(
+            page.getByText(`Extra Practice · ${n} of 5`),
+          ).toBeVisible();
+          const prompt = await page.getByText(/^Orbit \d+$/).innerText();
+          questions.add(prompt);
+          await reveal.click();
+          if (n === 3) {
+            await page
+              .getByRole("link", { name: "Commonplace Synthesis", exact: true })
+              .click();
+            await page.getByRole("link", { name: "Back to Review" }).click();
+            await expect(
+              page.getByText("Extra Practice · 3 of 5"),
+            ).toBeVisible();
+            await expect(page.getByText(prompt, { exact: true })).toBeVisible();
+            await expect(
+              page.getByText(prompt.replace("Orbit", "Answer"), {
+                exact: true,
+              }),
+            ).toBeVisible();
+          }
+          for (const key of ["1", "2", "3", "4"])
+            await page.keyboard.press(key);
+          await expect(good).toHaveCount(0);
+          if (n === 1 || n === 5) {
+            await applyTheme(page, n === 1 ? "light" : "dark");
+            expect(
+              await applyViewportAndCheck(page, {
+                viewport: { width: n === 1 ? 375 : 1440, height: 812 },
+              }),
+            ).toEqual([]);
+          }
+          await button(n === 5 ? "Finish practice" : "Next question").click();
+        }
+        await expect(page.getByText("5 questions practised")).toBeVisible();
+        expect(questions.size).toBe(5);
+        expect(gradeRequests).toHaveLength(11);
+        expect(await snapshot()).toEqual(before);
+        await page.getByRole("link", { name: "Done", exact: true }).click();
+        await expect(
+          page.getByRole("heading", { name: "Due for Review" }),
+        ).toBeVisible();
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
   smokeTest(
     "seeded user runs Rediscover, Cloze Recall, Reflect-to-Note citing two Highlights, and Project pause controls in light and dark at 1440px and 375px with 0 axe errors and 0 /v1 calls [criterion:B14-E2E-1] [prop:b14-ui-smoke] [control:b14-ui-smoke]",
     async ({ page }) => {
