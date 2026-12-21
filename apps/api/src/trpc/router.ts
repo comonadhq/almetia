@@ -6442,6 +6442,15 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/review/daily" },
         mcp: {
           tool: "review_daily",
+          agentInputSchema: DailyReviewQueryInputSchema.meta({
+            properties: z.toJSONSchema(
+              DailyReviewQueryInputSchema.omit({
+                recallIndex: true,
+                resumeReflect: true,
+              }),
+              { io: "input" },
+            ).properties,
+          }),
           title: "Get Daily Review Plan",
           description:
             "Returns separate Recall, Rediscover and Reflect lists. Use each citation and its appUrl to open a permitted passage.",

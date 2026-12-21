@@ -395,6 +395,35 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(toolNames).toContain("highlights_list");
       expect(toolNames).toContain("notes_get");
       expect(toolNames).toContain("review_daily");
+      const dailyInputs = listed.tools.find(
+        (tool) => tool.name === "review_daily",
+      )?.inputSchema.properties;
+      expect(Object.keys(dailyInputs ?? {}).sort()).toEqual([
+        "projectId",
+        "recallCursor",
+        "recallLimit",
+        "rediscoverLimit",
+        "reflectLimit",
+        "seed",
+      ]);
+      const owner = await connectMcpClient(`${baseUrl}/mcp`, ownerJwt);
+      try {
+        const ownerTools = await owner.client.listTools();
+        const ownerInputs = ownerTools.tools.find(
+          (tool) => tool.name === "review_daily",
+        )?.inputSchema.properties;
+        expect(ownerInputs).toHaveProperty("recallIndex");
+        expect(ownerInputs).toHaveProperty("resumeReflect");
+        const ownerPlan = await owner.client.callTool({
+          name: "review_daily",
+          arguments: { recallIndex: "ids", recallLimit: 0 },
+        });
+        expect(ownerPlan.structuredContent).toMatchObject({
+          dueRecallIds: expect.arrayContaining([cardA]),
+        });
+      } finally {
+        await owner.close();
+      }
       expect(toolNames).not.toContain("review_practice");
       expect(toolNames).not.toContain("recall_preview");
       expect(toolNames).not.toContain("recall_memorise");
@@ -569,6 +598,11 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       });
       expect(indexed.structuredContent).toMatchObject({ recall: [] });
       expect(indexed.structuredContent).not.toHaveProperty("dueRecallIds");
+      const invalid = await session.client.callTool({
+        name: "review_daily",
+        arguments: { recallIndex: "everything" },
+      });
+      expect(invalid.isError).toBe(true);
 
       const searchCall = await session.client.callTool({
         name: "library_search",

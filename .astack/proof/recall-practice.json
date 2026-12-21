@@ -16,6 +16,10 @@
       "obligation": "ACCESS"
     },
     {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "ACCESS"
+    },
+    {
       "path": "apps/api/src/recall-brain.test.ts",
       "obligation": "REMAIN"
     },
@@ -52,8 +56,12 @@
       "obligation": "REMAIN"
     },
     {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "ACCESS"
+    },
+    {
       "path": "apps/api/src/trpc/router.ts",
-      "obligation": "PREVIEW"
+      "obligation": "ACCESS"
     },
     {
       "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
