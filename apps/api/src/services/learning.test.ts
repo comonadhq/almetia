@@ -1481,6 +1481,69 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       await sql`select id from public.recall_cards where note_id = ${noteId}`,
     ).toHaveLength(1);
   });
+  test("two different questions can join one active Note concurrently [control:memorise-concurrent]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const noteId = randomUUID();
+    const sql = spaceDb.client;
+    await sql`insert into public.notes (id,space_id,title,slug,body_markdown) values (${noteId},${spaceId},'Ocean',${noteId},'Tides reflect gravity.')`;
+    await sql`insert into public.learning_enrolments (space_id,note_id,status) values (${spaceId},${noteId},'active')`;
+    const source = { kind: "note", noteId };
+    const post = (route: string, input: unknown) =>
+      app.request("/v1/recall/" + route, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${fullPat}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+    const { version } = z
+      .object({ version: z.string() })
+      .parse(await (await post("preview", { source, mode: "qa" })).json());
+    const drafts = [
+      { front: "What shapes tides?", back: "Gravity." },
+      { front: "What does gravity shape?", back: "Tides." },
+    ];
+    const { pending } = await sql.begin(async (reader) => {
+      await reader`select id from public.learning_enrolments where note_id=${noteId} for share`;
+      const pending = Promise.all(
+        drafts.map((draft) =>
+          post("memorise", {
+            operationId: randomUUID(),
+            source,
+            version,
+            draft: { mode: "qa", ...draft },
+          }),
+        ),
+      );
+      const blocked = z.object({ sessions: z.number().int() });
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline) {
+        const [row] = await reader`
+          with recursive blocked(pid) as (
+            select pg_backend_pid()
+            union
+            select l.pid from pg_locks l join blocked b on b.pid=any(pg_blocking_pids(l.pid))
+            where not l.granted
+          ) select count(*)::int as sessions from blocked`;
+        if (blocked.parse(row).sessions === drafts.length + 1)
+          return { pending };
+      }
+      throw new Error("Both confirmations must reach the enrolment lock.");
+    });
+    const replies = await pending;
+    expect(replies.map((reply) => reply.status)).toEqual([200, 200]);
+    expect(
+      Array.from(
+        await sql`select front,back from public.recall_cards where note_id=${noteId} order by front desc`,
+      ),
+    ).toEqual(drafts);
+  });
+
   test("finds the 51st due card after 50 skips, then practises recent misses without writes [control:practice-schedule]", async () => {
     const app = createApiApp({
       spaceDb,

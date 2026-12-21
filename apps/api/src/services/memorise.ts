@@ -233,6 +233,7 @@ export async function loadMemoriseSource(
   tx: AlmetiaDb,
   actor: SpacePrincipal,
   source: MemoriseSource,
+  enrolmentLock: "share" | "update",
 ) {
   const { spaceId } = actor;
   const detail = await sourceDetail(tx, actor, source);
@@ -251,7 +252,7 @@ export async function loadMemoriseSource(
           ),
         )
         .limit(1)
-        .for("share")
+        .for(enrolmentLock)
     : [];
   const paused = enrolment?.status === "paused";
   const version = computeCapturePayloadDigest({
@@ -310,7 +311,7 @@ export async function memorise(
       message: "This confirmation already belongs to another request.",
     });
   }
-  const current = await loadMemoriseSource(tx, actor, source);
+  const current = await loadMemoriseSource(tx, actor, source, "update");
   if (current.version !== version) return stale();
   const back = draft.mode === "qa" ? draft.back : missingPhrase(draft.front);
   if (!back || (draft.mode === "cloze" && !current.text.includes(back))) {
