@@ -259,7 +259,7 @@ test("including passages preserves equal text elsewhere and independent Notes [c
   ).toHaveLength(0);
 });
 
-test("failure after retirement rolls back cards and enrolment with the receipt [control:removal-rollback]", async () => {
+test("failure after retirement rolls back cards and enrolment with the receipt [control:removal-rollback] [control:pending-rollback]", async () => {
   const { first } = await documentFixture();
   const input = await command({
     kind: "end_learning",
@@ -267,14 +267,27 @@ test("failure after retirement rolls back cards and enrolment with the receipt [
   });
   input.operationId = "ab52fdaa-26b2-4ca9-b2fe-4e601157a3ee";
   const q = db.client;
+  const pending = await proposeRemoval(db, await assistant(), {
+    action: input.action,
+    operationId: input.operationId,
+  });
+  const approve = () =>
+    resolveAgentRequest(db, owner, { id: pending.id, decision: "approve" });
   await q`create function public.reject_removal_test() returns trigger language plpgsql as $$
    begin raise exception 'failed receipt'; end $$`;
   try {
-    await q`create trigger reject_receipt_test before insert on public.removal_requests for each row
+    await q`create trigger reject_receipt_test before insert or update on public.removal_requests for each row
    when (new.operation_id='ab52fdaa-26b2-4ca9-b2fe-4e601157a3ee') execute function public.reject_removal_test()`;
     await expect(confirmRemoval(db, owner, input)).rejects.toThrow(
       "Failed query",
     );
+    await expect(approve()).rejects.toThrow("Failed query");
+    expect(
+      await q`select id from public.removal_requests where id=${pending.id} and status='pending' and decided_at is null`,
+    ).toHaveLength(1);
+    expect(
+      await q`select id from public.agent_grant_events where row_id=${pending.id} and operation='update'`,
+    ).toHaveLength(0);
     expect(
       await q`select id from public.recall_cards where highlight_id=${first} and deleted_at is null`,
     ).toHaveLength(2);
@@ -282,7 +295,7 @@ test("failure after retirement rolls back cards and enrolment with the receipt [
       await q`select id from public.learning_enrolments where highlight_id=${first} and deleted_at is null`,
     ).toHaveLength(1);
     expect(
-      await q`select id from public.removal_requests where operation_id=${input.operationId}`,
+      await q`select id from public.removal_requests where operation_id=${input.operationId} and grant_id is null`,
     ).toHaveLength(0);
   } finally {
     await q`drop trigger if exists reject_receipt_test on public.removal_requests`;
@@ -291,6 +304,7 @@ test("failure after retirement rolls back cards and enrolment with the receipt [
   expect(await confirmRemoval(db, owner, input)).toMatchObject({
     cardCount: 2,
   });
+  expect((await approve()).status).toBe("stale");
 });
 
 async function assistant(projectId?: string): Promise<SpacePrincipal> {
