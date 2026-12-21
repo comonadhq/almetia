@@ -160,6 +160,10 @@
       "obligation": "REMAIN"
     },
     {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "RETURN"
+    },
+    {
       "path": "apps/docs/content/docs/api-and-mcp.mdx",
       "obligation": "ACCESS"
     },
