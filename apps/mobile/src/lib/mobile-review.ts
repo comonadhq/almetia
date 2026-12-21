@@ -1661,7 +1661,7 @@ export function toggleMobileLearningEnrolment(params: {
   readonly getStore: () => LocalSpaceStore;
   readonly subject: LearningSubject;
   readonly status: LearningEnrolmentStatus;
-  readonly expected?: MobileReviewEnrolment;
+  readonly expected?: MobileReviewEnrolment | null;
   readonly projectId?: string | null;
   readonly clientOpId?: string | undefined;
   readonly createdAtIso?: string | undefined;
@@ -1702,8 +1702,14 @@ export function toggleMobileLearningEnrolment(params: {
     current.projectPaused ||
     (target !== undefined &&
       (!target.canChange || target.status === params.status)) ||
-    (target === undefined && !current.activeEnrolmentKeys.has(key)) ||
-    (expected !== undefined && !matchesReviewEnrolment(expected, target))
+    (expected === null
+      ? target !== undefined ||
+        params.status !== "active" ||
+        current.activeEnrolmentKeys.has(key) ||
+        params.subject.kind !== "note" ||
+        !store.getNoteById(params.subject.noteId)
+      : (!target && !current.activeEnrolmentKeys.has(key)) ||
+        (expected !== undefined && !matchesReviewEnrolment(expected, target)))
   ) {
     return { kind: "conflict" };
   }
@@ -1713,13 +1719,15 @@ export function toggleMobileLearningEnrolment(params: {
     kind: "learning.enrolment.set" as const,
     subject: params.subject,
     status: params.status,
-    ...(existing !== undefined && hasServerRevision(existing)
-      ? {
-          enrolmentId: existing.id,
-          baseSyncSeq: existing.sync_seq,
-          baseUpdatedAt: existing.updated_at,
-        }
-      : {}),
+    ...(expected === null
+      ? { enrolmentId: null }
+      : existing !== undefined && hasServerRevision(existing)
+        ? {
+            enrolmentId: existing.id,
+            baseSyncSeq: existing.sync_seq,
+            baseUpdatedAt: existing.updated_at,
+          }
+        : {}),
   };
   const options = {
     spaceId,

@@ -19,12 +19,12 @@ import { RemovalActionSchema, RemovalPreviewSchema } from "./removal";
 import { ReadingProgressUnitSchema } from "./reader-text";
 import {
   LearningBulkPauseProjectInputSchema,
-  LearningEnrolmentStatusSchema,
+  LearningSetEnrolmentInputSchema,
   ReviewEventInputSchema,
   type ReviewRating,
   ReviewRatingSchema,
 } from "./review";
-import { ItemSubjectSchema, LearningSubjectSchema } from "./subjects";
+import { ItemSubjectSchema } from "./subjects";
 
 export const TriageStateSchema = z.enum([
   "inbox",
@@ -347,16 +347,17 @@ export const LearningEnrolmentSetSyncOpSchema = z
   .strictObject({
     clientOpId: ClientOpIdSchema,
     kind: z.literal("learning.enrolment.set"),
-    subject: LearningSubjectSchema,
-    status: LearningEnrolmentStatusSchema,
-    enrolmentId: z.uuid().optional(),
+    ...LearningSetEnrolmentInputSchema.shape,
     baseUpdatedAt: BaseUpdatedAtSchema,
     baseSyncSeq: BaseSyncSeqSchema,
   })
-  .refine(
-    (op) =>
-      op.enrolmentId === undefined ||
-      (op.baseSyncSeq !== undefined && op.baseSyncSeq > 0),
+  .refine((op) =>
+    op.enrolmentId === null
+      ? op.status === "active" &&
+        op.baseSyncSeq === undefined &&
+        op.baseUpdatedAt === undefined
+      : op.enrolmentId === undefined ||
+        (op.baseSyncSeq !== undefined && op.baseSyncSeq > 0),
   );
 
 export const LearningEnrolmentBulkPauseSyncOpSchema = z.strictObject({

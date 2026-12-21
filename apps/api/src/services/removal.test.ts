@@ -1101,8 +1101,25 @@ test("offline end retires cards without accepting an old Resume on a new enrolme
     status: "applied",
     serverRecord: { cardCount: 2, enrolmentCount: 1, highlightCount: 1 },
   });
+  const start = {
+    kind: "learning.enrolment.set",
+    status: "active",
+    clientOpId: randomUUID(),
+    subject,
+    enrolmentId: null,
+  };
+  const [started, replayed] = await pushRemovalOps([start, start]);
+  if (started?.status !== "applied")
+    throw new Error("Expected one new enrolment");
+  expect(started.replayed).toBe(false);
+  expect(replayed).toEqual({ ...started, replayed: true });
   const [fresh] =
-    await q`insert into public.learning_enrolments (space_id,highlight_id,status) values (${spaceId},${first},'paused') returning id,sync_seq::int as seq`;
+    await q`update public.learning_enrolments set status='paused' where highlight_id=${first} and deleted_at is null returning id,sync_seq::int as seq`;
+  expect(fresh?.id).toBe(started.entityId);
+  const [changed] = await pushRemovalOps([
+    { ...start, clientOpId: randomUUID() },
+  ]);
+  expect(changed).toMatchObject({ status: "conflict", reason: "stale_base" });
   const [newCard] =
     await q`insert into public.recall_cards (space_id,highlight_id,front) values (${spaceId},${first},'New') returning id,due_at`;
   const old = {

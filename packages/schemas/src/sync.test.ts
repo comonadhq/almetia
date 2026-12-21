@@ -502,6 +502,18 @@ test("offline confirmations bind the Space, target, origin and revision without 
     enrolmentId: UUID_A,
   } satisfies SyncPushOpInput;
   expect(SyncPushOpSchema.safeParse(pause).success).toBe(false);
+  const first = {
+    ...pause,
+    status: "active",
+    enrolmentId: null,
+  } satisfies SyncPushOpInput;
+  expect(
+    SyncPushOpSchema.safeParse({ ...pause, enrolmentId: null }).success,
+  ).toBe(false);
+  expect(SyncPushOpSchema.safeParse({ ...first, baseSyncSeq: 1 }).success).toBe(
+    false,
+  );
+  expect(SyncPushOpSchema.parse(first)).toEqual(first);
   expect(SyncPushOpSchema.parse({ ...pause, baseSyncSeq: 2 })).toEqual({
     ...pause,
     baseSyncSeq: 2,

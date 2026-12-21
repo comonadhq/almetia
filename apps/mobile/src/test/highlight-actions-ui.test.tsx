@@ -5132,7 +5132,7 @@ test("a rejected removal needs a current preview and another confirmation [contr
     globalThis.fetch = original;
   }
 });
-test("a Note keeps editable text when its source is missing [control:mobile-note-source]", async () => {
+async function openSavedNote() {
   const store = await createSeededStore();
   const id = "22222222-2222-4222-8222-222222222295";
   const lost = "22222222-2222-4222-8222-222222222299";
@@ -5169,6 +5169,35 @@ test("a Note keeps editable text when its source is missing [control:mobile-note
       screen.getByText("Source unavailable on this device · Original"),
     ).toBeTruthy(),
   );
+  return { store, id, bodyMarkdown };
+}
+
+test("first Note enrolment explicitly requests practice without a card and keeps the Note visible", async () => {
+  const { store, id } = await openSavedNote();
+  fireEvent.click(screen.getByLabelText("Note actions"));
+  fireEvent.click(screen.getByLabelText("Enrol in Daily Review"));
+  const queued = store.listOutbox({ spaceId: SPACE_ID, status: "queued" });
+  expect(queued).toHaveLength(1);
+  expect(JSON.parse(queued[0]?.payload_json ?? "{}")).toEqual({
+    clientOpId: queued[0]?.id,
+    kind: "learning.enrolment.set",
+    subject: { kind: "note", noteId: id },
+    status: "active",
+    enrolmentId: null,
+  });
+  expect(store.listRecallCards().filter((row) => row.note_id === id)).toEqual(
+    [],
+  );
+  expect(store.getNoteById(id)?.title).toBe("Keep the text");
+  expect(screen.getByText("Practice active. Pending sync.")).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Note actions"));
+  expect(screen.queryByLabelText("Enrol in Daily Review")).toBeNull();
+  expect(screen.queryByLabelText("Resume Daily Review")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Close actions menu"));
+});
+
+test("a Note keeps editable text when its source is missing [control:mobile-note-source]", async () => {
+  const { store, bodyMarkdown } = await openSavedNote();
   fireEvent.click(screen.getByLabelText("Note actions"));
   expect(screen.getByLabelText("Memorise")).toBeTruthy();
   fireEvent.click(screen.getByLabelText("Delete Note"));

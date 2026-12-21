@@ -1037,7 +1037,7 @@ export interface AcknowledgeCreatedProjectOutboxItemParams {
 
 export interface AcknowledgeLearningEnrolmentOutboxItemParams {
   readonly outboxId: string;
-  readonly enrolmentId?: string | undefined;
+  readonly enrolmentId?: string | null | undefined;
   readonly spaceId: string;
   readonly entityId?: string | undefined;
   readonly highlightId: string | null;
@@ -7031,7 +7031,7 @@ export function createLocalSpaceStore(
     const statusBySubject = new Map<string, "active" | "paused">();
     const enrolmentPayloadSchema = z.object({
       status: z.enum(["active", "paused"]),
-      enrolmentId: z.uuid().optional(),
+      enrolmentId: z.uuid().nullable().optional(),
       baseSyncSeq: z.int().nonnegative().optional(),
       subject: z.discriminatedUnion("kind", [
         z.object({
@@ -7060,9 +7060,11 @@ export function createLocalSpaceStore(
           subject.kind === "note" ? subject.noteId : null,
         );
         if (
-          current === null ||
-          current.sync_seq !== baseSyncSeq ||
-          (enrolmentId !== undefined && current.id !== enrolmentId)
+          enrolmentId === null
+            ? current !== null
+            : current === null ||
+              current.sync_seq !== baseSyncSeq ||
+              (enrolmentId !== undefined && current.id !== enrolmentId)
         )
           continue;
       }
@@ -10635,7 +10637,10 @@ export function createLocalSpaceStore(
         );
         const preUpdateLocalSyncSeq = existing?.sync_seq ?? null;
         if (
-          (params.enrolmentId !== undefined &&
+          (params.enrolmentId === null &&
+            existing !== null &&
+            existing.id !== params.entityId) ||
+          (typeof params.enrolmentId === "string" &&
             (existing?.id !== params.enrolmentId ||
               (params.entityId !== undefined &&
                 params.entityId !== params.enrolmentId))) ||

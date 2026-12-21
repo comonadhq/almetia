@@ -1,7 +1,6 @@
 import {
   parseNoteReferences,
   type RemovalAction,
-  LearningEnrolmentSetSyncOpSchema,
   USER_KNOWLEDGE_RELATIONS,
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
@@ -26,7 +25,11 @@ import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor
 import { MobileMemoriseSheet } from "@/components/MobileMemoriseSheet";
 import { MobileRemovalSheet } from "@/components/MobileRemovalSheet";
 import { NativeContextMenu } from "@/ui/native/controls";
-import { toggleMobileLearningEnrolment } from "@/lib/mobile-review";
+import {
+  mobileLearningSubjectKey,
+  readVerifiedMobileReviewSession,
+  toggleMobileLearningEnrolment,
+} from "@/lib/mobile-review";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
@@ -76,51 +79,48 @@ function NoteActions({
   const practice = withAuthorizedMobileSpaceSnapshot(
     scope,
     () => null,
-    (store, spaceId) => {
-      let status = store
-        .listLearningEnrolments()
-        .find((row) => row.note_id === noteId)?.status;
-      for (const row of store.listOutbox({ spaceId, status: "queued" })) {
-        if (row.kind !== "learning.enrolment.set") continue;
-        let raw: unknown;
-        try {
-          raw = JSON.parse(row.payload_json);
-        } catch {
-          continue;
-        }
-        const op = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
-        if (
-          op.success &&
-          op.data.subject.kind === "note" &&
-          op.data.subject.noteId === noteId
-        )
-          status = op.data.status;
-      }
+    (store) => {
+      const session = readVerifiedMobileReviewSession(scope);
+      const key = mobileLearningSubjectKey(subject);
+      const entry = session.enrolments.get(key);
       return {
-        status,
+        entry,
+        pending: !entry && session.activeEnrolmentKeys.has(key),
         hasCard: store.listRecallCards().some((row) => row.note_id === noteId),
       };
     },
   );
   if (!practice) return null;
-  const active = practice.status === "active";
+  const { entry, pending } = practice;
+  const active = entry?.status === "active";
   return (
     <>
       <NativeContextMenu
         label="Actions"
         accessibilityLabel="Note actions"
+        key={JSON.stringify([
+          noteId,
+          entry?.row.id,
+          entry?.row.sync_seq,
+          entry?.pendingOpId,
+          pending,
+        ])}
         menuKey={noteId}
         actions={[
           { id: "memorise", title: "Memorise" },
-          {
-            id: "review",
-            title: active
-              ? "Pause Daily Review"
-              : practice.status === "paused"
-                ? "Resume Daily Review"
-                : "Enrol in Daily Review",
-          },
-          ...(practice.status || practice.hasCard
+          ...(pending || entry?.canChange === false
+            ? []
+            : [
+                {
+                  id: "review",
+                  title: active
+                    ? "Pause Daily Review"
+                    : entry?.status === "paused"
+                      ? "Resume Daily Review"
+                      : "Enrol in Daily Review",
+                },
+              ]),
+          ...(!pending && !entry?.pendingOpId && (entry || practice.hasCard)
             ? [{ id: "end", title: "Remove from memory" }]
             : []),
           { id: "delete", title: "Delete Note", destructive: true },
@@ -133,6 +133,7 @@ function NoteActions({
             const result = toggleMobileLearningEnrolment({
               ...scope,
               subject,
+              expected: entry ?? null,
               status: active ? "paused" : "active",
             });
             onNotice(
@@ -140,7 +141,9 @@ function NoteActions({
                 ? active
                   ? "Practice paused. Pending sync."
                   : "Practice active. Pending sync."
-                : "Open the original Space to continue.",
+                : result.kind === "conflict"
+                  ? "Practice changed. Open the current Note again."
+                  : "Open the original Space to continue.",
             );
           }
         }}
@@ -162,6 +165,9 @@ function NoteActions({
         <MobileRemovalSheet
           sessionUserId={sessionUserId}
           action={removal}
+          {...(removal.kind === "end_learning" && entry
+            ? { enrolment: entry.row }
+            : {})}
           onClose={() => setRemoval(null)}
           onSaved={(_, status) => {
             setRemoval(null);

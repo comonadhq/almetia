@@ -2431,8 +2431,9 @@ async function executeOnePushOp(
           existing,
           batchEntityRevisions.get(enrolmentRevisionKey),
         );
+      if (op.enrolmentId === null && existing) return staleSelection(op);
       if (
-        op.enrolmentId !== undefined &&
+        typeof op.enrolmentId === "string" &&
         (existing?.id !== op.enrolmentId ||
           revision?.syncSeq !== op.baseSyncSeq)
       )
@@ -2467,11 +2468,13 @@ async function executeOnePushOp(
         };
       }
       const outcome = await setLearningEnrolment(sp, spaceId, {
-        ...(existing &&
-        op.baseSyncSeq !== undefined &&
-        op.baseSyncSeq <= existing.syncSeq
-          ? { enrolmentId: existing.id }
-          : {}),
+        ...(op.enrolmentId === null
+          ? { enrolmentId: null }
+          : existing &&
+              op.baseSyncSeq !== undefined &&
+              op.baseSyncSeq <= existing.syncSeq
+            ? { enrolmentId: existing.id }
+            : {}),
         subject: op.subject,
         status: op.status,
       });
