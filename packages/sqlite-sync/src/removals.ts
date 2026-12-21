@@ -151,11 +151,11 @@ export const removalSchema = `
     )
     .join("\n")}
   create view if not exists queued_highlight_deletes as
-    select h.id, h.space_id from sync_outbox o join highlights h
+    select h.id, h.space_id from sync_outbox o join indexed_highlights h
       on h.space_id=o.space_id and h.id=json_extract(case when json_valid(o.payload_json) then o.payload_json end,'$.id')
     where o.kind='highlight.delete' and o.status in ('queued','in_flight') and o.legacy_unowned=0
       and o.depends_on_op_id is null and json_valid(o.payload_json)
-      and (json_extract(o.payload_json,'$.baseSyncSeq') is null or (
+      and ((json_extract(o.payload_json,'$.baseSyncSeq') is null and h.converted_from_document_id is null) or (
         json_extract(o.payload_json,'$.baseSyncSeq')=h.sync_seq
         and json_extract(o.payload_json,'$.origin.documentId') is h.document_id
         and json_extract(o.payload_json,'$.origin.convertedFromDocumentId') is h.converted_from_document_id));
@@ -176,6 +176,46 @@ export const removalSchema = `
         and r.space_id=h.space_id and r.sync_seq=h.sync_seq and r.converting=1
     );
 `;
+
+const OverlayRowSchema = z.object({
+  kind: z.enum(["document", "note", "highlight", "conversion"]),
+  id: z.string().min(1),
+});
+
+export function readRemovalOverlay(
+  driver: SqliteDriver,
+  spaceId: string | null,
+) {
+  const overlay = {
+    document: new Set<string>(),
+    note: new Set<string>(),
+    highlight: new Set<string>(),
+    conversion: new Set<string>(),
+  };
+  if (spaceId === null) return overlay;
+  const rows = driver.all(
+    `with changes as (select * from active_removals where space_id=?)
+     select 'document' kind,d.id from changes r join documents d
+       on r.kind='document' and d.id=r.entity_id and d.space_id=r.space_id and d.sync_seq=r.sync_seq
+     union all select 'note',n.id from changes r join notes n
+       on r.kind='note' and n.id=r.entity_id and n.space_id=r.space_id and n.sync_seq=r.sync_seq
+     union all select case when r.converting then 'conversion' else 'highlight' end,h.id
+       from changes r join highlights h
+       on r.kind='highlight' and h.id=r.entity_id and h.space_id=r.space_id and h.sync_seq=r.sync_seq
+     union all select 'highlight',id from queued_highlight_deletes where space_id=?
+     union all select 'highlight',coalesce(o.pending_highlight_id,c.id)
+       from sync_outbox o join sync_outbox c on c.id=o.depends_on_op_id and c.space_id=o.space_id
+       where o.space_id=? and o.kind='highlight.delete' and o.status in ('queued','in_flight')
+         and o.legacy_unowned=0 and c.legacy_unowned=0 and c.kind in ('highlight.create','highlight.standalone.create')
+         and coalesce(o.pending_highlight_id,c.id)=coalesce(c.pending_highlight_id,c.id)`,
+    [spaceId, spaceId, spaceId],
+  );
+  for (const row of rows) {
+    const { kind, id } = OverlayRowSchema.parse(row);
+    overlay[kind].add(id);
+  }
+  return overlay;
+}
 
 export function saveRemovalEffects(
   driver: SqliteDriver,

@@ -16,6 +16,7 @@ import { z } from "zod";
 import type { SqliteDriver, SqliteParam } from "./expo-driver";
 import {
   pruneAppliedRemovals,
+  readRemovalOverlay,
   readRemovalRevisions,
   removalSchema,
   saveRemovalEffects,
@@ -1161,6 +1162,9 @@ export interface LocalSpaceStore {
   readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
   readonly getTableRowCounts: () => LocalTableCounts;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
+  readonly removalOverlay: (
+    spaceId: string,
+  ) => ReturnType<typeof readRemovalOverlay>;
   readonly removalRevisions: (
     action: RemovalAction,
   ) => RemovalRevision[] | null;
@@ -7220,6 +7224,14 @@ export function createLocalSpaceStore(
     assignUnassignedOutboxSpace,
     getTableRowCounts,
     applyDelta,
+    removalOverlay(spaceId) {
+      return readRemovalOverlay(
+        driver,
+        spaceId === getActiveSpaceId() && getVerifiedUserId() !== null
+          ? spaceId
+          : null,
+      );
+    },
     removalRevisions(action) {
       return readSnapshot(() => {
         const spaceId = getActiveSpaceId();

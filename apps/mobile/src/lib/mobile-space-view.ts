@@ -2,7 +2,6 @@ import {
   DocumentTriageSyncOpSchema,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
-  HighlightDeleteSyncOpSchema,
   HighlightUpdateSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   projectMarkdownToReaderText,
@@ -746,7 +745,7 @@ export function readVerifiedDocumentReaderView(params: {
         });
       }
       const pendingOrder: string[] = [];
-      const deletedHighlightIds = new Set<string>();
+      const deletedHighlightIds = store.removalOverlay(spaceId).highlight;
       const readerProjectDeleteOverlaySchema = z.object({
         id: z.string().min(1),
       });
@@ -804,14 +803,6 @@ export function readVerifiedDocumentReaderView(params: {
                   ? { color: parsed.data.color }
                   : {}),
               });
-            }
-          } else if (outboxItem.kind === "highlight.delete") {
-            const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
-            if (parsed.success) {
-              deletedHighlightIds.add(parsed.data.id);
-            }
-            if (outboxItem.pending_highlight_id !== null) {
-              deletedHighlightIds.add(outboxItem.pending_highlight_id);
             }
           } else if (outboxItem.kind === "project.delete") {
             const parsed = readerProjectDeleteOverlaySchema.safeParse(raw);

@@ -14,6 +14,7 @@ import {
   type Result,
   SyncPushInputSchema,
   type TodayQuote,
+  buildHighlightCitation,
 } from "@almetia/schemas";
 import {
   createLocalSpaceStore,
@@ -2893,15 +2894,44 @@ test.each([false, true])(
         });
       const pin = () =>
         filterVisibleMobileTodayQuote(pinnedQuote, store, SPACE_ID);
-      const search = async () => {
+      const search = async (offline = true) => {
         const result = await createMobileSearchController({
           apiBaseUrl: "http://api.local",
           getStore: () => store,
+          fetchFn: async () =>
+            Response.json({
+              hits: [
+                {
+                  kind: "highlight",
+                  id: HL_LIVE_ID,
+                  title: "Deep Reading",
+                  snippet: "Cognitive <mark>patience</mark>",
+                  snippetMasked: false,
+                  sources: ["fts"],
+                  score: 1,
+                  matchedIn: ["title"],
+                  appUrl: "https://app.example",
+                  citation: buildHighlightCitation(
+                    {
+                      highlightId: HL_LIVE_ID,
+                      documentId: DOC_ID,
+                      anchor: null,
+                      projectIds: [PROJECT_ID],
+                    },
+                    new Set(),
+                  ),
+                },
+              ],
+              nextCursor: null,
+              query: "patience",
+              requestedMode: "hybrid",
+              effectiveMode: "hybrid",
+            }),
         }).search({
           session: { user: { id: USER_ID }, access_token: "tok" },
           query: "patience",
           readingStatuses: ["inbox", "later", "archived"],
-          offline: true,
+          offline,
           types: ["highlight"],
         });
         if (!result.ok) throw new Error(result.error);
@@ -2909,6 +2939,7 @@ test.each([false, true])(
       };
       const initial = await search();
       expect(initial.map((hit) => hit.id)).toEqual([HL_LIVE_ID]);
+      expect((await search(false)).map((hit) => hit.id)).toEqual([HL_LIVE_ID]);
       expect(pin()).toEqual(pinnedQuote);
       expect(project().project?.highlightCount).toBe(1);
       const clientOpId = "view-change";
@@ -2929,11 +2960,18 @@ test.each([false, true])(
       expect(store.listRecallCards().map((card) => card.id)).toEqual(
         includeHighlights ? [] : [CARD_LIVE_ID],
       );
-      expect((await search()).map((hit) => hit.route)).toEqual(
-        includeHighlights
-          ? []
-          : [{ pathname: "/highlights", params: { highlightId: HL_LIVE_ID } }],
-      );
+      for (const offline of [true, false]) {
+        expect((await search(offline)).map((hit) => hit.route)).toEqual(
+          includeHighlights
+            ? []
+            : [
+                {
+                  pathname: "/highlights",
+                  params: { highlightId: HL_LIVE_ID },
+                },
+              ],
+        );
+      }
       if (includeHighlights) expect(pin()).toBeNull();
       else
         expect(pin()).toMatchObject({
@@ -2948,6 +2986,57 @@ test.each([false, true])(
       expect(store.listRecallCards().map((card) => card.id)).toEqual([
         CARD_LIVE_ID,
       ]);
+    } finally {
+      store.close();
+    }
+  },
+);
+
+test.each([true, false])(
+  "a stale delete keeps the converted Highlight in saved views and Search (versioned %p)",
+  async (versioned) => {
+    const { store } = await createSeededStore();
+    try {
+      const scope = { sessionUserId: USER_ID, getStore: () => store };
+      store.enqueueSyncOp(
+        {
+          kind: "highlight.delete",
+          clientOpId: "previous-origin",
+          id: HL_CONVERTED_ID,
+          ...(versioned
+            ? {
+                baseSyncSeq: 9,
+                origin: { documentId: DOC_ID, convertedFromDocumentId: null },
+              }
+            : {}),
+        },
+        { spaceId: SPACE_ID },
+      );
+      expect(store.listHighlights().map((h) => h.id)).toContain(
+        HL_CONVERTED_ID,
+      );
+      expect(
+        readVerifiedMobileHighlightsView(scope).items.map((h) => h.id),
+      ).toContain(HL_CONVERTED_ID);
+      const result = await createMobileSearchController({
+        apiBaseUrl: "http://api.local",
+        getStore: scope.getStore,
+      }).search({
+        session: { user: { id: USER_ID }, access_token: "tok" },
+        query: "Converted standalone",
+        offline: true,
+        types: ["highlight"],
+      });
+      if (!result.ok) throw new Error(result.error);
+      expect(result.value.hits.map((h) => h.id)).toEqual([HL_CONVERTED_ID]);
+      const quote = {
+        ...pinnedQuote,
+        subject: { kind: "highlight", highlightId: HL_CONVERTED_ID },
+        documentId: null,
+      } as const;
+      expect(filterVisibleMobileTodayQuote(quote, store, SPACE_ID)).toEqual(
+        quote,
+      );
     } finally {
       store.close();
     }

@@ -4,7 +4,6 @@ import {
   type ClearTodayQuoteResult,
   ClearTodayQuoteResultSchema,
   compareQuoteObservedAt,
-  HighlightDeleteSyncOpSchema,
   isSameLearningSubject,
   isTodayQuoteExpired,
   type LearningSubject,
@@ -13,7 +12,6 @@ import {
   type TodayQuoteResult,
   TodayQuoteResultSchema,
 } from "@almetia/schemas";
-import { removalFromOutbox } from "./removal-outbox";
 import type { LocalSpaceStore, SyncFetch } from "@almetia/sqlite-sync";
 import {
   getMobileSyncEpoch,
@@ -62,51 +60,17 @@ export function isMobileTodayQuoteHighlightDeleted(
   store: LocalSpaceStore,
   spaceId: string,
 ): boolean {
-  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
-    const action = removalFromOutbox(item);
-    if (
-      action?.kind === "delete_note" &&
-      quote.kind === "note" &&
-      action.noteId === quote.subject.noteId
-    )
-      return true;
-    if (
-      quote.kind === "highlight" &&
-      ((action?.kind === "delete_highlight" &&
-        quote.subject.highlightId === action.highlightId) ||
-        (action?.kind === "delete_document" &&
-          action.includeHighlights &&
-          quote.documentId === action.documentId))
-    )
-      return true;
-  }
-  if (quote.kind !== "highlight") {
-    return false;
-  }
-  const highlightId = quote.subject.highlightId;
-  const presence = store.getHighlightDocumentPresence(
-    highlightId,
-    quote.documentId ?? "__check__",
-    spaceId,
+  const removed = store.removalOverlay(spaceId);
+  if (quote.kind === "note") return removed.note.has(quote.subject.noteId);
+  const id = quote.subject.highlightId;
+  return (
+    removed.highlight.has(id) ||
+    store.getHighlightDocumentPresence(
+      id,
+      quote.documentId ?? "__check__",
+      spaceId,
+    ) === "deleted"
   );
-  if (presence === "deleted") {
-    return true;
-  }
-  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
-    if (item.kind !== "highlight.delete") continue;
-    if (item.pending_highlight_id === highlightId) {
-      return true;
-    }
-    try {
-      const parsed = HighlightDeleteSyncOpSchema.safeParse(
-        JSON.parse(item.payload_json),
-      );
-      if (parsed.success && parsed.data.id === highlightId) {
-        return true;
-      }
-    } catch {}
-  }
-  return false;
 }
 
 export function filterVisibleMobileTodayQuote(

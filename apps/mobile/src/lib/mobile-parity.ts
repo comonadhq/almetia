@@ -330,10 +330,6 @@ const DraftHighlightUpdateOverlaySchema = z.object({
   attributedTo: z.string().nullable().optional(),
 });
 
-const DraftHighlightDeleteOverlaySchema = z.object({
-  id: z.string().min(1),
-});
-
 const DraftProjectItemsOverlaySchema = z.object({
   projectId: z.string().min(1),
   items: z.array(
@@ -399,7 +395,7 @@ function listOverlayHighlights(
     }
 
     const pendingOrder: string[] = [];
-    const deletedIds = new Set<string>();
+    const deletedIds = store.removalOverlay(spaceId).highlight;
     for (const item of queued) {
       try {
         const raw: unknown = JSON.parse(item.payload_json);
@@ -523,14 +519,6 @@ function listOverlayHighlights(
                 current.documentId !== null ? current.sourceAuthor : nextTo,
               pendingSync: true,
             });
-          }
-        } else if (item.kind === "highlight.delete") {
-          const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
-          if (parsed.success) {
-            deletedIds.add(parsed.data.id);
-          }
-          if (item.pending_highlight_id !== null) {
-            deletedIds.add(item.pending_highlight_id);
           }
         } else if (item.kind === "project.items.add") {
           const parsed = DraftProjectItemsOverlaySchema.safeParse(raw);
@@ -742,20 +730,13 @@ function listOverlayProjectsWithMemberships(
             else if (subject.kind === "note" && subject.noteId !== undefined)
               entry.noteIds.delete(subject.noteId);
           }
-        } else if (item.kind === "highlight.delete") {
-          const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
-          const targetIds = new Set<string>();
-          if (parsed.success) targetIds.add(parsed.data.id);
-          if (item.pending_highlight_id !== null) {
-            targetIds.add(item.pending_highlight_id);
-          }
-          for (const entry of memberships.values()) {
-            for (const targetId of targetIds) {
-              entry.highlightIds.delete(targetId);
-            }
-          }
         }
       } catch {}
+    }
+
+    const deletedHighlights = store.removalOverlay(spaceId).highlight;
+    for (const entry of memberships.values()) {
+      for (const id of deletedHighlights) entry.highlightIds.delete(id);
     }
 
     const allEntries = [

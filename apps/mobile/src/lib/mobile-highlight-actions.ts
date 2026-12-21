@@ -417,7 +417,7 @@ function readQueuedHighlightState(
       readonly chapter?: string | null | undefined;
     }
   >();
-  const queuedDeletedIds = new Set<string>();
+  const queuedDeletedIds = store.removalOverlay(spaceId).highlight;
   const queuedDeletedDocIds = new Set<string>();
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -515,16 +515,6 @@ function readQueuedHighlightState(
       queuedUpdatesById.set(parsed.data.id, next);
       if (targetId !== parsed.data.id) {
         queuedUpdatesById.set(targetId, next);
-      }
-      continue;
-    }
-    if (item.kind === "highlight.delete") {
-      const parsed = DraftHighlightDeleteOverlaySchema.safeParse(raw);
-      if (parsed.success) {
-        queuedDeletedIds.add(parsed.data.id);
-      }
-      if (item.pending_highlight_id !== null) {
-        queuedDeletedIds.add(item.pending_highlight_id);
       }
       continue;
     }

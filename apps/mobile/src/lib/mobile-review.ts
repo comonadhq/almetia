@@ -14,7 +14,6 @@ import {
   ClientEventIdSchema,
   DocumentTriageSyncOpSchema,
   fromSubjectColumns,
-  HighlightDeleteSyncOpSchema,
   type ItemSubject,
   LearningEnrolmentBulkPauseSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
@@ -232,7 +231,7 @@ function readPendingReviewOverlay(
   const projectPauseOverrides = new Map<string, boolean>();
   const projectItemMutations: PendingProjectItemMutation[] = [];
   const documentTriage: z.infer<typeof DocumentTriageSyncOpSchema>[] = [];
-  const deletedHighlightIds = new Set<string>();
+  const deletedHighlightIds = store.removalOverlay(spaceId).highlight;
   let pendingReviewEventCount = 0;
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -381,16 +380,6 @@ function readPendingReviewOverlay(
         status: parsed.data.status,
       });
       continue;
-    }
-
-    if (item.kind === "highlight.delete") {
-      const parsed = HighlightDeleteSyncOpSchema.safeParse(raw);
-      if (parsed.success) {
-        deletedHighlightIds.add(parsed.data.id);
-      }
-      if (item.pending_highlight_id !== null) {
-        deletedHighlightIds.add(item.pending_highlight_id);
-      }
     }
   }
 

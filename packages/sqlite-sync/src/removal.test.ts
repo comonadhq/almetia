@@ -301,6 +301,13 @@ test("[control:sqlite-restore-index] [criterion:IMPACT] Undo restores the same D
     const original = store.searchLocalLibrary(search);
     expect(ids(original)).toEqual([documentId, highlightId, noteId, otherId]);
     store.enqueueSyncOp(op);
+    expect(store.removalOverlay(spaceId)).toEqual({
+      document: new Set([documentId]),
+      conversion: new Set([highlightId]),
+      highlight: new Set(),
+      note: new Set(),
+    });
+    expect(store.removalOverlay(otherId).conversion.size).toBe(0);
     expect(store.listDocuments()).toEqual([]);
     expect(store.getDocumentById(documentId)).toBeNull();
     expect(store.getLatestSnapshot(documentId)).toBeNull();
@@ -616,6 +623,10 @@ test.each([false, true])(
     const store = await openStore();
     try {
       const { deletion, depends } = draftDelete(store, standalone);
+      expect(store.removalOverlay(spaceId).highlight).toEqual(
+        new Set(["draft"]),
+      );
+      expect(store.removalOverlay(otherId).highlight.size).toBe(0);
       const parent = standalone ? null : documentId;
       const sent: SyncPushOp[] = [];
       const result = await send(store, async (_, init) => {

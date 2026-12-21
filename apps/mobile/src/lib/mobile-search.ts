@@ -360,9 +360,12 @@ function overlayFor(
         if (parsed.success) ops.push(parsed.data);
       } catch {}
     }
-    const deleted = new Set<string>();
-    const deletedHighlights = new Set<string>();
-    const deletedNotes = new Set<string>();
+    const {
+      document: deleted,
+      note: deletedNotes,
+      highlight: deletedHighlights,
+      conversion: convertedHighlights,
+    } = store.removalOverlay(spaceId);
     const triage = new Map<string, { reading?: string; brain?: string }>();
     const anchors = new Map<string, HighlightAnchor>();
     const addedByHighlight = new Map<string, Set<string>>();
@@ -370,24 +373,8 @@ function overlayFor(
     const deletedProjects = new Set<string>(
       store.listDeletedProjectIds(spaceId),
     );
-    for (const item of store.listOutbox({ spaceId, status: "queued" })) {
-      if (
-        item.kind === "highlight.delete" &&
-        item.pending_highlight_id !== null
-      ) {
-        deletedHighlights.add(item.pending_highlight_id);
-      }
-    }
     for (const op of ops) {
-      if (op.kind === "removal.confirm" && op.spaceId === spaceId) {
-        const { action } = op;
-        if (action.kind === "delete_document") deleted.add(action.documentId);
-        if (action.kind === "delete_note") deletedNotes.add(action.noteId);
-        if (action.kind === "delete_highlight")
-          deletedHighlights.add(action.highlightId);
-      }
       if (op.kind === "document.delete") deleted.add(op.documentId);
-      if (op.kind === "highlight.delete") deletedHighlights.add(op.id);
       if (op.kind === "document.triage") {
         if (!matchesDocumentTriage(docsById.get(op.documentId), op)) continue;
         const current = triage.get(op.documentId) ?? {};
@@ -455,6 +442,7 @@ function overlayFor(
       }
     }
     if (
+      convertedHighlights.size > 0 ||
       ops.some((op) => op.kind.startsWith("highlight.")) ||
       membershipChanges.size > 0 ||
       triage.size > 0
@@ -463,6 +451,7 @@ function overlayFor(
       if (!highlightsView.authorized) return null;
       for (const h of highlightsView.items) {
         if (
+          !convertedHighlights.has(h.id) &&
           h.pendingSync === false &&
           membershipChanges.has(h.id) === false &&
           (h.documentId === null ||
@@ -470,7 +459,7 @@ function overlayFor(
               triage.has(h.documentId) === false))
         )
           continue;
-        if (h.pendingSync) replaced.add(h.id);
+        if (h.pendingSync || convertedHighlights.has(h.id)) replaced.add(h.id);
         add(
           {
             kind: "highlight",
