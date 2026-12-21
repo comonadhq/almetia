@@ -30,6 +30,7 @@ import {
 import { utf8ByteLength } from "./dom-capture";
 import {
   type QueueReceipt,
+  QueueReceiptSchema,
   queueReceiptUpdate,
   runWithQueueLock,
 } from "./queue-receipts";
@@ -100,6 +101,7 @@ export const OfflineQueueEntrySchema = z.object({
   remoteMediaUrls: z.array(z.string()).max(MAX_MEDIA_PER_DOCUMENT).default([]),
   documentId: z.string().nullable().default(null),
   captureEventId: z.string().nullable().default(null),
+  pendingReceipt: QueueReceiptSchema.optional(),
   serverCaptureFailed: z.boolean().default(false),
   discarded: z.boolean().default(false),
   duplicate: z.boolean().default(false),
@@ -941,7 +943,12 @@ async function deliverEntry(
     kind: Exclude<DeliveryResult["kind"], "completed" | "removed">,
   ): Promise<DeliveryResult> =>
     (await saveProgress(deps, next)) ? { kind } : { kind: "removed" };
+  const finish = async (receipt: QueueReceipt): Promise<DeliveryResult> =>
+    (await saveProgress(deps, progress, receipt))
+      ? { kind: "completed", receipt }
+      : { kind: "removed" };
   try {
+    if (entry.pendingReceipt) return await finish(entry.pendingReceipt);
     if (
       entry.kind === "page_capture" &&
       !entry.documentId &&
@@ -1195,9 +1202,14 @@ async function deliverEntry(
         };
       }
     }
-    return (await saveProgress(deps, progress, receipt))
-      ? { kind: "completed", receipt }
-      : { kind: "removed" };
+    const {
+      highlightText: _text,
+      highlightNote: _note,
+      highlightColor: _color,
+      ...saved
+    } = progress;
+    progress = { ...saved, pendingReceipt: receipt };
+    return await finish(receipt);
   } catch (error) {
     const lastError =
       error instanceof Error ? error.message : "Queue delivery failed.";

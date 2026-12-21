@@ -5,7 +5,7 @@ export const STORAGE_KEY_RECEIPTS = "almetia_queue_receipts_v1";
 const HISTORY_LIMIT = 20;
 
 const Id = z.string().min(1);
-const QueueReceiptSchema = z
+export const QueueReceiptSchema = z
   .object({
     url: z.string().min(1),
     projectId: Id.nullable(),

@@ -56,6 +56,21 @@ function createMemoryStorage(): WebExtStorageArea {
   };
 }
 
+function failFirstReceiptWrite(): WebExtStorageArea {
+  const memory = createMemoryStorage();
+  let fail = true;
+  return {
+    ...memory,
+    async set(items) {
+      if (fail && STORAGE_KEY_RECEIPTS in items) {
+        fail = false;
+        throw new Error("Storage full");
+      }
+      await memory.set(items);
+    },
+  };
+}
+
 function queueStores() {
   return {
     storage: createMemoryStorage(),
@@ -1748,19 +1763,47 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     ).not.toContain(note);
   });
 
-  test("a receipt write failure leaves the event ready for recovery with the original destination", async () => {
-    const memory = createMemoryStorage();
-    let fail = true;
-    const storage: WebExtStorageArea = {
-      ...memory,
-      async set(items) {
-        if (fail && STORAGE_KEY_RECEIPTS in items) {
-          fail = false;
-          throw new Error("Storage full");
-        }
-        await memory.set(items);
+  test("[control:queue-local-retry] a receipt storage failure repeats only the local write for a saved Highlight", async () => {
+    const storage = failFirstReceiptWrite();
+    const deps = { storage, payloadStore: createMemoryPayloadStore() };
+    const text = "One submission";
+    const queued = await enqueueStandaloneHighlight(deps, { ...PAGE, text });
+    const requests: string[] = [];
+    const flush = () =>
+      flushOfflineQueue({
+        ...deps,
+        config: VALID_CONFIG,
+        force: true,
+        fetchImpl: async (url) => {
+          requests.push(new URL(url).pathname);
+          return Response.json({
+            highlight: { id: "saved", text, note: null },
+            captureEventId: EVENT_ID,
+            deduplicated: false,
+          });
+        },
+      });
+    expect((await flush()).retried).toBe(1);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([]);
+    expect((await flush()).completed).toBe(1);
+    expect(requests).toEqual(["/v1/highlights/standalone"]);
+    expect(await readOfflineQueue(storage)).toEqual([]);
+    expect(await readQueueReceipts(storage, VALID_CONFIG)).toEqual([
+      {
+        url: PAGE.url,
+        queueEntryId: queued.id,
+        documentId: null,
+        captureEventId: EVENT_ID,
+        projectId: null,
+        highlightId: "saved",
+        duplicate: false,
+        resolvedToInbox: false,
       },
-    };
+    ]);
+  });
+
+  test("a receipt write failure leaves the event ready for recovery with the original destination", async () => {
+    const storage = failFirstReceiptWrite();
     const deps = { storage, payloadStore: createMemoryPayloadStore() };
     const queued = await enqueuePageCapture(deps, {
       ...PAGE,
