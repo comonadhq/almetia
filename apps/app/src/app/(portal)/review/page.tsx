@@ -13,6 +13,7 @@ import {
   type RediscoverReviewEventInput,
   type ReviewEventInput,
   type ReviewRating,
+  TODAY_REVIEW_LIMITS,
   type TodayQuote,
 } from "@almetia/schemas";
 import {
@@ -46,7 +47,7 @@ import {
   RefreshCw,
   Undo2,
 } from "lucide-react";
-import Link from "next/link";
+import { ReviewFinish } from "@/components/review/review-finish";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
@@ -73,7 +74,9 @@ import {
   applyQueuedEventsToPlan,
   applyReviewAction,
   countRemainingByMode,
+  recallRemainder,
   createInitialReviewSessionState,
+  reviewItemKey,
   type ReviewModeFilter,
   type ReviewSessionItem,
   type ReviewSessionState,
@@ -371,6 +374,50 @@ function deriveMentionTargetsFromPlan(
     addSubject(item.subject, item.text, item.title ?? "Reflect");
   }
   return targets;
+}
+
+async function extendRecallPlan(
+  initial: DailyReviewPlan,
+  ownerId: string | null,
+  stale: () => boolean,
+  remaining: (plan: DailyReviewPlan) => number,
+): Promise<DailyReviewPlan | null> {
+  const client = createApiClient({ expectedOwnerId: ownerId });
+  let plan = initial;
+  do {
+    const limit = remaining(plan);
+    if (limit <= 0) break;
+    const page = await getDailyReview(client, {
+      projectId: plan.projectId ?? undefined,
+      recallCursor: plan.nextRecallCursor,
+      recallLimit: Math.min(50, limit),
+      rediscoverLimit: 0,
+      reflectLimit: 0,
+    });
+    if (
+      stale() ||
+      page.seed !== plan.seed ||
+      page.projectId !== plan.projectId ||
+      page.projectPaused ||
+      page.recall.length === 0 ||
+      (page.nextRecallCursor && page.nextRecallCursor === plan.nextRecallCursor)
+    )
+      return null;
+    const recall = [...plan.recall, ...page.recall];
+    if (
+      recall.length > page.totalDueRecall ||
+      new Set(recall.map((card) => card.cardId)).size !== recall.length
+    )
+      return null;
+    plan = {
+      ...plan,
+      recall,
+      nextRecallCursor: page.nextRecallCursor,
+      totalDueRecall: page.totalDueRecall,
+      dueRecallIds: page.dueRecallIds,
+    };
+  } while (plan.nextRecallCursor);
+  return plan;
 }
 
 async function recordReviewEventWithOfflineFallback(params: {
@@ -795,6 +842,11 @@ function ReviewPanelBody({
   quotePinDisabled,
   onToggleQuotePin,
   onRetryLoad,
+  onMore,
+  onSkipped,
+  onAll,
+  scope,
+  offline,
   onContinueRediscover,
   onRevealRecall,
   onRateRecall,
@@ -823,6 +875,11 @@ function ReviewPanelBody({
   readonly quotePinDisabled: boolean;
   readonly onToggleQuotePin: () => void;
   readonly onRetryLoad: () => void;
+  readonly onMore: () => void;
+  readonly onSkipped: () => void;
+  readonly onAll: () => void;
+  readonly scope: string;
+  readonly offline: boolean;
   readonly onContinueRediscover: () => void;
   readonly onRevealRecall: () => void;
   readonly onRateRecall: (rating: ReviewRating) => void;
@@ -851,31 +908,16 @@ function ReviewPanelBody({
   }
   if (current === null) {
     return (
-      <EmptyState
-        title={
-          session.completedCount > 0
-            ? `Session complete · ${String(session.completedCount)} reviewed`
-            : "All caught up for today"
-        }
-        description="Enrol Highlights or Evergreen Notes from Reader, Highlights, or a Project to build tomorrow's Rediscover, Recall, and Reflect deck."
-        action={
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={onRetryLoad}
-            >
-              Check Again
-            </Button>
-            <Link
-              href="/highlights"
-              className="text-sm font-medium text-accent hover:underline"
-            >
-              Browse Highlights
-            </Link>
-          </div>
-        }
+      <ReviewFinish
+        session={session}
+        ownerId={ownerId}
+        spaceId={spaceId}
+        scope={scope}
+        offline={offline}
+        disabled={loading || submitting}
+        onContinue={onMore}
+        onSkipped={onSkipped}
+        onAll={onAll}
       />
     );
   }
@@ -1122,7 +1164,14 @@ function DailyReviewWorkspace() {
   const scopedSession = scopeMatches ? session : EMPTY_SCOPED_SESSION;
   const current = scopeMatches ? selectCurrentReviewItem(session) : null;
   const counts = scopeMatches ? countRemainingByMode(session) : EMPTY_COUNTS;
-  const activeRemaining = counts[session.modeFilter];
+  const recallDue = recallRemainder(scopedSession).due;
+  const allDue = counts.all - counts.recall + recallDue;
+  const activeRemaining =
+    session.modeFilter === "all"
+      ? allDue
+      : session.modeFilter === "recall"
+        ? recallDue
+        : counts[session.modeFilter];
   const effectiveLoading = loading || (!scopeMatches && loadError === null);
 
   const { linkTargets, existingSlugs, recordSlug, resetMentions } =
@@ -1521,16 +1570,31 @@ function DailyReviewWorkspace() {
       try {
         const client = createApiClient();
         startQuoteLoad(client);
+        const space = fetchSpaceMe(client);
+        const origin = resumeRef.current;
+        const query = { projectId: projectIdParam, ...TODAY_REVIEW_LIMITS };
+        const reflections = origin?.reflectDrafts;
+        const review =
+          origin && origin.projectId === targetScope && reflections?.length
+            ? space.then(({ id, ownerId }) => {
+                if (isStaleLoad()) throw new OfflineStoreStaleGenerationError();
+                if (id !== origin.spaceId || ownerId !== origin.ownerId)
+                  return getDailyReview(client, query);
+                return getDailyReview(
+                  createApiClient({ expectedOwnerId: ownerId }),
+                  {
+                    ...query,
+                    resumeReflect: {
+                      seed: origin.resume.seed,
+                      subjects: reflections.map(({ subject }) => subject),
+                    },
+                  },
+                );
+              })
+            : getDailyReview(client, query);
         const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
-          fetchSpaceMe(client),
-          getDailyReview(client, {
-            ...(projectIdParam !== undefined
-              ? { projectId: projectIdParam }
-              : {}),
-            recallLimit: 10,
-            rediscoverLimit: 5,
-            reflectLimit: 3,
-          }),
+          space,
+          review,
           listProjects(client, { status: "active", limit: 100 }),
         ]);
 
@@ -1633,22 +1697,63 @@ function DailyReviewWorkspace() {
           }
         }
 
-        const takeResume = () => {
-          const origin = resumeRef.current;
-          resumeRef.current = null;
-          return origin &&
-            origin.spaceId === resolvedSpaceId &&
-            origin.projectId === targetScope
+        const resume =
+          origin &&
+          origin.ownerId === resolvedOwnerId &&
+          origin.spaceId === resolvedSpaceId &&
+          origin.projectId === targetScope
             ? origin.resume
             : undefined;
+        const loadPlan = (daily: DailyReviewPlan) => {
+          resumeRef.current = null;
+          const plan = applyQueuedEventsToPlan(daily, queuedEvents);
+          if (resume?.seed === plan.seed && origin?.reflectDrafts) {
+            const drafts: Record<string, ReflectCardDraft> = {};
+            for (const { subject, draft } of origin.reflectDrafts) {
+              if (
+                plan.reflect.some((item) =>
+                  isSameLearningSubject(item.subject, subject),
+                )
+              )
+                drafts[reviewItemKey({ kind: "reflect", subject })] = draft;
+            }
+            setReflectDrafts(drafts);
+          }
+          dispatch({ type: "load", plan, resume });
         };
         if (reviewRes.status === "fulfilled") {
+          let plan = reviewRes.value;
+          if (
+            resume &&
+            resume.seed === plan.seed &&
+            resume.depth &&
+            plan.nextRecallCursor
+          ) {
+            const limit = resume.depth;
+            try {
+              const restored = await extendRecallPlan(
+                plan,
+                resolvedOwnerId,
+                isStaleLoad,
+                (current) => limit - current.recall.length,
+              );
+              if (isStaleLoad()) return;
+              if (restored) plan = restored;
+            } catch (error) {
+              if (isStaleLoad()) return;
+              toast.error(
+                error instanceof Error
+                  ? error.message
+                  : "Could not restore the previous question.",
+              );
+            }
+          }
           if (resolvedSpaceId !== null) {
             await cacheDailyReviewPlan({
               spaceId: resolvedSpaceId,
               ownerId: resolvedOwnerId,
               projectId: projectIdParam ?? null,
-              plan: reviewRes.value,
+              plan,
               expectedGeneration: storeGeneration,
             }).catch(() => undefined);
             if (isStaleLoad()) {
@@ -1672,11 +1777,7 @@ function DailyReviewWorkspace() {
           }
           setLoadedProjectScope(targetScope);
           hasLoadedOnceRef.current = true;
-          dispatch({
-            type: "load",
-            plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
-            resume: takeResume(),
-          });
+          loadPlan(plan);
           return;
         }
 
@@ -1694,11 +1795,7 @@ function DailyReviewWorkspace() {
             updateOfflineMode(true);
             setLoadedProjectScope(targetScope);
             hasLoadedOnceRef.current = true;
-            dispatch({
-              type: "load",
-              plan: applyQueuedEventsToPlan(cached.plan, queuedEvents),
-              resume: takeResume(),
-            });
+            loadPlan(cached.plan);
             return;
           }
         }
@@ -1740,6 +1837,97 @@ function DailyReviewWorkspace() {
     ],
   );
 
+  async function continueRecall() {
+    const plan = scopedSession.plan;
+    if (!plan || loading || hasPendingSubmission || !spaceId) return;
+    if (!plan.nextRecallCursor) {
+      await loadDailySession(activeProjectId);
+      return;
+    }
+    const seq = ++loadSeqRef.current;
+    activeLoadSeqRef.current = seq;
+    const generation = getOfflineStoreGeneration();
+    const stale = () =>
+      !mountedRef.current ||
+      seq !== loadSeqRef.current ||
+      generation !== getOfflineStoreGeneration();
+    setLoading(true);
+    try {
+      const queued = await listOfflineReviewEvents(spaceId);
+      if (stale()) return;
+      const prefix =
+        recallRemainder(scopedSession).skipped +
+        queued.filter(
+          (entry) => entry.status === "queued" && entry.event.mode === "recall",
+        ).length;
+      const page = await extendRecallPlan(
+        {
+          ...plan,
+          recall: [],
+          nextRecallCursor: prefix ? undefined : plan.nextRecallCursor,
+        },
+        ownerId,
+        stale,
+        (current) => {
+          if (current.recall.length < prefix)
+            return prefix - current.recall.length;
+          const visible = countRemainingByMode({
+            ...scopedSession,
+            plan: applyQueuedEventsToPlan(current, queued),
+          });
+          return TODAY_REVIEW_LIMITS.recallLimit - visible.recall;
+        },
+      );
+      if (stale()) return;
+      if (!page) {
+        await loadDailySession(activeProjectId);
+        return;
+      }
+      try {
+        const scope = { spaceId, projectId: activeProjectId ?? null };
+        const cached = await readCachedDailyReviewPlan(scope);
+        if (stale()) return;
+        const pending = cached?.plan.seed === page.seed ? cached.plan : page;
+        const completed = new Set(scopedSession.completedKeys);
+        await cacheDailyReviewPlan({
+          ...scope,
+          ownerId,
+          expectedGeneration: generation,
+          plan: {
+            ...page,
+            rediscover: pending.rediscover.filter(
+              ({ subject }) =>
+                !completed.has(reviewItemKey({ kind: "rediscover", subject })),
+            ),
+            reflect: pending.reflect.filter(
+              ({ subject }) =>
+                !completed.has(reviewItemKey({ kind: "reflect", subject })),
+            ),
+          },
+        });
+      } catch {
+        if (stale()) return;
+        toast.error("Could not save this batch for offline review.");
+      }
+      if (stale()) return;
+      dispatch({
+        type: "more",
+        plan: applyQueuedEventsToPlan(page, queued),
+        nowMs: Date.now(),
+      });
+    } catch (error) {
+      if (!stale())
+        toast.error(
+          error instanceof Error ? error.message : "Could not load more cards.",
+        );
+    } finally {
+      if (mountedRef.current && activeLoadSeqRef.current === seq) {
+        activeLoadSeqRef.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
   const flushDeferredScopeLoad = useCallback(() => {
     if (pendingSubmissionsRef.current > 0) {
       return;
@@ -1757,6 +1945,7 @@ function DailyReviewWorkspace() {
     activeLoadSeqRef.current = null;
     deferredScopeLoadRef.current = { pending: false };
     draftOwnerScopeRef.current = null;
+    resumeRef.current = null;
     savingReflectKeysRef.current.clear();
     pendingSubmissionsRef.current = 0;
     submittingRef.current = false;
@@ -2594,8 +2783,11 @@ function DailyReviewWorkspace() {
 
   useRestoreReaderRow(
     saved?.origin.page === "review" &&
+      saved.origin.ownerId === ownerId &&
       saved.origin.spaceId === spaceId &&
-      saved.origin.projectId === selectedProjectId
+      saved.origin.projectId === selectedProjectId &&
+      saved.origin.resume.seed === session.plan?.seed &&
+      saved.origin.resume.key === current?.key
       ? saved
       : null,
     scopeMatches && session.plan !== null,
@@ -2614,11 +2806,18 @@ function DailyReviewWorkspace() {
         } = scopedSession;
         capture(event, {
           page: "review",
+          ownerId,
+          reflectDrafts: scopedSession.plan.reflect.flatMap(({ subject }) => {
+            const draft =
+              reflectDrafts[reviewItemKey({ kind: "reflect", subject })];
+            return draft ? [{ subject, draft }] : [];
+          }),
           spaceId,
           projectId: selectedProjectId,
           resume: {
             key: current.key,
             seed: scopedSession.plan.seed,
+            depth: scopedSession.plan.recall.length,
             completedCount,
             completedKeys,
             skippedKeys,
@@ -2634,8 +2833,7 @@ function DailyReviewWorkspace() {
             Daily Review
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Five-minute Rediscover, Recall, and Reflect session across your
-            enrolled Highlights and Evergreen Notes.
+            Only Recall grades change due dates. Skip a question to keep it due.
           </p>
         </div>
 
@@ -2752,7 +2950,7 @@ function DailyReviewWorkspace() {
         >
           <TabsTab value="all">
             <span>All</span>
-            <Badge variant="default">{counts.all}</Badge>
+            <Badge variant="default">{allDue}</Badge>
           </TabsTab>
           <TabsTab value="rediscover">
             <span>Rediscover</span>
@@ -2760,7 +2958,7 @@ function DailyReviewWorkspace() {
           </TabsTab>
           <TabsTab value="recall">
             <span>Recall</span>
-            <Badge variant="primary">{counts.recall}</Badge>
+            <Badge variant="primary">{recallDue}</Badge>
           </TabsTab>
           <TabsTab value="reflect">
             <span>Reflect</span>
@@ -2805,6 +3003,11 @@ function DailyReviewWorkspace() {
               quotePinDisabled={quoteOffline}
               onToggleQuotePin={() => void handleToggleQuotePin()}
               onRetryLoad={() => void loadDailySession(activeProjectId)}
+              scope={selectedProjectId}
+              offline={offlineMode || browserOffline}
+              onMore={() => void continueRecall()}
+              onSkipped={() => dispatch({ type: "revisit", nowMs: Date.now() })}
+              onAll={() => dispatch({ type: "set_mode", mode: "all" })}
               onContinueRediscover={() => void handleRediscoverContinue()}
               onRevealRecall={() => dispatch({ type: "reveal_recall" })}
               onRateRecall={(rating) => void handleRecallRate(rating)}

@@ -29,7 +29,14 @@ export type ReviewSessionItem =
       readonly item: DailyReviewReflectItem;
     };
 
+type PracticeResume = {
+  readonly cardId: string;
+  readonly topic: string;
+  readonly revealed: boolean;
+};
+
 export interface ReviewSessionState {
+  readonly practiceResume?: PracticeResume | undefined;
   readonly plan: DailyReviewPlan | null;
   readonly resumeKey?: string | undefined;
   readonly modeFilter: ReviewModeFilter;
@@ -46,9 +53,20 @@ export interface ReviewSessionState {
 export type ReviewResume = Pick<
   ReviewSessionState,
   "modeFilter" | "completedKeys" | "skippedKeys" | "revealed" | "completedCount"
-> & { readonly key: string; readonly seed: DailyReviewPlan["seed"] };
+> & {
+  readonly key: string;
+  readonly seed: DailyReviewPlan["seed"];
+  readonly practice?: PracticeResume;
+  readonly depth?: number;
+};
 
 export type ReviewSessionCommand =
+  | {
+      readonly type: "more";
+      readonly plan: DailyReviewPlan;
+      readonly nowMs: number;
+    }
+  | { readonly type: "revisit"; readonly nowMs: number }
   | {
       readonly type: "load";
       readonly resume?: ReviewResume | undefined;
@@ -102,14 +120,18 @@ export function learningSubjectKey(subject: LearningSubject): string {
 export function reviewItemKey(
   item:
     | { readonly kind: "rediscover"; readonly subject: LearningSubject }
-    | { readonly kind: "recall"; readonly cardId: string }
+    | {
+        readonly kind: "recall";
+        readonly cardId: string;
+        readonly dueAt: string;
+      }
     | { readonly kind: "reflect"; readonly subject: LearningSubject },
 ): string {
   switch (item.kind) {
     case "rediscover":
       return `rediscover:${learningSubjectKey(item.subject)}`;
     case "recall":
-      return `recall:${item.cardId}`;
+      return `recall:${item.cardId}:${item.dueAt}`;
     case "reflect":
       return `reflect:${learningSubjectKey(item.subject)}`;
     default: {
@@ -165,7 +187,11 @@ export function buildReviewSessionItems(
   for (const item of plan.recall) {
     items.push({
       kind: "recall",
-      key: reviewItemKey({ kind: "recall", cardId: item.cardId }),
+      key: reviewItemKey({
+        kind: "recall",
+        cardId: item.cardId,
+        dueAt: item.dueAt,
+      }),
       item,
     });
   }
@@ -179,27 +205,46 @@ export function buildReviewSessionItems(
   return items;
 }
 
+function pendingItems(state: ReviewSessionState) {
+  const hidden = new Set([...state.completedKeys, ...state.skippedKeys]);
+  return buildReviewSessionItems(state.plan).filter(
+    (entry) => !hidden.has(entry.key),
+  );
+}
+
 export function selectVisibleSessionItems(
   state: ReviewSessionState,
 ): readonly ReviewSessionItem[] {
-  const completed = new Set(state.completedKeys);
-  const skipped = new Set(state.skippedKeys);
-  return buildReviewSessionItems(state.plan).filter((entry) => {
-    if (completed.has(entry.key) || skipped.has(entry.key)) {
-      return false;
-    }
-    if (state.modeFilter !== "all" && entry.kind !== state.modeFilter) {
-      return false;
-    }
-    return true;
-  });
+  return pendingItems(state).filter(
+    (entry) => state.modeFilter === "all" || entry.kind === state.modeFilter,
+  );
 }
 
 export function selectCurrentReviewItem(
   state: ReviewSessionState,
 ): ReviewSessionItem | null {
+  if (state.practiceResume) return null;
   const items = selectVisibleSessionItems(state);
   return items.find((item) => item.key === state.resumeKey) ?? items[0] ?? null;
+}
+
+export function recallRemainder(state: ReviewSessionState) {
+  const completed = new Set(state.completedKeys);
+  const skips = new Set(state.skippedKeys);
+  let skipped = 0;
+  let graded = 0;
+  const cards = state.plan?.recall ?? [];
+  for (const { cardId, dueAt } of cards) {
+    const key = reviewItemKey({ kind: "recall", cardId, dueAt });
+    if (completed.has(key)) graded++;
+    else if (skips.has(key)) skipped++;
+  }
+  const total = state.plan?.totalDueRecall ?? 0;
+  return {
+    due: Math.max(0, total - graded),
+    unseen: Math.max(0, total - cards.length),
+    skipped,
+  };
 }
 
 export function countRemainingByMode(state: ReviewSessionState): {
@@ -208,15 +253,10 @@ export function countRemainingByMode(state: ReviewSessionState): {
   readonly recall: number;
   readonly reflect: number;
 } {
-  const completed = new Set(state.completedKeys);
-  const skipped = new Set(state.skippedKeys);
   let rediscover = 0;
   let recall = 0;
   let reflect = 0;
-  for (const entry of buildReviewSessionItems(state.plan)) {
-    if (completed.has(entry.key) || skipped.has(entry.key)) {
-      continue;
-    }
+  for (const entry of pendingItems(state)) {
     switch (entry.kind) {
       case "rediscover":
         rediscover += 1;
@@ -253,21 +293,66 @@ export function applyReviewAction(
   action: ReviewSessionCommand,
 ): ReviewSessionState {
   switch (action.type) {
+    case "revisit":
+      return {
+        ...state,
+        skippedKeys: [],
+        lastSkippedKey: null,
+        skipToken: state.skipToken + 1,
+        modeFilter: "all",
+        resumeKey: state.skippedKeys[0],
+        revealed: false,
+        itemStartedAtMs: action.nowMs,
+      };
+    case "more": {
+      if (!state.plan || state.plan.projectId !== action.plan.projectId)
+        return state;
+      if (state.plan.seed !== action.plan.seed || action.plan.projectPaused)
+        return applyReviewAction(state, {
+          type: "load",
+          plan: action.plan,
+          nowMs: action.nowMs,
+        });
+      const eligible = new Set(
+        buildReviewSessionItems(action.plan).map((item) => item.key),
+      );
+      const keepUndo =
+        state.lastSkippedKey !== null && eligible.has(state.lastSkippedKey);
+      return {
+        ...state,
+        plan: action.plan,
+        skippedKeys: state.skippedKeys.filter((key) => eligible.has(key)),
+        lastSkippedKey: keepUndo ? state.lastSkippedKey : null,
+        skipToken: keepUndo ? state.skipToken : state.skipToken + 1,
+        modeFilter: state.modeFilter === "all" ? "all" : "recall",
+        resumeKey: undefined,
+        revealed: false,
+        itemStartedAtMs: action.nowMs,
+      };
+    }
     case "load": {
       const resume =
         action.resume?.seed === action.plan.seed ? action.resume : undefined;
-      const sameDay = state.plan?.seed === action.plan.seed;
+      const sameDay =
+        state.plan?.seed === action.plan.seed &&
+        state.plan.projectId === action.plan.projectId;
+      const skipped = new Set(resume?.skippedKeys);
       const next: ReviewSessionState = {
         ...createInitialReviewSessionState(action.nowMs),
         plan: action.plan,
         modeFilter:
           action.modeFilter ?? action.resume?.modeFilter ?? state.modeFilter,
         completedKeys: resume?.completedKeys ?? [],
-        skippedKeys: resume?.skippedKeys ?? [],
+        skippedKeys: skipped.size
+          ? buildReviewSessionItems(action.plan)
+              .filter((item) => skipped.has(item.key))
+              .map((item) => item.key)
+          : [],
         skipToken: state.skipToken + 1,
         completedCount:
           resume?.completedCount ?? (sameDay ? state.completedCount : 0),
         resumeKey: resume?.key,
+        practiceResume: resume?.practice,
       };
       const current = selectCurrentReviewItem(next);
       if (
@@ -280,12 +365,13 @@ export function applyReviewAction(
       return next;
     }
     case "set_mode":
-      if (action.mode === state.modeFilter) {
+      if (action.mode === state.modeFilter && !state.practiceResume) {
         return state;
       }
       return {
         ...state,
         modeFilter: action.mode,
+        practiceResume: undefined,
         resumeKey: undefined,
         revealed: false,
         itemStartedAtMs: action.nowMs ?? Date.now(),

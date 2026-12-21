@@ -75,6 +75,7 @@ export function RediscoverCard({
           className="mt-2 text-sm font-medium text-muted-foreground"
         >
           <ReviewSource
+            subject={item.subject}
             documentId={item.documentId}
             label={sourceLabel}
             submitting={submitting}

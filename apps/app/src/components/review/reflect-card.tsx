@@ -1,4 +1,5 @@
 "use client";
+import { ReviewSource } from "./review-source";
 
 import {
   allocateAvailableNoteSlug,
@@ -813,8 +814,15 @@ export function ReflectCard({
           level={2}
           className="mt-2 text-sm font-medium text-muted-foreground"
         >
-          {item.title ?? "Synthesis Prompt"}
-          {item.author ? ` · ${item.author}` : ""}
+          <ReviewSource
+            subject={item.subject}
+            documentId={item.documentId}
+            label={
+              [item.title, item.author].filter(Boolean).join(" · ") ||
+              "Open source"
+            }
+            submitting={isSaving}
+          />
         </CardTitle>
       </CardHeader>
 

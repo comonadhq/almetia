@@ -715,18 +715,15 @@ function DocumentReaderView({
   useEffect(() => {
     requestGuard.setActiveView(documentId);
     projectsGuard.setActiveView(documentId);
-    const unsubscribe =
-      highlightId === null
-        ? undefined
-        : subscribeOfflineAuthInvalidation(() => {
-            requestGuard.invalidate();
-            projectsGuard.invalidate();
-            setDraftSnapshot(null);
-            setLoadState({ kind: "unavailable", documentId });
-          });
+    const unsubscribe = subscribeOfflineAuthInvalidation(() => {
+      requestGuard.invalidate();
+      projectsGuard.invalidate();
+      setDraftSnapshot(null);
+      setLoadState({ kind: "unavailable", documentId });
+    });
     void loadDocument();
     return () => {
-      unsubscribe?.();
+      unsubscribe();
       requestGuard.invalidate();
       projectsGuard.invalidate();
     };
@@ -1339,7 +1336,14 @@ function DocumentReaderView({
           <ReaderLoadingSkeleton />
         ) : loadState.kind === "unavailable" ||
           loadState.kind === "retained" ? (
-          <HighlightUnavailable />
+          highlightId === null ? (
+            <EmptyState
+              title="Document unavailable"
+              description="Sign in again to open this document."
+            />
+          ) : (
+            <HighlightUnavailable />
+          )
         ) : loadState.kind === "not_found" ? (
           <EmptyState
             title="Document not found"
@@ -1403,6 +1407,10 @@ function DocumentReaderView({
                     draftSnapshot.id !== detail.snapshot.id
                   }
                   savingSelection={savingSelection}
+                  memoriseSelection={{
+                    documentId,
+                    onAdded: () => void reloadInBackground(),
+                  }}
                   onSaveSelectionHighlight={handleSaveSelectionHighlight}
                 />
               ) : (

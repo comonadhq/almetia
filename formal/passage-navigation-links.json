@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "specs": ["docs/plans/reading-memory/B04.md"],
+  "specs": ["formal/passage-navigation-contract.md"],
   "tests": [
     "formal/PassageNavigation.tla",
     "apps/app/src/test/passage.test.ts",

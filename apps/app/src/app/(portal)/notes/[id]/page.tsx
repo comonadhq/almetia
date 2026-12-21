@@ -11,6 +11,7 @@ import {
 } from "@/components/notes/note-editor";
 import { usePortalSessionActive } from "@/components/portal-session";
 import { useReaderReturn } from "@/components/reader/reader-return";
+import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import { backHref, resolveReaderBackOrigin } from "@/lib/passage";
 import {
   ApiClientError,
@@ -56,13 +57,17 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
   const origin =
     entry?.destination === `/notes/${noteId}` ? entry.origin : null;
   const back = resolveReaderBackOrigin(
-    origin?.page === "search"
-      ? `/search?q=${encodeURIComponent(origin.query)}`
-      : origin?.page === "project"
-        ? `/projects/${origin.projectId}`
-        : origin?.page === "today"
-          ? "/"
-          : "/notes",
+    origin?.page === "review"
+      ? origin.projectId === "__all__"
+        ? "/review"
+        : `/review?projectId=${encodeURIComponent(origin.projectId)}`
+      : origin?.page === "search"
+        ? `/search?q=${encodeURIComponent(origin.query)}`
+        : origin?.page === "project"
+          ? `/projects/${origin.projectId}`
+          : origin?.page === "today"
+            ? "/"
+            : "/notes",
   );
   const [status, setStatus] = useState<LoadStatus>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -303,10 +308,15 @@ function NoteDetail({ noteId }: { readonly noteId: string }) {
         />
       ) : (
         <>
-          <header className="flex flex-col gap-1">
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          <header className="flex flex-wrap items-center justify-between gap-2">
+            <h1 className="min-w-0 text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">
               {offlineDraft?.title ?? detail.note.title}
             </h1>
+            {serverLoaded && (
+              <MemoriseDialog
+                source={{ kind: "note", noteId: detail.note.id }}
+              />
+            )}
           </header>
 
           <NoteEditor

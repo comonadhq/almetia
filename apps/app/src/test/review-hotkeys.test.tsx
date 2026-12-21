@@ -332,7 +332,9 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       resolveRecallRecord?.();
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
   });
 
   test("submits Reflect via mod+enter shortcut inside the Reflection textarea", async () => {
@@ -430,7 +432,9 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       ctrlKey: true,
     });
 
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     expect(createdNotes).toHaveLength(1);
     const savedBody = createdNotes[0]?.bodyMarkdown ?? "";
     expect(savedBody).toContain("Spacing multiplies retrieval strength.");
@@ -644,7 +648,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     await user.click(
       screen.getByRole("button", { name: "Save Reflection Note" }),
     );
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     failMentions = false;
   });
 
@@ -1081,7 +1087,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     await user.click(
       screen.getByRole("button", { name: "Save Reflection Note" }),
     );
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
 
     const drafts = await listOfflineNoteDrafts(SPACE_A);
     expect(drafts).toHaveLength(1);

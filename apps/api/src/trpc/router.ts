@@ -97,7 +97,10 @@ import {
   type CaptureUploadProvider,
   classifyListCursor,
   CreateRecallCardInputSchema,
+  PreviewRecallInputSchema,
+  MemoriseInputSchema,
   DailyReviewQueryInputSchema,
+  ExtraPracticeInputSchema,
   decodeDocumentListCursor,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
@@ -176,6 +179,12 @@ import {
   WeeklyLoopInputSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
+import {
+  requireMemoriseAccess,
+  loadMemoriseSource,
+  suggestRecall,
+  memorise,
+} from "../services/memorise";
 import {
   and,
   desc,
@@ -306,6 +315,7 @@ import {
   bulkPauseProjectLearning,
   createRecallCard,
   getDailyReviewPlan,
+  getExtraPractice,
   type LearningOutcome,
   listLearningEnrolments,
   listPendingAgentReviews,
@@ -6060,6 +6070,59 @@ export const appRouter = createTRPCRouter({
         return result.value;
       }),
 
+    preview: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/recall/preview" },
+        mcp: {
+          tool: "recall_preview",
+          access: "personal",
+          title: "Preview a question",
+          description:
+            "Suggest an editable question for a source. This leaves the source and schedule unchanged.",
+          readOnly: false,
+        },
+        scope: "recall:read",
+        lapsedAccess: "block",
+        inputSchema: PreviewRecallInputSchema,
+      })
+      .input(PreviewRecallInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        requireMemoriseAccess(ctx.principal, input.source, false);
+        const preview = await withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          (tx) => loadMemoriseSource(tx, ctx.principal, input.source, "share"),
+        );
+        return suggestRecall(preview, input.mode);
+      }),
+
+    memorise: scopedProcedure("recall:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/recall/memorise" },
+        mcp: {
+          tool: "recall_memorise",
+          access: "personal",
+          title: "Add a confirmed question to Review",
+          description:
+            "Save one approved draft with its source. Repeat the operation ID only for the same confirmation.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        lapsedAccess: "block",
+        inputSchema: MemoriseInputSchema,
+      })
+      .input(MemoriseInputSchema)
+      .mutation(({ ctx, input }) => {
+        requireMemoriseAccess(ctx.principal, input.source, true);
+        return withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          (tx) => memorise(tx, ctx.principal, input),
+        );
+      }),
+
     createCard: scopedProcedure("recall:write")
       .meta({
         agentPolicy: { access: "owner_only" },
@@ -6329,6 +6392,46 @@ export const appRouter = createTRPCRouter({
   }),
 
   review: createTRPCRouter({
+    practice: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/review/practice" },
+        mcp: {
+          tool: "review_practice",
+          access: "personal",
+          title: "Practise up to five questions",
+          description:
+            "Read optional questions by Project or topic. Keep answers local. Never submit these answers as grades.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: ExtraPracticeInputSchema,
+      })
+      .input(ExtraPracticeInputSchema)
+      .query(async ({ ctx, input }) => {
+        const allowed = new Set(effectivePrincipalScopes(ctx.principal));
+        if (input.projectId && !allowed.has("projects:read")) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
+        const outcome = await withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          (tx) =>
+            getExtraPractice(
+              tx,
+              ctx.principal.spaceId,
+              input,
+              new Date(),
+              allowed,
+            ),
+        );
+        return unwrapLearningOutcome(outcome);
+      }),
+
     daily: scopedProcedure("recall:read")
       .meta({
         agentPolicy: {
@@ -6339,6 +6442,15 @@ export const appRouter = createTRPCRouter({
         rest: { method: "GET", path: "/review/daily" },
         mcp: {
           tool: "review_daily",
+          agentInputSchema: DailyReviewQueryInputSchema.meta({
+            properties: z.toJSONSchema(
+              DailyReviewQueryInputSchema.omit({
+                recallIndex: true,
+                resumeReflect: true,
+              }),
+              { io: "input" },
+            ).properties,
+          }),
           title: "Get Daily Review Plan",
           description:
             "Returns separate Recall, Rediscover and Reflect lists. Use each citation and its appUrl to open a permitted passage.",
@@ -6662,7 +6774,7 @@ export const appRouter = createTRPCRouter({
         inputSchema: TodaySummaryInputSchema,
       })
       .input(TodaySummaryInputSchema.default({}))
-      .query(async ({ ctx }) => {
+      .query(async ({ ctx, input }) => {
         for (const scope of [
           "documents:read",
           "highlights:read",
@@ -6681,6 +6793,7 @@ export const appRouter = createTRPCRouter({
             ctx.spaceDb,
             ctx.principal,
             new Date((ctx.nowMs ?? Date.now)()),
+            input,
           );
         } catch (error) {
           logError("today.summary_failed", {

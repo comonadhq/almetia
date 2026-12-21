@@ -14,6 +14,7 @@ import {
   type LearningSubject,
   NOTE_BODY_MAX_LENGTH,
   parseNoteReferences,
+  RecordReviewEventsInputSchema,
   type ReviewEventInput,
   type SyncPushOpInput,
 } from "@almetia/schemas";
@@ -28,7 +29,9 @@ import {
   applyReviewAction,
   countRemainingByMode,
   countRemainingForMode,
+  recallRemainder,
   createInitialReviewSessionState,
+  type ReviewResume,
   type ReviewSessionState,
   selectCurrentReviewItem,
 } from "@/components/review/review-session";
@@ -136,6 +139,120 @@ function makePlan(options?: {
   };
 }
 
+function reviewDeck(size: number): DailyReviewPlan["recall"] {
+  const [sample] = makePlan().recall;
+  if (!sample) throw new Error("Missing Recall sample");
+  return Array.from({ length: size }, (_, index) => ({
+    ...sample,
+    cardId: crypto.randomUUID(),
+    mode: "qa",
+    front: "Question " + (index + 1),
+    back: "Answer " + (index + 1),
+  }));
+}
+
+function mockPractice(
+  deck: ReturnType<typeof reviewDeck>,
+  practiceSize = 5,
+  otherModes?: Pick<DailyReviewPlan, "rediscover" | "reflect">,
+) {
+  const grades: string[] = [];
+  const gradedElsewhere = new Set<string>();
+  const requests: unknown[] = [];
+  const topics: unknown[] = [];
+  const questions = reviewDeck(practiceSize).map(
+    ({ subject, cardId }, index) => ({
+      subject,
+      cardId,
+      mode: "qa",
+      front: "Flight " + (index + 1),
+      back: "Extra answer " + (index + 1),
+      documentId: null,
+      title: "Flight school",
+      author: null,
+    }),
+  );
+  const handler = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes("/trpc/space.me"))
+      return trpcOk({
+        id: SPACE_A,
+        ownerId: OWNER_A,
+        name: "Space",
+        inboxSlug: "0123456789",
+        plan: "pro",
+        createdAt: "2026-11-01T00:00:00.000Z",
+      });
+    if (url.includes("/trpc/review.daily")) {
+      const { recallIndex, ...query } = z
+        .object({
+          recallIndex: z.literal("ids").optional(),
+          recallCursor: z.string().optional(),
+          recallLimit: z.number().int().min(1).max(50),
+        })
+        .parse(readTrpcInput(url, init));
+      requests.push(query);
+      const due = deck.filter(
+        (card) =>
+          !grades.includes(card.cardId) && !gradedElsewhere.has(card.cardId),
+      );
+      const cursor = (index: number) =>
+        index === 9 ? "next-batch" : "after-" + (index + 1);
+      const after = query.recallCursor
+        ? deck.findIndex((_, index) => cursor(index) === query.recallCursor)
+        : -1;
+      if (query.recallCursor && after < 0)
+        throw new Error("Unexpected Recall cursor");
+      const rest = due.filter((card) => deck.indexOf(card) > after);
+      const recall = rest.slice(0, query.recallLimit);
+      const last = recall.at(-1);
+      return trpcOk({
+        ...makePlan(),
+        rediscover: requests.length === 1 ? (otherModes?.rediscover ?? []) : [],
+        reflect: requests.length === 1 ? (otherModes?.reflect ?? []) : [],
+        totalDueRecall: due.length,
+        ...(recallIndex
+          ? { dueRecallIds: due.map((card) => card.cardId) }
+          : {}),
+        recall,
+        ...(last && recall.length < rest.length
+          ? { nextRecallCursor: cursor(deck.indexOf(last)) }
+          : {}),
+      });
+    }
+    if (url.includes("/trpc/review.practice")) {
+      topics.push(readTrpcInput(url, init));
+      return trpcOk({ questions });
+    }
+    if (url.includes("/trpc/review.recordEvents")) {
+      const { events } = RecordReviewEventsInputSchema.parse(
+        readTrpcInput(url, init),
+      );
+      for (const event of events)
+        if (event.mode === "recall") grades.push(event.cardId);
+      return trpcOk({
+        outcomes: events.map(({ clientEventId }) => ({
+          clientEventId,
+          status: "recorded",
+          eventId: crypto.randomUUID(),
+        })),
+      });
+    }
+    if (url.includes("/trpc/today.quote")) return trpcOk({ quote: null });
+    if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+    if (url.includes("/trpc/review.listPendingAgentReviews"))
+      return trpcOk({ reviews: [] });
+    throw new Error("Unexpected request " + url);
+  };
+  globalThis.fetch = Object.assign(handler, originalFetch);
+  return { grades, gradedElsewhere, requests, topics };
+}
+
 describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-web-review]", () => {
   beforeEach(async () => {
     resetDefaultOfflineStoreForTests(createOfflineStore({ indexedDB: null }));
@@ -150,6 +267,328 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     resetDefaultOfflineStoreForTests(null);
   });
 
+  test("Continue from an empty mode opens the first unseen card before fetching another batch [control:review-mode-return]", async () => {
+    const user = userEvent.setup();
+    const { grades, requests } = mockPractice(reviewDeck(11));
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await screen.findByText("Question 1");
+    await user.click(screen.getByRole("tab", { name: /Reflect/ }));
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    expect(requests).toEqual([{ recallLimit: 10 }]);
+    expect(screen.getByText("Question 1")).toBeTruthy();
+    expect(grades).toEqual([]);
+  });
+
+  async function reviewQuestions(
+    user: ReturnType<typeof userEvent.setup>,
+    first: number,
+    last: number,
+    skipThrough = 0,
+  ) {
+    for (let n = first; n <= last; n++) {
+      await screen.findByText("Question " + n);
+      if (n <= skipThrough)
+        await user.click(screen.getByRole("button", { name: "Skip" }));
+      else {
+        await user.click(screen.getByRole("button", { name: "Reveal Answer" }));
+        await user.click(screen.getByRole("button", { name: /Good/ }));
+      }
+    }
+  }
+
+  test("Continue drops skips graded elsewhere and keeps the last unseen card reachable [control:review-stale-skips]", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(21);
+    const { grades, gradedElsewhere } = mockPractice(deck);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await reviewQuestions(user, 1, 10, 1);
+    for (const card of deck.slice(0, 1)) gradedElsewhere.add(card.cardId);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await reviewQuestions(user, 11, 20);
+    expect(screen.getByText("1 Recall card due")).toBeTruthy();
+    expect(screen.getByText("1 unseen · 0 skipped")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Review skipped" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText("Question 21");
+    expect(grades).toEqual(deck.slice(1, 20).map((card) => card.cardId));
+  });
+
+  test("only the last skip counts when another device grades both earlier skips", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(11);
+    const { gradedElsewhere } = mockPractice(deck);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await reviewQuestions(user, 1, 10, 2);
+    for (const card of deck.slice(0, 2)) gradedElsewhere.add(card.cardId);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await reviewQuestions(user, 11, 11, 11);
+    expect(screen.getByText("0 unseen · 1 skipped")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Review skipped" }));
+    await screen.findByText("Question 11");
+  });
+
+  test("Continue retains 60 valid skips across the 50 card limit and lets the reader undo the last one", async () => {
+    const user = userEvent.setup();
+    const { grades, requests } = mockPractice(reviewDeck(61));
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    for (let first = 1; first <= 51; first += 10) {
+      await reviewQuestions(user, first, first + 9, 60);
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+    }
+    await screen.findByText("Question 61");
+    expect(requests.slice(-3)).toEqual([
+      { recallLimit: 50 },
+      { recallLimit: 10, recallCursor: "after-50" },
+      { recallLimit: 10, recallCursor: "after-60" },
+    ]);
+    await user.click(screen.getByRole("button", { name: "Undo skip" }));
+    await screen.findByText("Question 60");
+    expect(grades).toEqual([]);
+  });
+
+  for (const skipCount of [0, 1, 10]) {
+    test(`11 due with ${skipCount} skipped offers the next batch and keeps the skips [control:review-continue]`, async () => {
+      const user = userEvent.setup();
+      const deck = reviewDeck(11);
+      const { grades, requests } = mockPractice(deck);
+      const { default: ReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<ReviewPage />);
+      await reviewQuestions(user, 1, 10, skipCount);
+      expect(screen.queryByText(/Session complete|All caught up/)).toBeNull();
+      expect(
+        screen.getByText(
+          skipCount === 0
+            ? "1 Recall card due"
+            : `${skipCount + 1} Recall cards due`,
+        ),
+      ).toBeTruthy();
+      expect(screen.getByText(`1 unseen · ${skipCount} skipped`)).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Question 11");
+      expect(requests).toEqual([
+        { recallLimit: 10 },
+        ...(skipCount ? [{ recallLimit: skipCount }] : []),
+        {
+          recallLimit: 10,
+          recallCursor: skipCount === 1 ? "after-1" : "next-batch",
+        },
+      ]);
+      expect(grades).toHaveLength(10 - skipCount);
+      await user.click(screen.getByRole("button", { name: "Skip" }));
+      await user.click(screen.getByRole("button", { name: "Review skipped" }));
+      await screen.findByText(skipCount === 0 ? "Question 11" : "Question 1");
+      expect(grades).toHaveLength(10 - skipCount);
+    });
+  }
+
+  test("the last online grade clears the offline due count after Continue [control:review-offline-batch]", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(11);
+    const { grades } = mockPractice(deck);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    const mounted = render(<ReviewPage />);
+    await reviewQuestions(user, 1, 10);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await reviewQuestions(user, 11, 11);
+    await screen.findByText("Session complete · 11 reviewed");
+    expect(grades).toEqual(deck.map((card) => card.cardId));
+    const cached = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+      projectId: null,
+    });
+    expect(cached?.plan.totalDueRecall).toBe(0);
+    expect(cached?.plan.recall).toEqual([]);
+    mounted.unmount();
+    globalThis.fetch = Object.assign(async () => {
+      throw new TypeError("Failed to fetch");
+    }, originalFetch);
+    render(<ReviewPage />);
+    await screen.findByText("Reviewing offline from cached Space data");
+    await screen.findByText("All caught up for today");
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  });
+
+  test("applies a queued grade from the next batch once to a cached plan [control:review-queued-batches]", async () => {
+    const deck = reviewDeck(11);
+    const last = deck.at(-1);
+    if (!last) throw new Error("Missing card");
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const scope = { spaceId: SPACE_A, projectId: null };
+    const plan = {
+      ...makePlan(),
+      totalDueRecall: deck.length,
+      dueRecallIds: deck.map((card) => card.cardId),
+      recall: deck.slice(0, 10),
+    };
+    await cacheDailyReviewPlan({ ...scope, ownerId: OWNER_A, plan });
+    await enqueueOfflineReviewEvent({
+      spaceId: SPACE_A,
+      event: {
+        mode: "recall",
+        clientEventId: createClientEventId(),
+        cardId: last.cardId,
+        rating: 3,
+        reviewedAt: "2026-12-01T12:00:00.000Z",
+      },
+    });
+    const cached = await readCachedDailyReviewPlan(scope);
+    if (!cached) throw new Error("Missing cached plan");
+    const queue = await listOfflineReviewEvents(SPACE_A);
+    const remaining = applyQueuedEventsToPlan(cached.plan, queue);
+    expect(remaining.totalDueRecall).toBe(10);
+    expect(remaining.dueRecallIds).toEqual(plan.dueRecallIds.slice(0, 10));
+    expect(remaining.recall).toEqual(plan.recall);
+    expect(applyQueuedEventsToPlan(remaining, queue)).toBe(remaining);
+    expect(
+      applyQueuedEventsToPlan(
+        cached.plan,
+        queue.map((entry) => ({ ...entry, status: "error" })),
+      ),
+    ).toBe(cached.plan);
+  });
+
+  test("the offline plan keeps valid skips, queued grades and pending Reflect work across batches", async () => {
+    const user = userEvent.setup();
+    const deck = reviewDeck(11);
+    const [first] = deck;
+    if (!first) throw new Error("Missing queued card");
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await enqueueOfflineReviewEvent({
+      spaceId: SPACE_A,
+      event: {
+        mode: "recall",
+        clientEventId: createClientEventId(),
+        cardId: first.cardId,
+        rating: 3,
+        reviewedAt: "2026-12-01T12:00:00.000Z",
+      },
+    });
+    const otherModes = makePlan();
+    mockPractice(deck, 5, otherModes);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText("Question 2");
+    await user.click(screen.getByRole("tab", { name: /Recall/ }));
+    await reviewQuestions(user, 2, 10, 2);
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText("Question 11");
+    const cached = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+      projectId: null,
+    });
+    if (!cached) throw new Error("Missing offline plan");
+    expect(cached.plan.totalDueRecall).toBe(3);
+    expect(cached.plan.dueRecallIds).toEqual(
+      cached.plan.recall.map((card) => card.cardId),
+    );
+    expect(cached.plan.recall.map((card) => card.front)).toEqual([
+      "Question 1",
+      "Question 2",
+      "Question 11",
+    ]);
+    expect(cached.plan.rediscover).toEqual([]);
+    expect(cached.plan.reflect).toEqual(otherModes.reflect);
+    const offline = applyQueuedEventsToPlan(
+      cached.plan,
+      await listOfflineReviewEvents(SPACE_A),
+    );
+    expect(offline.totalDueRecall).toBe(2);
+    expect(offline.recall.map((card) => card.front)).toEqual([
+      "Question 2",
+      "Question 11",
+    ]);
+  });
+
+  test("five extra questions accept no grades, even with shortcuts or a topic [control:extra-local]", async () => {
+    const user = userEvent.setup();
+    const { grades, topics } = mockPractice(reviewDeck(0));
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    const start = await screen.findByRole("button", {
+      name: "Practise five more",
+    });
+    expect(screen.getByText(/does not change due dates/i)).toBeTruthy();
+    await user.type(
+      screen.getByRole("textbox", { name: "Topic (optional)" }),
+      "Flight",
+    );
+    await user.click(start);
+    for (let n = 1; n <= 5; n++) {
+      await screen.findByText("Flight " + n);
+      await user.click(screen.getByRole("button", { name: "Reveal Answer" }));
+      await screen.findByText("Extra answer " + n);
+      await user.keyboard("1234");
+      expect(screen.queryByRole("button", { name: /Good/ })).toBeNull();
+      await user.click(
+        screen.getByRole("button", {
+          name: n === 5 ? "Finish practice" : "Next question",
+        }),
+      );
+    }
+    await screen.findByText("5 questions practised");
+    expect(topics).toEqual([{ topic: "Flight" }]);
+    expect(grades).toHaveLength(0);
+    expect(await listOfflineReviewEvents(SPACE_A)).toEqual([]);
+  });
+
+  test("a shorter practice set explains the limit and links to the saved passage [control:extra-short]", async () => {
+    const user = userEvent.setup();
+    const { grades } = mockPractice(reviewDeck(0), 1);
+    const { default: ReviewPage } = await import("@/app/(portal)/review/page");
+    render(<ReviewPage />);
+    await user.click(
+      await screen.findByRole("button", { name: "Practise five more" }),
+    );
+    await screen.findByText("Only 1 question matches this selection.");
+    expect(
+      screen.getByRole("link", { name: "Flight school" }).getAttribute("href"),
+    ).toBe(`/highlights/${HIGHLIGHT_2}?from=%2Freview`);
+    expect(grades).toEqual([]);
+  });
+
+  test("a fresh Rediscover suggestion waits for the reader to leave Extra Practice [control:practice-source-return]", () => {
+    const plan = makePlan();
+    const practice = { cardId: CARD_1, topic: "Retrieval", revealed: true };
+    const resume: ReviewResume = {
+      seed: plan.seed,
+      key: "practice:" + CARD_1,
+      modeFilter: "all",
+      completedKeys: [],
+      skippedKeys: [],
+      revealed: false,
+      completedCount: 1,
+      practice,
+    };
+    const returned = applyReviewAction(createInitialReviewSessionState(0), {
+      type: "load",
+      plan,
+      resume,
+    });
+    expect(selectCurrentReviewItem(returned)).toBeNull();
+    expect(returned.practiceResume).toEqual(practice);
+    expect(countRemainingByMode(returned).rediscover).toBe(1);
+    const daily = applyReviewAction(returned, {
+      type: "set_mode",
+      mode: "all",
+    });
+    expect(daily.practiceResume).toBeUndefined();
+    expect(selectCurrentReviewItem(daily)?.kind).toBe("rediscover");
+    const tomorrow = applyReviewAction(returned, {
+      type: "load",
+      plan: { ...plan, seed: plan.seed + 1 },
+      resume,
+    });
+    expect(tomorrow.practiceResume).toBeUndefined();
+    expect(selectCurrentReviewItem(tomorrow)?.kind).toBe("rediscover");
+  });
+
   test("return from a source restores the same question and reveal state only while eligible [control:reader-return-review]", () => {
     const plan = makePlan();
     const state = applyReviewAction(createInitialReviewSessionState(1), {
@@ -160,7 +599,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     const revealed = applyReviewAction(state, { type: "reveal_recall" });
     const resume = {
       seed: plan.seed,
-      key: `recall:${CARD_1}`,
+      key: `recall:${CARD_1}:2026-12-01T08:00:00.000Z`,
       modeFilter: revealed.modeFilter,
       completedKeys: [],
       skippedKeys: [],
@@ -177,6 +616,21 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     );
     expect(returned.revealed).toBe(true);
     expect(returned.completedCount).toBe(3);
+    const nextDue = applyReviewAction(returned, {
+      type: "load",
+      plan: {
+        ...plan,
+        recall: plan.recall.map((card) => ({
+          ...card,
+          dueAt: "2026-12-01T08:05:00.000Z",
+        })),
+      },
+      resume,
+    });
+    expect(nextDue.revealed).toBe(false);
+    expect(selectCurrentReviewItem(nextDue)?.key).toBe(
+      `recall:${CARD_1}:2026-12-01T08:05:00.000Z`,
+    );
     const tomorrow = applyReviewAction(returned, {
       type: "load",
       plan: { ...plan, seed: plan.seed + 1 },
@@ -948,7 +1402,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     await user.click(
       screen.getByRole("button", { name: "Save Reflection Note" }),
     );
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     expect(recordedClientEventIds).toHaveLength(1);
     expect(noteCreateAttempts).toBe(3);
   });
@@ -1134,7 +1590,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       expect(
         screen.queryByRole("button", { name: /Reveal Answer/i }),
       ).toBeNull();
-      expect(screen.getByText(/Session complete · 1 reviewed/i)).toBeTruthy();
+      expect(screen.getByText("1 reviewed so far")).toBeTruthy();
+      expect(screen.queryByText(/Session complete/i)).toBeNull();
+      expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     });
   });
 
@@ -1430,8 +1888,10 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(ownerBoundFetchCalls).toBe(0);
   });
 
-  test("preserves unfinished Reflection title and answer when switching review modes and clears them on sign-out", async () => {
+  test("preserves unfinished Reflection title and answer across modes and source navigation and clears them on sign-out [control:reflect-source-draft]", async () => {
     const user = userEvent.setup();
+    const writes: string[] = [];
+    let seed = makePlan().seed;
     globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
       const url =
         typeof input === "string"
@@ -1450,7 +1910,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         });
       }
       if (url.includes("/trpc/review.daily")) {
-        return trpcOk(makePlan());
+        return trpcOk({ ...makePlan(), seed });
       }
       if (url.includes("/trpc/today.quote")) {
         return trpcOk({ quote: null });
@@ -1467,12 +1927,38 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/documents.list")) {
         return trpcOk({ documents: [] });
       }
+      if (
+        url.includes("/trpc/review.recordEvents") ||
+        url.includes("/trpc/notes.create")
+      )
+        writes.push(url);
       return trpcOk({});
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
       await import("@/app/(portal)/review/page");
-    render(<DailyRecallPage />);
+    const { ReaderReturnProvider } =
+      await import("@/components/reader/reader-return");
+    testNavigation.pathname = "/review";
+    const review = (
+      <ReaderReturnProvider>
+        <DailyRecallPage />
+      </ReaderReturnProvider>
+    );
+    const view = render(review);
+    async function visitSource() {
+      const link = screen.getByRole("link", { name: /Make It Stick/ });
+      expect(link.getAttribute("href")).toBe(
+        `/highlights/${HIGHLIGHT_1}?from=%2Freview`,
+      );
+      link.addEventListener("click", (event) => event.preventDefault());
+      await user.click(link);
+      testNavigation.pathname = "/highlights/" + HIGHLIGHT_1;
+      view.rerender(<ReaderReturnProvider>Passage</ReaderReturnProvider>);
+      testNavigation.pathname = "/review";
+      view.rerender(review);
+      await screen.findByRole("textbox", { name: "Reflection Note title" });
+    }
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
     await user.click(screen.getByRole("tab", { name: /Reflect/i }));
@@ -1505,6 +1991,25 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(restoredTitle.value).toBe("My Preserved Reflection");
     expect(restoredAnswer.textContent).toBe("Draft synthesis across modes.");
 
+    await visitSource();
+    expect(screen.getByDisplayValue("My Preserved Reflection")).toBeTruthy();
+    expect(
+      screen.getByRole("textbox", { name: "Reflection answer" }).textContent,
+    ).toBe("Draft synthesis across modes.");
+    expect(writes).toEqual([]);
+
+    seed += 1;
+    await visitSource();
+    expect(screen.queryByDisplayValue("My Preserved Reflection")).toBeNull();
+    expect(
+      screen.getByRole("textbox", { name: "Reflection answer" }).textContent,
+    ).toBe("");
+    const nextTitle = screen.getByRole("textbox", {
+      name: "Reflection Note title",
+    });
+    await user.clear(nextTitle);
+    await user.type(nextTitle, "My Preserved Reflection");
+    expect(screen.getByDisplayValue("My Preserved Reflection")).toBeTruthy();
     await act(async () => {
       await clearOfflineStore();
     });
@@ -1634,7 +2139,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     });
 
     await user.click(screen.getByRole("tab", { name: /Reflect/i }));
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     expect(noteCreateCalls).toBe(1);
   });
 
@@ -1743,12 +2250,114 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
 
-    await screen.findByText(/Session complete · 1 reviewed/i);
+    await screen.findByText("1 reviewed so far");
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Reveal Answer/i })).toBeNull();
   });
 });
 
 describe("Review session skip-undo and per-mode counts [control:b03-skip-undo-counts]", () => {
+  test("Continue and Review skipped use the time of the action, including a day change", () => {
+    const plan = makePlan();
+    const state = applyReviewAction(createInitialReviewSessionState(0), {
+      type: "load",
+      plan,
+      nowMs: 1,
+    });
+    const more = applyReviewAction(state, { type: "more", plan, nowMs: 2 });
+    expect(more.itemStartedAtMs).toBe(2);
+    expect(
+      applyReviewAction(more, { type: "revisit", nowMs: 3 }).itemStartedAtMs,
+    ).toBe(3);
+    expect(
+      applyReviewAction(more, {
+        type: "more",
+        plan: { ...plan, seed: plan.seed + 1 },
+        nowMs: 4,
+      }).itemStartedAtMs,
+    ).toBe(4);
+  });
+
+  test("Continue clears stale Undo when the same card has another due time", () => {
+    const plan = makePlan();
+    const loaded = applyReviewAction(createInitialReviewSessionState(0), {
+      type: "load",
+      plan,
+      modeFilter: "recall",
+    });
+    const first = selectCurrentReviewItem(loaded);
+    if (!first) throw new Error("Missing first question");
+    const skipped = applyReviewAction(loaded, {
+      type: "skip_current",
+      key: first.key,
+    });
+    const dueAt = "2026-12-01T08:15:00.000Z";
+    const next = applyReviewAction(skipped, {
+      type: "more",
+      plan: {
+        ...plan,
+        recall: plan.recall.map((card) => ({ ...card, dueAt })),
+      },
+      nowMs: 2,
+    });
+    expect(next.skippedKeys).toEqual([]);
+    expect(next.lastSkippedKey).toBeNull();
+    expect(next.skipToken).toBeGreaterThan(skipped.skipToken);
+    expect(selectCurrentReviewItem(next)?.key).toBe(
+      `recall:${CARD_1}:${dueAt}`,
+    );
+  });
+
+  test("a skip and an unseen card both remain due after nine grades [control:review-remainder]", () => {
+    const base = makePlan();
+    const first = base.recall[0];
+    if (!first) throw new Error("Expected a Recall Card");
+    const plan = {
+      ...base,
+      totalDueRecall: 11,
+      recall: Array.from({ length: 10 }, (_, n) => ({
+        ...first,
+        cardId: `44444444-4444-4444-8444-${String(n).padStart(12, "0")}`,
+      })),
+    };
+    let state = applyReviewAction(createInitialReviewSessionState(1), {
+      type: "load",
+      plan,
+      modeFilter: "recall",
+    });
+    for (let n = 0; n < 9; n++) {
+      const current = selectCurrentReviewItem(state);
+      if (current?.kind !== "recall") throw new Error("Expected Recall");
+      state = applyReviewAction(state, { type: "reveal_recall" });
+      state = applyReviewAction(state, {
+        type: "complete_current",
+        key: current.key,
+        event: {
+          mode: "recall",
+          cardId: current.item.cardId,
+          clientEventId: createClientEventId(),
+          rating: 3,
+          reviewedAt: "2026-12-01T08:01:00.000Z",
+        },
+      });
+    }
+    const next = selectCurrentReviewItem(state);
+    if (!next) throw new Error("Expected final batch card");
+    state = applyReviewAction(state, { type: "skip_current", key: next.key });
+    expect(recallRemainder(state)).toEqual({ due: 2, unseen: 1, skipped: 1 });
+    expect(selectCurrentReviewItem(state)).toBeNull();
+    const refreshed = applyReviewAction(state, {
+      type: "load",
+      plan: { ...plan, recall: plan.recall.slice(-1), totalDueRecall: 2 },
+    });
+    expect(recallRemainder(refreshed)).toEqual({
+      due: 2,
+      unseen: 1,
+      skipped: 0,
+    });
+  });
+
   test("restores the last skipped item on undo_skip and keeps exact per-mode counts", () => {
     const basePlan = makePlan();
     const extraRediscover = basePlan.rediscover[0];

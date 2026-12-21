@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  MemoriseInputSchema,
   projectMarkdownToReaderText,
   SyncPushInputSchema,
 } from "@almetia/schemas";
@@ -24,6 +25,7 @@ import {
   trpcOk,
   userEvent,
   waitFor,
+  within,
 } from "./setup";
 
 await import("@/app/(portal)/notes/[id]/page");
@@ -169,6 +171,82 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
         .getAllByRole("link", { name: "Evidence" })
         .map((link) => link.getAttribute("href")),
     ).toEqual([`/highlights/${HIGHLIGHT_ID}`, `/highlights/${HIGHLIGHT_ID}`]);
+  });
+
+  test("Memorise uses the saved Note and keeps unsaved edits when a suggestion fails [control:memorise-manual]", async () => {
+    const detail = makeNoteDetail("Spacing supports recall.");
+    const source = { kind: "note", noteId: NOTE_ID };
+    const version = "b".repeat(64);
+    const effects: unknown[] = [];
+    installFetchMock((url, init) => {
+      const path = new URL(url).pathname;
+      if (init?.method === "POST")
+        effects.push([path, readTrpcInput(url, init)]);
+      if (path === "/trpc/space.me") return trpcOk(makeSpaceResponse(SPACE_A));
+      if (path === "/trpc/notes.get") return trpcOk(detail);
+      if (path === "/trpc/notes.list") return trpcOk({ notes: [detail.note] });
+      if (path === "/trpc/documents.list") return trpcOk({ documents: [] });
+      if (path === "/trpc/highlights.list") return trpcOk({ highlights: [] });
+      if (path === "/trpc/recall.preview")
+        return trpcOk({
+          text: detail.note.bodyMarkdown,
+          title: detail.note.title,
+          author: null,
+          eligible: true,
+          paused: false,
+          version,
+          suggestion: null,
+        });
+      if (path === "/trpc/recall.memorise") {
+        MemoriseInputSchema.parse(readTrpcInput(url, init));
+        return trpcOk({
+          subject: source,
+          cardId: "88888888-8888-4888-8888-888888888888",
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    const user = userEvent.setup();
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const list = render(<NotesIndexPage />);
+    await screen.findByRole("link", { name: detail.note.title });
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    list.unmount();
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    render(<NoteDetailPage />);
+    const title = await screen.findByRole("textbox", { name: "Note title" });
+    await user.type(title, " (draft)");
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Memorise" }),
+    );
+    await dialog.findByText(detail.note.bodyMarkdown);
+    await user.type(
+      dialog.getByRole("textbox", { name: "Question" }),
+      "What helps recall?",
+    );
+    await user.type(dialog.getByRole("textbox", { name: "Answer" }), "Spacing");
+    await user.click(dialog.getByRole("button", { name: "Add to Review" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(title).toHaveProperty("value", "Evergreen Synthesis (draft)");
+    expect(effects).toEqual([
+      ["/trpc/recall.preview", { source, mode: "qa" }],
+      ["/trpc/recall.preview", { source, mode: "qa" }],
+      [
+        "/trpc/recall.memorise",
+        {
+          source,
+          version,
+          operationId: expect.any(String),
+          draft: { mode: "qa", front: "What helps recall?", back: "Spacing" },
+        },
+      ],
+    ]);
   });
 
   test("a citation opens its passage with a return to the source Note and keeps unsaved edits", async () => {

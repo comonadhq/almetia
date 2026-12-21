@@ -14,6 +14,9 @@ import {
   within,
 } from "./setup";
 
+const { default: HighlightsPage } =
+  await import("@/app/(portal)/highlights/page");
+
 const ORIGINAL_FETCH = globalThis.fetch;
 
 function installFetchMock(
@@ -195,8 +198,6 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       throw new Error(`Unexpected request: ${url}`);
     });
 
-    const { default: HighlightsPage } =
-      await import("@/app/(portal)/highlights/page");
     const { container } = render(<HighlightsPage />);
 
     await screen.findByText("Page one passage from Thinking in Systems");
@@ -323,8 +324,6 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       throw new Error(`Unexpected request: ${url}`);
     });
 
-    const { default: HighlightsPage } =
-      await import("@/app/(portal)/highlights/page");
     render(<HighlightsPage />);
 
     const dialog = await screen.findByRole("dialog", {
@@ -836,8 +835,6 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       throw new Error(`Unexpected request: ${url}`);
     });
 
-    const { default: HighlightsPage } =
-      await import("@/app/(portal)/highlights/page");
     render(<HighlightsPage />);
 
     await screen.findByText("Page one passage before refresh");
@@ -1054,8 +1051,6 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       throw new Error(`Unexpected request: ${url}`);
     });
 
-    const { default: HighlightsPage } =
-      await import("@/app/(portal)/highlights/page");
     render(<HighlightsPage />);
 
     await screen.findByText("Row 1 on page one");

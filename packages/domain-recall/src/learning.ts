@@ -712,6 +712,62 @@ export interface DailyRecallCandidate {
   readonly documentBrainStatus?: BrainState | string | null;
 }
 
+export interface PracticeCandidate extends DailyRecallCandidate {
+  readonly recentMissCount: number;
+}
+
+export type PracticeInput<T extends PracticeCandidate = PracticeCandidate> =
+  readonly T[];
+export type PracticeSelection<T extends PracticeCandidate = PracticeCandidate> =
+  readonly T[];
+
+export function eligibleRecall<T extends DailyRecallCandidate>(
+  candidates: readonly T[],
+): readonly T[] {
+  return candidates.filter(
+    (entry) =>
+      entry.enrolled &&
+      entry.pausedByProject !== true &&
+      !entry.card.muted &&
+      !isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ),
+  );
+}
+
+function byDueTime(a: DailyRecallCandidate, b: DailyRecallCandidate) {
+  const dueDelta = a.card.dueAt.getTime() - b.card.dueAt.getTime();
+  if (dueDelta !== 0) return dueDelta;
+  return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
+}
+
+export function rankPractice<T extends PracticeCandidate>(
+  candidates: PracticeInput<T>,
+): PracticeInput<T> {
+  return candidates.toSorted(
+    (a, b) => b.recentMissCount - a.recentMissCount || byDueTime(a, b),
+  );
+}
+
+export function firstFiveDistinct<T extends PracticeCandidate>(
+  ranked: PracticeInput<T>,
+): PracticeSelection<T> {
+  const selected = new Map<string, T>();
+  for (const entry of ranked) {
+    if (selected.has(entry.card.id)) continue;
+    selected.set(entry.card.id, entry);
+    if (selected.size === 5) break;
+  }
+  return [...selected.values()];
+}
+
+export function selectExtraPractice<T extends PracticeCandidate>(
+  candidates: PracticeInput<T>,
+): PracticeSelection<T> {
+  return firstFiveDistinct(rankPractice(eligibleRecall(candidates)));
+}
+
 export interface DailyRediscoverCandidate {
   readonly subjectKey: string;
   readonly enrolled: boolean;
@@ -743,8 +799,7 @@ export interface DailyReviewPlan<
   TRecall extends DailyRecallCandidate,
   TRediscover extends DailyRediscoverCandidate,
   TReflect extends DailyReflectCandidate,
-> {
-  readonly recall: readonly TRecall[];
+> extends DueSummary<TRecall> {
   readonly rediscover: readonly TRediscover[];
   readonly reflect: readonly TReflect[];
 }
@@ -770,6 +825,47 @@ function daysSince(nowMs: number, previous: Date | null): number {
   return Math.max(0, (nowMs - previous.getTime()) / 86_400_000);
 }
 
+type RecallPosition = Pick<RecallCardState, "dueAt" | "id">;
+export interface DueInput<T extends DailyRecallCandidate> {
+  readonly after?: RecallPosition | undefined;
+  readonly recall: readonly T[];
+  readonly now: Date;
+  readonly limit: number;
+}
+export interface DueSummary<T extends DailyRecallCandidate> {
+  readonly dueRecallIds: readonly string[];
+  readonly totalDueRecall: number;
+  readonly hasMoreRecall: boolean;
+  readonly recall: readonly T[];
+}
+
+export function countDueRecall<T extends DailyRecallCandidate>(
+  input: DueInput<T>,
+): DueSummary<T> {
+  const nowMs = input.now.getTime();
+  const due = eligibleRecall(input.recall)
+    .filter((entry) => entry.card.dueAt.getTime() <= nowMs)
+    .sort(byDueTime);
+
+  const { after } = input;
+  const offset = after
+    ? due.findIndex(
+        ({ card }) =>
+          card.dueAt.getTime() > after.dueAt.getTime() ||
+          (card.dueAt.getTime() === after.dueAt.getTime() &&
+            card.id > after.id),
+      )
+    : 0;
+  const start = offset < 0 ? due.length : offset;
+  const end = start + Math.max(0, input.limit);
+  return {
+    dueRecallIds: due.map(({ card }) => card.id),
+    totalDueRecall: due.length,
+    hasMoreRecall: end < due.length,
+    recall: due.slice(start, end),
+  };
+}
+
 export function planDailyReview<
   TRecall extends DailyRecallCandidate,
   TRediscover extends DailyRediscoverCandidate,
@@ -778,37 +874,46 @@ export function planDailyReview<
   readonly recall: readonly TRecall[];
   readonly rediscover: readonly TRediscover[];
   readonly reflect: readonly TReflect[];
+  readonly reserveReflectKeys?: readonly string[];
   readonly now: Date;
   readonly limits: DailyReviewLimits;
+  readonly after?: RecallPosition | undefined;
   readonly seed: number;
 }): DailyReviewPlan<TRecall, TRediscover, TReflect> {
   const nowMs = input.now.getTime();
   const usedSubjects = new Set<string>();
 
-  const eligibleRecall = input.recall
-    .filter(
-      (entry) =>
-        entry.enrolled &&
-        entry.pausedByProject !== true &&
-        !isUnreadNoneDocument(
-          entry.documentReadingStatus,
-          entry.documentBrainStatus,
-        ) &&
-        !entry.card.muted &&
-        entry.card.dueAt.getTime() <= nowMs,
-    )
-    .sort((a, b) => {
-      const dueDelta = a.card.dueAt.getTime() - b.card.dueAt.getTime();
-      if (dueDelta !== 0) return dueDelta;
-      return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
-    });
-
-  const selectedRecall = eligibleRecall.slice(
-    0,
-    Math.max(0, input.limits.recall),
-  );
-  for (const entry of selectedRecall) {
+  const due = countDueRecall({
+    after: input.after,
+    recall: input.recall,
+    limit: input.limits.recall,
+    now: input.now,
+  });
+  for (const entry of due.recall) {
     usedSubjects.add(entry.subjectKey);
+  }
+
+  const reflectBySubject = new Map<string, TReflect>();
+  for (const entry of input.reflect) {
+    if (
+      !entry.enrolled ||
+      entry.pausedByProject === true ||
+      isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ) ||
+      usedSubjects.has(entry.subjectKey) ||
+      reflectBySubject.has(entry.subjectKey)
+    ) {
+      continue;
+    }
+    reflectBySubject.set(entry.subjectKey, entry);
+  }
+
+  const reserved = new Set<string>();
+  for (const key of input.reserveReflectKeys ?? []) {
+    if (reserved.size >= input.limits.reflect) break;
+    if (reflectBySubject.has(key)) reserved.add(key);
   }
 
   const rediscoverBySubject = new Map<string, TRediscover>();
@@ -821,6 +926,7 @@ export function planDailyReview<
         entry.documentBrainStatus,
       ) ||
       usedSubjects.has(entry.subjectKey) ||
+      reserved.has(entry.subjectKey) ||
       rediscoverBySubject.has(entry.subjectKey)
     ) {
       continue;
@@ -851,24 +957,7 @@ export function planDailyReview<
     .slice(0, Math.max(0, input.limits.rediscover))
     .map((scored) => scored.entry);
   for (const entry of selectedRediscover) {
-    usedSubjects.add(entry.subjectKey);
-  }
-
-  const reflectBySubject = new Map<string, TReflect>();
-  for (const entry of input.reflect) {
-    if (
-      !entry.enrolled ||
-      entry.pausedByProject === true ||
-      isUnreadNoneDocument(
-        entry.documentReadingStatus,
-        entry.documentBrainStatus,
-      ) ||
-      usedSubjects.has(entry.subjectKey) ||
-      reflectBySubject.has(entry.subjectKey)
-    ) {
-      continue;
-    }
-    reflectBySubject.set(entry.subjectKey, entry);
+    reflectBySubject.delete(entry.subjectKey);
   }
 
   const scoredReflect = [...reflectBySubject.values()].map((entry) => {
@@ -882,6 +971,10 @@ export function planDailyReview<
   });
 
   scoredReflect.sort((a, b) => {
+    const priority =
+      Number(reserved.has(b.entry.subjectKey)) -
+      Number(reserved.has(a.entry.subjectKey));
+    if (priority !== 0) return priority;
     const scoreDelta = b.score - a.score;
     if (scoreDelta !== 0) return scoreDelta;
     if (a.entry.subjectKey < b.entry.subjectKey) return -1;
@@ -894,7 +987,7 @@ export function planDailyReview<
     .map((scored) => scored.entry);
 
   return {
-    recall: selectedRecall,
+    ...due,
     rediscover: selectedRediscover,
     reflect: selectedReflect,
   };

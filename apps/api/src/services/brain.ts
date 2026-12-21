@@ -1907,6 +1907,25 @@ export async function submitRecallReview(
   };
 }
 
+export function draftRecallCard(
+  highlightText: string,
+  context: string,
+  preferredMode: RecallMode,
+) {
+  return Effect.runPromise(
+    Effect.provide(
+      Effect.flatMap(AiService, (svc) =>
+        svc.draftRecallCard({
+          highlightText,
+          context,
+          preferredMode,
+        }),
+      ),
+      resolveAiLayer(),
+    ),
+  );
+}
+
 export async function upgradeHighlightToActiveCard(
   tx: AlmetiaDb,
   spaceId: string,
@@ -1947,18 +1966,7 @@ export async function upgradeHighlightToActiveCard(
       hl.attributedWork ??
       hl.attributedTo ??
       "Standalone Highlight";
-    const drafted = await Effect.runPromise(
-      Effect.provide(
-        Effect.flatMap(AiService, (svc) =>
-          svc.draftRecallCard({
-            highlightText: hl.text,
-            context,
-            preferredMode: input.mode,
-          }),
-        ),
-        resolveAiLayer(),
-      ),
-    );
+    const drafted = await draftRecallCard(hl.text, context, input.mode);
     front = drafted.front;
     back = drafted.back;
   }

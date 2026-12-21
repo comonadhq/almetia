@@ -12,6 +12,7 @@ import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { PassageNotes } from "@/components/notes/passage-notes";
+import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import { PassageLink } from "@/components/reader/reader-return";
 import {
   HighlightUnavailable,
@@ -40,6 +41,7 @@ function PassageActions({ item }: { readonly item: HighlightItem }) {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
+        <MemoriseDialog source={{ kind: "highlight", highlightId: item.id }} />
         <Button
           type="button"
           size="sm"

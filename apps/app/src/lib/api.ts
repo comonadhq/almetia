@@ -32,6 +32,7 @@ import {
   ClearTodayQuoteResultSchema,
   type ClientEventId,
   ClientEventIdSchema,
+  type DailyReviewQueryInput,
   type DigestChannel,
   type DigestPreviewResult,
   DigestPreviewResultSchema,
@@ -86,6 +87,8 @@ import {
   type ListPendingAgentReviewsInput,
   type MediaResolveResult,
   MediaResolveResultSchema,
+  type MemoriseInput,
+  MemoriseReceiptSchema,
   type NoteBacklinkDto,
   NoteBacklinkDtoSchema,
   type NoteLinkInput,
@@ -93,6 +96,8 @@ import {
   NoteOutgoingLinkDtoSchema,
   type PendingAgentReview,
   PendingAgentReviewSchema,
+  type PreviewRecallInput,
+  PreviewRecallResultSchema,
   type ProjectId,
   ProjectIdSchema,
   type ProjectRoutingSuggestion,
@@ -128,10 +133,13 @@ import {
   type TodayQuote,
   type TodayQuoteResult,
   TodayQuoteResultSchema,
+  TodayReviewSchema,
   type TodaySummary,
   TodaySummarySchema,
   type TriageState,
   TriageStateSchema,
+  type ExtraPracticeInput,
+  ExtraPracticeResultSchema,
   type WeeklyLoopMetrics,
   WeeklyLoopMetricsSchema,
 } from "@almetia/schemas";
@@ -920,7 +928,10 @@ export function fetchTriageQueue(
 export function fetchTodaySummary(
   client: AlmetiaApiClient,
 ): Promise<TodaySummary> {
-  return runTrpc(() => client.trpc.today.summary.query({}), TodaySummarySchema);
+  return runTrpc(
+    () => client.trpc.today.summary.query({ recallIndex: "ids" }),
+    TodaySummarySchema,
+  );
 }
 
 export function fetchTodayQuote(
@@ -1296,20 +1307,20 @@ export function submitRecallReview(
   );
 }
 
-export function upgradeRecallCard(
+export function previewRecall(
   client: AlmetiaApiClient,
-  input: { readonly highlightId: string; readonly mode: "cloze" | "qa" },
+  input: PreviewRecallInput,
 ) {
   return runTrpc(
-    () => client.trpc.recall.upgradeToActiveCard.mutate(input),
-    z.object({
-      card: z.object({
-        id: z.string(),
-        mode: z.string(),
-        front: z.string(),
-        back: z.string().nullable(),
-      }),
-    }),
+    () => client.trpc.recall.preview.mutate(input),
+    PreviewRecallResultSchema,
+  );
+}
+
+export function memorise(client: AlmetiaApiClient, input: MemoriseInput) {
+  return runTrpc(
+    () => client.trpc.recall.memorise.mutate(input),
+    MemoriseReceiptSchema,
   );
 }
 
@@ -2315,6 +2326,8 @@ export type DailyReviewReflectItem = z.infer<
 >;
 
 export const DailyReviewPlanSchema = z.object({
+  dueRecallIds: TodayReviewSchema.shape.dueRecallIds,
+  nextRecallCursor: z.string().optional(),
   projectId: z.string().nullable(),
   projectPaused: z.boolean(),
   seed: z.number().int(),
@@ -2336,11 +2349,23 @@ export function createClientEventId(): ClientEventId {
   return ClientEventIdSchema.parse(globalThis.crypto.randomUUID());
 }
 
+export function getExtraPractice(
+  client: AlmetiaApiClient,
+  input: ExtraPracticeInput,
+) {
+  return runTrpc(
+    () => client.trpc.review.practice.query(input),
+    ExtraPracticeResultSchema,
+  );
+}
+
 export function getDailyReview(
   client: AlmetiaApiClient,
   input?: {
     readonly projectId?: string | undefined;
     readonly recallLimit?: number | undefined;
+    readonly recallCursor?: string | undefined;
+    readonly resumeReflect?: DailyReviewQueryInput["resumeReflect"];
     readonly rediscoverLimit?: number | undefined;
     readonly reflectLimit?: number | undefined;
     readonly seed?: number | undefined;
@@ -2349,9 +2374,12 @@ export function getDailyReview(
   return runTrpc(
     () =>
       client.trpc.review.daily.query({
+        recallIndex: "ids",
         ...(input?.projectId !== undefined
           ? { projectId: input.projectId }
           : {}),
+        ...(input?.resumeReflect ? { resumeReflect: input.resumeReflect } : {}),
+        ...(input?.recallCursor ? { recallCursor: input.recallCursor } : {}),
         recallLimit: input?.recallLimit ?? 10,
         rediscoverLimit: input?.rediscoverLimit ?? 10,
         reflectLimit: input?.reflectLimit ?? 3,

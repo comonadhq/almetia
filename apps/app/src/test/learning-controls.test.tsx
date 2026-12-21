@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  type MemoriseInput,
+  MemoriseInputSchema,
+  type PreviewRecallInput,
+  PreviewRecallInputSchema,
+  type PreviewRecallResult,
+} from "@almetia/schemas";
+import { clearOfflineStore } from "@/lib/offline-store";
+import {
+  act,
   cleanup,
+  fireEvent,
   readTrpcInput,
   render,
   screen,
@@ -728,165 +738,467 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     });
     expect(listEnrolmentInputs.length).toBeGreaterThanOrEqual(4);
   });
+});
 
-  test("marks Highlight enrolled immediately after Make Cloze upgrade on Highlights and Reader pages", async () => {
-    const user = userEvent.setup();
-    const enrolmentMutations: unknown[] = [];
+const passage = "Testing strengthens recall.";
+const snapshotId = "70000000-0000-4000-8000-000000000012";
+const createdAt = "2026-12-01T08:00:00.000Z";
+const subject = {
+  kind: "highlight",
+  highlightId: HIGHLIGHT_ID,
+} satisfies MemoriseInput["source"];
+const highlight = {
+  id: HIGHLIGHT_ID,
+  text: passage,
+  note: "Original note",
+  color: null,
+  createdAt,
+};
+const preview = {
+  version: "a".repeat(64),
+  text: passage,
+  title: "Active recall",
+  author: "R. Wells",
+  eligible: true,
+  paused: false,
+  suggestion: { mode: "qa", front: "What helps?", back: "Testing" },
+} satisfies PreviewRecallResult;
+const receipt = { cardId: "80000000-0000-4000-8000-000000000001", subject };
 
-    installTrpcMock((url, init) => {
-      if (url.includes("/trpc/projects.list")) {
+function serveMemorise(
+  options: {
+    readonly inspector?: boolean;
+    readonly suggest?: (
+      input: PreviewRecallInput,
+    ) => Response | Promise<Response>;
+    readonly add?: (input: MemoriseInput) => Response | Promise<Response>;
+  } = {},
+) {
+  const previews: PreviewRecallInput[] = [];
+  const writes: MemoriseInput[] = [];
+  const enrolments: unknown[] = [];
+  const { urls } = installTrpcMock((url, init) => {
+    switch (new URL(url).pathname) {
+      case "/trpc/documents.get":
+        return trpcOk({
+          document: {
+            id: DOC_ID,
+            spaceId: SPACE_ID,
+            kind: "web",
+            title: preview.title,
+            author: preview.author,
+            canonicalUrl: null,
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            createdAt,
+            updatedAt: createdAt,
+          },
+          snapshot: {
+            id: snapshotId,
+            markdownContent: passage,
+            extractedWith: "readability",
+            capturedAt: createdAt,
+          },
+          highlights: options.inspector
+            ? [{ ...highlight, documentId: DOC_ID }]
+            : [],
+          projects: [],
+          projectIds: [],
+        });
+      case "/trpc/projects.list":
         return trpcOk({ projects: [] });
-      }
-      if (url.includes("/trpc/learning.listEnrolments")) {
-        return trpcOk({ enrolments: [] });
-      }
-      if (url.includes("/trpc/highlights.list")) {
+      case "/trpc/projects.suggestForItem":
+        return trpcOk({ suggestions: [] });
+      case "/trpc/brain.relatedHighlights":
+        return trpcOk({ documentId: DOC_ID, related: [] });
+      case "/trpc/notes.backlinks":
+        return trpcOk({ backlinks: [] });
+      case "/trpc/highlights.list":
         return trpcOk({
           highlights: [
             {
-              id: HIGHLIGHT_ID,
+              ...highlight,
               documentId: null,
-              text: "Upgrading creates an active card and enrols the Highlight.",
-              note: null,
-              color: null,
-              locationStart: null,
               provenance: "verified",
-              attributedTo: null,
-              attributedWork: null,
-              attributedUrl: null,
-              attributedLocator: null,
-              convertedFromDocumentId: null,
-              anchor: null,
-              isFavorite: false,
-              createdAt: "2026-12-01T08:00:00.000Z",
+              attributedWork: preview.title,
+              attributedTo: preview.author,
             },
           ],
         });
-      }
-      if (url.includes("/trpc/recall.upgradeToActiveCard")) {
-        return trpcOk({
-          card: {
-            id: "80000000-0000-4000-8000-000000000001",
-            mode: "cloze",
-            front: "Upgrading creates an {{c1::active}} card.",
-            back: "active",
-          },
-        });
-      }
-      if (url.includes("/trpc/learning.setEnrolment")) {
-        enrolmentMutations.push(readTrpcInput(url, init));
+      case "/trpc/learning.listEnrolments":
+        return trpcOk({ enrolments: [] });
+      case "/trpc/learning.setEnrolment":
+        enrolments.push(readTrpcInput(url, init));
         return trpcOk({
           enrolment: makeEnrolmentRow({
             highlightId: HIGHLIGHT_ID,
             status: "paused",
           }),
         });
+      case "/trpc/recall.preview": {
+        const input = PreviewRecallInputSchema.parse(readTrpcInput(url, init));
+        previews.push(input);
+        return options.suggest?.(input) ?? trpcOk(preview);
       }
-      throw new Error(`Unexpected request: ${url}`);
-    });
+      case "/trpc/recall.memorise": {
+        const input = MemoriseInputSchema.parse(readTrpcInput(url, init));
+        writes.push(input);
+        return options.add?.(input) ?? trpcOk(receipt);
+      }
+      default:
+        throw new Error(`Unexpected request: ${url}`);
+    }
+  });
+  return { previews, writes, enrolments, urls };
+}
 
+async function selectPassage() {
+  testNavigation.params = { id: DOC_ID };
+  testNavigation.pathname = `/documents/${DOC_ID}`;
+  const { default: DocumentReaderPage } =
+    await import("../app/(portal)/documents/[id]/page");
+  render(<DocumentReaderPage />);
+  const text = await screen.findByText(passage);
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  fireEvent.mouseUp(text);
+  return screen.findByRole("textbox", { name: "Selection note" });
+}
+
+describe("B05 Memorise", () => {
+  test("previews a saved Highlight, edits both fields and enrols only on confirmation [control:memorise-preview]", async () => {
+    const user = userEvent.setup();
+    const { previews, writes, enrolments } = serveMemorise({
+      suggest: () => trpcOk({ ...preview, paused: true }),
+    });
     const { default: HighlightsPage } =
       await import("../app/(portal)/highlights/page");
-    const highlightsView = render(<HighlightsPage />);
-
-    const highlightsSwitch = await screen.findByRole("switch", {
+    render(<HighlightsPage />);
+    const toggle = await screen.findByRole("switch", {
       name: "Enrol in learning",
     });
-    expect(highlightsSwitch.getAttribute("aria-checked")).toBe("false");
-
-    await user.click(screen.getByRole("button", { name: "Make Cloze" }));
-    await waitFor(() => {
-      expect(highlightsSwitch.getAttribute("aria-checked")).toBe("true");
-    });
-
-    await user.click(highlightsSwitch);
-    await waitFor(() => {
-      expect(highlightsSwitch.getAttribute("aria-checked")).toBe("false");
-    });
-    expect(enrolmentMutations).toEqual([
+    expect(
+      screen.queryAllByRole("button", { name: /Make Cloze|Make Q&A/ }),
+    ).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Memorise" }),
+    );
+    const question = await dialog.findByDisplayValue("What helps?");
+    const answer = dialog.getByRole("textbox", { name: "Answer" });
+    expect(answer).toHaveProperty("value", "Testing");
+    expect(dialog.getByText(passage).textContent).toBe(passage);
+    expect(dialog.getByText(/Active recall/).textContent).toContain("R. Wells");
+    expect(dialog.getByText(/resume/i).textContent).toContain("paused");
+    expect(previews).toEqual([{ source: subject, mode: "qa" }]);
+    expect(writes).toEqual([]);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    const add = dialog.getByRole("button", { name: "Add to Review" });
+    await user.clear(question);
+    await user.clear(answer);
+    await user.type(question, "What improves?");
+    expect(add).toHaveProperty("disabled", true);
+    await user.type(answer, "Recall");
+    await user.click(add);
+    await waitFor(() =>
+      expect(toggle.getAttribute("aria-checked")).toBe("true"),
+    );
+    expect(writes).toEqual([
       {
-        subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
-        status: "paused",
+        source: subject,
+        version: preview.version,
+        operationId: expect.any(String),
+        draft: { mode: "qa", front: "What improves?", back: "Recall" },
       },
     ]);
-    highlightsView.unmount();
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(toggle.getAttribute("aria-checked")).toBe("false"),
+    );
+    expect(enrolments).toEqual([{ subject, status: "paused" }]);
+    expect(screen.getByText(highlight.note).textContent).toBe(highlight.note);
+  });
 
+  test("the inspector validates one missing phrase against the source before scheduling [control:memorise-phrase]", async () => {
+    const user = userEvent.setup();
+    const { previews, writes } = serveMemorise({
+      inspector: true,
+      suggest: ({ mode }) =>
+        trpcOk({
+          ...preview,
+          eligible: false,
+          suggestion:
+            mode === "qa"
+              ? preview.suggestion
+              : {
+                  mode,
+                  front: "{{c1::Testing}} strengthens recall.",
+                },
+        }),
+    });
     testNavigation.params = { id: DOC_ID };
     testNavigation.pathname = `/documents/${DOC_ID}`;
-    installTrpcMock((url) => {
-      if (url.includes("/trpc/documents.get")) {
-        return trpcOk({
-          document: {
-            id: DOC_ID,
-            spaceId: SPACE_ID,
-            kind: "web",
-            title: "Active Recall Reader",
-            author: "Author",
-            canonicalUrl: "https://example.com/active-recall",
-            readingStatus: "later",
-            brainStatus: "evergreen",
-            fetchStatus: "ready",
-            createdAt: "2026-12-01T08:00:00.000Z",
-            updatedAt: "2026-12-01T08:00:00.000Z",
-          },
-          snapshot: {
-            id: "70000000-0000-4000-8000-000000000012",
-            markdownContent: "Active recall passage.",
-            extractedWith: "readability",
-            capturedAt: "2026-12-01T08:00:00.000Z",
-          },
-          highlights: [
-            {
-              id: HIGHLIGHT_ID,
-              documentId: DOC_ID,
-              text: "Active recall passage.",
-              note: null,
-              color: null,
-              locationStart: null,
-              anchor: null,
-              isFavorite: false,
-              createdAt: "2026-12-01T08:00:00.000Z",
-            },
-          ],
-          projectIds: [],
-          projects: [],
-        });
-      }
-      if (url.includes("/trpc/learning.listEnrolments")) {
-        return trpcOk({ enrolments: [] });
-      }
-      if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
-      }
-      if (url.includes("/trpc/brain.relatedHighlights")) {
-        return trpcOk({ documentId: DOC_ID, related: [] });
-      }
-      if (url.includes("/trpc/recall.upgradeToActiveCard")) {
-        return trpcOk({
-          card: {
-            id: "80000000-0000-4000-8000-000000000002",
-            mode: "cloze",
-            front: "Active {{c1::recall}} passage.",
-            back: "recall",
-          },
-        });
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
     const { default: DocumentReaderPage } =
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
     await openReaderAction("Highlights and details");
-
-    const readerSwitch = await screen.findByRole("switch", {
+    const toggle = await screen.findByRole("switch", {
       name: "Enrol in learning",
     });
-    expect(readerSwitch.getAttribute("aria-checked")).toBe("false");
-
-    await user.click(screen.getByRole("button", { name: "Make Cloze" }));
-    await waitFor(() => {
-      expect(readerSwitch.getAttribute("aria-checked")).toBe("true");
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Memorise" }),
+    );
+    await dialog.findByDisplayValue("What helps?");
+    await user.click(dialog.getByRole("radio", { name: "Missing phrase" }));
+    const phrase = await dialog.findByRole("textbox", {
+      name: "Missing phrase",
     });
+    await waitFor(() => expect(phrase).toHaveProperty("value", "Testing"));
+    expect(dialog.getByText(/archive/i).textContent).toContain("unread");
+    const add = dialog.getByRole("button", { name: "Add to Review" });
+    await user.clear(phrase);
+    await user.type(phrase, "fabricated");
+    expect(add).toHaveProperty("disabled", true);
+    expect(writes).toEqual([]);
+    await user.clear(phrase);
+    await user.type(phrase, "recall");
+    await user.click(add);
+    await waitFor(() =>
+      expect(toggle.getAttribute("aria-checked")).toBe("true"),
+    );
+    expect(previews).toEqual([
+      { source: subject, mode: "qa" },
+      { source: subject, mode: "cloze" },
+    ]);
+    expect(writes).toEqual([
+      {
+        source: subject,
+        version: preview.version,
+        operationId: expect.any(String),
+        draft: { mode: "cloze", front: "Testing strengthens {{c1::recall}}." },
+      },
+    ]);
+  });
+
+  test("Escape and Cancel keep the selected passage, note and focus without saving [control:memorise-cancel]", async () => {
+    const user = userEvent.setup();
+    const { writes, urls, previews } = serveMemorise();
+    const note = await selectPassage();
+    await user.type(note, "Read again");
+    const trigger = screen.getByRole("button", { name: "Memorise" });
+    await user.click(trigger);
+    await user.clear(await screen.findByDisplayValue("Testing"));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    await user.click(trigger);
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(screen.getByLabelText("Selection note")).toHaveProperty(
+      "value",
+      "Read again",
+    );
+    expect(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    ).toHaveProperty("disabled", false);
+    expect(previews).toHaveLength(2);
+    expect(writes).toEqual([]);
+    expect(urls.filter((url) => url.includes("highlights.create"))).toEqual([]);
+  });
+
+  test("a lost reply retries exactly the same selection, anchor, note and card [control:memorise-retry]", async () => {
+    const user = userEvent.setup();
+    let attempts = 0;
+    const { previews, writes, urls } = serveMemorise({
+      add: () =>
+        ++attempts === 1
+          ? Promise.reject(new TypeError("Lost reply"))
+          : trpcOk(receipt),
+    });
+    const note = await selectPassage();
+    await user.type(note, "Keep this");
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    const question = await screen.findByDisplayValue("What helps?");
+    await user.type(question, " Why?");
+    await user.click(screen.getByRole("button", { name: "Add to Review" }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("alert").textContent).toContain("confirm");
+    expect(question).toHaveProperty("value", "What helps? Why?");
+    expect(note).toHaveProperty("value", "Keep this");
+    await user.click(retry);
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Selection note")).toBeNull(),
+    );
+    const source: MemoriseInput["source"] = {
+      kind: "selection",
+      documentId: DOC_ID,
+      color: "amber",
+      note: "Keep this",
+      anchor: {
+        snapshotId,
+        exact: passage,
+        prefix: "",
+        suffix: "",
+        startOffset: 0,
+        endOffset: passage.length,
+      },
+    };
+    expect(previews).toEqual([{ source, mode: "qa" }]);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toEqual({
+      operationId: expect.any(String),
+      source,
+      version: preview.version,
+      draft: { ...preview.suggestion, front: "What helps? Why?" },
+    });
+    expect(writes[1]).toEqual(writes[0]);
+    expect(
+      urls
+        .map((url) => new URL(url).pathname)
+        .filter(
+          (path) =>
+            path === "/trpc/documents.get" ||
+            path.includes("recall.") ||
+            path.includes("highlights.create") ||
+            path.includes("learning.setEnrolment"),
+        ),
+    ).toEqual([
+      "/trpc/documents.get",
+      "/trpc/recall.preview",
+      "/trpc/recall.memorise",
+      "/trpc/recall.memorise",
+      "/trpc/documents.get",
+    ]);
+  });
+
+  test("late suggestions never replace manual edits on Standalone Highlight details [control:memorise-late]", async () => {
+    const user = userEvent.setup();
+    const pending = Promise.withResolvers<Response>();
+    const { writes } = serveMemorise({ suggest: () => pending.promise });
+    testNavigation.params = { id: HIGHLIGHT_ID };
+    const { default: HighlightDetailPage } =
+      await import("../app/(portal)/highlights/[id]/page");
+    render(<HighlightDetailPage />);
+    await user.click(await screen.findByRole("button", { name: "Memorise" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Memorise" }),
+    );
+    await user.type(
+      dialog.getByRole("textbox", { name: "Question" }),
+      "Which skill?",
+    );
+    await user.type(dialog.getByRole("textbox", { name: "Answer" }), "Recall");
+    const add = dialog.getByRole("button", { name: "Add to Review" });
+    expect(add).toHaveProperty("disabled", true);
+    await act(async () => pending.resolve(trpcOk(preview)));
+    await waitFor(() => expect(add).toHaveProperty("disabled", false));
+    await user.click(add);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(writes).toEqual([
+      {
+        source: subject,
+        version: preview.version,
+        operationId: expect.any(String),
+        draft: { mode: "qa", front: "Which skill?", back: "Recall" },
+      },
+    ]);
+  });
+
+  test("a changed source requires a fresh preview and preserves both confirmed fields [control:memorise-version]", async () => {
+    const user = userEvent.setup();
+    const revision = {
+      ...preview,
+      version: "c".repeat(64),
+      text: "Practice helps.",
+      suggestion: null,
+    };
+    let changed = false;
+    const { writes } = serveMemorise({
+      suggest: () => trpcOk(changed ? revision : preview),
+      add: () => {
+        if (changed) return trpcOk(receipt);
+        changed = true;
+        return new Response("Source changed", { status: 409 });
+      },
+    });
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+    await user.click(await screen.findByRole("button", { name: "Memorise" }));
+    await user.type(await screen.findByDisplayValue("What helps?"), " Why?");
+    await user.click(screen.getByRole("button", { name: "Add to Review" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Retry preview" }),
+    );
+    await screen.findByText(revision.text);
+    expect(writes).toHaveLength(1);
+    expect(screen.getByLabelText("Question")).toHaveProperty(
+      "value",
+      "What helps? Why?",
+    );
+    expect(screen.getByLabelText("Answer")).toHaveProperty("value", "Testing");
+    await user.click(screen.getByRole("button", { name: "Add to Review" }));
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes.map((input) => input.version)).toEqual([
+      preview.version,
+      revision.version,
+    ]);
+    expect(writes[1]?.operationId).not.toBe(writes[0]?.operationId);
+  });
+
+  test("a long Note can hide one literal phrase in its own paragraph without a suggestion [control:memorise-long-note]", async () => {
+    const user = userEvent.setup();
+    const text = "A long paragraph. ".repeat(1200) + "\n\nPlan $5 for lunch.";
+    const source = {
+      kind: "note",
+      noteId: NOTE_ID,
+    } satisfies MemoriseInput["source"];
+    const { writes } = serveMemorise({
+      suggest: () => trpcOk({ ...preview, text, suggestion: null }),
+      add: () => trpcOk({ ...receipt, subject: source }),
+    });
+    const { MemoriseDialog } =
+      await import("@/components/review/memorise-dialog");
+    render(<MemoriseDialog source={source} />);
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    await user.click(screen.getByRole("radio", { name: "Missing phrase" }));
+    await user.type(
+      screen.getByRole("textbox", { name: "Missing phrase" }),
+      "$5",
+    );
+    expect(screen.getByText("Plan ____ for lunch.").textContent).toBe(
+      "Plan ____ for lunch.",
+    );
+    await user.click(screen.getByRole("button", { name: "Add to Review" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]?.draft).toEqual({
+      mode: "cloze",
+      front: "Plan {{c1::$5}} for lunch.",
+    });
+  });
+
+  test("sign-out clears the selection and ignores a late confirmation [control:memorise-sign-out]", async () => {
+    const user = userEvent.setup();
+    const pending = Promise.withResolvers<Response>();
+    const { writes, urls } = serveMemorise({ add: () => pending.promise });
+    await selectPassage();
+    await user.click(screen.getByRole("button", { name: "Memorise" }));
+    await screen.findByDisplayValue("What helps?");
+    await user.click(screen.getByRole("button", { name: "Add to Review" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    const saving = screen.getByRole("button", { name: "Adding..." });
+    expect(document.activeElement).toBe(saving);
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("Question")).toHaveProperty("readOnly", true);
+    await act(async () => clearOfflineStore());
+    await act(async () => pending.resolve(trpcOk(receipt)));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByLabelText("Selection note")).toBeNull();
+    expect(screen.queryByText(passage)).toBeNull();
+    expect(urls.filter((url) => url.includes("documents.get"))).toHaveLength(1);
   });
 });

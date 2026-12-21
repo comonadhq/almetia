@@ -203,7 +203,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     });
 
     const summaryDeferred = createDeferred<Response>();
-    installFetchMock((url) => {
+    installFetchMock((url, init) => {
       if (url.includes("/trpc/billing.status")) {
         return trpcOk({
           plan: "trial",
@@ -246,6 +246,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
         });
       }
       if (url.includes("/trpc/today.summary")) {
+        expect(readTrpcInput(url, init)).toEqual({ recallIndex: "ids" });
         return summaryDeferred.promise;
       }
       throw new Error(`Unexpected request: ${url}`);
@@ -263,14 +264,14 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       await Promise.resolve();
     });
 
-    await screen.findByText("3 due");
+    await screen.findByText("6 due");
     expect(
       screen
         .getByRole("link", { name: /Modules should be deep/ })
         .getAttribute("href"),
     ).toBe(`/documents/${DOC_2_ID}?highlight=${HL_1_ID}&from=%2F`);
 
-    expect(screen.getByText(/1 Recall/)).toBeTruthy();
+    expect(screen.getByText(/4 Recall/)).toBeTruthy();
     expect(screen.getByText(/1 Rediscover/)).toBeTruthy();
     expect(screen.getByText(/1 Reflect/)).toBeTruthy();
     expect(screen.getByText("Attention as a Resource")).toBeTruthy();

@@ -57,7 +57,7 @@ describe("countTodayReview [control:b02-today-review-unit]", () => {
       recall: 2,
       rediscover: 2,
       reflect: 1,
-      dueTotal: 5,
+      dueTotal: 10,
       totalDueRecall: 7,
     });
   });
@@ -85,7 +85,7 @@ describe("countTodayReview [control:b02-today-review-unit]", () => {
       recall: 1,
       rediscover: 1,
       reflect: 1,
-      dueTotal: 3,
+      dueTotal: 8,
       totalDueRecall: 6,
     });
   });
@@ -99,7 +99,63 @@ describe("countTodayReview [control:b02-today-review-unit]", () => {
       },
       4,
     );
-    expect(countTodayReview(review, [outside]).dueTotal).toBe(5);
+    expect(countTodayReview(review, [outside]).dueTotal).toBe(10);
+  });
+
+  test("matches queued grades across batches against eligible cards only [control:today-queued-batches]", () => {
+    const dueRecallIds = Array.from({ length: 11 }, () => crypto.randomUUID());
+    const current = {
+      seed: review.seed,
+      dueRecallIds,
+      totalDueRecall: dueRecallIds.length,
+      recall: dueRecallIds.slice(0, 10).map((cardId) => ({
+        cardId,
+        subject: {
+          kind: "highlight",
+          highlightId: HL_A,
+        } satisfies TodayReview["recall"][number]["subject"],
+      })),
+      rediscover: [],
+      reflect: [],
+    };
+    const queued = dueRecallIds.map((cardId, index) =>
+      event({ mode: "recall", cardId, rating: 3 }, index),
+    );
+    const last = queued.at(-1);
+    if (!last) throw new Error("Missing queued grade");
+    const outside = event({ mode: "recall", cardId: CARD_B, rating: 3 }, 12);
+    expect(countTodayReview(current, [last, last, outside])).toEqual({
+      recall: 10,
+      rediscover: 0,
+      reflect: 0,
+      totalDueRecall: 10,
+      dueTotal: 10,
+    });
+    expect(countTodayReview(current, queued)).toEqual({
+      recall: 0,
+      rediscover: 0,
+      reflect: 0,
+      totalDueRecall: 0,
+      dueTotal: 0,
+    });
+  });
+
+  test("a repeated grade leaves the unlisted card due [control:today-unseen]", () => {
+    const graded = event({ mode: "recall", cardId: CARD_A, rating: 3 }, 1);
+    const current = {
+      ...review,
+      totalDueRecall: 2,
+      recall: review.recall.slice(0, 1),
+      rediscover: [],
+      reflect: [],
+    };
+    expect(countTodayReview(current, [graded, graded])).toEqual({
+      recall: 0,
+      rediscover: 0,
+      reflect: 0,
+      dueTotal: 1,
+      totalDueRecall: 1,
+    });
   });
 });
 

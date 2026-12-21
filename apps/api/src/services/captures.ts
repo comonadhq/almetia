@@ -442,6 +442,17 @@ export async function recordCaptureEvent(
     readonly claimToken?: string;
   },
 ): Promise<CaptureRecordOutcome> {
+  return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
+    recordCaptureEventInTx(tx, actor, input, options),
+  );
+}
+
+export async function recordCaptureEventInTx(
+  tx: AlmetiaDb,
+  actor: CaptureActor,
+  input: CaptureCreateInput,
+  options?: { readonly leaseSeconds?: number; readonly claimToken?: string },
+): Promise<CaptureRecordOutcome> {
   const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
   const claimToken = options?.claimToken ?? randomUUID();
   const fallbackToInbox = input.fallbackToInbox ?? true;
@@ -452,21 +463,17 @@ export async function recordCaptureEvent(
     input.idempotencyKey,
   );
 
-  return withSpaceTransaction(
-    spaceDb,
-    sessionClaimsForPrincipal(actor),
-    async (tx) => {
-      const projectCheck = await resolveProjectForCapture(
-        tx,
-        actor.spaceId,
-        input.destinationProjectId,
-      );
-      const storedProjectId =
-        projectCheck.status === "valid" ? projectCheck.projectId : null;
-      const missingProject = projectCheck.status === "missing";
-      const resolvedToInbox = missingProject && fallbackToInbox;
+  const projectCheck = await resolveProjectForCapture(
+    tx,
+    actor.spaceId,
+    input.destinationProjectId,
+  );
+  const storedProjectId =
+    projectCheck.status === "valid" ? projectCheck.projectId : null;
+  const missingProject = projectCheck.status === "missing";
+  const resolvedToInbox = missingProject && fallbackToInbox;
 
-      const rawInserted = await tx.execute(sql`
+  const rawInserted = await tx.execute(sql`
         insert into public.capture_events (
           space_id,
           provider,
@@ -489,15 +496,15 @@ export async function recordCaptureEvent(
         on conflict (space_id, provider, idempotency_key) do nothing
         returning ${SQL_CAPTURE_COLUMNS}
       `);
-      const insertedRows = z
-        .array(SqlCaptureRowSchema)
-        .parse(Array.from(rawInserted));
+  const insertedRows = z
+    .array(SqlCaptureRowSchema)
+    .parse(Array.from(rawInserted));
 
-      let targetRow: SqlCaptureRow | undefined = insertedRows[0];
-      const insertedFresh = targetRow !== undefined;
+  let targetRow: SqlCaptureRow | undefined = insertedRows[0];
+  const insertedFresh = targetRow !== undefined;
 
-      if (targetRow === undefined) {
-        const rawExisting = await tx.execute(sql`
+  if (targetRow === undefined) {
+    const rawExisting = await tx.execute(sql`
           select ${SQL_CAPTURE_COLUMNS}
           from public.capture_events
           where space_id = ${actor.spaceId}::uuid
@@ -505,38 +512,38 @@ export async function recordCaptureEvent(
             and idempotency_key = ${idempotencyKey}::text
           limit 1
         `);
-        const existingRows = z
-          .array(SqlCaptureRowSchema)
-          .parse(Array.from(rawExisting));
-        targetRow = existingRows[0];
-      }
+    const existingRows = z
+      .array(SqlCaptureRowSchema)
+      .parse(Array.from(rawExisting));
+    targetRow = existingRows[0];
+  }
 
-      if (targetRow === undefined) {
-        throw new Error("Capture event insert conflict did not resolve row");
-      }
+  if (targetRow === undefined) {
+    throw new Error("Capture event insert conflict did not resolve row");
+  }
 
-      if (!insertedFresh) {
-        if (targetRow.payload_digest !== payloadDigest) {
-          return {
-            kind: "payload_conflict",
-            event: sqlRowToDetail(targetRow),
-            message:
-              "Idempotency key was already used with a different capture payload",
-          };
-        }
-        const leaseExpired =
-          targetRow.state === "processing" &&
-          targetRow.lease_expires_at !== null &&
-          Date.parse(targetRow.lease_expires_at) < Date.now();
-        if (targetRow.state !== "received" && !leaseExpired) {
-          return {
-            kind: "existing",
-            event: sqlRowToDetail(targetRow),
-          };
-        }
-      }
+  if (!insertedFresh) {
+    if (targetRow.payload_digest !== payloadDigest) {
+      return {
+        kind: "payload_conflict",
+        event: sqlRowToDetail(targetRow),
+        message:
+          "Idempotency key was already used with a different capture payload",
+      };
+    }
+    const leaseExpired =
+      targetRow.state === "processing" &&
+      targetRow.lease_expires_at !== null &&
+      Date.parse(targetRow.lease_expires_at) < Date.now();
+    if (targetRow.state !== "received" && !leaseExpired) {
+      return {
+        kind: "existing",
+        event: sqlRowToDetail(targetRow),
+      };
+    }
+  }
 
-      const rawClaimed = await tx.execute(sql`
+  const rawClaimed = await tx.execute(sql`
         select ${SQL_CAPTURE_COLUMNS}
         from public.begin_capture_processing(
           ${actor.spaceId}::uuid,
@@ -545,21 +552,21 @@ export async function recordCaptureEvent(
           ${leaseSeconds}::integer
         )
       `);
-      const claimedRows = z
-        .array(SqlCaptureRowSchema)
-        .parse(Array.from(rawClaimed));
-      const claimed = claimedRows[0];
+  const claimedRows = z
+    .array(SqlCaptureRowSchema)
+    .parse(Array.from(rawClaimed));
+  const claimed = claimedRows[0];
 
-      if (claimed === undefined) {
-        const latest = await getCaptureEvent(tx, actor.spaceId, targetRow.id);
-        return {
-          kind: "existing",
-          event: latest ?? sqlRowToDetail(targetRow),
-        };
-      }
+  if (claimed === undefined) {
+    const latest = await getCaptureEvent(tx, actor.spaceId, targetRow.id);
+    return {
+      kind: "existing",
+      event: latest ?? sqlRowToDetail(targetRow),
+    };
+  }
 
-      if (missingProject && !fallbackToInbox) {
-        const rawFailed = await tx.execute(sql`
+  if (missingProject && !fallbackToInbox) {
+    const rawFailed = await tx.execute(sql`
           select ${SQL_CAPTURE_COLUMNS}
           from public.fail_capture_event(
             ${actor.spaceId}::uuid,
@@ -571,26 +578,24 @@ export async function recordCaptureEvent(
             ${true}::boolean
           )
         `);
-        const failedRows = z
-          .array(SqlCaptureRowSchema)
-          .parse(Array.from(rawFailed));
-        const failedRow = failedRows[0] ?? claimed;
-        return {
-          kind: "project_not_found",
-          event: sqlRowToDetail(failedRow),
-          message: "Destination Project not found",
-        };
-      }
+    const failedRows = z
+      .array(SqlCaptureRowSchema)
+      .parse(Array.from(rawFailed));
+    const failedRow = failedRows[0] ?? claimed;
+    return {
+      kind: "project_not_found",
+      event: sqlRowToDetail(failedRow),
+      message: "Destination Project not found",
+    };
+  }
 
-      return {
-        kind: "claimed",
-        event: sqlRowToDetail(claimed),
-        claimToken,
-        destinationProjectId: storedProjectId,
-        resolvedToInbox,
-      };
-    },
-  );
+  return {
+    kind: "claimed",
+    event: sqlRowToDetail(claimed),
+    claimToken,
+    destinationProjectId: storedProjectId,
+    resolvedToInbox,
+  };
 }
 
 export async function linkCaptureEventResultInTx(

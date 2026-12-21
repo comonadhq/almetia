@@ -16,6 +16,7 @@ import { ClientEventIdSchema, SyncPushInputSchema } from "@almetia/schemas";
 import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
+import { waitForSyncVisibility } from "../../../../tooling/e2e/sync-visibility";
 import { createApiApp } from "../app";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
@@ -57,6 +58,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
   let jwt: string;
   let spaceId: string;
   let recallReadOnlyPat: string;
+  let highlightPreviewPat: string;
   let recallWriteOnlyPat: string;
   let fullPat: string;
 
@@ -125,6 +127,10 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
     };
 
     recallReadOnlyPat = await createPat("recall-read-only", ["recall:read"]);
+    highlightPreviewPat = await createPat("highlight-preview", [
+      "recall:read",
+      "highlights:read",
+    ]);
     recallWriteOnlyPat = await createPat("recall-write-only", ["recall:write"]);
     fullPat = await createPat("b13-full", [...API_SCOPES]);
   });
@@ -677,6 +683,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       expect(pushRes.results[1].reason).toBe("not_enrolled");
     }
 
+    await waitForSyncVisibility(spaceDb);
     const pulled = await withSpaceTransaction(
       spaceDb,
       { userId: USER_ID, role: "authenticated" },
@@ -1184,5 +1191,461 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       (item) => item.subject.highlightId,
     );
     expect(afterIds).toEqual(beforeIds);
+  });
+  test("confirms one selection across concurrent retries, keeps the original and rejects stale drafts [control:memorise-replay]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const post = (route: string, input: unknown, token = jwt) =>
+      app.request("/v1/recall/" + route, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+    const documentId = randomUUID();
+    const snapshotId = randomUUID();
+    const exact = "A small change can have a large effect.";
+    await spaceDb.client`insert into public.documents (id, space_id, kind, title, author)
+      values (${documentId}, ${spaceId}, 'web', 'Systems', 'Private author')`;
+    await spaceDb.client`insert into public.document_snapshots
+      (id, space_id, document_id, markdown_content, extracted_with, content_hash)
+      values (${snapshotId}, ${spaceId}, ${documentId}, ${exact}, 'test', ${randomUUID()})`;
+    const anchor = {
+      snapshotId,
+      exact,
+      prefix: "",
+      suffix: "",
+      startOffset: 0,
+      endOffset: exact.length,
+    };
+    const source = {
+      kind: "selection",
+      documentId,
+      anchor,
+      note: "Keep this note",
+    };
+    const preview = { source, mode: "qa" };
+    expect((await post("preview", preview, recallReadOnlyPat)).status).toBe(
+      403,
+    );
+    expect(
+      (
+        await post("preview", {
+          ...preview,
+          source: { ...source, anchor: { ...anchor, exact: "stale" } },
+        })
+      ).status,
+    ).toBe(409);
+    const response = await post("preview", preview);
+    expect(response.status).toBe(200);
+    const shown = z
+      .object({
+        version: z.string(),
+        text: z.string(),
+        eligible: z.boolean(),
+        paused: z.boolean(),
+      })
+      .parse(await response.json());
+    expect(shown).toEqual({
+      version: shown.version,
+      text: exact,
+      eligible: false,
+      paused: false,
+    });
+    const operationId = randomUUID();
+    const draft = {
+      mode: "qa",
+      front: "What can change a system?",
+      back: "A small change.",
+    };
+    const input = { source, operationId, version: shown.version, draft };
+    const counts = async () =>
+      (
+        await spaceDb.client`select
+      (select count(*)::int from public.capture_events where space_id = ${spaceId} and idempotency_key = ${"memorise:" + operationId}) as events,
+      count(distinct h.id)::int as highlights, count(distinct c.id)::int as cards,
+      count(distinct l.id)::int as enrolments
+      from public.highlights h left join public.recall_cards c on c.highlight_id = h.id
+      left join public.learning_enrolments l on l.highlight_id = h.id where h.document_id = ${documentId}`
+      )[0];
+    expect((await post("memorise", input, recallWriteOnlyPat)).status).toBe(
+      403,
+    );
+    for (const invalid of [
+      { ...draft, back: " " },
+      { mode: "cloze", front: "{{c1:: }}" },
+      { mode: "cloze", front: "{{c1::not in the passage}}" },
+      { mode: "cloze", front: "Bad {{c2::answer}}" },
+    ]) {
+      expect(
+        (await post("memorise", { ...input, draft: invalid })).status,
+      ).toBe(400);
+    }
+    expect(await counts()).toEqual({
+      events: 0,
+      highlights: 0,
+      cards: 0,
+      enrolments: 0,
+    });
+    const replies = await Promise.all([
+      post("memorise", input),
+      post("memorise", input),
+    ]);
+    const receipt = z
+      .object({
+        cardId: z.uuid(),
+        subject: z.object({
+          kind: z.literal("highlight"),
+          highlightId: z.uuid(),
+        }),
+      })
+      .parse(await replies[0].json());
+    expect(await replies[1].json()).toEqual(receipt);
+    expect(await counts()).toEqual({
+      events: 1,
+      highlights: 1,
+      cards: 1,
+      enrolments: 1,
+    });
+    const rows =
+      await spaceDb.client`select payload, result_summary from public.capture_events where space_id = ${spaceId} and idempotency_key = ${"memorise:" + operationId}`;
+    expect(rows[0]?.payload).toEqual({
+      kind: "memorise",
+      requestDigest: expect.any(String),
+    });
+    expect(rows[0]?.result_summary).toEqual(receipt);
+    await spaceDb.client`update public.learning_enrolments set status = 'paused' where highlight_id = ${receipt.subject.highlightId}`;
+    expect(await (await post("memorise", input)).json()).toEqual(receipt);
+    expect(
+      (
+        await post("memorise", {
+          ...input,
+          draft: { ...draft, front: "Different" },
+        })
+      ).status,
+    ).toBe(409);
+    const saved = { source: receipt.subject, mode: "cloze" };
+    const limited = await post("preview", saved, highlightPreviewPat);
+    expect(limited.status).toBe(200);
+    expect(await limited.json()).toMatchObject({
+      title: "Highlight",
+      author: null,
+      text: exact,
+    });
+    const next = z
+      .object({
+        version: z.string(),
+        paused: z.boolean(),
+        title: z.literal("Systems"),
+        author: z.literal("Private author"),
+      })
+      .parse(await (await post("preview", saved)).json());
+    expect(next.paused).toBe(true);
+    const second = {
+      source: saved.source,
+      operationId: randomUUID(),
+      version: next.version,
+      draft: { mode: "cloze", front: "A {{c1::small}} change." },
+    };
+    await spaceDb.client`update public.highlights set note = 'My revision' where id = ${receipt.subject.highlightId}`;
+    expect((await post("memorise", second)).status).toBe(409);
+    const duplicate = { ...source, note: "Do not overwrite" };
+    const fresh = z
+      .object({ version: z.string(), paused: z.boolean() })
+      .parse(
+        await (
+          await post("preview", { source: duplicate, mode: "cloze" })
+        ).json(),
+      );
+    expect(fresh.paused).toBe(true);
+    expect(
+      (
+        await post("memorise", {
+          ...second,
+          source: duplicate,
+          version: fresh.version,
+        })
+      ).status,
+    ).toBe(200);
+    expect(await counts()).toEqual({
+      events: 1,
+      highlights: 1,
+      cards: 2,
+      enrolments: 1,
+    });
+    expect(
+      Array.from(
+        await spaceDb.client`select h.note, l.status from public.highlights h join public.learning_enrolments l on l.highlight_id=h.id where h.document_id=${documentId}`,
+      ),
+    ).toEqual([{ note: "My revision", status: "active" }]);
+  });
+
+  test("rolls back the Capture Event and card if the enrolment cannot commit [control:memorise-rollback]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const noteId = randomUUID();
+    const operationId = randomUUID();
+    await spaceDb.client`insert into public.notes (id,space_id,title,slug,body_markdown) values (${noteId},${spaceId},'First principles',${noteId},'Start with facts.')`;
+    const source = { kind: "note", noteId };
+    const post = (route: string, input: unknown) =>
+      app.request("/v1/recall/" + route, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${fullPat}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+    const { version } = z
+      .object({ version: z.string() })
+      .parse(await (await post("preview", { source, mode: "qa" })).json());
+    const input = {
+      source,
+      version,
+      operationId,
+      draft: { mode: "qa", front: "Start with what?", back: "Facts." },
+    };
+    const sql = spaceDb.client;
+    const documentId = randomUUID();
+    const snapshotId = randomUUID();
+    const exact = "Start with facts.";
+    await sql`insert into public.documents (id,space_id,kind,title)
+      values (${documentId},${spaceId},'web','Principles')`;
+    await sql`insert into public.document_snapshots (id,space_id,document_id,markdown_content,extracted_with,content_hash)
+      values (${snapshotId},${spaceId},${documentId},${exact},'test',${randomUUID()})`;
+    const selection = {
+      kind: "selection",
+      documentId,
+      anchor: {
+        snapshotId,
+        exact,
+        prefix: "",
+        suffix: "",
+        startOffset: 0,
+        endOffset: exact.length,
+      },
+    };
+    const preview = z
+      .object({ version: z.string() })
+      .parse(
+        await (await post("preview", { source: selection, mode: "qa" })).json(),
+      );
+    const passage = {
+      ...input,
+      operationId: randomUUID(),
+      source: selection,
+      version: preview.version,
+    };
+    await sql`create function public.reject_test_enrolment() returns trigger language plpgsql as $$
+      begin
+        if exists (
+          select 1 from public.recall_cards c
+          where c.space_id=new.space_id and c.front='Start with what?'
+          and (c.note_id=new.note_id or c.highlight_id=new.highlight_id)
+        ) then raise exception 'test enrolment failure';
+        end if;
+        return new;
+      end $$`;
+    try {
+      await sql`create trigger reject_test before insert on public.learning_enrolments for each row execute function public.reject_test_enrolment()`;
+      expect((await post("memorise", input)).status).toBe(500);
+      expect((await post("memorise", passage)).status).toBe(500);
+      expect(
+        await sql`select id from public.highlights where document_id=${documentId}`,
+      ).toHaveLength(0);
+      expect(
+        await sql`select id from public.capture_events where space_id=${spaceId} and idempotency_key=${"memorise:" + passage.operationId}`,
+      ).toHaveLength(0);
+      expect(
+        await sql`select id from public.recall_cards where note_id = ${noteId}`,
+      ).toHaveLength(0);
+      expect(
+        await sql`select id from public.capture_events where idempotency_key = ${"memorise:" + operationId}`,
+      ).toHaveLength(0);
+    } finally {
+      await sql`drop trigger if exists reject_test on public.learning_enrolments`;
+      await sql`drop function public.reject_test_enrolment()`;
+    }
+    expect((await post("memorise", input)).status).toBe(200);
+    expect((await post("memorise", passage)).status).toBe(200);
+    expect(
+      await sql`select c.id from public.recall_cards c join public.highlights h on h.id=c.highlight_id where h.document_id=${documentId}`,
+    ).toHaveLength(1);
+    expect(
+      await sql`select id from public.recall_cards where note_id = ${noteId}`,
+    ).toHaveLength(1);
+  });
+  test("two different questions can join one active Note concurrently [control:memorise-concurrent]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const noteId = randomUUID();
+    const sql = spaceDb.client;
+    await sql`insert into public.notes (id,space_id,title,slug,body_markdown) values (${noteId},${spaceId},'Ocean',${noteId},'Tides reflect gravity.')`;
+    await sql`insert into public.learning_enrolments (space_id,note_id,status) values (${spaceId},${noteId},'active')`;
+    const source = { kind: "note", noteId };
+    const post = (route: string, input: unknown) =>
+      app.request("/v1/recall/" + route, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${fullPat}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+    const { version } = z
+      .object({ version: z.string() })
+      .parse(await (await post("preview", { source, mode: "qa" })).json());
+    const drafts = [
+      { front: "What shapes tides?", back: "Gravity." },
+      { front: "What does gravity shape?", back: "Tides." },
+    ];
+    const { pending } = await sql.begin(async (reader) => {
+      await reader`select id from public.learning_enrolments where note_id=${noteId} for share`;
+      const pending = Promise.all(
+        drafts.map((draft) =>
+          post("memorise", {
+            operationId: randomUUID(),
+            source,
+            version,
+            draft: { mode: "qa", ...draft },
+          }),
+        ),
+      );
+      const blocked = z.object({ sessions: z.number().int() });
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline) {
+        const [row] = await reader`
+          with recursive blocked(pid) as (
+            select pg_backend_pid()
+            union
+            select l.pid from pg_locks l join blocked b on b.pid=any(pg_blocking_pids(l.pid))
+            where not l.granted
+          ) select count(*)::int as sessions from blocked`;
+        if (blocked.parse(row).sessions === drafts.length + 1)
+          return { pending };
+      }
+      throw new Error("Both confirmations must reach the enrolment lock.");
+    });
+    const replies = await pending;
+    expect(replies.map((reply) => reply.status)).toEqual([200, 200]);
+    expect(
+      Array.from(
+        await sql`select front,back from public.recall_cards where note_id=${noteId} order by front desc`,
+      ),
+    ).toEqual(drafts);
+  });
+
+  test("finds the 51st due card after 50 skips, then practises recent misses without writes [control:practice-schedule]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const get = (url: string, token = jwt) =>
+      app.request("/v1/review/" + url, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const sql = spaceDb.client;
+    const projectId = randomUUID();
+    const noteId = randomUUID();
+    await sql`insert into public.projects (id,space_id,name) values (${projectId},${spaceId},'Flight school')`;
+    await sql`insert into public.notes (id,space_id,title,slug,body_markdown) values (${noteId},${spaceId},'Flight',${noteId},'Flight mechanics')`;
+    await sql`insert into public.project_items (space_id,project_id,note_id) values (${spaceId},${projectId},${noteId})`;
+    await sql`insert into public.learning_enrolments (space_id,note_id,status) values (${spaceId},${noteId},'active')`;
+    await sql`insert into public.recall_cards (space_id,note_id,mode,front,back,due_at,muted)
+      select ${spaceId},${noteId},'qa','Flight '||n,'Answer '||n,
+        now() + case when n <= 51 then interval '-1 hour' else interval '1 day' end,n=53
+        from generate_series(1,53) as n`;
+    const future = z
+      .object({ id: z.uuid() })
+      .parse(
+        (
+          await sql`select id from public.recall_cards where note_id=${noteId} and front='Flight 52'`
+        )[0],
+      );
+    await sql`insert into public.review_events (space_id,client_event_id,mode,note_id,card_id,rating,reviewed_at)
+      values (${spaceId},gen_random_uuid(),'recall',${noteId},${future.id},1,now()-interval '1 day')`;
+    const snapshot = async () => ({
+      cards: Array.from(
+        await sql`select * from public.recall_cards where note_id=${noteId} order by id`,
+      ),
+      events: Array.from(
+        await sql`select * from public.review_events where note_id=${noteId} order by id`,
+      ),
+    });
+    const before = await snapshot();
+    const page = z.object({
+      totalDueRecall: z.number(),
+      recall: z.array(z.object({ cardId: z.uuid() })),
+      nextRecallCursor: z.string().optional(),
+    });
+    const url = "daily?recallLimit=50&projectId=" + projectId;
+    const first = page.parse(await (await get(url)).json());
+    expect(first.totalDueRecall).toBe(51);
+    expect(first.recall.length).toBe(50);
+    expect(first.nextRecallCursor).toBeDefined();
+    const last = page.parse(
+      await (await get(url + "&recallCursor=" + first.nextRecallCursor)).json(),
+    );
+    expect(last.totalDueRecall).toBe(51);
+    expect(last.recall).toHaveLength(1);
+    expect(last.nextRecallCursor).toBeUndefined();
+    expect(
+      new Set([...first.recall, ...last.recall].map((card) => card.cardId))
+        .size,
+    ).toBe(51);
+    expect((await get(url + "&recallCursor=bad")).status).toBe(400);
+    const ids = [...first.recall, ...last.recall].map(({ cardId }) => cardId);
+    const index = z.object({ dueRecallIds: z.array(z.uuid()) });
+    expect(await (await get(url)).json()).not.toHaveProperty("dueRecallIds");
+    for (const cursor of ["", "&recallCursor=" + first.nextRecallCursor]) {
+      const response = await get(url + "&recallIndex=ids" + cursor);
+      expect(response.status).toBe(200);
+      expect(index.parse(await response.json()).dueRecallIds).toEqual(ids);
+    }
+    const today = await app.request("/v1/today/summary?recallIndex=ids", {
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    expect(today.status).toBe(200);
+    const summary = z
+      .object({ review: index.extend({ totalDueRecall: z.number() }) })
+      .parse(await today.json());
+    expect(summary.review.dueRecallIds).toHaveLength(
+      summary.review.totalDueRecall,
+    );
+    expect(
+      summary.review.dueRecallIds.filter((id) => ids.includes(id)),
+    ).toEqual(ids);
+    expect(summary.review.dueRecallIds).not.toContain(future.id);
+    const practice = "practice?projectId=" + projectId;
+    const result = z.object({
+      questions: z.array(z.object({ cardId: z.uuid(), front: z.string() })),
+    });
+    const read = async (extra: string) =>
+      result.parse(await (await get(practice + extra)).json()).questions;
+    const questions = await read("");
+    expect(questions).toHaveLength(5);
+    expect(questions[0]?.cardId).toBe(future.id);
+    expect(new Set(questions.map((q) => q.cardId)).size).toBe(5);
+    expect(await read("&topic=flight%2052")).toEqual([
+      { cardId: future.id, front: "Flight 52" },
+    ]);
+    expect(await read("&topic=Flight%2053")).toEqual([]);
+    expect((await get(practice, recallReadOnlyPat)).status).toBe(403);
+    expect(await snapshot()).toEqual(before);
+    await sql`update public.projects set learning_paused=true where id=${projectId}`;
+    expect(await read("")).toEqual([]);
+    expect(await snapshot()).toEqual(before);
   });
 });

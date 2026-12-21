@@ -1790,9 +1790,9 @@ describe("B07 portal M2 regression guards", () => {
     render(<TodayPage />);
 
     await waitFor(() => {
-      expect(screen.getByText("6 due")).toBeTruthy();
-      expect(screen.getByText("6 items ready for review")).toBeTruthy();
-      expect(screen.getByText("12 total Recall cards due")).toBeTruthy();
+      expect(screen.getByText("12 due")).toBeTruthy();
+      expect(screen.getByText("12 items ready for review")).toBeTruthy();
+      expect(screen.getByText("12 Recall")).toBeTruthy();
     });
   });
 

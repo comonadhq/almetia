@@ -8,19 +8,19 @@ delegate: off
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
 execute: none
-reviewed: 2026-12-20
+reviewed: 2026-12-21
 terms: [Space, Document, Snapshot, Highlight, Standalone Highlight, Evergreen Note, Project, Project Membership, Triage State, Brain State, Capture Event, Learning Enrolment, Recall Card, Review Event, Extra Practice, Agent Grant, Agent Request, Entire Library, Quote of the Day]
 ---
 
 # Readers choose what to keep, practise and share
 
 A reader finishes a Document. One sentence is worth remembering. Every journey below follows that sentence.
-The [passage brief](B04.md) connects saves, Search, Projects and Notes.
+The [practice brief](B05.md) connects a saved passage to a question and a schedule.
 
 ## Context
 
 - The web Reader now opens in one column. Details appear on demand.
-- Assistant citations open saved passages. Some web links still open an editor.
+- Search, Projects, Notes and assistant citations open saved passages. The [passage checks](../../../formal/passage-navigation-contract.md) cover return paths.
 - The Reader reports a card count after promotion. The copy implies automatic practice. Promotion creates zero cards.
 - Web Review offers a session skip. The mobile switch pauses a subject. Neither action ends learning.
 - Mobile hides Delete on a Standalone Highlight. Its sync operation rejects a Highlight without a Document.
@@ -191,8 +191,8 @@ Demo. Save two passages, practise one, end its learning, delete the source and f
 Proof. `bun test apps/api/src/services/learning.test.ts`
 Depends on. M2.
 Blocks.
-- B04 Link capture, search, Projects and Notes to a passage. Lane. web. Brief. B04.md.
-- B05 Preview cards and separate due work from Extra Practice. Lane. recall. Depends on. B04. Brief. stub.
+- B04 Link capture, search, Projects and Notes to a passage. Lane. web. Brief. done.
+- B05 Preview cards and separate due work from Extra Practice. Lane. recall. Depends on. B04. Brief. B05.md.
 - B06 End learning or delete selected content, including through approved Agent Requests. Lane. platform. Depends on. B05. Brief. stub.
 
 ### M4 Complete the same tasks on every device

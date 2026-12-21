@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "./app";
+import { waitForSyncVisibility } from "../../../tooling/e2e/sync-visibility";
 import type { FetchLike } from "./auth/jwks";
 
 const DB_URL =
@@ -1118,6 +1119,7 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     });
     expect(ghostResp.status).toBe(200);
 
+    await waitForSyncVisibility(spaceDb);
     const syncPullResp = await app.request(
       "/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=500",
       { headers: { authorization: `Bearer ${jwt1}` } },

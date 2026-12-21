@@ -18,6 +18,8 @@ import type { SearchFilters } from "@/app/(portal)/search/page";
 import type { LinkReceipt } from "@/lib/api";
 import { subscribeOfflineStoreClear } from "@/lib/offline-store";
 import { type PassageHref, requestedOrigin } from "@/lib/passage";
+import type { LearningSubject } from "@almetia/schemas";
+import type { ReflectCardDraft } from "../review/reflect-card";
 import type { ReviewResume } from "../review/review-session";
 
 type Origin =
@@ -37,6 +39,11 @@ type Origin =
     }
   | {
       readonly page: "review";
+      readonly ownerId: string | null;
+      readonly reflectDrafts?: readonly {
+        readonly subject: LearningSubject;
+        readonly draft: ReflectCardDraft;
+      }[];
       readonly spaceId: string;
       readonly projectId: string;
       readonly resume: ReviewResume;

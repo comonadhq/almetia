@@ -306,6 +306,46 @@ curl -H "Authorization: Bearer alm_pat_your_token" \
   https://api.almetia.com/v1/projects
 ```
 
+## Preview a card and practise as the owner
+
+These routes accept an owner session or a personal token with the listed permissions.
+An Agent Grant cannot use them, even with Full access.
+
+| Route                      | Permission                       | MCP tool          |
+| -------------------------- | -------------------------------- | ----------------- |
+| `POST /v1/recall/preview`  | `recall:read` and source access  | `recall_preview`  |
+| `POST /v1/recall/memorise` | `recall:write` and source access | `recall_memorise` |
+| `GET /v1/review/practice`  | `recall:read` and source access  | `review_practice` |
+
+1. Send a `source` and `mode` to the preview route. Choose `qa` or `cloze`.
+   A saved Highlight needs `highlights:read`. A Note needs `brain:read`.
+   A Reader selection also needs `documents:read` and `source:read` alongside `highlights:read`.
+2. Show the source, question and answer. If `suggestion` is `null`, let the reader write the draft.
+   A preview saves nothing. A confirmed card resumes a paused subject.
+3. On confirmation, send the original `source`, preview `version`, a new UUID as `operationId` and the edited `draft`.
+   A question uses `mode: "qa"`, `front` and `back`.
+   A missing phrase uses `mode: "cloze"` and one `{{c1::phrase}}` from the source in `front`.
+   Saving a selection also requires `highlights:write`.
+4. If the reply is lost, repeat the identical request to recover the same `cardId` and `subject`.
+   A changed request with the same ID fails. If the source changed, preview it again before confirming.
+
+For daily work, `GET /v1/review/daily` returns `totalDueRecall` across all batches.
+Pass `nextRecallCursor` as `recallCursor` with the same Project filter to load more due cards.
+A skip leaves the card due.
+
+Owners can request `recallIndex=ids` on `GET /v1/review/daily` and `GET /v1/today/summary`.
+Use `dueRecallIds` on the plan or `review.dueRecallIds` on Today to match queued grades across batches.
+Subtract each matching card ID once. Ignore rejected grades and cards outside the current plan.
+The index covers all eligible cards, so its size grows with the due count. Agent Grants cannot request this list.
+
+When you open a source from Reflect, the web app keeps the draft in that tab.
+On return, `review.daily` uses the day and subject IDs in `resumeReflect` to reserve eligible passages for Reflect.
+The draft text stays in the browser until you save it.
+
+For Extra Practice, pass an optional `topic` or `projectId`. A Project filter requires `projects:read`.
+The response contains up to five questions from accessible Highlights and Notes.
+Cards with more misses in the last 30 days come first. Keep answers local. Do not submit a Review Event.
+
 ## Common endpoints
 
 These operations use the Agent Grant for the active connection.

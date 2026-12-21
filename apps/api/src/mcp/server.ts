@@ -330,7 +330,13 @@ export function createMcpApp(
     });
 
     for (const door of doors) {
-      const schema = doorObjectSchema(door.mcp.inputSchema ?? door.inputSchema);
+      const agentInput =
+        auth.principal.grantId === undefined
+          ? undefined
+          : door.mcp.agentInputSchema;
+      const schema = doorObjectSchema(
+        agentInput ?? door.mcp.inputSchema ?? door.inputSchema,
+      );
       const capture =
         auth.principal.grantId !== undefined &&
         door.agentPolicy.access === "granted" &&

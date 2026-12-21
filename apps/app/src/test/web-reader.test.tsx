@@ -2380,17 +2380,14 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       return trpcOk({});
     });
 
-    const { container } = render(<DocumentReaderPage />);
-
-    await waitFor(() => {
-      const imgs = container.querySelectorAll(
-        '[data-slot="reader-media-figure"] img',
-      );
-      expect(imgs).toHaveLength(2);
-      expect(imgs[0]?.getAttribute("src")).toBe(
-        "https://storage.almetia.test/sign/diagram-v1.png",
-      );
-    });
+    const { container } = await act(async () => render(<DocumentReaderPage />));
+    const imgs = container.querySelectorAll(
+      '[data-slot="reader-media-figure"] img',
+    );
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]?.getAttribute("src")).toBe(
+      "https://storage.almetia.test/sign/diagram-v1.png",
+    );
 
     const firstImg = container.querySelector(
       '[data-slot="reader-media-figure"] img',
@@ -2586,12 +2583,10 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       return trpcOk({});
     });
 
-    const { container } = render(<DocumentReaderPage />);
-    await waitFor(() => {
-      expect(
-        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
-      ).toHaveLength(2);
-    });
+    const { container } = await act(async () => render(<DocumentReaderPage />));
+    expect(
+      container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+    ).toHaveLength(2);
 
     await user.click(
       screen.getByRole("button", { name: "More document actions" }),

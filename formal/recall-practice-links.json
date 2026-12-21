@@ -1,0 +1,432 @@
+{
+  "version": 1,
+  "specs": ["docs/plans/reading-memory/B05.md"],
+  "tests": [
+    "formal/RecallPractice.tla",
+    "packages/domain-recall/src/practice.test.ts",
+    "packages/domain-recall/src/learning.test.ts",
+    "packages/schemas/src/today.test.ts",
+    "apps/app/src/test/review-session.test.tsx",
+    "apps/api/src/services/learning.test.ts",
+    "apps/api/src/doors.test.ts",
+    "tooling/e2e/ui-smoke-review.spec.ts",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts",
+    "tooling/e2e/pilot-m6/mcp-client.test.ts",
+    "tooling/e2e/pilot-m2/portal.test.ts",
+    "apps/app/src/test/learning-controls.test.tsx",
+    "apps/app/src/test/notes-editor.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "PREVIEW",
+      "controls": [
+        "model-confirm",
+        "memorise-replay",
+        "pilot-m2-ui-journey",
+        "memorise-browser",
+        "b14-learning-controls",
+        "memorise-preview",
+        "memorise-phrase",
+        "memorise-cancel",
+        "memorise-retry",
+        "memorise-late",
+        "memorise-version",
+        "memorise-long-note",
+        "memorise-sign-out",
+        "memorise-manual"
+      ]
+    },
+    {
+      "criterion": "COMMIT",
+      "controls": [
+        "model-confirm",
+        "memorise-browser",
+        "memorise-concurrent",
+        "memorise-rollback",
+        "memorise-replay",
+        "memorise-doors",
+        "memorise-retry"
+      ]
+    },
+    {
+      "criterion": "ELIGIBLE",
+      "controls": [
+        "model-due",
+        "practice-distinct",
+        "memorise-browser",
+        "memorise-replay",
+        "practice-schedule",
+        "due-cutoff"
+      ]
+    },
+    {
+      "criterion": "REMAIN",
+      "controls": [
+        "today-queued-batches",
+        "review-queued-batches",
+        "model-due",
+        "due-cutoff",
+        "today-unseen",
+        "b02-today-review-unit",
+        "review-remainder",
+        "review-mode-return",
+        "review-stale-skips",
+        "review-offline-batch",
+        "review-continue",
+        "practice-schedule",
+        "practice-browser",
+        "b03-skip-undo-counts"
+      ]
+    },
+    {
+      "criterion": "EXTRA",
+      "controls": [
+        "model-extra",
+        "practice-browser",
+        "practice-schedule",
+        "practice-composition",
+        "practice-distinct",
+        "extra-local",
+        "extra-short",
+        "practice-source-return"
+      ]
+    },
+    {
+      "criterion": "RETURN",
+      "controls": [
+        "reflect-source-draft",
+        "reflect-reserved",
+        "b14-ui-smoke",
+        "reader-return",
+        "reader-return-review",
+        "practice-source-return",
+        "practice-browser",
+        "extra-short"
+      ]
+    },
+    {
+      "criterion": "ACCESS",
+      "controls": [
+        "memorise-doors",
+        "b20-mcp-sdk-client",
+        "memorise-replay",
+        "practice-schedule",
+        "consent-discovery",
+        "agent-archive",
+        "memorise-sign-out"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b02-library-cursor-schema",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing quote and library views."
+    },
+    {
+      "control": "daily-quote-schemas",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing quote and library views."
+    },
+    {
+      "control": "b14-web-review",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "reflect-sequential-mentions",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "b03-reflect-autolink",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-session",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-refresh-race",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-submit-race",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-offline-refresh-error",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-failed-write-read-race",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-refresh-continue-error",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-space-recovery-write",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-late-offline-error",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-browser-offline",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-failed-refresh-during-pin",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-stale-clear",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-midnight",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-recheck-overlap",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-skew-rearm",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-newer-pin-refresh",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-pin-superseded-toast",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-newer-clear",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-stale-mismatch-reload",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-stale-toast",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-focus-refresh-order",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-midnight-pin-toast",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-second-write-error",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-review-pin-button-enter-focus",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "reader-archive",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "agent-citation",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "library-search-list-subset",
+      "kind": "regression",
+      "reason": "This shared suite also tests other API capabilities and grants."
+    },
+    {
+      "control": "b21-ui-pending-grades",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "daily-quote-e2e",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Review, quote and offline flows."
+    },
+    {
+      "control": "agent-passage-browser",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "agent-pending-source-browser",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "reader-selection-space",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "reader-focus",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "reader-context",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "b09-reader-drag-no-shift",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "reader-pinned-controls-e2e",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "suggestions-label-a11y-e2e",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "b20-cited-scoped-reads",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b20-source-read-redaction",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "agent-receipt",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b20-agent-capture-routing",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "library-client",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "private-duplicate",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "agent-receipt-scope",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "renewal-capture",
+      "kind": "regression",
+      "reason": "This shared suite also tests other assistant journeys."
+    },
+    {
+      "control": "b07-ui-smoke",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "b07-trpc-only",
+      "kind": "regression",
+      "reason": "This shared suite also tests the existing Reader controls and navigation."
+    },
+    {
+      "control": "notes-offline-drafts",
+      "kind": "regression",
+      "reason": "This shared suite also tests existing Note editing and offline recovery."
+    },
+    {
+      "control": "notes-append-order",
+      "kind": "regression",
+      "reason": "This shared suite also tests existing Note editing and offline recovery."
+    }
+  ]
+}

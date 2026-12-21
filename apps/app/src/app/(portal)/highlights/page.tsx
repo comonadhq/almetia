@@ -1,6 +1,7 @@
 "use client";
 
 import { captureErrorMessage } from "@/components/capture-error";
+import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import {
   PortalOwnerContext,
   usePortalSessionActive,
@@ -61,7 +62,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -95,7 +95,6 @@ import {
   setLearningEnrolment,
   updateHighlight,
   updateStandaloneHighlight,
-  upgradeRecallCard,
 } from "@/lib/api";
 import {
   createLatestRequestGuard,
@@ -476,7 +475,7 @@ function HighlightCard({
   onEdit,
   onDelete,
   onAssign,
-  onUpgrade,
+  onEnrolled,
 }: {
   readonly item: HighlightItem;
   readonly enrolled: boolean;
@@ -486,7 +485,7 @@ function HighlightCard({
   readonly onEdit: (item: HighlightItem) => void;
   readonly onDelete: (highlightId: string) => void;
   readonly onAssign: (item: HighlightItem) => void;
-  readonly onUpgrade: (highlightId: string, mode: "cloze" | "qa") => void;
+  readonly onEnrolled: () => void;
 }) {
   const resolveMediaUrl = useResolvedMarkdownMedia([item.note]);
   return (
@@ -585,26 +584,11 @@ function HighlightCard({
             <span>Add to Project</span>
           </Button>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={deleting}
-            onClick={() => onUpgrade(item.id, "cloze")}
-          >
-            <Sparkles className="size-3.5" aria-hidden="true" />
-            <span>Make Cloze</span>
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={deleting}
-            onClick={() => onUpgrade(item.id, "qa")}
-          >
-            <span>Make Q&amp;A</span>
-          </Button>
+          <MemoriseDialog
+            source={{ kind: "highlight", highlightId: item.id }}
+            disabled={deleting || enrolmentBusy}
+            onAdded={onEnrolled}
+          />
 
           <AlertDialog>
             <AlertDialogTrigger variant="ghost" size="sm" disabled={deleting}>
@@ -1581,25 +1565,6 @@ function HighlightsPageContent() {
     }
   }
 
-  async function handleUpgrade(highlightId: string, mode: "cloze" | "qa") {
-    try {
-      const client = createApiClient();
-      const res = await upgradeRecallCard(client, { highlightId, mode });
-      setEnrolledHighlightIds((prev) => {
-        const next = new Set(prev);
-        next.add(highlightId);
-        return next;
-      });
-      toast.success(
-        `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 64)}`,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not upgrade card.",
-      );
-    }
-  }
-
   async function handleDeleteHighlight(highlightId: string) {
     setDeletingHighlightId(highlightId);
     try {
@@ -1772,7 +1737,11 @@ function HighlightsPageContent() {
                       setAssignHighlight(target);
                       setAssignDialogOpen(true);
                     }}
-                    onUpgrade={(id, mode) => void handleUpgrade(id, mode)}
+                    onEnrolled={() =>
+                      setEnrolledHighlightIds((prev) =>
+                        new Set(prev).add(item.id),
+                      )
+                    }
                   />
                 </li>
               ))}

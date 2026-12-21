@@ -36,10 +36,10 @@ import {
   Highlighter,
   LocateFixed,
   Pencil,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { useState } from "react";
+import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import { passageHref } from "@/lib/passage";
 import { PassageLink } from "./reader-return";
 import {
@@ -48,7 +48,6 @@ import {
   deleteHighlight,
   type HighlightItem,
   updateHighlight,
-  upgradeRecallCard,
 } from "@/lib/api";
 import { normalizeOptionalText, parseTargetConflict } from "@/lib/portal-m2";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
@@ -137,21 +136,6 @@ export function DocumentHighlightsSidebar({
       );
     } finally {
       setSubmitting(false);
-    }
-  }
-
-  async function handleUpgrade(highlightId: string, mode: "cloze" | "qa") {
-    try {
-      const client = createApiClient();
-      const res = await upgradeRecallCard(client, { highlightId, mode });
-      onHighlightEnrolled?.(highlightId);
-      toast.success(
-        `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 72)}`,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to upgrade card.",
-      );
     }
   }
 
@@ -325,25 +309,11 @@ export function DocumentHighlightsSidebar({
                     <Pencil className="size-3" aria-hidden="true" />
                     <span>Edit</span>
                   </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={isDeleting}
-                    onClick={() => void handleUpgrade(hl.id, "cloze")}
-                  >
-                    <Sparkles className="size-3" aria-hidden="true" />
-                    <span>Make Cloze</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    disabled={isDeleting}
-                    onClick={() => void handleUpgrade(hl.id, "qa")}
-                  >
-                    <span>Make Q&amp;A</span>
-                  </Button>
+                  <MemoriseDialog
+                    source={{ kind: "highlight", highlightId: hl.id }}
+                    disabled={isDeleting || busyEnrolmentId === hl.id}
+                    onAdded={() => onHighlightEnrolled?.(hl.id)}
+                  />
                   <AlertDialog>
                     <AlertDialogTrigger
                       variant="ghost"

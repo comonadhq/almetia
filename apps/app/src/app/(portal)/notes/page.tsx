@@ -38,6 +38,7 @@ import {
 } from "@/components/notes/note-editor";
 import { resolveNoteLinks } from "@/components/notes/note-links";
 import { usePortalSessionActive } from "@/components/portal-session";
+import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import {
   createApiClient,
   fetchSpaceMe,
@@ -264,6 +265,7 @@ function NotesCardGrid({
                 <Badge variant="default">
                   {String(note.backlinkCount ?? 0)} backlinks
                 </Badge>
+                <MemoriseDialog source={{ kind: "note", noteId: note.id }} />
               </div>
             </CardContent>
           </Card>

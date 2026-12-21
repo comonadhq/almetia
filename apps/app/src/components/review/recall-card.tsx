@@ -59,7 +59,7 @@ export function RecallCard({
       ? card.documentAuthor !== null
         ? `${card.documentTitle} · ${card.documentAuthor}`
         : card.documentTitle
-      : (card.noteTitle ?? "Almetia Space");
+      : (card.noteTitle ?? "Open source");
 
   return (
     <Card className="mx-auto w-full max-w-2xl">
@@ -88,6 +88,7 @@ export function RecallCard({
           className="mt-2 text-sm font-medium text-muted-foreground"
         >
           <ReviewSource
+            subject={card.subject}
             documentId={card.documentId}
             label={sourceTitle}
             submitting={submitting}

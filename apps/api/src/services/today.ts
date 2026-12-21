@@ -9,6 +9,7 @@ import {
   HighlightProvenanceSchema,
   TODAY_REVIEW_LIMITS,
   type TodaySummary,
+  type TodaySummaryInput,
   TodaySummarySchema,
 } from "@almetia/schemas";
 import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
@@ -127,6 +128,7 @@ export async function fetchTodaySummary(
   spaceDb: SpaceDb,
   actor: CaptureActor,
   now: Date,
+  input: TodaySummaryInput = {},
 ): Promise<TodaySummary> {
   const isAgent = actor.grantId !== undefined;
   return withSpaceTransaction(
@@ -136,7 +138,7 @@ export async function fetchTodaySummary(
       const reviewOutcome = await getDailyReviewPlan(
         tx,
         actor.spaceId,
-        TODAY_REVIEW_LIMITS,
+        { ...TODAY_REVIEW_LIMITS, ...input },
         now,
         { isAgent },
       );
@@ -166,6 +168,7 @@ export async function fetchTodaySummary(
         quoteObservedAt,
         review: {
           seed: plan.seed,
+          ...(plan.dueRecallIds ? { dueRecallIds: plan.dueRecallIds } : {}),
           totalDueRecall: plan.totalDueRecall,
           recall: plan.recall.map((item) => ({
             cardId: item.cardId,
