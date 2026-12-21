@@ -9,8 +9,13 @@ import {
 } from "@almetia/ui";
 import { ArrowLeft, FolderPlus, Pencil } from "lucide-react";
 import Link from "next/link";
-import { useParams, useSearchParams } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
+import {
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
+import { RemovalButton } from "@/components/removal-dialog";
 import { PassageNotes } from "@/components/notes/passage-notes";
 import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import { PassageLink } from "@/components/reader/reader-return";
@@ -34,6 +39,13 @@ import { formatProvenanceLabel, provenanceBadgeVariant } from "@/lib/portal-m2";
 import { HighlightAttributionMeta } from "../highlight-attribution";
 
 function PassageActions({ item }: { readonly item: HighlightItem }) {
+  const router = useRouter();
+  const back = resolveReaderBackOrigin(
+    requestedOrigin(useSearchParams()),
+    "/highlights",
+  );
+  const subject = { kind: "highlight", highlightId: item.id } as const;
+  const learning = useLearning({ subject });
   const [open, setOpen] = useState(false);
   const [ids, setIds] = useState(() => new Set(item.citation?.projectIds));
   const list = useProjectOptions("active", open || ids.size > 0);
@@ -41,7 +53,8 @@ function PassageActions({ item }: { readonly item: HighlightItem }) {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <MemoriseDialog source={{ kind: "highlight", highlightId: item.id }} />
+        <MemoriseDialog source={subject} onAdded={learning.refresh} />
+        <LearningControls learning={learning} subject={subject} compact />
         <Button
           type="button"
           size="sm"
@@ -58,6 +71,10 @@ function PassageActions({ item }: { readonly item: HighlightItem }) {
           <Pencil aria-hidden="true" className="size-3.5" />
           Edit
         </Link>
+        <RemovalButton
+          action={{ kind: "delete_highlight", highlightId: item.id }}
+          onApplied={() => router.replace(backHref(back))}
+        />
       </div>
       {assigned.length > 0 && (
         <nav aria-label="Projects" className="flex flex-wrap gap-2">

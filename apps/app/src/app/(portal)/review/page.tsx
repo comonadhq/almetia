@@ -48,6 +48,8 @@ import {
   Undo2,
 } from "lucide-react";
 import { ReviewFinish } from "@/components/review/review-finish";
+import { ReviewSubjectActions } from "@/components/review/learning-controls";
+import { PausedSubjects } from "@/components/review/paused-subjects";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
@@ -842,6 +844,7 @@ function ReviewPanelBody({
   quotePinDisabled,
   onToggleQuotePin,
   onRetryLoad,
+  onPracticeChanged,
   onMore,
   onSkipped,
   onAll,
@@ -875,6 +878,7 @@ function ReviewPanelBody({
   readonly quotePinDisabled: boolean;
   readonly onToggleQuotePin: () => void;
   readonly onRetryLoad: () => void;
+  readonly onPracticeChanged: () => void;
   readonly onMore: () => void;
   readonly onSkipped: () => void;
   readonly onAll: () => void;
@@ -918,6 +922,7 @@ function ReviewPanelBody({
         onContinue={onMore}
         onSkipped={onSkipped}
         onAll={onAll}
+        onPracticeChanged={onPracticeChanged}
       />
     );
   }
@@ -1836,6 +1841,38 @@ function DailyReviewWorkspace() {
       updateOfflineMode,
     ],
   );
+
+  function reviewOrigin() {
+    if (!spaceId || !scopedSession.plan) return null;
+    return {
+      page: "review" as const,
+      ownerId,
+      reflectDrafts: scopedSession.plan.reflect.flatMap(({ subject }) => {
+        const draft =
+          reflectDrafts[reviewItemKey({ kind: "reflect", subject })];
+        return draft ? [{ subject, draft }] : [];
+      }),
+      spaceId,
+      projectId: selectedProjectId,
+      resume: {
+        key: current?.key ?? "",
+        seed: scopedSession.plan.seed,
+        depth: scopedSession.plan.recall.length,
+        completedCount: scopedSession.completedCount,
+        completedKeys: scopedSession.completedKeys,
+        skippedKeys: scopedSession.skippedKeys,
+        modeFilter: scopedSession.modeFilter,
+        revealed: scopedSession.revealed,
+      },
+    };
+  }
+
+  function refreshPractice() {
+    resumeRef.current = reviewOrigin();
+    setLoadedProjectScope(null);
+    setPendingRefreshSignal((previous) => previous + 1);
+    void loadDailySession(activeProjectId);
+  }
 
   async function continueRecall() {
     const plan = scopedSession.plan;
@@ -2781,50 +2818,28 @@ function DailyReviewWorkspace() {
         : false,
   });
 
-  useRestoreReaderRow(
+  const restoreAfterRemoval = useRestoreReaderRow(
     saved?.origin.page === "review" &&
       saved.origin.ownerId === ownerId &&
       saved.origin.spaceId === spaceId &&
       saved.origin.projectId === selectedProjectId &&
       saved.origin.resume.seed === session.plan?.seed &&
-      saved.origin.resume.key === current?.key
+      !saved.origin.resume.practice
       ? saved
       : null,
     scopeMatches && session.plan !== null,
   );
+  function changeCurrentSubject() {
+    restoreAfterRemoval();
+    refreshPractice();
+  }
   return (
     <div
       className="flex flex-col gap-6"
       onClickCapture={(event) => {
-        if (!current || !spaceId || submitting || !scopedSession.plan) return;
-        const {
-          completedCount,
-          completedKeys,
-          skippedKeys,
-          modeFilter,
-          revealed,
-        } = scopedSession;
-        capture(event, {
-          page: "review",
-          ownerId,
-          reflectDrafts: scopedSession.plan.reflect.flatMap(({ subject }) => {
-            const draft =
-              reflectDrafts[reviewItemKey({ kind: "reflect", subject })];
-            return draft ? [{ subject, draft }] : [];
-          }),
-          spaceId,
-          projectId: selectedProjectId,
-          resume: {
-            key: current.key,
-            seed: scopedSession.plan.seed,
-            depth: scopedSession.plan.recall.length,
-            completedCount,
-            completedKeys,
-            skippedKeys,
-            modeFilter,
-            revealed,
-          },
-        });
+        if (!current || submitting) return;
+        const origin = reviewOrigin();
+        if (origin) capture(event, origin);
       }}
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -2860,6 +2875,10 @@ function DailyReviewWorkspace() {
             </Select>
           </Field>
 
+          <PausedSubjects
+            disabled={hasPendingSubmission || browserOffline || offlineMode}
+            onChanged={refreshPractice}
+          />
           <Button
             type="button"
             variant="outline"
@@ -3003,6 +3022,7 @@ function DailyReviewWorkspace() {
               quotePinDisabled={quoteOffline}
               onToggleQuotePin={() => void handleToggleQuotePin()}
               onRetryLoad={() => void loadDailySession(activeProjectId)}
+              onPracticeChanged={changeCurrentSubject}
               scope={selectedProjectId}
               offline={offlineMode || browserOffline}
               onMore={() => void continueRecall()}
@@ -3020,6 +3040,17 @@ function DailyReviewWorkspace() {
               }
               onReflectSaved={handleReflectSaved}
             />
+            {current &&
+              mode === session.modeFilter &&
+              !browserOffline &&
+              !offlineMode && (
+                <ReviewSubjectActions
+                  key={current.key}
+                  subject={current.item.subject}
+                  disabled={hasPendingSubmission || effectiveLoading || pinBusy}
+                  onChanged={changeCurrentSubject}
+                />
+              )}
           </TabsPanel>
         ))}
       </Tabs>

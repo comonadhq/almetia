@@ -17,6 +17,7 @@ import {
 import { ProjectStatusSchema } from "./projects";
 import { ReadingProgressUnitSchema } from "./reader-text";
 import {
+  LearningBulkPauseProjectInputSchema,
   LearningEnrolmentStatusSchema,
   ReviewEventInputSchema,
   type ReviewRating,
@@ -269,8 +270,7 @@ export const LearningEnrolmentSetSyncOpSchema = z.strictObject({
 export const LearningEnrolmentBulkPauseSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,
   kind: z.literal("learning.enrolment.bulk_pause"),
-  projectId: z.uuid(),
-  status: LearningEnrolmentStatusSchema.default("paused"),
+  ...LearningBulkPauseProjectInputSchema.shape,
 });
 
 export const ProjectLearningPauseSetSyncOpSchema = z.strictObject({

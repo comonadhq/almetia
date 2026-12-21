@@ -130,29 +130,32 @@ smokeTest.describe(
           await applyTheme(page, "light");
 
           const passageInput = editDialog.getByLabel("Passage text");
-          await passageInput.fill(
-            "Tell me, Muse, of the resourceful wanderer.",
-          );
+          const editedPassage = "Tell me, Muse, of the resourceful wanderer.";
+          await passageInput.fill(editedPassage);
           await editDialog
             .getByRole("button", { name: "Save changes" })
             .click();
           await expect(editDialog).toBeHidden();
-          await expect(
-            page.getByText("Tell me, Muse, of the resourceful wanderer."),
-          ).toBeVisible();
+          await expect(page.getByText(editedPassage)).toBeVisible();
 
           await page.getByRole("button", { name: "Delete" }).first().click();
           const deleteDialog = page.getByRole("alertdialog", {
             name: "Delete Highlight?",
           });
           await expect(deleteDialog).toBeVisible();
+          await expect(deleteDialog.getByText(editedPassage)).toBeVisible();
+          const removalRequests = () =>
+            trpcRequests.filter(
+              (path) =>
+                path.startsWith("/trpc/removal.") ||
+                path === "/trpc/highlights.delete",
+            );
+          expect(removalRequests()).toEqual(["/trpc/removal.preview"]);
           await deleteDialog
             .getByRole("button", { name: "Delete Highlight" })
             .click();
           await expect(deleteDialog).toBeHidden();
-          await expect(
-            page.getByText("Tell me, Muse, of the resourceful wanderer."),
-          ).toBeHidden();
+          await expect(page.getByText(editedPassage)).toBeHidden();
 
           expect(
             trpcRequests.some((p) => p.includes("/trpc/captures.upload")),
@@ -165,9 +168,15 @@ smokeTest.describe(
           expect(
             trpcRequests.some((p) => p.includes("/trpc/highlights.update")),
           ).toBe(true);
-          expect(
-            trpcRequests.some((p) => p.includes("/trpc/highlights.delete")),
-          ).toBe(true);
+          expect(removalRequests()).toEqual([
+            "/trpc/removal.preview",
+            "/trpc/removal.confirm",
+          ]);
+          await page.reload({ waitUntil: "networkidle" });
+          await expect(
+            page.getByText("No Highlights yet", { exact: true }),
+          ).toBeVisible();
+          await expect(page.getByText(editedPassage)).toHaveCount(0);
           expect(v1Requests).toEqual([]);
         } finally {
           await deleteSeededUser(created.id);

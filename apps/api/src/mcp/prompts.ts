@@ -71,6 +71,10 @@ export function mcpInstructions(
   if (tools.has("review_daily"))
     lines.push(`Use \`review_daily\` for due Recall Cards. ${questionGuide}`);
   if (tools.has("review_record_events")) lines.push(gradeGuide(practice));
+  if (tools.has("agent_requests_propose"))
+    lines.push(
+      "Use `agent_requests_propose` only when asked to delete saved content or stop practice. A pending request changes nothing. Repeat the same operation ID and action to see the decision.",
+    );
   lines.push(
     "Leave deletion, access changes and approvals to the reader in Almetia.",
   );

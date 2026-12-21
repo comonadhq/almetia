@@ -38,7 +38,7 @@ export interface RestDoorMeta {
 }
 
 export interface McpDoorMeta {
-  readonly access?: "personal" | "session" | "hidden";
+  readonly access?: "personal" | "session" | "hidden" | "grant";
   readonly inputSchema?: z.ZodType;
   readonly agentInputSchema?: z.ZodType;
   readonly tool: string;

@@ -2,13 +2,6 @@
 
 import type { ResolvedHighlightAnchor } from "@almetia/schemas";
 import {
-  AlertDialog,
-  AlertDialogBackdrop,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
-  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -26,26 +19,22 @@ import {
   MarkdownContent,
   MarkdownEditor,
   PassageContent,
-  Switch,
-  SwitchThumb,
   Textarea,
   toast,
 } from "@almetia/ui";
+import { AlertCircle, Highlighter, LocateFixed, Pencil } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle,
-  Highlighter,
-  LocateFixed,
-  Pencil,
-  Trash2,
-} from "lucide-react";
-import { useState } from "react";
+  LearningControls,
+  useLearning,
+} from "@/components/review/learning-controls";
+import { RemovalButton } from "@/components/removal-dialog";
 import { MemoriseDialog } from "@/components/review/memorise-dialog";
 import { passageHref } from "@/lib/passage";
 import { PassageLink } from "./reader-return";
 import {
   createApiClient,
   createHighlight,
-  deleteHighlight,
   type HighlightItem,
   updateHighlight,
 } from "@/lib/api";
@@ -71,10 +60,7 @@ export function DocumentHighlightsSidebar({
   documentId,
   highlights,
   resolvedByHighlightId,
-  enrolledHighlightIds,
-  busyEnrolmentId = null,
-  onToggleEnrolment,
-  onHighlightEnrolled,
+  onDeleted,
   onLocateHighlight,
   onHighlightsChanged,
 }: {
@@ -82,11 +68,7 @@ export function DocumentHighlightsSidebar({
   readonly documentId: string;
   readonly highlights: readonly HighlightItem[];
   readonly resolvedByHighlightId: ReadonlyMap<string, ResolvedHighlightAnchor>;
-  readonly enrolledHighlightIds?: ReadonlySet<string> | undefined;
-  readonly busyEnrolmentId?: string | null | undefined;
-  readonly onToggleEnrolment?:
-    ((highlightId: string, nextEnrolled: boolean) => void) | undefined;
-  readonly onHighlightEnrolled?: ((highlightId: string) => void) | undefined;
+  readonly onDeleted?: (id: string) => void;
   readonly onLocateHighlight: (highlightId: string) => void;
   readonly onHighlightsChanged: () => Promise<void>;
 }) {
@@ -101,9 +83,18 @@ export function DocumentHighlightsSidebar({
   const [editConflictMessage, setEditConflictMessage] = useState<string | null>(
     null,
   );
-  const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(
-    null,
-  );
+  const learning = useLearning({ highlights });
+  const heading = useRef<HTMLHeadingElement>(null);
+  const removed = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      removed.current &&
+      !highlights.some((item) => item.id === removed.current)
+    ) {
+      removed.current = null;
+      heading.current?.focus();
+    }
+  }, [highlights]);
   const resolveMediaUrl = useResolvedMarkdownMedia(
     highlights.map((hl) => hl.note),
   );
@@ -175,22 +166,6 @@ export function DocumentHighlightsSidebar({
     }
   }
 
-  async function handleDeleteHighlight(highlightId: string) {
-    setDeletingHighlightId(highlightId);
-    try {
-      const client = createApiClient();
-      await deleteHighlight(client, highlightId);
-      toast.success("Highlight deleted.");
-      await onHighlightsChanged();
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to delete Highlight.",
-      );
-    } finally {
-      setDeletingHighlightId((prev) => (prev === highlightId ? null : prev));
-    }
-  }
-
   return (
     <>
       <Card>
@@ -240,14 +215,17 @@ export function DocumentHighlightsSidebar({
       </Card>
 
       <div className="flex flex-col gap-3">
-        <h2 className="text-sm font-semibold text-muted-foreground">
+        <h2
+          ref={heading}
+          tabIndex={-1}
+          className="text-sm font-semibold text-muted-foreground"
+        >
           Highlights ({highlights.length})
         </h2>
         {highlights.map((hl) => {
           const resolved = resolvedByHighlightId.get(hl.id);
           const canLocate =
             resolved !== undefined && resolved.status !== "unanchored";
-          const isDeleting = deletingHighlightId === hl.id;
           return (
             <Card key={hl.id}>
               <CardContent className="flex flex-col gap-2.5 pt-4">
@@ -282,28 +260,15 @@ export function DocumentHighlightsSidebar({
                     className="text-xs text-muted-foreground"
                   />
                 ) : null}
-                {onToggleEnrolment !== undefined ? (
-                  <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
-                    <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
-                      Enrol in learning
-                    </FieldLabel>
-                    <Switch
-                      checked={enrolledHighlightIds?.has(hl.id) ?? false}
-                      disabled={busyEnrolmentId === hl.id}
-                      onCheckedChange={(checked) =>
-                        onToggleEnrolment(hl.id, checked)
-                      }
-                    >
-                      <SwitchThumb />
-                    </Switch>
-                  </Field>
-                ) : null}
+                <LearningControls
+                  learning={learning}
+                  subject={{ kind: "highlight", highlightId: hl.id }}
+                />
                 <div className="flex flex-wrap gap-1.5">
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={isDeleting}
                     onClick={() => openEditDialog(hl)}
                   >
                     <Pencil className="size-3" aria-hidden="true" />
@@ -311,41 +276,17 @@ export function DocumentHighlightsSidebar({
                   </Button>
                   <MemoriseDialog
                     source={{ kind: "highlight", highlightId: hl.id }}
-                    disabled={isDeleting || busyEnrolmentId === hl.id}
-                    onAdded={() => onHighlightEnrolled?.(hl.id)}
+                    onAdded={learning.refresh}
                   />
-                  <AlertDialog>
-                    <AlertDialogTrigger
-                      variant="ghost"
-                      size="sm"
-                      disabled={isDeleting}
-                    >
-                      <Trash2 className="size-3" aria-hidden="true" />
-                      <span>Delete</span>
-                    </AlertDialogTrigger>
-                    <AlertDialogBackdrop />
-                    <AlertDialogContent>
-                      <AlertDialogTitle>Delete Highlight?</AlertDialogTitle>
-                      <AlertDialogDescription>
-                        This removes the Highlight and its linked Recall Cards.
-                        Repeat imports will not bring this Highlight back.
-                      </AlertDialogDescription>
-                      <div className="flex justify-end gap-2">
-                        <AlertDialogClose variant="outline">
-                          Cancel
-                        </AlertDialogClose>
-                        <AlertDialogClose
-                          variant="destructive"
-                          value="confirm"
-                          data-agent-confirm="Soft-deletes the Document Highlight and its Recall Cards"
-                          disabled={isDeleting}
-                          onClick={() => void handleDeleteHighlight(hl.id)}
-                        >
-                          {isDeleting ? "Deleting..." : "Delete Highlight"}
-                        </AlertDialogClose>
-                      </div>
-                    </AlertDialogContent>
-                  </AlertDialog>
+                  <RemovalButton
+                    label="Delete"
+                    action={{ kind: "delete_highlight", highlightId: hl.id }}
+                    onApplied={() => {
+                      removed.current = hl.id;
+                      if (onDeleted) onDeleted(hl.id);
+                      else void onHighlightsChanged();
+                    }}
+                  />
                 </div>
               </CardContent>
             </Card>

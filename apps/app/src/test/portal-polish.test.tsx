@@ -13,6 +13,7 @@ import {
   waitFor,
   within,
 } from "./setup";
+import { applyHighlightRemoval, removalPreview } from "./removal-fixture";
 
 const { default: HighlightsPage } =
   await import("@/app/(portal)/highlights/page");
@@ -1007,16 +1008,11 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
         const updated = page2Items.find((item) => item.id === input.id);
         return trpcOk({ highlight: updated });
       }
-      if (url.includes("/trpc/highlights.delete")) {
-        const input = z
-          .object({ id: z.string() })
-          .parse(readTrpcInput(url, init));
-        page2Items = page2Items.filter((item) => item.id !== input.id);
-        return trpcOk({
-          highlightId: input.id,
-          deletedAt: "2026-12-07T17:00:00.000Z",
-          recallCardsDeleted: 0,
-          enrolmentsDeleted: 0,
+      if (url.includes("/trpc/removal.preview"))
+        return trpcOk(removalPreview(url, init));
+      if (url.includes("/trpc/removal.confirm")) {
+        return applyHighlightRemoval(url, init, (id) => {
+          page2Items = page2Items.filter((item) => item.id !== id);
         });
       }
       if (url.includes("/trpc/highlights.createStandalone")) {

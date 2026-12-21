@@ -28,6 +28,7 @@ const SPACE_ID = "20000000-0000-4000-8000-000000000001";
 const DOC_ID = "30000000-0000-4000-8000-000000000010";
 const HIGHLIGHT_ID = "40000000-0000-4000-8000-000000000010";
 const NOTE_ID = "50000000-0000-4000-8000-000000000010";
+const ENROLMENT_ID = "60000000-0000-4000-8000-000000000001";
 const PROJECT_ID = "10000000-0000-4000-8000-000000000010";
 
 function installTrpcMock(
@@ -55,7 +56,7 @@ function makeEnrolmentRow(overrides: {
   readonly status?: "active" | "paused";
 }) {
   return {
-    id: overrides.id ?? "60000000-0000-4000-8000-000000000001",
+    id: overrides.id ?? ENROLMENT_ID,
     spaceId: SPACE_ID,
     highlightId: overrides.highlightId ?? null,
     noteId: overrides.noteId ?? null,
@@ -167,6 +168,7 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     expect(mutations).toEqual([
       {
         subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+        enrolmentId: null,
         status: "active",
       },
     ]);
@@ -243,6 +245,7 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     expect(mutations).toEqual([
       {
         subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+        enrolmentId: ENROLMENT_ID,
         status: "paused",
       },
     ]);
@@ -472,7 +475,11 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
       expect(noteSwitch.getAttribute("aria-checked")).toBe("true");
     });
     expect(enrolmentMutations).toEqual([
-      { subject: { kind: "note", noteId: NOTE_ID }, status: "active" },
+      {
+        subject: { kind: "note", noteId: NOTE_ID },
+        status: "active",
+        enrolmentId: null,
+      },
     ]);
 
     await user.click(
@@ -493,7 +500,11 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
       ).toBeNull();
     });
     expect(bulkPauseMutations).toEqual([
-      { projectId: PROJECT_ID, status: "paused" },
+      {
+        projectId: PROJECT_ID,
+        status: "paused",
+        enrolmentIds: enrolments.map((row) => row.id),
+      },
     ]);
     expect(tracker.urls.some((u) => u.includes("/v1/"))).toBe(false);
   });
@@ -827,7 +838,11 @@ function serveMemorise(
           ],
         });
       case "/trpc/learning.listEnrolments":
-        return trpcOk({ enrolments: [] });
+        return trpcOk({
+          enrolments: writes.length
+            ? [makeEnrolmentRow({ highlightId: HIGHLIGHT_ID })]
+            : [],
+        });
       case "/trpc/learning.setEnrolment":
         enrolments.push(readTrpcInput(url, init));
         return trpcOk({
@@ -919,7 +934,9 @@ describe("B05 Memorise", () => {
     await waitFor(() =>
       expect(toggle.getAttribute("aria-checked")).toBe("false"),
     );
-    expect(enrolments).toEqual([{ subject, status: "paused" }]);
+    expect(enrolments).toEqual([
+      { subject, status: "paused", enrolmentId: ENROLMENT_ID },
+    ]);
     expect(screen.getByText(highlight.note).textContent).toBe(highlight.note);
   });
 

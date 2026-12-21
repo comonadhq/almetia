@@ -487,6 +487,7 @@ function InboxQueueTabs({
   onRetryLoad,
   onRetryCache,
   onTriage,
+  onDeleted,
   onConfirmSuggestion,
   onDismissSuggestion,
 }: {
@@ -501,6 +502,7 @@ function InboxQueueTabs({
   readonly onSelectTab: (tab: InboxTab) => void;
   readonly onRetryLoad: (tab: InboxTab) => void;
   readonly onRetryCache: (documentId: string) => void;
+  readonly onDeleted: (id: string) => void;
   readonly onTriage: (
     documentId: string,
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
@@ -573,6 +575,7 @@ function InboxQueueTabs({
                         retrying={retryingId === doc.id}
                         onRetryCache={onRetryCache}
                         onTriage={onTriage}
+                        onDeleted={onDeleted}
                         suggestions={docSuggestions}
                         busySuggestionProjectId={busyProjectId}
                         onConfirmSuggestion={onConfirmSuggestion}
@@ -878,7 +881,7 @@ function TriageQueue() {
         : null,
   });
 
-  useRestoreReaderRow(
+  const restoreAfterRemoval = useRestoreReaderRow(
     saved?.origin.page === "inbox" && saved.origin.tab === activeTab
       ? saved
       : null,
@@ -942,6 +945,17 @@ function TriageQueue() {
         onRetryLoad={(tab) => void loadQueue(tab)}
         onRetryCache={(id) => void handleRetryCache(id)}
         onTriage={(id, patch) => void handleTriage(id, patch)}
+        onDeleted={(id) => {
+          restoreAfterRemoval(id);
+          setViewState((previous) =>
+            previous.kind === "ready"
+              ? {
+                  ...previous,
+                  items: previous.items.filter((doc) => doc.id !== id),
+                }
+              : previous,
+          );
+        }}
         onConfirmSuggestion={(docId, projectId) =>
           void confirmSuggestion(docId, projectId)
         }

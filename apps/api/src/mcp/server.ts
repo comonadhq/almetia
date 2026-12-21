@@ -71,6 +71,7 @@ function mcpDoorAvailable(
   )
     return false;
   if (door.mcp.destructive || door.mcp.access === "hidden") return false;
+  if (door.mcp.access === "grant") return principal.grantId !== undefined;
   if (door.mcp.access === "session") return principal.kind === "jwt";
   return (
     door.agentPolicy.access === "granted" ||

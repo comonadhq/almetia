@@ -13,6 +13,8 @@ import {
   waitFor,
   within,
 } from "./setup";
+import { ApplyRemovalInputSchema } from "@almetia/schemas";
+import { removalPreview, removalReceipt } from "./removal-fixture";
 const { default: DocumentReaderPage } =
   await import("../app/(portal)/documents/[id]/page");
 
@@ -68,15 +70,16 @@ function mount(
         effects.push(readTrpcInput(url, init));
         return write(writes++);
       }
-      if (url.includes("/trpc/documents.delete")) {
-        effects.push("delete");
+      if (url.includes("/trpc/removal.preview")) {
+        const preview = removalPreview(url, init);
+        effects.push(preview.action);
+        return trpcOk(preview);
+      }
+      if (url.includes("/trpc/removal.confirm")) {
+        const input = ApplyRemovalInputSchema.parse(readTrpcInput(url, init));
+        effects.push(input.action);
         if (deleteFailure) return deleteFailure;
-        return trpcOk({
-          documentId: id,
-          deletedAt: article.updatedAt,
-          convertedHighlightCount: 0,
-          convertedHighlightIds: [],
-        });
+        return removalReceipt(input);
       }
       if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
       if (init?.method === "POST") effects.push(url);
@@ -94,6 +97,11 @@ afterEach(() => {
   testNavigation.pushed = [];
 });
 
+const keepHighlights = {
+  kind: "delete_document",
+  documentId: id,
+  includeHighlights: false,
+};
 const finish = () => screen.findByRole("button", { name: "Mark as read" });
 const archiveWrite = {
   documentId: id,
@@ -201,9 +209,9 @@ describe("Finish in place [control:reader-finish]", () => {
     const dialog = within(await screen.findByRole("alertdialog"));
     await user.click(dialog.getByRole("button", { name: "Delete document" }));
     expect((await dialog.findByRole("alert")).textContent).toBe(
-      "Could not delete the document.",
+      "Could not confirm the change. Check your connection and retry the same request.",
     );
-    expect(effects).toEqual(["read", "delete"]);
+    expect(effects).toEqual(["read", keepHighlights, keepHighlights]);
     expect(testNavigation.pushed).toEqual([]);
   });
 
@@ -322,11 +330,21 @@ describe("Finish in place [control:reader-finish]", () => {
       await user.click(
         await screen.findByRole("menuitem", { name: "Delete document" }),
       );
-      await screen.findByRole("alertdialog");
-      expect(effects).toEqual(["read"]);
+      const dialog = within(await screen.findByRole("alertdialog"));
+      await dialog.findByText(/Keep 2 Highlights/);
+      expect(effects).toEqual(
+        answer === "Cancel"
+          ? ["read", keepHighlights]
+          : ["read", keepHighlights, keepHighlights],
+      );
       await user.click(screen.getByRole("button", { name: answer }));
     }
     await waitFor(() => expect(testNavigation.pushed).toEqual(["/library"]));
-    expect(effects).toEqual(["read", "delete"]);
+    expect(effects).toEqual([
+      "read",
+      keepHighlights,
+      keepHighlights,
+      keepHighlights,
+    ]);
   });
 });

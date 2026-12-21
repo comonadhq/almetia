@@ -66,6 +66,7 @@ import {
   gt,
   inArray,
   isNull,
+  isNotNull,
   or,
   sql,
   TransactionRollbackError,
@@ -332,7 +333,7 @@ function serializeCardSnapshot(
   };
 }
 
-async function loadActiveSubjectCreatedAt(
+export async function loadActiveSubjectCreatedAt(
   tx: AlmetiaDb,
   spaceId: string,
   subject: LearningSubject,
@@ -643,11 +644,87 @@ export async function resolveSpaceProjectPauseScope(
   };
 }
 
+export async function retireLearning(
+  tx: AlmetiaDb,
+  spaceId: string,
+  subject: LearningSubject,
+  now: Date,
+) {
+  const cardMatch =
+    subject.kind === "highlight"
+      ? eq(recallCards.highlightId, subject.highlightId)
+      : eq(recallCards.noteId, subject.noteId);
+  const enrolmentMatch =
+    subject.kind === "highlight"
+      ? eq(learningEnrolments.highlightId, subject.highlightId)
+      : eq(learningEnrolments.noteId, subject.noteId);
+  const pendingMatch =
+    subject.kind === "highlight"
+      ? eq(pendingAgentReviews.highlightId, subject.highlightId)
+      : eq(pendingAgentReviews.noteId, subject.noteId);
+  await tx
+    .update(pendingAgentReviews)
+    .set({ status: "dismissed", resolvedAt: now })
+    .where(
+      and(
+        eq(pendingAgentReviews.spaceId, spaceId),
+        pendingMatch,
+        eq(pendingAgentReviews.status, "pending"),
+      ),
+    );
+  const cards = await tx
+    .update(recallCards)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(recallCards.spaceId, spaceId),
+        cardMatch,
+        isNull(recallCards.deletedAt),
+      ),
+    )
+    .returning({ id: recallCards.id });
+  const enrolments = await tx
+    .update(learningEnrolments)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(learningEnrolments.spaceId, spaceId),
+        enrolmentMatch,
+        isNull(learningEnrolments.deletedAt),
+      ),
+    )
+    .returning({ id: learningEnrolments.id });
+  return { cardCount: cards.length, enrolmentCount: enrolments.length };
+}
+
+export async function lastRetirement(
+  tx: AlmetiaDb,
+  spaceId: string,
+  subject: LearningSubject,
+) {
+  const [retired] = await tx
+    .select({ id: learningEnrolments.id })
+    .from(learningEnrolments)
+    .where(
+      and(
+        eq(learningEnrolments.spaceId, spaceId),
+        subject.kind === "highlight"
+          ? eq(learningEnrolments.highlightId, subject.highlightId)
+          : eq(learningEnrolments.noteId, subject.noteId),
+        isNotNull(learningEnrolments.deletedAt),
+      ),
+    )
+    .orderBy(desc(learningEnrolments.syncSeq))
+    .limit(1);
+  return retired?.id;
+}
+
 export async function setLearningEnrolment(
   tx: AlmetiaDb,
   spaceId: string,
   input: LearningSetEnrolmentInput,
   now: Date = new Date(),
+  intent: "set" | "add_card" = "set",
 ): Promise<LearningOutcome<{ readonly enrolment: LearningEnrolmentDto }>> {
   const subjectCreatedAt = await loadActiveSubjectCreatedAt(
     tx,
@@ -659,6 +736,16 @@ export async function setLearningEnrolment(
     return { kind: "not_found", message: "Learning subject not found" };
   }
 
+  const missing = {
+    kind: "not_found",
+    message: "Learning Enrolment no longer available",
+  } as const;
+  if (
+    intent === "set" &&
+    input.enrolmentId === undefined &&
+    (await lastRetirement(tx, spaceId, input.subject)) !== undefined
+  )
+    return missing;
   const subjectCols = toLearningSubjectColumns(input.subject);
   const subjectWhere =
     subjectCols.highlightId !== null
@@ -681,6 +768,11 @@ export async function setLearningEnrolment(
       .limit(1)
       .for("update");
     const existing = existingRows[0];
+    if (
+      input.enrolmentId !== undefined &&
+      (existing?.id ?? null) !== input.enrolmentId
+    )
+      return undefined;
     if (existing !== undefined) {
       const updated = await db
         .update(learningEnrolments)
@@ -704,6 +796,7 @@ export async function setLearningEnrolment(
       return serializeEnrolment(row);
     }
 
+    if (input.status === "paused") return undefined;
     const inserted = await db
       .insert(learningEnrolments)
       .values({
@@ -723,11 +816,15 @@ export async function setLearningEnrolment(
 
   try {
     const enrolment = await tx.transaction(async (sp) => upsertOnce(sp));
-    return { kind: "ok", value: { enrolment } };
+    return enrolment === undefined
+      ? missing
+      : { kind: "ok", value: { enrolment } };
   } catch (error) {
     if (isPgErrorCode(error, "23505")) {
       const enrolment = await upsertOnce(tx);
-      return { kind: "ok", value: { enrolment } };
+      return enrolment === undefined
+        ? missing
+        : { kind: "ok", value: { enrolment } };
     }
     throw error;
   }
@@ -879,6 +976,18 @@ export async function bulkPauseProjectLearning(
       and(
         eq(learningEnrolments.spaceId, spaceId),
         isNull(learningEnrolments.deletedAt),
+        eq(
+          learningEnrolments.status,
+          input.status === "active" ? "paused" : "active",
+        ),
+        input.enrolmentIds
+          ? sql`${learningEnrolments.id} = any(${sql.param(input.enrolmentIds)}::uuid[])`
+          : sql`not exists (
+              select 1 from public.learning_enrolments retired
+              where retired.space_id = ${spaceId} and retired.deleted_at is not null
+                and (retired.highlight_id = ${learningEnrolments.highlightId}
+                  or retired.note_id = ${learningEnrolments.noteId})
+            )`,
         or(...subjectFilters),
       ),
     )
@@ -953,6 +1062,7 @@ export async function createRecallCard(
     spaceId,
     { subject: input.subject, status: "active" },
     now,
+    "add_card",
   );
   if (enrolled.kind !== "ok") {
     return enrolled;
@@ -1415,7 +1525,8 @@ async function recordSingleReviewEvent(
                 isNull(recallCards.deletedAt),
               ),
             )
-            .limit(1);
+            .limit(1)
+            .for("share");
           const card = cardRows[0];
           if (card === undefined) {
             return {

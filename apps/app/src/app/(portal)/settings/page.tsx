@@ -8,6 +8,7 @@ import {
 } from "@almetia/ui";
 import Link from "next/link";
 import { AgentGrantsManager } from "@/components/settings/agent-grants-manager";
+import { AgentRequests } from "@/components/settings/agent-requests";
 import { BillingCard } from "@/components/settings/billing-card";
 import { DeleteSpaceCard } from "@/components/settings/delete-space-card";
 import { DigestPreferencesCard } from "@/components/settings/digest-preferences-card";
@@ -23,6 +24,7 @@ const SETTINGS_SECTIONS = [
   { href: "#appearance", label: "Appearance" },
   { href: "#tokens", label: "API Tokens" },
   { href: "#agent-grants", label: "Agent Grants" },
+  { href: "#agent-requests", label: "Agent Requests" },
   { href: "#export-restore", label: "Export & Restore" },
   { href: "#telegram-bot", label: "Telegram" },
   { href: "#newsletter-inbox", label: "Newsletter" },
@@ -39,8 +41,8 @@ export default function SettingsPage() {
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Manage your trial or subscription plan, weekly reading loop, theme
-            preferences, Personal Access Tokens, Agent Grants, portable Space
-            exports, and account deletion.
+            preferences, Personal Access Tokens, Agent Grants, Agent Requests,
+            portable Space exports, and account deletion.
           </p>
         </div>
         <nav
@@ -80,6 +82,8 @@ export default function SettingsPage() {
       <TokensManager />
 
       <AgentGrantsManager />
+
+      <AgentRequests />
 
       <ExportRestoreCard />
 

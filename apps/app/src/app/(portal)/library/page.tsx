@@ -115,6 +115,7 @@ function LibraryResultsSection({
   onLoadMore,
   onRetryCache,
   onTriage,
+  onDeleted,
 }: {
   readonly state: LibraryViewState;
   readonly loadingMore: boolean;
@@ -122,6 +123,7 @@ function LibraryResultsSection({
   readonly onRetry: () => void;
   readonly onLoadMore: (cursor: string) => void;
   readonly onRetryCache: (documentId: string) => void;
+  readonly onDeleted: (id: string) => void;
   readonly onTriage: (
     documentId: string,
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
@@ -160,6 +162,7 @@ function LibraryResultsSection({
               retrying={retryingId === doc.id}
               onRetryCache={onRetryCache}
               onTriage={onTriage}
+              onDeleted={onDeleted}
             />
           </li>
         ))}
@@ -490,7 +493,7 @@ export default function LibraryPage() {
 
   const nextCursor =
     activeState.kind === "ready" ? activeState.nextCursor : null;
-  useRestoreReaderRow(
+  const restoreAfterRemoval = useRestoreReaderRow(
     saved?.origin.page === "library" && saved.origin.filter === filter
       ? saved
       : null,
@@ -545,6 +548,17 @@ export default function LibraryPage() {
         onLoadMore={(cursor) => void loadLibrary(filter, cursor)}
         onRetryCache={(id) => void handleRetryCache(id)}
         onTriage={(id, patch) => void handleTriage(id, patch)}
+        onDeleted={(id) => {
+          restoreAfterRemoval(id);
+          setViewState((previous) =>
+            previous.kind === "ready"
+              ? {
+                  ...previous,
+                  items: previous.items.filter((doc) => doc.id !== id),
+                }
+              : previous,
+          );
+        }}
       />
     </div>
   );

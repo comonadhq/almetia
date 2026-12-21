@@ -93,6 +93,7 @@ import {
 import {
   bulkPauseProjectLearning,
   recordReviewEvents,
+  loadActiveSubjectCreatedAt,
   setLearningEnrolment,
   setProjectLearningPaused,
 } from "./learning";
@@ -2354,6 +2355,9 @@ async function executeOnePushOp(
     }
 
     case "learning.enrolment.set": {
+      await loadActiveSubjectCreatedAt(sp, spaceId, op.subject, {
+        lockForShare: true,
+      });
       const enrolmentSubjectWhere =
         op.subject.kind === "highlight"
           ? and(
@@ -2411,6 +2415,11 @@ async function executeOnePushOp(
         };
       }
       const outcome = await setLearningEnrolment(sp, spaceId, {
+        ...(existing &&
+        op.baseSyncSeq !== undefined &&
+        op.baseSyncSeq <= existing.syncSeq
+          ? { enrolmentId: existing.id }
+          : {}),
         subject: op.subject,
         status: op.status,
       });
@@ -2465,6 +2474,7 @@ async function executeOnePushOp(
 
     case "learning.enrolment.bulk_pause": {
       const outcome = await bulkPauseProjectLearning(sp, spaceId, {
+        enrolmentIds: op.enrolmentIds,
         projectId: op.projectId,
         status: op.status,
       });

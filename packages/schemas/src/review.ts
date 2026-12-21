@@ -205,6 +205,7 @@ export const ReviewEventOutcomeSchema = z.discriminatedUnion("status", [
 export type ReviewEventOutcome = z.infer<typeof ReviewEventOutcomeSchema>;
 
 export const LearningSetEnrolmentInputSchema = z.strictObject({
+  enrolmentId: z.uuid().nullable().optional(),
   subject: LearningSubjectSchema,
   status: LearningEnrolmentStatusSchema,
 });
@@ -224,6 +225,14 @@ export type LearningListEnrolmentsInput = z.infer<
 >;
 
 export const LearningBulkPauseProjectInputSchema = z.strictObject({
+  enrolmentIds: z
+    .array(z.uuid())
+    .min(1)
+    .refine(
+      (ids) => new Set(ids).size === ids.length,
+      "Choose each enrolment once",
+    )
+    .optional(),
   projectId: z.uuid(),
   status: LearningEnrolmentStatusSchema.default("paused"),
 });

@@ -6,7 +6,6 @@ import {
   documentSnapshots,
   documents,
   highlights,
-  knowledgeLinks,
   learningEnrolments,
   notes,
   projectItems,
@@ -52,7 +51,6 @@ import {
   isNotNull,
   isNull,
   ne,
-  or,
   sql,
   TransactionRollbackError,
 } from "drizzle-orm";
@@ -60,13 +58,14 @@ import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
 import { resolveVisibleCitations } from "./citations";
 import {
+  retireLearning,
   reserveReviewClientEventLock,
   resolveDocumentEligibilityStatuses,
   resolveSpaceProjectPauseScope,
   setLearningEnrolment,
   subjectKeyFromColumns,
 } from "./learning";
-import { upsertNoteWithLinks } from "./notes";
+import { removeKnowledgeLinks, upsertNoteWithLinks } from "./notes";
 
 const StoredReviewCardSchema = z.object({
   id: z.string(),
@@ -1129,29 +1128,12 @@ export async function deleteHighlightById(
       and(eq(highlights.spaceId, spaceId), eq(highlights.id, existing.id)),
     );
 
-  const deletedCards = await tx
-    .update(recallCards)
-    .set({ deletedAt: now })
-    .where(
-      and(
-        eq(recallCards.spaceId, spaceId),
-        eq(recallCards.highlightId, existing.id),
-        isNull(recallCards.deletedAt),
-      ),
-    )
-    .returning({ id: recallCards.id });
-
-  const deletedEnrolments = await tx
-    .update(learningEnrolments)
-    .set({ deletedAt: now })
-    .where(
-      and(
-        eq(learningEnrolments.spaceId, spaceId),
-        eq(learningEnrolments.highlightId, existing.id),
-        isNull(learningEnrolments.deletedAt),
-      ),
-    )
-    .returning({ id: learningEnrolments.id });
+  const retired = await retireLearning(
+    tx,
+    spaceId,
+    { kind: "highlight", highlightId: existing.id },
+    now,
+  );
 
   await tx
     .update(chunks)
@@ -1175,28 +1157,7 @@ export async function deleteHighlightById(
       ),
     );
 
-  const linkMatch = or(
-    and(
-      eq(knowledgeLinks.fromType, "highlight"),
-      eq(knowledgeLinks.fromId, existing.id),
-    ),
-    and(
-      eq(knowledgeLinks.toType, "highlight"),
-      eq(knowledgeLinks.toId, existing.id),
-    ),
-  );
-  if (linkMatch !== undefined) {
-    await tx
-      .update(knowledgeLinks)
-      .set({ deletedAt: now })
-      .where(
-        and(
-          eq(knowledgeLinks.spaceId, spaceId),
-          linkMatch,
-          isNull(knowledgeLinks.deletedAt),
-        ),
-      );
-  }
+  await removeKnowledgeLinks(tx, spaceId, "highlight", existing.id, now);
 
   await clearDailyQuoteForSubject(tx, spaceId, {
     kind: "highlight",
@@ -1206,8 +1167,8 @@ export async function deleteHighlightById(
   return {
     highlightId: existing.id,
     deletedAt: now.toISOString(),
-    recallCardsDeleted: deletedCards.length,
-    enrolmentsDeleted: deletedEnrolments.length,
+    recallCardsDeleted: retired.cardCount,
+    enrolmentsDeleted: retired.enrolmentCount,
   };
 }
 
@@ -1326,6 +1287,8 @@ export async function deleteDocumentConvertingHighlights(
         isNull(projectItems.deletedAt),
       ),
     );
+
+  await removeKnowledgeLinks(tx, spaceId, "document", doc.id, now);
 
   await tx
     .update(documents)
@@ -2002,10 +1965,16 @@ export async function upgradeHighlightToActiveCard(
     throw new Error("Failed to create active recall card");
   }
 
-  const enrolmentOutcome = await setLearningEnrolment(tx, spaceId, {
-    subject: { kind: "highlight", highlightId: hl.id },
-    status: "active",
-  });
+  const enrolmentOutcome = await setLearningEnrolment(
+    tx,
+    spaceId,
+    {
+      subject: { kind: "highlight", highlightId: hl.id },
+      status: "active",
+    },
+    new Date(),
+    "add_card",
+  );
   if (enrolmentOutcome.kind === "not_found") {
     throw new Error("Highlight deleted before enrolment could complete");
   }

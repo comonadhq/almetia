@@ -62,6 +62,10 @@ const auditSubjects = new Map([
 
 function describeEvent(event: GrantEvents[number]) {
   if (event.kind === "call") return `${event.door} · ${event.outcome}`;
+  if (event.tableName === "removal_requests")
+    return event.operation === "insert"
+      ? "Proposed Agent Request"
+      : "Reviewed Agent Request";
   const action = event.operation === "insert" ? "Added" : "Updated";
   const subject = auditSubjects.get(event.tableName ?? "") ?? "item";
   return [`${action} ${subject}`, event.targetTitle]

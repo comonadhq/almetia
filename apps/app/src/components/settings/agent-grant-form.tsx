@@ -376,7 +376,8 @@ export function GrantChoiceForm(props: GrantFormProps) {
         ) : null}
         <ActionControl {...actions} />
         <p className="text-xs text-muted-foreground">
-          Only you can delete content, end practice or manage access.
+          Apps with write access can ask to delete content or end practice. Only
+          you can approve a request or manage access.
         </p>
         <div className="grid gap-3 sm:grid-cols-2">
           {onLabelChange ? (

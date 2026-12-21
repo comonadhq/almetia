@@ -24,6 +24,7 @@ import type { ReviewResume } from "../review/review-session";
 
 type Origin =
   | { readonly page: "today" }
+  | { readonly page: "notes"; readonly query: string }
   | { readonly page: "highlights"; readonly filters: HighlightViewFilter }
   | { readonly page: "project"; readonly projectId: string }
   | { readonly page: "library"; readonly filter: LibraryFilter }
@@ -190,17 +191,22 @@ export function useReaderReturn() {
 }
 
 export function useRestoreReaderRow(
-  entry: ReaderReturn | null,
+  previous: ReaderReturn | null,
   ready: boolean,
   options?: {
     readonly loadMore?: (() => void) | undefined;
     readonly select?: (index: number) => void;
   },
 ) {
-  const restored = useRef(false);
+  const [removed, setRemoved] = useState<Pick<
+    ReaderReturn,
+    "rowKey" | "index" | "top"
+  > | null>(null);
+  const entry = removed ?? previous;
+  const restored = useRef<typeof entry>(null);
   const requestedAt = useRef(-1);
   useEffect(() => {
-    if (!entry || !ready || restored.current) return;
+    if (!entry || !ready || restored.current === entry) return;
     const rows = readerRows();
     const match = rows.findIndex(
       (link) => link.dataset.readerRow === entry.rowKey,
@@ -217,11 +223,16 @@ export function useRestoreReaderRow(
     }
     const index = match < 0 ? Math.min(entry.index, rows.length - 1) : match;
     const row = rows[index];
-    restored.current = true;
+    restored.current = entry;
     if (!row) {
-      document
-        .querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-        ?.focus();
+      const target =
+        document.querySelector<HTMLElement>(
+          '[role="tab"][aria-selected="true"]',
+        ) ?? document.querySelector("h1");
+      if (target) {
+        if (target.tagName === "H1") target.tabIndex = -1;
+        target.focus();
+      }
       return;
     }
     options?.select?.(index);
@@ -234,4 +245,10 @@ export function useRestoreReaderRow(
     if (Math.abs(offset) > 1)
       window.scrollBy({ top: offset, behavior: "instant" });
   }, [entry, ready, options]);
+  return function restoreAfterRemoval(rowKey = "") {
+    const rows = readerRows();
+    const index = rows.findIndex((row) => row.dataset.readerRow === rowKey);
+    requestedAt.current = -1;
+    setRemoved({ rowKey, index: Math.max(0, index), top: null });
+  };
 }

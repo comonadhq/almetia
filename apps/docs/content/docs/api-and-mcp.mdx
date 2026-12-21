@@ -1,6 +1,6 @@
 ---
 title: REST API & MCP Server
-description: Connect an assistant to your library or selected Projects. Save links, open citations and review proposed grades.
+description: Connect an assistant to your library or selected Projects. Save links, open citations, and review grades and Agent Requests.
 ---
 
 ## Connect an assistant
@@ -31,7 +31,8 @@ We have not verified either setup in a live ChatGPT or Claude account.
    Choose **Selected Projects** to share 1 to 50 Projects.
 3. Start with **Read only** for search and citations.
    Choose **Custom** for specific actions or **Full access** for every supported action.
-   Apps cannot delete content, approve grades on your behalf or administer your Space.
+   **Full access** lets an app request a deletion or an end to practice for material it can see.
+   Only you can approve an [Agent Request](#review-an-agent-request), confirm an uncertain grade, or administer your Space.
 4. Read **Share Preview**, set the expiry and approve the app.
 
 If an action is missing, the client may have requested fewer permissions. Reconnect with the required scopes.
@@ -146,6 +147,49 @@ If you never received an ID, repeat the same request with its original `idempote
 - For a readable link, `webCopyStatus` can be `pending`, `ready` or `failed`. A failed web copy can leave the link saved.
 - Use `citation` and `appUrl` only when the result is readable. A private duplicate does not reveal the original item.
 - If `errorCode` is `dispatch_failed`, retry with the same key. For `cannot_save_here`, ask the owner to check the destination.
+
+## Review an Agent Request
+
+Try asking your assistant to "Stop practice for this Highlight and keep the passage."
+The request changes nothing until you approve it. MCP has no tool to approve or decline requests, even with a personal token.
+
+1. Sign in to [Settings → Agent Requests](https://app.almetia.com/settings#agent-requests) as the Space owner.
+2. Find the app and title under **Pending requests**. Choose **Refresh requests** if the proposal just arrived.
+   Select the title to check the exact source in a new tab.
+3. Check the action, the number of Highlights and Recall Cards, and the expiry time in UTC.
+   **Delete Document and Highlights** also removes the passages. [Check what each choice keeps](/quickstart#stop-practice-or-delete-content).
+4. Choose **Review** to check the exact change. Select **Approve request** to apply it once.
+   **Cancel** or Escape leaves the request pending. **Decline** ends that request without changing your content.
+5. Check **Recent decisions** for the result. If you lose the reply, choose **Retry loading requests** to check again.
+
+Almetia checks the app's access, the expiry, and the affected records again when you approve.
+A changed target, a different impact, an expired request, or a lost grant blocks the change.
+Ask the app for a new request if you still want the change and the app has access.
+
+### Propose a change from an MCP client
+
+Call `agent_requests_propose` with a new UUID in `operationId` and one `action`.
+This example ends practice for one Highlight after approval.
+
+```json
+{
+  "operationId": "33333333-3333-4333-8333-333333333333",
+  "action": {
+    "kind": "end_learning",
+    "subject": {
+      "kind": "highlight",
+      "highlightId": "22222222-2222-4222-8222-222222222222"
+    }
+  }
+}
+```
+
+For an Evergreen Note, use `"kind": "note"` and `noteId` in `subject`.
+For deletion, use `delete_highlight` with `highlightId`, `delete_note` with `noteId`, or `delete_document` with `documentId` and `includeHighlights`.
+Set `includeHighlights` to `false` to keep the passages. Use `true` only to request their deletion too.
+
+Repeat the same command with the same `operationId` and `action` to check the current decision.
+While the status is `pending`, wait for the owner. Use a new UUID for a new proposal.
 
 ## Library search (`GET /v1/library/search` and MCP `library_search`)
 

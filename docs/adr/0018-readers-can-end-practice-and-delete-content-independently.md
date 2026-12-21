@@ -1,6 +1,6 @@
 # 0018. Readers can end practice and delete content independently
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-20
 Supersedes: none
 Amends: 0007 D2, 0008 D1, 0016 D3
@@ -17,7 +17,7 @@ Using any one of those actions for all three intentions gives the reader the wro
 ### D1. Ending practice retires a subject's cards and preserves the source
 
 Remove from memory ends the Learning Enrolment for one Highlight or Evergreen Note and retires all its cards.
-A later opt-in starts fresh. Previous Review Events remain immutable and cannot update a new card.
+A later opt-in starts fresh with a new enrolment ID. Previous Review Events remain immutable and cannot update a new card.
 
 ### D2. Deleting a Document preserves Highlights unless the owner confirms their removal
 
@@ -33,7 +33,23 @@ An old operation against the parent must never delete a passage that has since c
 
 Terms. Document, Snapshot, Highlight, Standalone Highlight, Evergreen Note, Learning Enrolment, Recall Card, Review Event, Quote of the Day, Extra Practice, Agent Request
 
-None. This proposal changes no executable path. Add the model and controls with the learning, deletion and sync changes.
+```domain
+context Platform
+agg AgentRequest @ packages/schemas/src/removal.ts: RemovalFacts
+inv R1 AgentRequest: ending practice preserves the source and a new enrolment ignores old operations
+inv R2 AgentRequest: deletion affects exactly the confirmed identities and versions
+inv R3 AgentRequest: only the interactive owner can apply a current proposal once
+cap RemovalStore [network] @ apps/api/src/services/removal.ts: lock(read), commit(write)
+step inspectRemoval : RemovalCommand -> Eff<RemovalStore.lock, Forbidden | Missing | Conflict, RemovalFacts>
+step decideRemoval : RemovalFacts -> RemovalDecision
+step applyRemoval : RemovalDecision -> Eff<RemovalStore.commit, Conflict | Unavailable, RemovalReceipt>
+flow remove = inspectRemoval >=> decideRemoval >=> applyRemoval
+law L1 R1 late Resume and grade cannot restore a retired card   check: prop retired-learning
+law L2 R2 a change of identity at the same count blocks deletion   check: prop exact-impact
+law L3 R3 one decision commits at most once   check: tla Removal.OwnerOnce
+law L4 RemovalStore rollback and lost replies preserve the first result and effect order   check: prop removal-replay
+rung R4
+```
 
 ## Consequences
 
@@ -56,9 +72,22 @@ Resolve pending creates before dependent edits. Protect deduplicated captures. R
 A changed target requires a fresh preview. A cancelled or failed transaction leaves content intact.
 Use the same owner commands for approved Agent Requests. A client cannot clear an enrolment by another operation.
 
-A new learning choice needs its own identity. End invalidates pending grades and offline Resume operations for the previous choice.
+Require a matching enrolment ID to pause or resume after retirement. End invalidates pending grades and offline Resume operations for the previous choice.
 Exclude retired subjects from practice suggestions, digests about due work and agent quizzes.
 Keep a saved passage available for reading and search unless the owner deletes it.
+
+## Rollout
+
+Apply `20261221000000_removal_requests.sql` before the API, then deploy the web app.
+The migration adds a table and functions. It leaves existing cards and enrolments intact.
+An owner preview lasts 15 minutes. A proposal lasts at most 24 hours and cannot outlive its grant or credential.
+Store the counts and a digest of the exact dependencies. Store no passage text in the receipt.
+Use one transaction for the content, decision and audit record.
+
+For rollback, stop new proposals first. Restore the earlier portal and API together.
+Keep the table and pending rows. The earlier API has no approval command.
+After an upgrade, check the original expiry, credential, access and impact again. Never apply pending requests automatically.
+B07 covers mobile controls and offline removal.
 
 ## Alternatives considered
 

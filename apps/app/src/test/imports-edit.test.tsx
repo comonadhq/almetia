@@ -12,6 +12,7 @@ import {
   waitFor,
   within,
 } from "./setup";
+import { applyHighlightRemoval, removalPreview } from "./removal-fixture";
 
 const ORIGINAL_FETCH = globalThis.fetch;
 
@@ -202,17 +203,14 @@ describe("B16 portal /import uploads and Document Highlight edit/delete [criteri
         const updated = currentHighlights.find((item) => item.id === input.id);
         return trpcOk({ highlight: updated });
       }
-      if (url.includes("/trpc/highlights.delete")) {
-        const input = readTrpcInput(url, init) as { id: string };
-        deleteCalls.push(input);
-        currentHighlights = currentHighlights.filter(
-          (item) => item.id !== input.id,
-        );
-        return trpcOk({
-          highlightId: input.id,
-          deletedAt: "2026-12-01T09:00:00.000Z",
-          recallCardsDeleted: 0,
-          enrolmentsDeleted: 0,
+      if (url.includes("/trpc/removal.preview"))
+        return trpcOk(removalPreview(url, init));
+      if (url.includes("/trpc/removal.confirm")) {
+        return applyHighlightRemoval(url, init, (id) => {
+          deleteCalls.push({ id });
+          currentHighlights = currentHighlights.filter(
+            (item) => item.id !== id,
+          );
         });
       }
       return trpcOk({});
@@ -300,16 +298,12 @@ describe("B16 portal /import uploads and Document Highlight edit/delete [criteri
           },
         });
       }
-      if (url.includes("/trpc/highlights.delete")) {
-        const input = readTrpcInput(url, init) as { id: string };
-        deleteCalls.push(input);
-        return trpcOk({
-          highlightId: input.id,
-          deletedAt: "2026-12-01T09:00:00.000Z",
-          recallCardsDeleted: 0,
-          enrolmentsDeleted: 0,
-        });
-      }
+      if (url.includes("/trpc/removal.preview"))
+        return trpcOk(removalPreview(url, init));
+      if (url.includes("/trpc/removal.confirm"))
+        return applyHighlightRemoval(url, init, (id) =>
+          deleteCalls.push({ id }),
+        );
       return trpcOk({});
     });
 
