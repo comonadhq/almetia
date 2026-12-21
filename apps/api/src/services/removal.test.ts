@@ -925,3 +925,204 @@ test("paused passages with the same words and card count show their own source [
   );
   await check();
 });
+
+async function pushRemovalOps(ops: readonly unknown[], principal = owner) {
+  const input = SyncPushInputSchema.parse({ ops });
+  return (
+    await pushSpaceOps(db, principal, createInMemoryJobTransport(), input)
+  ).results;
+}
+
+async function offlineSubjects(id: string) {
+  const rows = await db.client`
+    select 'highlight' as kind,id,sync_seq::int as "syncSeq",document_id as "documentId",converted_from_document_id as "convertedFromDocumentId"
+    from public.highlights where id=${id} and deleted_at is null`;
+  return rows.map((row) => ({ ...row }));
+}
+
+test("offline deletion binds the exact origin and protects a converted passage [control:offline-origin]", async () => {
+  const { documentId, second, other } = await documentFixture();
+  const { spaceId } = owner;
+  const rows = await offlineSubjects(second);
+  const op = {
+    clientOpId: randomUUID(),
+    kind: "removal.confirm",
+    spaceId,
+    action: { kind: "delete_highlight", highlightId: second },
+    basis: { kind: "cached", rows },
+  };
+  const versionedDelete = {
+    clientOpId: randomUUID(),
+    kind: "highlight.delete",
+    id: second,
+    origin: { documentId, convertedFromDocumentId: null },
+    baseSyncSeq: rows[0]?.syncSeq,
+  };
+  await confirmRemoval(
+    db,
+    owner,
+    await command({
+      kind: "delete_document",
+      documentId,
+      includeHighlights: false,
+    }),
+  );
+  const [stale, previous] = await pushRemovalOps([op, versionedDelete]);
+  expect(stale).toMatchObject({ status: "conflict", reason: "stale_base" });
+  expect(previous).toMatchObject({ status: "conflict", reason: "stale_base" });
+  const converted = {
+    ...op,
+    clientOpId: randomUUID(),
+    basis: { kind: "cached", rows: await offlineSubjects(second) },
+  };
+  const [refusal] = await pushRemovalOps([converted], {
+    ...owner,
+    kind: "pat",
+  });
+  expect(refusal).toMatchObject({
+    status: "rejected",
+    reason: "forbidden_scope",
+  });
+  const [wrong] = await pushRemovalOps([
+    { ...converted, spaceId: randomUUID() },
+  ]);
+  expect(wrong).toMatchObject({
+    status: "rejected",
+    reason: "forbidden_scope",
+  });
+  const [applied, replay, collision] = await pushRemovalOps([
+    converted,
+    converted,
+    {
+      ...converted,
+      action: {
+        kind: "end_learning",
+        subject: { kind: "highlight", highlightId: second },
+      },
+    },
+  ]);
+  expect(applied).toMatchObject({
+    status: "applied",
+    entityId: second,
+    serverRecord: {
+      action: op.action,
+      spaceId,
+      highlightCount: 1,
+      cardCount: 0,
+      enrolmentCount: 0,
+    },
+  });
+  if (!applied) throw new Error("Missing deletion receipt");
+  expect(replay).toEqual({ ...applied, replayed: true });
+  expect(collision).toMatchObject({
+    status: "rejected",
+    reason: "op_id_conflict",
+  });
+  expect(await offlineSubjects(second)).toHaveLength(0);
+  expect(await offlineSubjects(other)).toHaveLength(1);
+});
+
+test("cached removal rejects unseen pins and stale live previews and replays only the confirmed dependencies [control:offline-impact]", async () => {
+  const { documentId, first, second, other } = await documentFixture();
+  const { spaceId } = owner;
+  const action = {
+    kind: "delete_document",
+    documentId,
+    includeHighlights: true,
+  } as const;
+  const request = async () => {
+    const { previewKey, expiresAt } = await previewRemoval(db, owner, action);
+    return {
+      clientOpId: randomUUID(),
+      spaceId,
+      kind: "removal.confirm",
+      action,
+      basis: { kind: "preview", previewKey, expiresAt },
+    };
+  };
+  const saved = await request();
+  const incomplete = {
+    ...saved,
+    clientOpId: randomUUID(),
+    action: { kind: "delete_highlight", highlightId: first },
+    basis: { kind: "cached", rows: await offlineSubjects(first) },
+  };
+  await db.client`update public.highlights set note='revision' where id=${second}`;
+  const stale = await pushRemovalOps([incomplete, saved]);
+  expect(stale.map((item) => item.status)).toEqual(["conflict", "conflict"]);
+  expect(await offlineSubjects(first)).toHaveLength(1);
+  expect(await offlineSubjects(second)).toHaveLength(1);
+  const current = await request();
+  const [a, b] = await Promise.all([
+    pushRemovalOps([current]),
+    pushRemovalOps([current]),
+  ]);
+  expect([a[0]?.replayed, b[0]?.replayed].sort()).toEqual([false, true]);
+  expect(a[0]).toMatchObject({
+    status: "applied",
+    entityId: documentId,
+    serverRecord: { highlightCount: 2, cardCount: 2 },
+  });
+  if (!a[0]) throw new Error("Missing Document receipt");
+  expect(await pushRemovalOps([current])).toEqual([
+    { ...a[0], replayed: true },
+  ]);
+  const [changed] = await pushRemovalOps([
+    { ...current, action: { ...action, includeHighlights: false } },
+  ]);
+  expect(changed).toMatchObject({
+    status: "rejected",
+    reason: "op_id_conflict",
+  });
+  expect(await offlineSubjects(other)).toHaveLength(1);
+});
+
+test("offline end retires cards without accepting an old Resume on a new enrolment [control:mobile-fresh-learning]", async () => {
+  const { first } = await documentFixture();
+  const { spaceId } = owner;
+  const subject = { kind: "highlight", highlightId: first } as const;
+  const q = db.client;
+  const [learning] =
+    await q`select 'enrolment' as kind,id,sync_seq::int as "syncSeq" from public.learning_enrolments where highlight_id=${first}`;
+  const cards =
+    await q`select 'card' as kind,id,sync_seq::int as "syncSeq" from public.recall_cards where highlight_id=${first}`;
+  const op = {
+    kind: "removal.confirm",
+    clientOpId: randomUUID(),
+    spaceId,
+    action: { kind: "end_learning", subject },
+    basis: {
+      kind: "cached",
+      rows: [...(await offlineSubjects(first)), ...cards, learning],
+    },
+  };
+  const [ended] = await pushRemovalOps([op]);
+  expect(ended).toMatchObject({
+    status: "applied",
+    serverRecord: { cardCount: 2, enrolmentCount: 1, highlightCount: 1 },
+  });
+  const [fresh] =
+    await q`insert into public.learning_enrolments (space_id,highlight_id,status) values (${spaceId},${first},'paused') returning id,sync_seq::int as seq`;
+  const [newCard] =
+    await q`insert into public.recall_cards (space_id,highlight_id,front) values (${spaceId},${first},'New') returning id,due_at`;
+  const old = {
+    kind: "learning.enrolment.set",
+    subject,
+    status: "active",
+    clientOpId: randomUUID(),
+    enrolmentId: learning?.id,
+    baseSyncSeq: fresh?.seq,
+    baseUpdatedAt: "2098-01-01T00:00:00.000Z",
+  };
+  const [late, again] = await pushRemovalOps([old, op]);
+  expect(late).toMatchObject({ status: "conflict", reason: "stale_base" });
+  expect(again).toMatchObject({ status: "applied", replayed: true });
+  const [state] =
+    await q`select status from public.learning_enrolments where id=${fresh?.id}`;
+  expect(state?.status).toBe("paused");
+  const live =
+    await q`select id,due_at from public.recall_cards where highlight_id=${first} and deleted_at is null`;
+  if (!newCard) throw new Error("Missing new card");
+  expect([...live]).toEqual([newCard]);
+  expect(await offlineSubjects(first)).toHaveLength(1);
+});

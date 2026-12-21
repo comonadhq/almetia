@@ -1,6 +1,6 @@
 begin;
 
-select plan(447);
+select plan(448);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1089,6 +1089,12 @@ select throws_ok(
 );
 
 -- [criterion:OPS-1] [control:reading-s3-sync-ops-sql] sync_ops accepts highlight.update and highlight.delete and rejects unknown kinds.
+select lives_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select alice_space from _probe_ids), 'seed-op-removal', 'removal.confirm', 'hash-removal', 'applied')$$,
+  'sync_ops accepts a confirmed offline removal'
+);
+
 select lives_ok(
   $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
     values ((select alice_space from _probe_ids), 'seed-op-hl-update', 'highlight.update', 'hash-hl-u', 'applied')$$,
