@@ -93,6 +93,7 @@ export const PausedSubjectsSchema = z.strictObject({
       enrolmentId: z.uuid(),
       subject: LearningSubjectSchema,
       title: z.string(),
+      source: z.string().nullish(),
       cardCount: z.int().nonnegative(),
     }),
   ),

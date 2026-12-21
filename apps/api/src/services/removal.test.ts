@@ -529,6 +529,7 @@ test("Pause preserves schedules and an old grade cannot reach a fresh card [cont
     subject,
     enrolmentId,
     title: "Same words",
+    source: "On memory · Author",
     cardCount: 2,
   });
   expect((await set("active")).kind).toBe("ok");
@@ -863,4 +864,39 @@ test("an independent Note stays editable without reviving a removed citation [co
   ).toEqual([{ body_markdown: edited + " More." }]);
   expect((await edit("No references")).kind).toBe("ok");
   expect((await edit(citation)).kind).toBe("not_found");
+});
+
+test("paused passages with the same words and card count show their own source [control:paused-attribution]", async () => {
+  const { first, other, documentId } = await documentFixture();
+  const q = db.client;
+  await q`update public.learning_enrolments set status='paused' where highlight_id=${first}`;
+  await q`update public.highlights set attributed_work='Essays',attributed_to='Other writer' where id=${other}`;
+  await q`insert into public.learning_enrolments(space_id,highlight_id,status) values (${owner.spaceId},${other},'paused')`;
+  await q`insert into public.recall_cards(space_id,highlight_id,front) values (${owner.spaceId},${other},'Third'),(${owner.spaceId},${other},'Fourth')`;
+  const check = async () => {
+    const { subjects } = await listPausedSubjects(db, owner);
+    for (const [highlightId, source] of [
+      [first, "On memory · Author"],
+      [other, "Essays · Other writer"],
+    ]) {
+      expect(
+        subjects.find(
+          (row) =>
+            row.subject.kind === "highlight" &&
+            row.subject.highlightId === highlightId,
+        ),
+      ).toMatchObject({ title: "Same words", source, cardCount: 2 });
+    }
+  };
+  await check();
+  await confirmRemoval(
+    db,
+    owner,
+    await command({
+      kind: "delete_document",
+      documentId,
+      includeHighlights: false,
+    }),
+  );
+  await check();
 });

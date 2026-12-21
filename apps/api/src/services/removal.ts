@@ -490,12 +490,14 @@ export function listPausedSubjects(db: SpaceDb, actor: SpacePrincipal) {
   return withSpaceTransaction(db, ownerSession(actor), async (tx) => {
     const subjects = await tx.execute(sql`
     select e.id as "enrolmentId",coalesce(h.text,n.title) as title,
+     nullif(concat_ws(' · ',coalesce(d.title,h.attributed_work),coalesce(d.author,h.attributed_to)),'') as source,
      case when e.highlight_id is not null then jsonb_build_object('kind','highlight','highlightId',e.highlight_id)
        else jsonb_build_object('kind','note','noteId',e.note_id) end as subject,
      (select count(*)::int from public.recall_cards c where c.space_id=e.space_id and c.deleted_at is null
        and (c.highlight_id=e.highlight_id or c.note_id=e.note_id)) as "cardCount"
     from public.learning_enrolments e
     left join public.highlights h on h.space_id=e.space_id and h.id=e.highlight_id and h.deleted_at is null
+    left join public.documents d on d.space_id=h.space_id and d.id=h.document_id and d.deleted_at is null
     left join public.notes n on n.space_id=e.space_id and n.id=e.note_id and n.deleted_at is null
     where e.space_id=${actor.spaceId} and e.deleted_at is null and e.status='paused' and (h.id is not null or n.id is not null)
     order by e.updated_at desc,e.id`);

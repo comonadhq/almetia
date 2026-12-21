@@ -12,6 +12,7 @@ import {
   DialogTrigger,
   toast,
 } from "@almetia/ui";
+import Link from "next/link";
 import { useContext, useEffect, useRef, useState } from "react";
 import { PortalOwnerContext } from "@/components/portal-session";
 import { RemovalButton } from "@/components/removal-dialog";
@@ -138,9 +139,21 @@ export function PausedSubjects({
             <ul className="min-h-0 divide-y divide-gray-alpha-200 overflow-auto">
               {stage.subjects.map((row) => (
                 <li key={row.enrolmentId} className="space-y-2 py-3">
-                  <p className="font-serif [overflow-wrap:anywhere]">
+                  <Link
+                    href={
+                      row.subject.kind === "note"
+                        ? `/notes/${row.subject.noteId}`
+                        : `/highlights/${row.subject.highlightId}`
+                    }
+                    className="block rounded-sm font-serif underline decoration-gray-alpha-300 underline-offset-4 [overflow-wrap:anywhere] hover:decoration-current"
+                  >
                     {row.title}
-                  </p>
+                  </Link>
+                  {row.source && (
+                    <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                      {row.source}
+                    </p>
+                  )}
                   <p className="text-xs text-muted-foreground">
                     {row.subject.kind === "note"
                       ? "Evergreen Note"

@@ -650,7 +650,15 @@ test("Review pauses both cards, drops cached questions and resumes the same enro
         calls.push(readTrpcInput(url, init));
         return trpcOk({
           subjects: paused
-            ? [{ enrolmentId, subject, title: passage.text, cardCount: 2 }]
+            ? [
+                {
+                  enrolmentId,
+                  subject,
+                  title: passage.text,
+                  source: "On memory · Author",
+                  cardCount: 2,
+                },
+              ]
             : [],
         });
       case "/trpc/learning.setEnrolment":
@@ -683,6 +691,12 @@ test("Review pauses both cards, drops cached questions and resumes the same enro
     await screen.findByRole("dialog", { name: "Paused subjects" }),
   );
   await dialog.findByText(passage.text);
+  expect(dialog.getByText("On memory · Author").textContent).toBe(
+    "On memory · Author",
+  );
+  expect(
+    dialog.getByRole("link", { name: passage.text }).getAttribute("href"),
+  ).toBe(`/highlights/${highlightId}`);
   expect(dialog.getByText("2 cards").textContent).toBe("2 cards");
   await user.click(dialog.getByRole("button", { name: "Resume" }));
   await screen.findByText("Question one");
