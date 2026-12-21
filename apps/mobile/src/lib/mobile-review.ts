@@ -53,6 +53,7 @@ import {
 import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
+  matchesDocumentTriage,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
@@ -771,7 +772,7 @@ export function readVerifiedMobileReviewSession(params: {
       const docsById = new Map(docs.map((doc) => [doc.id, doc]));
       for (const change of overlay.documentTriage) {
         const doc = docsById.get(change.documentId);
-        if (!doc) continue;
+        if (!doc || !matchesDocumentTriage(doc, change)) continue;
         docsById.set(doc.id, {
           ...doc,
           reading_status: change.readingStatus ?? doc.reading_status,

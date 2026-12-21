@@ -347,6 +347,18 @@ export type ReaderTriage = TriageSync & {
   readonly readingStatus: string;
 };
 
+export function matchesDocumentTriage(
+  doc: LocalDocumentRow | undefined,
+  change: z.infer<typeof DocumentTriageSyncOpSchema>,
+): boolean {
+  return (
+    (change.baseSyncSeq === undefined ||
+      change.baseSyncSeq === doc?.sync_seq) &&
+    (change.baseUpdatedAt === undefined ||
+      change.baseUpdatedAt === doc?.updated_at)
+  );
+}
+
 interface DocumentChange {
   readonly item: OutboxItem;
   readonly op:
@@ -402,9 +414,7 @@ function projectDocument(
       continue;
     }
     const clientOpId = item.id;
-    const matches =
-      op.baseSyncSeq === raw.sync_seq &&
-      (op.baseUpdatedAt === undefined || op.baseUpdatedAt === raw.updated_at);
+    const matches = matchesDocumentTriage(raw, op);
     if (matches && item.status === "queued" && op.brainStatus !== undefined) {
       document = { ...document, brain_status: op.brainStatus };
     }
@@ -426,6 +436,7 @@ function projectDocument(
               clientOpId,
               canCancel:
                 raw.sync_seq > 0 &&
+                op.baseSyncSeq === raw.sync_seq &&
                 op.brainStatus === undefined &&
                 op.baseUpdatedAt === raw.updated_at &&
                 item.id === op.clientOpId &&

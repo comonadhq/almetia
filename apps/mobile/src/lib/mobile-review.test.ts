@@ -9,7 +9,10 @@ import {
   openAutoSqlite,
   type SyncDeltaPayload,
 } from "@almetia/sqlite-sync";
-import { queueMobileProjectItemsChange } from "./mobile-parity";
+import {
+  queueMobileProjectItemsChange,
+  readVerifiedMobileTodayView,
+} from "./mobile-parity";
 import {
   advanceMobileReviewSession,
   appendMobileReflectCitation,
@@ -894,6 +897,8 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
         kind: "document.triage",
         documentId: UNREAD_DOC_ID,
         readingStatus: "archived",
+        baseSyncSeq: 2,
+        baseUpdatedAt: "2026-12-01T08:00:00.000Z",
         clientOpId: opId,
       },
       { spaceId: SPACE_ID },
@@ -903,6 +908,60 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     expect(
       mobileExtraPractice(archived, " Unread Inbox ").map((q) => q.cardId),
     ).toEqual([questionId]);
+    expect(readVerifiedMobileTodayView(scope).inboxCount).toBe(0);
+    store.applyDelta({
+      cursorSeq: 33,
+      cursorXid: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: UNREAD_DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Unread Inbox Article",
+          author: null,
+          canonicalUrl: "https://example.com/unread-inbox",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 33,
+          syncXid: 2,
+          updatedAt: "2026-11-29T08:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      notes: [],
+      highlights: [],
+      recallCards: [],
+    });
+    const refreshed = readVerifiedMobileTodayView(scope);
+    expect([
+      refreshed.inboxCount,
+      refreshed.reviewSession.dueRecallIds,
+    ]).toEqual([1, [CARD_ID]]);
+    expect(
+      mobileExtraPractice(refreshed.reviewSession, "Unread Inbox"),
+    ).toEqual([]);
+    expect(
+      recordMobileReviewEvent({
+        ...scope,
+        event: {
+          clientEventId: ClientEventIdSchema.parse(
+            "90000000-0000-4000-8000-000000000098",
+          ),
+          mode: "recall",
+          cardId: questionId,
+          rating: 3,
+          reviewedAt: NOW_ISO,
+        },
+      }),
+    ).toEqual({
+      kind: "invalid",
+      message: "This card is no longer due. Refresh Review.",
+    });
+    expect(store.listOutbox().map((item) => item.id)).toEqual([opId]);
     store.deleteOutboxItem(opId);
     expect(readVerifiedMobileReviewSession(scope).dueRecallIds).toEqual([
       CARD_ID,

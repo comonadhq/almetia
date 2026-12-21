@@ -20,6 +20,7 @@ import {
 } from "./mobile-parity";
 import {
   type ActiveMobileSpaceSession,
+  matchesDocumentTriage,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
 import { rememberReaderHighlightAnchor } from "./reader-anchors";
@@ -388,6 +389,7 @@ function overlayFor(
       if (op.kind === "document.delete") deleted.add(op.documentId);
       if (op.kind === "highlight.delete") deletedHighlights.add(op.id);
       if (op.kind === "document.triage") {
+        if (!matchesDocumentTriage(docsById.get(op.documentId), op)) continue;
         const current = triage.get(op.documentId) ?? {};
         if (op.readingStatus !== undefined) current.reading = op.readingStatus;
         if (op.brainStatus !== undefined) current.brain = op.brainStatus;

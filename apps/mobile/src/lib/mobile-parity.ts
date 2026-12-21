@@ -37,6 +37,7 @@ import {
 import {
   type MobileSpaceVerificationState,
   notifyMobileSpaceViewChange,
+  matchesDocumentTriage,
   resolveAuthorizedMobileSpaceId,
   withAuthorizedMobileSpaceSnapshot,
 } from "./mobile-space-view";
@@ -272,7 +273,7 @@ function listOverlayDocuments(
           const parsed = DocumentTriageSyncOpSchema.safeParse(raw);
           if (!parsed.success) continue;
           const current = byId.get(parsed.data.documentId);
-          if (current !== undefined) {
+          if (current && matchesDocumentTriage(current, parsed.data)) {
             byId.set(current.id, {
               ...current,
               ...(parsed.data.readingStatus !== undefined
