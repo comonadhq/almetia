@@ -144,8 +144,7 @@ Almetia reserves port bases `3600` (apps) and `54920` (Supabase) to avoid collis
 ### Documentation
 
 - [CONTEXT.md](./CONTEXT.md): Domain glossary and bounded contexts.
-- [docs/adr/README.md](./docs/adr/README.md): Architecture Decision Records (`ADR 0001`–`0011`).
-- [docs/plans/almetia-pilot/index.md](./docs/plans/almetia-pilot/index.md): Pilot programme plan and milestones.
+- [docs/adr/README.md](./docs/adr/README.md): Architecture Decision Records.
 
 ## License
 
